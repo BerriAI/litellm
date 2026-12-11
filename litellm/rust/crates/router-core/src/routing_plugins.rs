@@ -11,7 +11,7 @@ use litellm_router_types::RoutingStrategy;
 use crate::{
     error::Error,
     host::RouterRequest,
-    registry::{Deployment, Registry, ResolveKind},
+    registry::{Deployment, ResolveKind},
 };
 
 /// Whether the router's own strategy has an async selector: the others pick on the sync path
@@ -50,7 +50,6 @@ pub(crate) fn refuse_sync_pick(
 pub(crate) fn narrow(
     healthy: Vec<Arc<Deployment>>,
     models: Option<&[String]>,
-    registry: &Registry,
     kind: ResolveKind,
 ) -> Result<Vec<Arc<Deployment>>, Error> {
     let Some(models) = models else {
@@ -58,7 +57,7 @@ pub(crate) fn narrow(
     };
     let kept: Vec<Arc<Deployment>> = healthy
         .into_iter()
-        .filter(|d| kept_by_plugins(d, models, registry, kind))
+        .filter(|d| kept_by_plugins(d, models, kind))
         .collect();
     if kept.is_empty() {
         return Err(Error::RoutingPluginsLeftNothing {
@@ -68,19 +67,12 @@ pub(crate) fn narrow(
     Ok(kept)
 }
 
-fn kept_by_plugins(
-    deployment: &Deployment,
-    models: &[String],
-    registry: &Registry,
-    kind: ResolveKind,
-) -> bool {
-    if kind == ResolveKind::Wildcard {
-        return models.contains(&deployment.params.model);
-    }
-    registry.deployment(&deployment.id).map_or_else(
-        || models.contains(&deployment.params.model),
-        |configured| models.contains(&configured.params.model),
-    )
+fn kept_by_plugins(deployment: &Deployment, models: &[String], kind: ResolveKind) -> bool {
+    let chosen_as = match (kind, &deployment.filled_from) {
+        (ResolveKind::Wildcard, _) | (_, None) => &deployment.params.model,
+        (_, Some(configured)) => configured,
+    };
+    models.contains(chosen_as)
 }
 
 #[cfg(test)]
@@ -89,7 +81,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::registry::DeploymentSpec;
+    use crate::registry::{DeploymentSpec, filled_deployment};
 
     fn deployment(id: &str, model: &str) -> Arc<Deployment> {
         let spec: DeploymentSpec = serde_json::from_value(json!({
@@ -99,25 +91,15 @@ mod tests {
         Arc::new(Deployment::from_spec(spec).unwrap())
     }
 
-    fn registry(entries: serde_json::Value) -> Registry {
-        let specs: Vec<DeploymentSpec> = serde_json::from_value(entries).unwrap();
-        Registry::build(specs, std::collections::BTreeMap::new(), Vec::new()).unwrap()
+    fn ids(deployments: &[Arc<Deployment>]) -> Vec<&str> {
+        deployments.iter().map(|d| d.id.as_str()).collect()
     }
 
     #[rstest]
     fn the_plugins_models_narrow_the_pool() {
         let pool = vec![deployment("a", "openai/a"), deployment("b", "openai/b")];
-        let kept = narrow(
-            pool,
-            Some(&["openai/b".to_owned()]),
-            &registry(json!([])),
-            ResolveKind::Group,
-        )
-        .unwrap();
-        assert_eq!(
-            kept.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
-            ["b"]
-        );
+        let kept = narrow(pool, Some(&["openai/b".to_owned()]), ResolveKind::Group).unwrap();
+        assert_eq!(ids(&kept), ["b"]);
     }
 
     #[rstest]
@@ -130,18 +112,44 @@ mod tests {
         #[case] models: &[&str],
         #[case] kept: &[&str],
     ) {
-        let registry = registry(json!([
-            {"model_name": "gpt-*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "w"}},
-            {"model_name": "gpt-*", "litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "p"}},
-        ]));
         let pool = vec![
-            deployment("w", "openai/gpt-4o"),
+            filled_deployment(
+                &deployment("w", "openai/*"),
+                &["gpt-4o".to_owned()],
+                "gpt-4o",
+                &[],
+            ),
             deployment("p", "openai/gpt-4o"),
         ];
         let models: Vec<String> = models.iter().map(|m| (*m).to_owned()).collect();
-        let narrowed = narrow(pool, Some(&models), &registry, kind).unwrap();
+        let narrowed = narrow(pool, Some(&models), kind).unwrap();
+        assert_eq!(ids(&narrowed), kept);
+    }
+
+    #[rstest]
+    #[case::keeping_the_first(&["openai/gpt-5.4-nano"], &["nano"])]
+    #[case::keeping_the_last(&["openai/gpt-6-luna"], &["luna"])]
+    fn deployments_sharing_an_id_are_each_narrowed_by_their_own_model(
+        #[case] models: &[&str],
+        #[case] kept: &[&str],
+    ) {
+        let pool = vec![
+            Arc::new(Deployment {
+                model_name: "nano".to_owned(),
+                ..Deployment::clone(&deployment("dup", "openai/gpt-5.4-nano"))
+            }),
+            Arc::new(Deployment {
+                model_name: "luna".to_owned(),
+                ..Deployment::clone(&deployment("dup", "openai/gpt-6-luna"))
+            }),
+        ];
+        let models: Vec<String> = models.iter().map(|m| (*m).to_owned()).collect();
+        let narrowed = narrow(pool, Some(&models), ResolveKind::Group).unwrap();
         assert_eq!(
-            narrowed.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            narrowed
+                .iter()
+                .map(|d| d.model_name.as_str())
+                .collect::<Vec<_>>(),
             kept
         );
     }
@@ -150,7 +158,7 @@ mod tests {
     fn narrowing_to_nothing_is_an_error() {
         let pool = vec![deployment("a", "openai/a")];
         assert!(matches!(
-            narrow(pool, Some(&[]), &registry(json!([])), ResolveKind::Group),
+            narrow(pool, Some(&[]), ResolveKind::Group),
             Err(Error::RoutingPluginsLeftNothing { models }) if models.is_empty()
         ));
     }

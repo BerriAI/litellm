@@ -116,6 +116,8 @@ pub struct Deployment {
     pub extra: Map<String, Value>,
     /// The provider the host resolved for it, when it was built through the host.
     pub resolved_provider: Option<String>,
+    /// The configured `litellm_params.model` of a copy filled from a wildcard pattern.
+    pub filled_from: Option<String>,
 }
 
 impl Deployment {
@@ -140,6 +142,7 @@ impl Deployment {
             model_info: ModelInfo::from_raw(spec.model_info),
             extra: spec.extra,
             resolved_provider: spec.provider,
+            filled_from: None,
         })
     }
 
@@ -409,6 +412,7 @@ pub(crate) fn filled_deployment(
         .raw_params
         .insert("model".to_owned(), Value::String(named.clone()));
     routed.params.model = named;
+    routed.filled_from = Some(model.clone());
     Arc::new(routed)
 }
 

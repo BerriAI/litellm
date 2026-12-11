@@ -5,6 +5,7 @@ before the routing decision is made, narrowing the candidate deployment pool.
 Discussion: https://github.com/BerriAI/litellm/discussions/32168
 """
 
+from dataclasses import dataclass
 from typing import Final
 
 import pytest
@@ -61,6 +62,15 @@ class KeepWildcards:
 class DropWildcards:
     async def run(self, context: RoutingContext) -> RoutingContext:
         context.candidate_models = [m for m in context.candidate_models if "*" not in m]
+        return context
+
+
+@dataclass(frozen=True, slots=True)
+class KeepModel:
+    model: str
+
+    async def run(self, context: RoutingContext) -> RoutingContext:
+        context.candidate_models = [m for m in context.candidate_models if m == self.model]
         return context
 
 
@@ -193,6 +203,30 @@ async def test_a_plugin_dropping_a_wildcard_never_gets_it_back_under_a_kept_mode
     }
 
     assert answers == {"plain"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", ["openai/gpt-5.4-nano", "openai/gpt-5.4-mini"])
+async def test_deployments_sharing_an_id_are_each_kept_by_their_own_model(kept):
+    router = Router(
+        model_list=[
+            {
+                "model_name": "shared-id",
+                "litellm_params": {"model": model, "mock_response": model},
+                "model_info": {"id": "shared"},
+            }
+            for model in ("openai/gpt-5.4-nano", "openai/gpt-5.4-mini")
+        ],
+        plugins=[KeepModel(kept)],
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    answers: Final = {
+        (await router.acompletion(model="shared-id", messages=messages)).choices[0].message.content
+        for _ in range(20)
+    }
+
+    assert answers == {kept}
 
 
 def test_sync_get_available_deployment_rejects_configured_plugins():
