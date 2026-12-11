@@ -347,7 +347,11 @@ def _raise_resource_owner_failure(failure: _ResourceOwnerFailure, url: AnyUrl | 
     match failure:
         case _ResourceOwnerRateLimited(error=error):
             raise error
-        case ResourceListingFailed(server_name=server_name):
+        case ResourceListingFailed(server_name=server_name, error=error):
+            from litellm.proxy.mcp_server.scope_challenge import is_gateway_challenge
+
+            if isinstance(error, MCPUpstreamAuthError) and is_gateway_challenge(error):
+                raise error
             raise HTTPException(
                 status_code=502,
                 detail=f"Unable to list resources from MCP server '{server_name}'; resource owner is unknown.",
