@@ -150,11 +150,14 @@ impl MessagesSettings {
     }
 
     /// Python's Bedrock Messages relay keeps reading the provider stream after its client leaves,
-    /// for at most this long and in at most this many calls at once.
+    /// for at most this long and in at most this many calls at once. A limit of 0 disables
+    /// detached draining so the host aborts the upstream immediately on disconnect without
+    /// waiting for the next chunk.
     pub fn detached_drain(&self) -> Option<litellm_host::protocol::DetachedDrain> {
+        let limit = self.detached_drain_limit.filter(|&limit| limit > 0)?;
         Some(litellm_host::protocol::DetachedDrain {
             timeout: Duration::try_from_secs_f64(self.detached_drain_timeout?).ok()?,
-            limit: self.detached_drain_limit?,
+            limit,
         })
     }
 
@@ -291,5 +294,30 @@ mod tests {
             serialized["capabilities"],
             serde_json::to_value(expected.capabilities).unwrap()
         );
+    }
+
+    #[rstest]
+    #[case::disabled_when_limit_zero(Some(600.0), Some(0), None)]
+    #[case::disabled_when_limit_unset(Some(600.0), None, None)]
+    #[case::disabled_when_timeout_unset(None, Some(100), None)]
+    #[case::enabled_with_positive_limit(
+        Some(600.0),
+        Some(100),
+        Some(litellm_host::protocol::DetachedDrain {
+            timeout: Duration::from_secs(600),
+            limit: 100,
+        })
+    )]
+    fn detached_drain_disables_when_limit_is_zero(
+        #[case] timeout: Option<f64>,
+        #[case] limit: Option<usize>,
+        #[case] expected: Option<litellm_host::protocol::DetachedDrain>,
+    ) {
+        let settings = MessagesSettings {
+            detached_drain_timeout: timeout,
+            detached_drain_limit: limit,
+            ..MessagesSettings::default()
+        };
+        assert_eq!(settings.detached_drain(), expected);
     }
 }

@@ -384,7 +384,8 @@ where
             }
             HostRequest::Stream(StreamDelivery::Open(head, reply)) => {
                 self.streaming = true;
-                self.drains = ProtocolOf::<H>::detached_drain(&head).is_some();
+                self.drains =
+                    ProtocolOf::<H>::detached_drain(&head).is_some_and(|drain| drain.limit > 0);
                 self.unobserved_tail = ProtocolOf::<H>::unobserved_tail(&head);
                 let head = {
                     let mut parts = self.parts();
