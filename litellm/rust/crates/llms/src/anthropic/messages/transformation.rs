@@ -18,8 +18,11 @@ use litellm_secret_value::SecretValue;
 use serde_json::{Map, Value, json};
 
 use super::{
-    handler::{shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids},
-    thinking::{drop_unsupported_effort, translate_thinking},
+    handler::{
+        shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids,
+        without_non_string_texts,
+    },
+    thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
 };
 use crate::anthropic::{
     beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
@@ -34,14 +37,12 @@ use crate::{
         ANTHROPIC_API_BASE_ENV, ANTHROPIC_API_KEY_ENV, ANTHROPIC_AUTH_TOKEN_ENV,
         ANTHROPIC_BASE_URL_ENV, OauthHandling, OauthToken,
         anthropic_request_errors_on_thinking_binding_mismatch, complete_anthropic_url,
-        drop_non_string_system_texts, drop_non_string_user_texts, drop_raw_non_string_user_texts,
         drop_unpaired_advisor_blocks, existing_betas, get_api_key, get_auth_header,
         has_advisor_tool, has_anthropic_credential, is_anthropic_invalid_thinking_block_error,
         is_anthropic_thinking_binding_mismatch_error, is_anthropic_tool_use_id_pattern_error,
-        is_claude_strict_tools_rejection, is_tool_search_used, map_messages,
-        map_messages_rejecting_emptied, merge_beta_headers, messages_with_renamed_tool_use_ids,
-        minted_oauth_environment, optionally_handle_anthropic_oauth,
-        requires_native_compaction_beta, strip_advisor_blocks,
+        is_claude_strict_tools_rejection, is_tool_search_used, map_messages, merge_beta_headers,
+        messages_with_renamed_tool_use_ids, minted_oauth_environment,
+        optionally_handle_anthropic_oauth, requires_native_compaction_beta, strip_advisor_blocks,
         strip_encrypted_reasoning_blocks_restoring_redacted_data, strip_raw_advisor_blocks,
         strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
         strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
@@ -140,6 +141,14 @@ impl MessagesAuth for AnthropicMessagesConfig {
 }
 
 impl MessagesDialect for AnthropicMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        without_dropped_thinking(request, &context.thinking)
+    }
+
     fn shape_request(
         &self,
         request: MessagesRequest,
@@ -202,6 +211,7 @@ impl MessagesDialect for AnthropicMessagesConfig {
             request,
             &existing_betas(&headers),
             context.drops_unsupported_params,
+            context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::Anthropic,
         );
         Ok((stripped, headers))
@@ -293,10 +303,10 @@ pub fn should_retry_anthropic_messages_on_http_error(
     if drops_rejected_strict_tools {
         return true;
     }
-    let caller_asked_for_this_error =
+    let caller_requested_this_error =
         anthropic_request_errors_on_thinking_binding_mismatch(request_body)
             && is_anthropic_thinking_binding_mismatch_error(error_text);
-    !caller_asked_for_this_error
+    !caller_requested_this_error
         && is_anthropic_invalid_thinking_block_error(error_text)
         && strip_thinking_blocks_from_anthropic_messages_request(request_body.clone())
             != *request_body
@@ -318,6 +328,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         .then(|| messages_with_renamed_tool_use_ids(&body))
         .flatten();
     if let (Some(renamed_messages), Value::Object(fields)) = (renamed_messages, &mut body) {
+        reasons.push(RetryReason::ToolUseIdRename);
         fields.insert("messages".to_owned(), Value::Array(renamed_messages));
     }
     let without_strict = if is_claude_strict_tools_rejection(status, error_text) {
@@ -331,7 +342,11 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
-    RetriedRequest { reasons, body }
+    RetriedRequest {
+        reasons,
+        body,
+        recovered_error: None,
+    }
 }
 
 pub fn retry_anthropic_messages_after_http_error(
@@ -411,25 +426,11 @@ pub(crate) fn transform_messages_request(
         .clone()
         .map(map_openai_context_management_to_anthropic);
     let request = if context.drops_unsupported_params {
-        MessagesRequest {
-            params: MessagesOptionalParams {
-                system: request.params.system.and_then(drop_non_string_system_texts),
-                ..request.params
-            },
-            ..request
-        }
+        without_non_string_texts(request)?
     } else {
         request
     };
-    let messages = if context.drops_unsupported_params {
-        map_messages_rejecting_emptied(
-            request.messages,
-            drop_non_string_user_texts,
-            drop_raw_non_string_user_texts,
-        )?
-    } else {
-        request.messages
-    };
+    let messages = request.messages;
     let messages = if has_advisor_tool(request.params.tools.as_deref())
         || continues_message_thread(&request.params)
     {
@@ -579,9 +580,9 @@ fn context_management_betas(
     context_management: Option<&Recognized<ContextManagement>>,
 ) -> impl Iterator<Item = AnthropicBeta> {
     let edits = context_management
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .and_then(|context_management| context_management.edits.as_ref())
-        .and_then(Recognized::known)
+        .and_then(Recognized::as_known)
         .map(Vec::as_slice)
         .unwrap_or_default();
     let compact = edits.iter().any(is_compact_edit);
@@ -597,7 +598,7 @@ fn uses_structured_output(params: &MessagesOptionalParams) -> bool {
         || params
             .output_config
             .as_ref()
-            .and_then(Recognized::known)
+            .and_then(Recognized::as_known)
             .is_some_and(|config| {
                 config
                     .format
@@ -621,12 +622,12 @@ fn messages_carry_output_config(messages: &[Recognized<Message>]) -> bool {
 }
 
 fn uses_thinking_display_updates(params: &MessagesOptionalParams) -> bool {
-    let display = match params.thinking.as_ref().and_then(Recognized::known) {
+    let display = match params.thinking.as_ref().and_then(Recognized::as_known) {
         Some(ThinkingConfig::Enabled(thinking)) => thinking.display.as_ref(),
         Some(ThinkingConfig::Adaptive(thinking)) => thinking.display.as_ref(),
         _ => None,
     };
-    display.and_then(Recognized::known) == Some(&ThinkingDisplay::Updates)
+    display.and_then(Recognized::as_known) == Some(&ThinkingDisplay::Updates)
 }
 
 /// `AnthropicModelInfo.thinking_betas`: any thinking object carrying `block_binding`.
@@ -638,9 +639,9 @@ fn uses_thinking_block_binding(params: &MessagesOptionalParams) -> bool {
         Some(Recognized::Known(ThinkingConfig::Adaptive(thinking))) => {
             thinking.extra.contains_key("block_binding")
         }
-        Some(Recognized::Known(ThinkingConfig::Disabled(thinking))) => {
-            thinking.extra.contains_key("block_binding")
-        }
+        Some(Recognized::Known(
+            ThinkingConfig::Disabled(thinking) | ThinkingConfig::BetweenTools(thinking),
+        )) => thinking.extra.contains_key("block_binding"),
         Some(Recognized::Unrecognized(Value::Object(thinking))) => {
             thinking.contains_key("block_binding")
         }
@@ -1632,7 +1633,7 @@ mod tests {
     struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Warnings {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::WARN
         }
 
@@ -1880,6 +1881,7 @@ mod tests {
                         drop_params: true,
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
+                        keeps_clear_thinking_edits: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,
@@ -2591,11 +2593,13 @@ mod tests {
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
                         body: table["stripped_request"].clone(),
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body,
+                        recovered_error: None,
                     }
                 };
                 retried != case["retried"].as_bool().unwrap() || transformed != expected
@@ -2653,6 +2657,7 @@ mod tests {
                         != RetriedRequest {
                             reasons,
                             body: expected,
+                            recovered_error: None,
                         }
             })
             .map(|case| case["name"].as_str().unwrap())

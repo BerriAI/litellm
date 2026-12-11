@@ -325,7 +325,7 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The eligible deployments for `name`, in filter-chain order.
-    pub(crate) async fn candidates(
+    pub(crate) async fn select_candidates(
         &self,
         snapshot: &RouterStateSnapshot,
         op: &Op,
@@ -342,7 +342,7 @@ impl<H: RouterHost> Call<'_, H> {
         {
             let ctx = self.context(snapshot, op, request, name, name, StrategyScope::Default);
             self.host
-                .routing_plugin_models(&ctx, request.pre_routes)
+                .run_routing_plugins(&ctx, request.pre_routes)
                 .await?
         } else {
             None
@@ -360,7 +360,7 @@ impl<H: RouterHost> Call<'_, H> {
             Some(model) => {
                 let scope = StrategyScope::Default;
                 let ctx = self.context(snapshot, op, request, model, model, scope);
-                self.host.provider_request(&ctx).await?
+                self.host.infer_provider_request(&ctx).await?
             }
             None => None,
         };
@@ -550,7 +550,10 @@ impl<H: RouterHost> Call<'_, H> {
             ctx.excluded_ids = &inputs.excluded_ids;
             ctx.skipped_ids = &inputs.failed_ids;
             ctx.target_order = inputs.target_order.or(request_order);
-            let filtered = self.host.callback_filters(&ctx, healthy).await?;
+            let filtered = self
+                .host
+                .filter_deployments_by_callbacks(&ctx, healthy)
+                .await?;
             healthy = filtered.kept;
             filtered.preferred
         } else {
@@ -673,7 +676,8 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         if !resolution.kind.is_single() {
-            healthy = crate::routing_plugins::narrow(healthy, plugin_models.as_deref())?;
+            healthy =
+                crate::routing_plugins::narrow(healthy, plugin_models.as_deref(), resolution.kind)?;
         }
 
         // `_without_declared_text_only_deployments`: an image request skips the deployments that
@@ -841,7 +845,7 @@ impl<H: RouterHost> Call<'_, H> {
             StrategyScope::Default,
         );
         ctx.pool = pool;
-        let facts = self.host.pre_call_facts(&ctx, &healthy).await?;
+        let facts = self.host.find_pre_call_facts(&ctx, &healthy).await?;
         let filtered = crate::precall::filter(model_group, healthy, pool, &facts)?;
         Ok((filtered, facts))
     }
@@ -866,7 +870,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .first()
                 .cloned()
                 .ok_or_else(no_deployment)?;
-            if let Some(strategy) = request_override(request.routing_strategy.as_deref())
+            if let Some(strategy) = request_override(request.routing_strategy.as_ref())
                 && !matches!(
                     strategy,
                     RoutingStrategy::SimpleShuffle | RoutingStrategy::Unset
@@ -897,7 +901,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, scope) = routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &candidates.kind,
             &candidates.model_group,
         );

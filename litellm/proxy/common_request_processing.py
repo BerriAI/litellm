@@ -8,6 +8,7 @@ import math
 import time
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -17,6 +18,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,14 +36,13 @@ from typing import (
     TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # _pre_call_with_fallbacks receives general_settings as a legacy bare dict
-    overload,
     runtime_checkable,
 )
 from urllib.parse import urlparse
 
 import anyio
 import httpx
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -63,6 +64,7 @@ from litellm.constants import (
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     MAX_LITELLM_CALL_ID_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
@@ -72,7 +74,17 @@ from litellm.constants import (
     STREAM_SSE_KEEPALIVE_PING_BYTES,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
-from litellm.google_genai.streaming_iterator import BaseGoogleGenAIGenerateContentStreamingIterator
+from litellm.cost.shared.guardrail_cost import (
+    guardrail_entries,
+    guardrail_information_cost,
+    is_str_keyed_dict,
+    object_items,
+    object_mapping,
+)
+from litellm.google_genai.streaming_iterator import (
+    AsyncCustomGenerateContentStreamingIterator,
+    BaseGoogleGenAIGenerateContentStreamingIterator,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -119,13 +131,6 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    guardrail_entries,
-    guardrail_information_cost,
-    is_str_keyed_dict,
-    object_items,
-    object_mapping,
-)
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
@@ -135,12 +140,24 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_output_texts,
 )
+from litellm.litellm_core_utils.stream_cost_injection import (
+    completion_cost_or_none,
+    inject_cost_into_sse_frame_str,
+    inject_cost_into_usage_dict,
+    logging_obj_cost_or_none,
+    openai_stream_usage,
+    process_chunk_with_cost_injection,
+    stream_usage_for_event,
+    streamed_usage_cost,
+)
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor
 from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
     backfill_missing_cache_usage_fields,
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
+from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -150,7 +167,12 @@ from litellm.proxy.auth.auth_checks import (
     request_skips_budget_checks,
     tag_max_budget_check_for_tags,
 )
-from litellm.proxy.auth.auth_utils import check_response_size_is_safe, client_side_s3_bucket_check, get_request_route
+from litellm.proxy.auth.auth_utils import (
+    check_response_size_is_safe,
+    client_side_s3_bucket_check,
+    get_request_route,
+    is_request_body_safe,
+)
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
 from litellm.proxy.common_utils.callback_utils import (
@@ -167,12 +189,16 @@ from litellm.proxy.common_utils.http_parsing_utils import (
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
     OverloadedProxyException,
+    ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
     openai_error_param,
     openai_error_type,
     redacted_provider_specific_fields,
+    relayable_headers,
     relayed_provider_specific_fields,
+    sendable_headers,
+    under_caller_headers,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ATTEMPTED_FALLBACKS_HEADER,
@@ -208,6 +234,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 )
 from litellm.proxy.route_llm_request import (
     endpoint_unsupported_by_model,
+    raise_if_body_param_mistyped,
     route_request,
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
@@ -230,10 +257,10 @@ from litellm.responses.streaming_iterator import (
     spawn_logging_task,
 )
 from litellm.router import Router
-from litellm.router_api import RoutingContext
+from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
-from litellm.types.extraction import ExtractionResponse
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.semantic_cache import semantic_cache_policy
@@ -344,7 +371,6 @@ ProxyRouteType: TypeAlias = Literal[
     "acancel_run",
     "adelete_run",
 ]
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
 # Type alias for streaming chunk serializer (chunk after hooks + cost injection -> wire format)
 StreamChunkSerializer = Callable[[object], str]
@@ -420,6 +446,44 @@ def withheld_provider_output(response: object) -> bool:
     return getattr(response, "has_buffered_provider_output", False) is True
 
 
+def _recorded_no_provider_chunk(response: object) -> bool:
+    """A stream translated to another API opens with frames litellm writes itself, so a frame reaching the
+    caller does not show the provider answered. The translated stream's own record of provider output does."""
+    chunks: Final[object] = getattr(response, "chunks", None)
+    return (isinstance(chunks, list) and not chunks) or getattr(response, "relayed_no_provider_output", False) is True
+
+
+_DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
+
+
+class _ProviderChunkTap:
+    """Records whether the provider stream produced a chunk, which a guardrail holding the stream hides from the
+    caller."""
+
+    __slots__ = ("_source", "_upstream", "read_provider_chunk")
+
+    def __init__(self, source: AsyncIterable[object]) -> None:
+        self._source: Final = source
+        self._upstream: AsyncIterator[object] | None = None
+        self.read_provider_chunk = False
+
+    def __getattr__(self, name: str) -> object:
+        return _DELEGATED_ATTRIBUTE.validate_python(getattr(self._source, name))
+
+    def __aiter__(self) -> "_ProviderChunkTap":
+        return self
+
+    async def __anext__(self) -> object:
+        if self._upstream is None:
+            self._upstream = self._source.__aiter__()
+        chunk: Final = await self._upstream.__anext__()
+        self.read_provider_chunk = self.read_provider_chunk or chunk != STREAM_SSE_KEEPALIVE_PING_BYTES
+        return chunk
+
+    async def aclose(self) -> None:
+        await aclose_if_supported(self._source)
+
+
 async def close_guarded_stream(stream: object) -> None:
     if not isinstance(stream, AsyncGenerator):
         return
@@ -459,8 +523,10 @@ def resolve_litellm_call_id(client_call_id: str | None) -> str:
     return str(uuid.uuid4())
 
 
-def should_return_raw_model_name(request_data: Mapping[str, object]) -> bool:
-    return any(
+def should_return_raw_model_name(
+    request_data: Mapping[str, object], general_settings: Mapping[str, object] | None = None
+) -> bool:
+    return (general_settings is not None and general_settings.get("return_raw_model_name") is True) or any(
         isinstance(metadata, dict) and metadata.get(RETURN_RAW_MODEL_NAME_METADATA_KEY) is True
         for metadata in (request_data.get("metadata"), request_data.get("litellm_metadata"))
     )
@@ -503,6 +569,9 @@ async def _record_streaming_client_disconnect_if_needed(
             return False
 
     logging_obj: Final = request_data.get("litellm_logging_obj")
+    # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
+    if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
+        return True
     if logging_obj is not None:
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)
@@ -618,13 +687,14 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
     max_parallel_requests slot release (one was dispatched here, or one had
     already been dispatched for this stream), so the caller can skip the
     explicit slot release and avoid a double release. Returns False when no
-    success event fired (logging disabled, nothing streamed, or assembly
-    failed) and the caller must release the slot itself.
+    success event fired (logging disabled, nothing streamed, assembly failed,
+    or a guardrail refused the stream, whose failure log is its only spend row)
+    and the caller must release the slot itself.
     """
     if litellm.disable_streaming_logging is True:
         return False
     logging_obj: Final = request_data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj):
+    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
         return False
     if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
         # A natural end-of-stream success event already fired and released the
@@ -637,7 +707,9 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             sanitize_for_log(logging_obj.litellm_call_id),
         )
         return await _dispatch_disconnect_billing_event(logging_obj, partial_responses_event)
-    if isinstance(response, BaseGoogleGenAIGenerateContentStreamingIterator):
+    if isinstance(
+        response, (BaseGoogleGenAIGenerateContentStreamingIterator, AsyncCustomGenerateContentStreamingIterator)
+    ):
         return await _log_google_genai_stream_on_disconnect(logging_obj, response)
     chunks: Final[object] = getattr(response, "chunks", None)
     chunk_source: Final[object] = chunks
@@ -650,7 +722,8 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
     )
     messages: Final[object] = getattr(response, "messages", None)
     try:
-        partial_response: Final = litellm.stream_chunk_builder(
+        partial_response: Final = await asyncio.to_thread(
+            litellm.stream_chunk_builder,
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
@@ -678,6 +751,28 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             )
         )
     return await _dispatch_disconnect_billing_event(logging_obj, partial_response)
+
+
+async def _log_disconnect_before_provider_output(
+    logging_obj: LiteLLMLoggingObj,
+    request_data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    """The provider bills the prompt of a stream the caller left before its first chunk, so the request gets a
+    failure spend row with the estimated prompt tokens instead of no row at all."""
+    if not logging_obj.claim_stream_failure_report():
+        return
+    try:
+        await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
+            user_api_key_dict=user_api_key_dict,
+            original_exception=HTTPException(
+                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+            ),
+            request_data={**request_data},
+        )
+    except Exception as e:  # noqa: BLE001  # the failure row is best-effort; never break stream teardown
+        verbose_proxy_logger.debug("Failed to log the disconnect before the first streamed chunk: %s", e)
 
 
 _DETACHED_STREAM_DRAINS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep drains from GC
@@ -868,7 +963,8 @@ async def _bill_in_flight_round_on_disconnect(request_data: Mapping[str, object]
 
 
 async def _log_google_genai_stream_on_disconnect(
-    logging_obj: LiteLLMLoggingObj, stream: BaseGoogleGenAIGenerateContentStreamingIterator
+    logging_obj: LiteLLMLoggingObj,
+    stream: BaseGoogleGenAIGenerateContentStreamingIterator | AsyncCustomGenerateContentStreamingIterator,
 ) -> bool:
     try:
         return await stream.log_collected_stream()
@@ -932,8 +1028,14 @@ async def _cancel_pending_gather_tasks(tasks: Sequence["asyncio.Task[object]"]) 
             pass
 
 
-def _encodes_as_latin1(value: str) -> bool:
-    return all(ord(character) < 256 for character in value)
+_UNSENDABLE_HEADER_CHARACTERS: Final = frozenset("\x00\n\v\f\r")
+
+
+def _sendable_header_value(value: str) -> str | None:
+    field_value: Final = value.strip(" \t")
+    if any(ord(character) > 0xFF or character in _UNSENDABLE_HEADER_CHARACTERS for character in field_value):
+        return None
+    return field_value
 
 
 @lru_cache(maxsize=512)
@@ -1210,7 +1312,7 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
         param=openai_error_param(exc),
         code=error_status,
         provider_specific_fields=merged_fields,
-        headers=headers,
+        headers=under_caller_headers(relayable_headers(exc.headers or {}), headers),
     )
 
 
@@ -1375,13 +1477,38 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _ROUTER_SETTINGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 
-def _fallback_probe_data(
-    pristine: object, fallback_model: str, user_api_key_dict: UserAPIKeyAuth, group_alias: object
-) -> Mapping[str, object]:
-    return {
-        **_REQUEST_FIELDS.validate_python(pristine),
-        "model": pre_call_served_model(fallback_model, user_api_key_dict, group_alias),
-    }
+def _local_rate_limit_fallback_target(
+    target: object,
+    *,
+    request: Request,
+    request_data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    original_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    group_alias: object,
+) -> tuple[str, str, Mapping[str, object]] | None:
+    model: Final = fallback_target_name(target)
+    if model is None or model == original_model:
+        return None
+    served_model: Final = pre_call_served_model(model, user_api_key_dict, group_alias)
+    if not isinstance(target, Mapping):
+        return model, served_model, request_data
+    if served_model == original_model:
+        return None
+    overrides: Final = _REQUEST_FIELDS.validate_python(target)
+    try:
+        is_request_body_safe(
+            request_body=overrides,
+            general_settings=general_settings,
+            llm_router=llm_router,
+            model=served_model,
+            route=get_request_route(request),
+            team_id=user_api_key_dict.team_id,
+        )
+    except ValueError:
+        return None
+    return model, served_model, {**request_data, **overrides}
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:
@@ -1538,7 +1665,7 @@ async def _parse_event_data_for_error(
         if not json_str or json_str == "[DONE]":  # handle empty data or [DONE] message
             return None
         try:
-            data: Final = _DECODED_JSON.validate_python(orjson.loads(json_str))
+            data: Final = _DECODED_JSON.validate_python(meteorjson.loads(json_str))
             if isinstance(data, dict) and "error" in data and isinstance(data["error"], dict):
                 error_code_raw: Final = data["error"].get("code")
                 error_code: int | None = None
@@ -1559,7 +1686,7 @@ async def _parse_event_data_for_error(
                     return error_code
                 elif error_code_raw is not None:  # Log if original code was present but not valid
                     verbose_proxy_logger.warning("Error has invalid or non-convertible code: %s", error_code_raw)
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except (meteorjson.JSONDecodeError, json.JSONDecodeError):
             # not a known error chunk
             pass
     return None
@@ -1592,12 +1719,12 @@ def _extract_error_from_sse_chunk(
             return default_error
 
         try:
-            data: Final = _DECODED_JSON.validate_python(orjson.loads(json_str))
+            data: Final = _DECODED_JSON.validate_python(meteorjson.loads(json_str))
             if isinstance(data, dict) and "error" in data:
                 error_obj: Final = data["error"]
                 if isinstance(error_obj, dict):
                     return error_obj
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except (meteorjson.JSONDecodeError, json.JSONDecodeError):
             pass
 
     return default_error
@@ -1829,6 +1956,29 @@ class _CarriesProviderResponseHeaders(Protocol):
 
 def _response_headers_of(source: object) -> Mapping[str, str] | None:
     return source.headers if has_attributes(source, _CarriesResponseHeaders, "headers") else None
+
+
+def _headers_the_failure_carries(failure: Exception) -> Mapping[str, object]:
+    raised: Final = _response_headers_of(failure)
+    if raised:
+        return raised
+    provider_headers: Final = _response_headers_of(attribute_of(failure, "response")) or (
+        failure.litellm_response_headers
+        if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
+        else None
+    )
+    return get_response_headers(dict(provider_headers)) if provider_headers else {}
+
+
+def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    carried: Final = _headers_the_failure_carries(failure)
+    if isinstance(failure, ProxyException):
+        return _safe_proxy_set_headers(sendable_headers(carried))
+    return relayable_headers(carried)
+
+
+def _safe_proxy_set_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    return {name: str(value) for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
 
 
 def _openai_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -2258,9 +2408,12 @@ async def open_sse_before_first_byte(
                     async for chunk in _relay_late_response(late, late_framing):
                         yield chunk
                     return
-                verbose_proxy_logger.exception(
-                    "request failed after its SSE keepalive had opened the response: %s", late
-                )
+                if _is_client_disconnect(late):
+                    verbose_proxy_logger.info("client disconnected after its SSE keepalive had opened the response")
+                else:
+                    verbose_proxy_logger.exception(
+                        "request failed after its SSE keepalive had opened the response: %s", late
+                    )
                 # The caller's own `except` never sees this, so its failure hook
                 # would never fire and the failure would go unaudited. The hook
                 # also gets to sanitize what reaches the client, by returning or
@@ -2307,12 +2460,62 @@ def is_azure_model_router_request(model: str, hidden_params: Mapping[str, object
 _is_azure_model_router_request: Final = is_azure_model_router_request
 
 
+def _litellm_model_prefix(response: object, logging_obj: LiteLLMLoggingObj) -> str | None:
+    prefix: Final = (
+        get_hidden_params_dict(response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+        or get_hidden_params_dict(logging_obj.bridged_model_response).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+        or logging_obj.cached_model_prefix
+    )
+    return prefix if isinstance(prefix, str) else None
+
+
+def _without_litellm_model_prefix(
+    response_obj: _ResponseT, log_context: str, litellm_model_prefix: str | None
+) -> _ResponseT:
+    model: Final[object] = (
+        response_obj.get("model") if is_str_keyed_dict(response_obj) else getattr(response_obj, "model", None)
+    )
+    if litellm_model_prefix is None or not isinstance(model, str):
+        return response_obj
+    served_model: Final = model.removeprefix(litellm_model_prefix)
+    if not served_model:
+        return response_obj
+    return _restamp_response_model(response_obj=response_obj, requested_model=served_model, log_context=log_context)
+
+
+_INTERACTION_TOKEN_TOTALS: Final = ("total_input_tokens", "total_output_tokens")
+
+
+def _with_completed_interaction_cost(
+    response: _ResponseT, job_cost: float | str, logging_obj: LiteLLMLoggingObj
+) -> _ResponseT:
+    if not isinstance(response, InteractionsAPIResponse) or response.status != "completed" or not response.usage:
+        return response
+    stamped_cost: Final = finite_cost(response.hidden_params.get("response_cost"))
+    cost: Final = stamped_cost if stamped_cost is not None else finite_cost(job_cost)
+    if cost is None or (cost == 0 and not _is_known_zero_interaction_price(response, response.usage, logging_obj)):
+        return response
+    return response.model_copy(update={"usage": {**response.usage, "cost": cost}})
+
+
+def _is_known_zero_interaction_price(
+    response: InteractionsAPIResponse, usage: Mapping[str, object], logging_obj: LiteLLMLoggingObj
+) -> bool:
+    reports_zero_tokens: Final = all(
+        type(usage.get(field)) is int and usage.get(field) == 0 for field in _INTERACTION_TOKEN_TOTALS
+    )
+    return logging_obj.is_usage_explicitly_free(response) or (
+        reports_zero_tokens and logging_obj.prices_zero_token_usage(response)
+    )
+
+
 def _override_openai_response_model(
     *,
     response_obj: _ResponseT,
     requested_model: str,
     log_context: str,
     return_raw_model_name: bool = False,
+    litellm_model_prefix: str | None = None,
 ) -> _ResponseT:
     """
     Force the OpenAI-compatible `model` field in the response to match what the client requested.
@@ -2336,7 +2539,9 @@ def _override_openai_response_model(
     3. If this was a fastest_response batch completion, use the winning model's
        model group name instead of the comma-separated list the client sent.
     """
-    if return_raw_model_name or not requested_model:
+    if return_raw_model_name:
+        return _without_litellm_model_prefix(response_obj, log_context, litellm_model_prefix)
+    if not requested_model:
         return response_obj
 
     hidden_params: Final = get_hidden_params_dict(response_obj)
@@ -2379,6 +2584,10 @@ def _override_openai_response_model(
         )
         return response_obj
 
+    return _restamp_response_model(response_obj=response_obj, requested_model=requested_model, log_context=log_context)
+
+
+def _restamp_response_model(*, response_obj: _ResponseT, requested_model: str, log_context: str) -> _ResponseT:
     unchanged_response: Final = response_obj
     if isinstance(response_obj, dict):
         if "model" not in response_obj:
@@ -2406,7 +2615,7 @@ def _override_openai_response_model(
             downstream_model,
         )
 
-    if isinstance(response_obj, ExtractionResponse):
+    if isinstance(response_obj, BaseModel) and response_obj.model_config.get("frozen"):
         return response_obj.model_copy(update={"model": requested_model})
 
     try:
@@ -2707,8 +2916,12 @@ def request_litellm_call_id(data: Mapping[str, object]) -> str | None:
     return call_id if isinstance(call_id, str) else None
 
 
+def _is_client_disconnect(e: BaseException) -> bool:
+    return getattr(e, "status_code", None) == 499 and getattr(e, "detail", None) == _CLIENT_DISCONNECT_DETAIL
+
+
 def log_llm_api_exception(e: Exception, litellm_call_id: str | None) -> None:
-    if getattr(e, "status_code", None) == 499 and getattr(e, "detail", None) == _CLIENT_DISCONNECT_DETAIL:
+    if _is_client_disconnect(e):
         verbose_proxy_logger.info(
             "litellm.proxy.proxy_server._handle_llm_api_exception(): client disconnected, "
             "upstream LLM request cancelled - litellm_call_id=%s",
@@ -3111,6 +3324,12 @@ def _content_text(fields: Mapping[str, object]) -> str:
     return str(fields.get("content", ""))
 
 
+def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, object]) -> str:
+    if proxy_logging_obj.is_a2a_streaming_response(fields):
+        return extract_text_from_a2a_response(fields)
+    return _content_text(fields)
+
+
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
     if logging_obj is not None:
         logging_obj.hold_stream_failures()
@@ -3265,6 +3484,21 @@ class ProxyBaseLLMRequestProcessing:
 
         model_name: Final = ProxyBaseLLMRequestProcessing._get_deployment_model_name(litellm_logging_obj)
         classifier_cost: Final = _classifier_cost_from_request_data(request_data)
+        raw_recovered: Final[object] = (
+            getattr(litellm_logging_obj, "recovered_provider_errors", None)
+            or (
+                litellm_logging_obj.model_call_details.get("recovered_provider_errors")
+                if isinstance(getattr(litellm_logging_obj, "model_call_details", None), Mapping)
+                else None
+            )
+            if litellm_logging_obj is not None
+            else None
+        )
+        recovered_provider_error_count: Final = (
+            len(raw_recovered)
+            if isinstance(raw_recovered, Sized) and not isinstance(raw_recovered, (str, bytes, Mapping))
+            else 0
+        )
 
         headers: Final = {
             "x-litellm-call-id": resolved_call_id,
@@ -3278,6 +3512,9 @@ class ProxyBaseLLMRequestProcessing:
             "x-litellm-model-region": model_region,
             **cost_headers(response_cost, litellm_logging_obj),
             "x-litellm-classifier-cost": (str(classifier_cost) if classifier_cost is not None else None),
+            "x-litellm-recovered-provider-errors": (
+                str(recovered_provider_error_count) if recovered_provider_error_count > 0 else None
+            ),
             "x-litellm-key-tpm-limit": str(user_api_key_dict.tpm_limit),
             "x-litellm-key-rpm-limit": str(user_api_key_dict.rpm_limit),
             "x-litellm-key-max-budget": str(user_api_key_dict.max_budget),
@@ -3322,7 +3559,9 @@ class ProxyBaseLLMRequestProcessing:
         except Exception as e:
             verbose_proxy_logger.error("Error setting custom headers: %s", e)
             return {}
-        return {key: value for key, value in present.items() if _encodes_as_latin1(value)}
+        return {
+            key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
+        }
 
     @staticmethod
     async def build_litellm_proxy_success_headers_from_llm_response(
@@ -3635,6 +3874,7 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
+        raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured
         # guardrails actually execute on pre_call. Without this, guardrails set
@@ -3830,12 +4070,25 @@ class ProxyBaseLLMRequestProcessing:
             attempt_numbers: Final[Iterator[int]] = itertools.count(1)
             requested_groups: Final = user_api_key_dict.matched_model_access_groups
             try:
-                for fallback_model in fallback_models or ():
-                    if fallback_model == original_model:
+                pristine_fields: Final = _REQUEST_FIELDS.validate_python(pristine)
+                for fallback_target in fallback_models or ():
+                    if (
+                        target := _local_rate_limit_fallback_target(
+                            fallback_target,
+                            request=request,
+                            request_data=pristine_fields,
+                            general_settings=general_settings_view,
+                            llm_router=llm_router,
+                            original_model=original_model,
+                            user_api_key_dict=user_api_key_dict,
+                            group_alias=group_alias,
+                        )
+                    ) is None:
                         continue
+                    fallback_model, served_model, fallback_data = target
                     if (
                         grant := await _fallback_grant(
-                            pre_call_served_model(fallback_model, user_api_key_dict, group_alias),
+                            served_model,
                             user_api_key_dict,
                             llm_router,
                             proxy_logging_obj,
@@ -3852,13 +4105,12 @@ class ProxyBaseLLMRequestProcessing:
                         proxy_logging_obj=proxy_logging_obj,
                     ):
                         continue
-                    self.data = independent_snapshot(pristine)
-                    self.data["model"] = fallback_model
+                    self.data = independent_snapshot({**fallback_data, "model": fallback_model})
                     self.dashboard_fallback_model = fallback_model
                     try:
                         if endpoint_unsupported_by_model(
                             route_type,
-                            _fallback_probe_data(pristine, fallback_model, user_api_key_dict, group_alias),
+                            {**fallback_data, "model": served_model},
                             llm_router,
                             user_api_key_dict.team_id,
                         ):
@@ -3918,7 +4170,7 @@ class ProxyBaseLLMRequestProcessing:
                     original_model.replace("\r", "").replace("\n", ""),
                 )
                 mark_saturation_fallbacks_exhausted()
-                self.data = independent_snapshot(dict(_REQUEST_FIELDS.validate_python(pristine)))
+                self.data = independent_snapshot(dict(pristine_fields))
                 return await self.common_processing_pre_call_logic(
                     request=request,
                     general_settings=general_settings,
@@ -3971,7 +4223,7 @@ class ProxyBaseLLMRequestProcessing:
         return configured or None
 
     @staticmethod
-    def _resolve_fallback_models(model: str, fallbacks: list) -> list[str] | None:
+    def _resolve_fallback_models(model: str, fallbacks: list) -> Sequence[object] | None:
         from litellm.router_api import fallback_chain
 
         fallback_model_group, generic_fallback_idx = fallback_chain(fallbacks, model)
@@ -4285,7 +4537,8 @@ class ProxyBaseLLMRequestProcessing:
 
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
 
-        if not self._is_streaming_request(data=self.data, is_streaming_request=is_streaming_request):
+        streams: Final = self._is_streaming_request(data=self.data, is_streaming_request=is_streaming_request)
+        if not streams:
             logging_obj.defer_async_logging = True
 
         tasks: Final = []
@@ -4321,7 +4574,11 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        if general_settings.get("cancel_on_disconnect", False):
+                        # The router reads a chat stream's first chunk before create_response watches for a
+                        # disconnect (#51393).
+                        if (streams and route_type == "acompletion") or general_settings.get(
+                            "cancel_on_disconnect", False
+                        ):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -4366,9 +4623,7 @@ class ProxyBaseLLMRequestProcessing:
                     status="success",
                 )
             )
-            if self._is_streaming_request(
-                data=self.data, is_streaming_request=is_streaming_request
-            ) or self._is_streaming_response(response):  # use generate_responses to stream responses
+            if streams or self._is_streaming_response(response):  # use generate_responses to stream responses
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
@@ -4512,7 +4767,9 @@ class ProxyBaseLLMRequestProcessing:
                             proxy_logging_obj=proxy_logging_obj,
                             request=request,
                             restamp_model=(
-                                None if should_return_raw_model_name(self.data) else requested_model_from_client
+                                None
+                                if should_return_raw_model_name(self.data, general_settings)
+                                else requested_model_from_client
                             ),
                         )
                         selected_data_generator = wrap_sse_stream_with_keepalive_pings(
@@ -4681,7 +4938,12 @@ class ProxyBaseLLMRequestProcessing:
                 response_obj=response,
                 requested_model=response_model,
                 log_context=f"litellm_call_id={logging_obj.litellm_call_id}",
-                return_raw_model_name=should_return_raw_model_name(self.data),
+                return_raw_model_name=should_return_raw_model_name(self.data, general_settings),
+                litellm_model_prefix=(
+                    _litellm_model_prefix(response, logging_obj)
+                    if general_settings.get("return_raw_model_name") is True
+                    else None
+                ),
             )
 
         fastapi_response.headers.update(
@@ -4722,6 +4984,10 @@ class ProxyBaseLLMRequestProcessing:
         if callback_headers:
             fastapi_response.headers.update(callback_headers)
 
+        if route_type == "aget_interaction":
+            response = _with_completed_interaction_cost(  # rebind-ok: the client receives a priced copy
+                response, computed_cost_for_headers, logging_obj
+            )
         await check_response_size_is_safe(response=response)
 
         if route_type in {"aresponses", "aget_responses"}:
@@ -5598,6 +5864,19 @@ class ProxyBaseLLMRequestProcessing:
             if isinstance(e, HTTPException) and hasattr(captured_logging_obj, "model_call_details"):
                 captured_logging_obj.model_call_details.setdefault("metadata", {})["guardrail_blocked"] = True
 
+    async def _failure_response_headers_from_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    ) -> Mapping[str, str]:
+        try:
+            return await proxy_logging_obj.post_call_response_headers_hook(
+                data=self.data,
+                user_api_key_dict=user_api_key_dict,
+                response=None,
+                request_headers=(self.data.get("proxy_server_request") or {}).get("headers", {}),
+            )
+        except Exception:
+            return {}
+
     def _apply_router_cooldown_retry_after(self, headers: dict[str, str], e: Exception) -> None:
         if isinstance(e, RouterRateLimitError) and e.cooldown_time > 0:
             headers["retry-after"] = str(math.ceil(e.cooldown_time))
@@ -5658,41 +5937,19 @@ class ProxyBaseLLMRequestProcessing:
             # a failed request reports no timing, matching /v1/chat/completions
             read_timing_from_logging_obj=False,
         )
-        headers = getattr(failure, "headers", None) or {}
-        if not headers:
-            _response: Final = attribute_of(failure, "response")
-            _response_headers: Final = _response_headers_of(_response)
-            _provider_headers: Final = _response_headers or (
-                failure.litellm_response_headers
-                if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
-                else None
-            )
-            if _provider_headers:
-                headers = get_response_headers(dict(_provider_headers))
-        headers.update(custom_headers)
-
-        # Call response headers hook for failure
-        try:
-            callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-                data=self.data,
-                user_api_key_dict=user_api_key_dict,
-                response=None,
-                request_headers=(self.data.get("proxy_server_request") or {}).get("headers", {}),
-            )
-            if callback_headers:
-                headers.update(callback_headers)
-        except Exception:
-            pass
-
-        safe_headers: Final = {k: v for k, v in headers.items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+        callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
+        relayed_headers: Final = _relayed_failure_headers(failure)
+        proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
+        safe_headers: Final = (
+            {**relayed_headers, **proxy_set_headers}
+            if isinstance(failure, ProxyException)
+            else under_caller_headers(relayed_headers, proxy_set_headers)
+        )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
 
         if isinstance(failure, ProxyException):
-            failure.headers = {
-                **{k: v for k, v in failure.headers.items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS},
-                **{k: v if isinstance(v, str) else str(v) for k, v in safe_headers.items()},
-            }
+            failure.headers = safe_headers
             raise failure
 
         if isinstance(failure, HTTPException):
@@ -5704,11 +5961,10 @@ class ProxyBaseLLMRequestProcessing:
             error_body: Final = await http_status_error.response.aread()
             error_text: Final = error_body.decode("utf-8")
 
-            error_headers: Final = {k: v if isinstance(v, str) else str(v) for k, v in safe_headers.items()}
-            raise HTTPException(
+            raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
                 detail={"error": error_text},
-                headers=error_headers,
+                headers=safe_headers,
             )
         error_msg: Final = f"{failure}"
         # Check for AttributeError in the exception chain.
@@ -5759,7 +6015,7 @@ class ProxyBaseLLMRequestProcessing:
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(
                 message=redacted_client_message,
-                headers=cast(dict[str, str], safe_headers),  # cast-ok: ProxyException coerces header values to strings
+                headers=safe_headers,
                 provider_specific_fields=provider_specific_fields,
             )
         raise ProxyException(
@@ -5817,6 +6073,7 @@ class ProxyBaseLLMRequestProcessing:
         proxy_logging_obj: ProxyLogging | None = None,
         *,
         release_reservation_if_unbilled: bool = False,
+        left_before_provider_output: bool = False,
     ) -> None:
         with anyio.CancelScope(shield=True):
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
@@ -5871,20 +6128,31 @@ class ProxyBaseLLMRequestProcessing:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(
                         request_data, response
                     )
+                stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
                 if (
                     not success_event_owns_slot_release
                     and proxy_logging_obj is not None
                     and user_api_key_dict is not None
                 ):
+                    if left_before_provider_output and logging_obj is not None and not stream_refused:
+                        await _log_disconnect_before_provider_output(
+                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj
+                        )
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (
                     release_reservation_if_unbilled
-                    and not success_event_owns_slot_release
+                    and not (success_event_owns_slot_release or stream_refused)
                     and user_api_key_dict is not None
                 ):
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
 
             await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
+            if (
+                recorded_client_disconnect
+                and not left_before_provider_output
+                and not (logging_obj is not None and logging_obj.stream_success_refused)
+            ):
+                ProxyLogging.fire_deferred_stream_logging(request_data)
 
     _finalize_streaming_generator_cleanup = finalize_streaming_generator_cleanup
 
@@ -5949,9 +6217,12 @@ class ProxyBaseLLMRequestProcessing:
         delivered_chunk = False
         recent_tail = SSE_STREAM_START_TAIL  # rebind-ok: rolling window over the yielded bytes
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
+        provider_stream: Final = _ProviderChunkTap(
+            cast(AsyncIterable[object], response)  # cast-ok: the generator's response parameter is untyped
+        )
         guarded_stream: Final[AsyncGenerator[object, None]] = proxy_logging_obj.async_post_call_streaming_iterator_hook(
             user_api_key_dict=user_api_key_dict,
-            response=response,
+            response=provider_stream,
             request_data=request_data,
         )
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
@@ -5984,10 +6255,10 @@ class ProxyBaseLLMRequestProcessing:
                         except Exception:
                             pass
                     elif is_str_keyed_dict(chunk):
-                        str_so_far += str(chunk.get("content", ""))
+                        str_so_far += _streamed_dict_text(proxy_logging_obj, chunk)
 
                     model_name = request_data.get("model", "")
-                    chunk = ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+                    chunk = process_chunk_with_cost_injection(
                         chunk, model_name, request_data.get("litellm_logging_obj"), request_headers=request_headers
                     )
 
@@ -6019,12 +6290,6 @@ class ProxyBaseLLMRequestProcessing:
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
             await close_guarded_stream(guarded_stream)
-            if not delivered_chunk and not withheld_provider_output(response):
-                from litellm.proxy.spend_tracking.budget_reservation import (
-                    release_budget_reservation_on_cancel,
-                )
-
-                await release_budget_reservation_on_cancel(getattr(user_api_key_dict, "budget_reservation", None))
             raise
         except Exception as e:
             verbose_proxy_logger.exception(
@@ -6038,10 +6303,13 @@ class ProxyBaseLLMRequestProcessing:
             transformed_exception: Final = (
                 None
                 if already_reported
-                else await proxy_logging_obj.post_call_failure_hook(
-                    user_api_key_dict=user_api_key_dict,
-                    original_exception=answered,
-                    request_data=request_data,
+                else await proxy_logging_obj.shield_refused_stream_failure_report(
+                    proxy_logging_obj.post_call_failure_hook(
+                        user_api_key_dict=user_api_key_dict,
+                        original_exception=answered,
+                        request_data=request_data,
+                    ),
+                    stream_logging_obj,  # pyright: ignore[reportUnknownArgumentType]  # legacy request data, narrowed to Logging by the helper
                 )
             )
             failure: Final = answered if transformed_exception is None else transformed_exception
@@ -6073,6 +6341,19 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,  # pyright: ignore[reportUnknownArgumentType]  # legacy proxy request dict
                 )
             finally:
+                provider_answered_messages_stream: Final = (
+                    provider_stream.read_provider_chunk
+                    and timing_sink is not None
+                    and timing_sink.call_type in _ANTHROPIC_MESSAGES_CALL_TYPES
+                )
+                left_before_provider_output: Final = (
+                    client_disconnected
+                    and (
+                        not (delivered_chunk or provider_answered_messages_stream)
+                        or _recorded_no_provider_chunk(response)
+                    )
+                    and not withheld_provider_output(response)
+                )
                 await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=request,
                     request_data=request_data,
@@ -6081,6 +6362,8 @@ class ProxyBaseLLMRequestProcessing:
                     client_disconnected=client_disconnected,
                     user_api_key_dict=user_api_key_dict,
                     proxy_logging_obj=proxy_logging_obj,
+                    release_reservation_if_unbilled=left_before_provider_output,
+                    left_before_provider_output=left_before_provider_output,
                 )
 
     @staticmethod
@@ -6122,240 +6405,15 @@ class ProxyBaseLLMRequestProcessing:
             answer_status=with_answered_status,
         )
 
-    @overload
-    @staticmethod
-    def process_chunk_with_cost_injection(
-        chunk: bytes,
-        model_name: str,
-        litellm_logging_obj: LiteLLMLoggingObj | None = None,
-        *,
-        request_headers: Mapping[str, object] | None = None,
-    ) -> bytes: ...
-
-    @overload
-    @staticmethod
-    def process_chunk_with_cost_injection(
-        chunk: object,
-        model_name: str,
-        litellm_logging_obj: LiteLLMLoggingObj | None = None,
-        *,
-        request_headers: Mapping[str, object] | None = None,
-    ) -> object: ...
-
-    @staticmethod
-    def process_chunk_with_cost_injection(
-        chunk: object,
-        model_name: str,
-        litellm_logging_obj: LiteLLMLoggingObj | None = None,
-        *,
-        request_headers: Mapping[str, object] | None = None,
-    ) -> object:
-        """
-        Process a streaming chunk and inject cost information if enabled.
-
-        Args:
-            chunk: The streaming chunk (dict, str, bytes, or bytearray)
-            model_name: Model name for cost calculation
-            litellm_logging_obj: The call's logging object, used for pricing
-            request_headers: The proxy request headers, read for the per-request opt-in header
-
-        Returns:
-            The processed chunk with cost information injected if applicable
-        """
-        if not stream_cost_injection_requested(request_headers):
-            return chunk
-
-        try:
-            if isinstance(chunk, dict):
-                maybe_modified: Final = ProxyBaseLLMRequestProcessing._inject_cost_into_usage_dict(
-                    chunk, model_name, litellm_logging_obj
-                )
-                if maybe_modified is not None:
-                    return maybe_modified
-            elif isinstance(chunk, (bytes, bytearray)):
-                try:
-                    s: Final = chunk.decode("utf-8")
-                    if s.endswith(("\n\n", "\r\n\r\n")):
-                        maybe_mod = ProxyBaseLLMRequestProcessing._inject_cost_into_sse_frame_str(
-                            s, model_name, litellm_logging_obj
-                        )
-                        if maybe_mod is not None:
-                            return maybe_mod.encode("utf-8")
-                except Exception:
-                    pass
-            elif isinstance(chunk, str):
-                # Try to parse SSE frame and inject cost into the data line
-                maybe_mod = ProxyBaseLLMRequestProcessing._inject_cost_into_sse_frame_str(
-                    chunk, model_name, litellm_logging_obj
-                )
-                if maybe_mod is not None:
-                    # Ensure trailing frame separator
-                    return maybe_mod if maybe_mod.endswith("\n\n") else (maybe_mod + "\n\n")
-        except Exception:
-            # Never break streaming on optional cost injection
-            pass
-
-        return chunk
-
+    process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)
     _process_chunk_with_cost_injection = process_chunk_with_cost_injection
-
-    @staticmethod
-    def _inject_cost_into_sse_frame_str(
-        frame_str: str, model_name: str, litellm_logging_obj: LiteLLMLoggingObj | None = None
-    ) -> str | None:
-        """
-        Inject cost information into an SSE frame string by modifying the JSON in the 'data:' line.
-
-        Args:
-            frame_str: SSE frame string that may contain multiple lines
-            model_name: Model name for cost calculation
-            litellm_logging_obj: The call's logging object, forwarded for pricing
-
-        Returns:
-            Modified SSE frame string with cost injected, or None if no modification needed
-        """
-        try:
-            # Split preserving lines
-            lines: Final = frame_str.split("\n")
-            for idx, ln in enumerate(lines):
-                stripped_ln = ln.strip()
-                if stripped_ln.startswith("data:"):
-                    json_part = stripped_ln.split("data:", 1)[1].strip()
-                    if json_part and json_part != "[DONE]":
-                        obj: object = _DECODED_JSON.validate_python(json.loads(json_part))
-                        if not isinstance(obj, dict):
-                            return None
-                        maybe_modified = ProxyBaseLLMRequestProcessing._inject_cost_into_usage_dict(
-                            obj, model_name, litellm_logging_obj
-                        )
-                        if maybe_modified is not None:
-                            lines[idx] = (
-                                "data: "
-                                + safe_dumps(maybe_modified, non_finite_as_null=True)
-                                + ("\r" if ln.endswith("\r") else "")
-                            )
-                            return "\n".join(lines)
-            return None
-        except Exception:
-            return None
-
-    @staticmethod
-    def _openai_stream_usage(usage: Mapping[str, Any]) -> Usage:
-        prompt_tokens: Final = int(usage.get("prompt_tokens", 0) or 0)
-        completion_tokens: Final = int(usage.get("completion_tokens", 0) or 0)
-        total_tokens: Final = int(
-            usage.get("total_tokens", prompt_tokens + completion_tokens) or (prompt_tokens + completion_tokens)
-        )
-        return Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            completion_tokens_details=usage.get("completion_tokens_details"),
-            prompt_tokens_details=usage.get("prompt_tokens_details"),
-            server_tool_use=usage.get("server_tool_use"),
-        )
-
-    @staticmethod
-    def _stream_usage_for_event(obj: Mapping[str, object], usage: Mapping[str, object]) -> Usage | None:
-        # Anthropic reports input_tokens excluding cache tokens, so reuse the non-streaming
-        # transformation to total the prompt and keep the 5m/1h cache creation split
-        if obj.get("type") == "message_delta":
-            return AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None)
-        if obj.get("object") == "chat.completion.chunk":
-            return ProxyBaseLLMRequestProcessing._openai_stream_usage(usage)
-        return None
-
-    @staticmethod
-    def _completion_cost_or_none(
-        model_response: ModelResponse, model_name: str, service_tier: str | None
-    ) -> float | None:
-        try:
-            return litellm.completion_cost(
-                completion_response=model_response, model=model_name, service_tier=service_tier
-            )
-        except Exception:
-            return None
-
-    @staticmethod
-    def _logging_obj_cost_or_none(
-        model_response: ModelResponse, litellm_logging_obj: LiteLLMLoggingObj
-    ) -> float | None:
-        # Pricing a frame stamps cost_breakdown and, on failure, the cost-failure debug key onto
-        # the live logging object. The pass-through handlers never recompute either one, so a
-        # frame-derived breakdown would outlive the stream and land in the spend log. Snapshot
-        # both and put them back, so pricing here stays a read as far as the request is concerned
-        breakdown_before: Final = getattr(litellm_logging_obj, "cost_breakdown", None)
-        call_details: Final = getattr(litellm_logging_obj, "model_call_details", None)
-        debug_key: Final = "response_cost_failure_debug_information"
-        debug_missing: Final = object()
-        debug_before: Final = call_details.get(debug_key, debug_missing) if isinstance(call_details, dict) else None
-        try:
-            cost: Final = litellm_logging_obj.response_cost_calculator(result=model_response)
-        except Exception:  # noqa: BLE001  # a pricing failure falls back to model-name pricing instead of breaking the stream
-            return None
-        finally:
-            if hasattr(litellm_logging_obj, "cost_breakdown"):
-                litellm_logging_obj.cost_breakdown = breakdown_before
-            if isinstance(call_details, dict):
-                if debug_before is debug_missing:
-                    call_details.pop(debug_key, None)
-                else:
-                    call_details[debug_key] = debug_before
-        return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
-
-    @staticmethod
-    def _streamed_usage_cost(
-        model_response: ModelResponse,
-        model_name: str,
-        service_tier: str | None,
-        litellm_logging_obj: LiteLLMLoggingObj | None,
-    ) -> float | None:
-        # Pricing via the logging object inherits the deployment's custom pricing, so the
-        # streamed cost matches what the logging callback records instead of sticker price
-        cost_from_logging_obj: Final = (
-            ProxyBaseLLMRequestProcessing._logging_obj_cost_or_none(model_response, litellm_logging_obj)
-            if litellm_logging_obj is not None
-            else None
-        )
-        if cost_from_logging_obj is not None:
-            return cost_from_logging_obj
-        return ProxyBaseLLMRequestProcessing._completion_cost_or_none(model_response, model_name, service_tier)
-
-    @staticmethod
-    def _inject_cost_into_usage_dict(
-        obj: Mapping[str, object], model_name: str, litellm_logging_obj: LiteLLMLoggingObj | None = None
-    ) -> dict[str, object] | None:
-        """
-        Inject cost information into the usage object of a streamed usage event
-        (Anthropic ``message_delta`` or OpenAI ``chat.completion.chunk``).
-
-        Args:
-            obj: Dictionary containing the SSE event data
-            model_name: Model name for cost calculation
-            litellm_logging_obj: The call's logging object, used for pricing
-
-        Returns:
-            Modified dictionary with cost injected, or None if no modification needed
-        """
-        usage: Final = obj.get("usage")
-        if not isinstance(usage, dict):
-            return None
-        if "cost" in usage and getattr(litellm_logging_obj, "route_prices_call", False) is True:
-            return None
-        stream_usage: Final = ProxyBaseLLMRequestProcessing._stream_usage_for_event(obj, usage)
-        if stream_usage is None:
-            return None
-        service_tier: Final = obj.get("service_tier")
-        served_model: Final = litellm_logging_obj.model if litellm_logging_obj is not None else None
-        cost_val: Final = ProxyBaseLLMRequestProcessing._streamed_usage_cost(
-            ModelResponse(model=served_model, usage=stream_usage),
-            model_name,
-            service_tier if isinstance(service_tier, str) else None,
-            litellm_logging_obj,
-        )
-        if cost_val is None:
-            return None
-        return {**obj, "usage": {**usage, "cost": cost_val}}
+    _inject_cost_into_sse_frame_str = staticmethod(inject_cost_into_sse_frame_str)
+    _openai_stream_usage = staticmethod(openai_stream_usage)
+    _stream_usage_for_event = staticmethod(stream_usage_for_event)
+    _completion_cost_or_none = staticmethod(completion_cost_or_none)
+    _logging_obj_cost_or_none = staticmethod(logging_obj_cost_or_none)
+    _streamed_usage_cost = staticmethod(streamed_usage_cost)
+    _inject_cost_into_usage_dict = staticmethod(inject_cost_into_usage_dict)
 
     def maybe_get_model_id(self, _logging_obj: LiteLLMLoggingObj | None) -> object:
         """

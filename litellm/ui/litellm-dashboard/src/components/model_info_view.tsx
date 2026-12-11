@@ -284,6 +284,7 @@ export default function ModelInfoView({
         max_retries: values.max_retries,
         timeout: values.timeout,
         stream_timeout: values.stream_timeout,
+        keepalive_timeout: values.keepalive_timeout === "" ? null : values.keepalive_timeout,
         tags: values.tags,
       };
 

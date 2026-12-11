@@ -44,11 +44,11 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
+from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
+from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
-from litellm.litellm_core_utils.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import rate_card
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -102,6 +102,7 @@ from litellm.proxy.auth.budget_throttle import (
     budget_throttle_percentage,
     should_throttle_budget_exceeded,
 )
+from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
 from litellm.proxy.auth.model_access_denied import (
     customer_model_access_denied_client_message,
     model_access_denied_client_message,
@@ -115,7 +116,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     evict_shared,
     publish_cache_invalidation,
 )
-from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec
+from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheData
 from litellm.proxy.common_utils.customer_usage import customer_usage_key_fields, customer_usage_requested
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -173,6 +174,7 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
     ManagedVectorStoresRepository,
 )
@@ -184,8 +186,9 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
 from litellm.router_api import RegistryReader
-from litellm.rust_bridge._native import NativeDatabaseFailure, NativeRateCard
+from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.proxy.agent_identity import AgentStamp
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentTypedDict
@@ -208,6 +211,7 @@ from .auth_utils import (
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
+    from litellm.proxy.auth.resolvers.grants import UserModelGrant
     from litellm.proxy.spend_tracking.native_budgets import BudgetDecision
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -482,7 +486,7 @@ def _typed_json_loads(fn: _JsonLoadsObj) -> _JsonLoadsObj:
 _safe_json_loads_obj: Final = _typed_json_loads(safe_json_loads)
 
 
-last_db_access_time: Final = LimitedSizeOrderedDict(max_size=100)
+last_db_access_time: Final = LimitedSizeOrderedDict(max_size=1000)
 db_cache_expiry: Final = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
 email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
@@ -721,13 +725,13 @@ def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -
     )
 
 
-def _deployment_rate_card(deployment: DeploymentTypedDict) -> NativeRateCard | None:
+def _deployment_rate_card(deployment: DeploymentTypedDict) -> RateCard | None:
     """The rate card of the cost map row a deployment registered under its id."""
     model_id: Final = (deployment.get("model_info") or _EMPTY_COST_ENTRY).get("id")
     return rate_card(model_id) if isinstance(model_id, str) else None
 
 
-def _prices_tokens_above_zero(card: NativeRateCard | None) -> bool:
+def _prices_tokens_above_zero(card: RateCard | None) -> bool:
     return card is not None and any(
         rate is not None and rate > 0 for rate in (card.input_cost_per_token, card.output_cost_per_token)
     )
@@ -1118,7 +1122,7 @@ def _mcp_tool_call_name(route: str, request_body: Mapping[str, object]) -> str |
 
 def _server_free_price_for(tool_name: str, server: "MCPServer") -> bool:
     """A server with display names can run a different tool than the one named, so it is never taken as free."""
-    from litellm.proxy.mcp_server.cost_calculator import (  # noqa: PLC0415  # the MCP package imports the auth stack
+    from litellm.cost.tools.mcp import (
         mcp_tool_cost_per_query,
     )
     from litellm.proxy.mcp_server.utils import (  # noqa: PLC0415  # the MCP package imports the auth stack
@@ -1165,7 +1169,7 @@ def is_zero_cost_mcp_tool_call(route: str, request_body: Mapping[str, object]) -
     any server shows a tool under the name."""
     if not _is_mcp_tool_call(route=route, request_body=request_body):
         return False
-    from litellm.proxy.mcp_server.cost_calculator import (  # noqa: PLC0415  # the MCP package imports the auth stack
+    from litellm.cost.tools.mcp import (
         mcp_server_charges_for_tool_calls,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # the MCP package imports the auth stack
@@ -1794,10 +1798,11 @@ async def common_checks(
                     proxy_logging_obj=proxy_logging_obj,
                     valid_token=valid_token,
                 ),
-                _model_access_group_max_budget_check(
+                _model_access_group_budget_checks(
                     matched_model_access_groups=matched_model_access_groups,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
                 )
                 if matched_model_access_groups
                 else None,
@@ -1824,6 +1829,17 @@ async def common_checks(
         budget_error: Final = next((r for r in budget_results if isinstance(r, BaseException)), None)
         if budget_error is not None:
             raise budget_error
+    await _organization_project_tag_model_budget_check(
+        model=_model,
+        request_body=request_body,
+        valid_token=valid_token,
+        team_object=team_object,
+        project_object=project_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        enforce=not skip_all_budget_checks,
+    )
 
     _enforce_user_param_check(general_settings, request, request_body, route)
     _global_proxy_budget_check(global_proxy_spend, skip_all_budget_checks, route)
@@ -1866,6 +1882,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
             llm_router=llm_router,
         )
@@ -2124,11 +2141,16 @@ def resolve_effective_team_member_budget(
         if membership is not None:
             return membership.effective_budget_with_rollover(now)
         return member_budget.effective_max_budget(now)
-    if team_default_budget is None or team_default_budget.max_budget is None or team_default_budget.max_budget <= 0:
-        return None
-    return team_default_budget.max_budget + (
-        member_budget.active_temp_budget_increase(now) if member_budget is not None else 0.0
+    temp_increase: Final = member_budget.active_temp_budget_increase(now) if member_budget is not None else 0.0
+    default_cap: Final = team_default_budget.max_budget if team_default_budget is not None else None
+    if default_cap is not None and default_cap > 0:
+        return default_cap + temp_increase
+    if temp_increase > 0:
+        return temp_increase
+    lapsed_grant_under_zero_default: Final = (
+        default_cap is not None and member_budget is not None and member_budget.temp_budget_increase is not None
     )
+    return 0.0 if lapsed_grant_under_zero_default else None
 
 
 async def resolve_default_end_user_budget(
@@ -2724,7 +2746,10 @@ def _model_access_group_budget(budget: ModelAccessGroupBudgetForAuth) -> ModelAc
 
         reject_budget_windows({"budget_limits": budget.has_budget_windows})
     return ModelAccessGroupBudget(
-        access_group_name=budget.access_group_name, spend=budget.spend, max_budget=budget.max_budget
+        access_group_name=budget.access_group_name,
+        spend=budget.spend,
+        max_budget=budget.max_budget,
+        soft_budget=budget.soft_budget,
     )
 
 
@@ -2997,7 +3022,7 @@ async def get_team_membership(
 
     _key: Final = AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id)
 
-    if check_db_only:
+    if check_db_only or strict_cache_refill():
         if prisma_client is None:
             _raise_no_db_connected()
         return await _fetch_team_membership_from_db(
@@ -3090,11 +3115,18 @@ def _user_db_access_key(user_id: str) -> str:
 
 
 def forget_missing_user(user_id: str) -> None:
-    last_db_access_time.pop(_user_db_access_key(user_id), None)
+    _forget_db_access(key=_user_db_access_key(user_id), last_db_access_time=last_db_access_time)
+
+
+def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
+    last_db_access_time.pop(key, None)
 
 
 def _update_last_db_access_time(key: str, value: object | None, last_db_access_time: LimitedSizeOrderedDict):
-    last_db_access_time[key] = (value, time.time())
+    if value is not None:
+        _forget_db_access(key=key, last_db_access_time=last_db_access_time)
+        return
+    last_db_access_time[key] = (None, time.time())
 
 
 ROLE_BASED_PERMISSIONS_ADAPTER: Final[TypeAdapter[list[RoleBasedPermissions]]] = TypeAdapter(list[RoleBasedPermissions])
@@ -3195,10 +3227,14 @@ async def get_user_object(
         raise Exception("No db connected")
     try:
         db_access_time_key: Final = _user_db_access_key(user_id)
-        should_check_db: Final = bool(check_db_only) or _should_check_db(
-            key=db_access_time_key,
-            last_db_access_time=last_db_access_time,
-            db_cache_expiry=db_cache_expiry,
+        should_check_db: Final = (
+            bool(check_db_only)
+            or strict_cache_refill()
+            or _should_check_db(
+                key=db_access_time_key,
+                last_db_access_time=last_db_access_time,
+                db_cache_expiry=db_cache_expiry,
+            )
         )
 
         if should_check_db:
@@ -3209,7 +3245,7 @@ async def get_user_object(
                     user_email=user_email,
                     email_verified=email_verified,
                     links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only),
+                    use_writer=bool(check_db_only) or strict_cache_refill(),
                 ),
                 name="user",
             )
@@ -3732,7 +3768,7 @@ async def _find_team_retrying_a_lost_connection(
     teams: Final = TeamRepository(prisma_client)
     try:
         return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
-    except NativeDatabaseFailure as error:
+    except RustDatabaseFailure as error:
         if error.kind != "unreachable":
             raise
         verbose_proxy_logger.warning("Team read lost its database connection, retrying once: %s", error)
@@ -3782,7 +3818,10 @@ async def _get_team_object_from_user_api_key_cache(
     )
     if should_check_db:
         response = await _get_team_db_check(
-            team_id=team_id, prisma_client=prisma_client, team_id_upsert=team_id_upsert, use_writer=use_writer
+            team_id=team_id,
+            prisma_client=prisma_client,
+            team_id_upsert=team_id_upsert,
+            use_writer=use_writer or strict_cache_refill(),
         )
         # The database answered and the row is not there. Distinct from every
         # other failure here, which leaves the team's grant unknown.
@@ -3808,7 +3847,7 @@ async def _get_team_object_from_user_api_key_cache(
                 check_db_only=use_writer,
             )
         except Exception as e:
-            if use_writer:
+            if use_writer or strict_cache_refill():
                 raise
             verbose_proxy_logger.debug(
                 "Failed to load object_permission for team %s with object_permission_id=%s: %s",
@@ -4027,6 +4066,7 @@ async def get_access_object(
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
 
     key: Final = AuthObject.access_group(access_group_id)
+    fails_closed: Final = check_db_only or strict_cache_refill()
 
     cached_access_obj: Final = (
         None
@@ -4039,7 +4079,7 @@ async def get_access_object(
     # Not in cache - fetch from DB
     try:
         _response: Final = await bounded_db_lookup(
-            AccessGroupRepository(prisma_client).find_by_access_group_id(access_group_id, use_writer=check_db_only),
+            AccessGroupRepository(prisma_client).find_by_access_group_id(access_group_id, use_writer=fails_closed),
             name="access_group",
         )
 
@@ -4063,10 +4103,10 @@ async def get_access_object(
             access_group_id,
         )
         raise HTTPException(
-            status_code=503 if check_db_only else 404,
+            status_code=503 if fails_closed else 404,
             detail=(
                 "Access group policy is unavailable"
-                if check_db_only
+                if fails_closed
                 else {"error": f"Access group doesn't exist in db. Access group={access_group_id}. Error: {e}"}
             ),
         )
@@ -4315,6 +4355,9 @@ class ExperimentalUIJWTToken:
         team_model_aliases: Mapping[str, str] | None = None,
         max_budget: float | None = None,
         allowed_routes: Sequence[str] | None = None,
+        expires_in_seconds: int | None = None,
+        dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4330,6 +4373,8 @@ class ExperimentalUIJWTToken:
             team_model_aliases: Team model aliases for the selected team
             allowed_routes: Route groups the session may call, enforced like a virtual key's
                 ``allowed_routes`` on every route; None leaves every route the role allows
+            expires_in_seconds: Lifetime of this token; None uses the configured CLI lifetime
+            dpop_jkt: Thumbprint of the client key every request with this token must prove (RFC 9449)
 
         Returns:
             Encrypted JWT token string
@@ -4345,7 +4390,11 @@ class ExperimentalUIJWTToken:
             raise Exception("User role is required for CLI JWT login")
 
         # Calculate expiration time (configurable via LITELLM_CLI_JWT_EXPIRATION_HOURS env var)
-        expiration_time: Final = get_utc_datetime() + timedelta(hours=CLI_JWT_EXPIRATION_HOURS)
+        expiration_time: Final = get_utc_datetime() + (
+            timedelta(hours=CLI_JWT_EXPIRATION_HOURS)
+            if expires_in_seconds is None
+            else timedelta(seconds=expires_in_seconds)
+        )
 
         # Format the expiration time as ISO 8601 string
         expires: Final = expiration_time.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+00:00"
@@ -4375,6 +4424,9 @@ class ExperimentalUIJWTToken:
             user_role=LitellmUserRoles(user_info.user_role),
             is_session_token=True,
             allowed_routes=list(allowed_routes) if allowed_routes is not None else None,
+            metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
+            agent_id=agent.agent_id if agent is not None else None,
+            agent_binding_revision=agent.binding_revision if agent is not None else None,
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
@@ -4422,7 +4474,7 @@ async def load_key_object(
     as it is.
     """
     found: Final = await bounded_db_lookup(
-        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only),
+        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()),
         name="key",
         deadline_seconds=deadline_seconds,
     )
@@ -4467,7 +4519,13 @@ async def _with_object_permission(
         proxy_logging_obj=proxy_logging_obj,
         check_db_only=check_db_only,
     )
-    return key if permission is None else {**key, "object_permission": permission.model_dump(mode="json")}
+    return key if permission is None else {**key, "object_permission": _dump_keeping_grant_read(permission)}
+
+
+def _dump_keeping_grant_read(permission: LiteLLM_ObjectPermissionTable) -> Mapping[str, CacheData]:
+    dumped: Final = permission.model_dump(mode="json")
+    omitted: Final = "mcp_auth_profiles" in permission.model_fields_set and "mcp_auth_profiles" not in dumped
+    return {**dumped, "mcp_auth_profiles": permission.mcp_auth_profiles} if omitted else dumped
 
 
 async def _fetch_key(
@@ -4476,7 +4534,7 @@ async def _fetch_key(
     async with db_lookup_gate.current():
         try:
             return await VerificationTokenRepository(prisma_client).find_for_auth(hashed_token, use_writer=use_writer)
-        except NativeDatabaseFailure as e:
+        except RustDatabaseFailure as e:
             if proxy_logging_obj is not None:
                 _ = asyncio.create_task(
                     proxy_logging_obj.failure_handler(original_exception=e, duration=0.0, call_type="get_data")
@@ -4606,11 +4664,14 @@ async def get_object_permission(
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     check_db_only: bool = False,
+    *,
+    require_profile_grants: bool = False,
 ) -> LiteLLM_ObjectPermissionTable | None:
     """
     - Check if object permission id in proxy ObjectPermissionTable
     - if valid, return LiteLLM_ObjectPermissionTable object
     - if not, then raise an error
+    - ``require_profile_grants`` reads the writer, under a cache lease, when the cached row lacks the grant column
     """
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -4625,32 +4686,36 @@ async def get_object_permission(
             model_type=LiteLLM_ObjectPermissionTable,
         )
     )
-    if deserialized_perm is not None:
+    if deserialized_perm is not None and (
+        not require_profile_grants or "mcp_auth_profiles" in deserialized_perm.model_fields_set
+    ):
         return deserialized_perm
 
     # else, check db
+    use_writer: Final = check_db_only or require_profile_grants or strict_cache_refill()
     try:
+        lease: Final = await user_api_key_cache.lease(key) if require_profile_grants else None
         _perm_obj: Final = await bounded_db_lookup(
             ObjectPermissionRepository(prisma_client).find_by_object_permission_id(
-                object_permission_id, use_writer=check_db_only
+                object_permission_id, use_writer=use_writer
             ),
             name="object_permission",
         )
 
         if _perm_obj is None:
-            if check_db_only:
+            if use_writer:
                 raise HTTPException(status_code=403, detail="Referenced object permission does not exist")
             return None
-        await user_api_key_cache.async_set_cache(
-            key=key,
-            value=_perm_obj,
-            model_type=LiteLLM_ObjectPermissionTable,
-            ttl=get_management_object_ttl(user_api_key_cache),
-        )
+        payload: Final = _dump_keeping_grant_read(_perm_obj)
+        ttl: Final = get_management_object_ttl(user_api_key_cache)
+        if lease is None:
+            await user_api_key_cache.async_set_cache(key=key, value=payload, ttl=ttl)
+        elif not await user_api_key_cache.async_set_leased(lease, payload, ttl):
+            verbose_proxy_logger.debug("Object permission %s was evicted during its read", object_permission_id)
 
         return _perm_obj
     except Exception:
-        if check_db_only:
+        if use_writer:
             raise
         return None
 
@@ -4883,7 +4948,7 @@ async def get_access_group_tables(
             verbose_proxy_logger.debug("One of the requested access groups does not exist, it grants nothing")
             return None
         except Exception:
-            if check_db_only or unreadable == "raise":
+            if check_db_only or unreadable == "raise" or strict_cache_refill():
                 raise
             verbose_proxy_logger.debug("Could not fetch one of the requested access groups")
             return None
@@ -5773,7 +5838,7 @@ async def _can_key_call_resolved_model(
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
         check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
-    skip_key_model_check: Final = valid_token.config or (
+    skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
     if not skip_key_model_check:
@@ -6009,7 +6074,7 @@ async def get_authorized_resources_from_key_access_groups(
                 raise
             continue
         except Exception:
-            if check_db_only or strict_errors:
+            if check_db_only or strict_errors or strict_cache_refill():
                 raise
             continue
         if _group_grants_key(ag, valid_token, team_object):
@@ -6121,35 +6186,161 @@ def check_customer_model_access(
         _can_customer_scope_call_model(model, scope, llm_router, valid_token)
 
 
+def user_grant_allows_model(
+    *,
+    model: str,
+    grant: "UserModelGrant",
+    llm_router: RegistryReader | None,
+    key_model_aliases: Mapping[str, str] | None = None,
+) -> bool:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+    )
+
+    match grant:
+        case UnreadableModelGrant():
+            return False
+        case UnrestrictedModelGrant():
+            return True
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                return False
+            try:
+                return can_object_call_model(
+                    model=model,
+                    llm_router=llm_router,
+                    models=list(models),
+                    key_model_aliases=key_model_aliases,
+                    object_type="user",
+                )
+            except ProxyException:
+                return False
+
+
 async def can_user_call_model(
     model: str | list[str],
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
 ) -> Literal[True]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
     if user_object is None:
         return True
 
-    if SpecialModelNames.no_default_models.value in user_object.models:
-        internal_message: Final = (
-            f"User not allowed to access model. No default model access, only team models allowed. "
-            f"Tried to access {model}"
-        )
-        raise ModelAccessDeniedProxyException(
-            message=model_access_denied_client_message(model=model),
-            internal_message=internal_message,
-            type=ProxyErrorTypes.key_model_access_denied,
-            param="model",
-            code=status.HTTP_403_FORBIDDEN,
-        )
+    match read_user_model_grant(user_object):
+        case UnrestrictedModelGrant():
+            return True
+        case UnreadableModelGrant():
+            raise ModelAccessDeniedProxyException(
+                message=model_access_denied_client_message(model=model),
+                internal_message=f"User model grants are unreadable. Tried to access {model}",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                internal_message: Final = (
+                    f"User not allowed to access model. No default model access, only team models allowed. "
+                    f"Tried to access {model}"
+                )
+                raise ModelAccessDeniedProxyException(
+                    message=model_access_denied_client_message(model=model),
+                    internal_message=internal_message,
+                    type=ProxyErrorTypes.key_model_access_denied,
+                    param="model",
+                    code=status.HTTP_403_FORBIDDEN,
+                )
 
-    return can_object_call_model(
-        model=model,
-        llm_router=llm_router,
-        models=user_object.models,
-        key_model_aliases=key_model_aliases,
-        object_type="user",
+            return can_object_call_model(
+                model=model,
+                llm_router=llm_router,
+                models=list(models),
+                key_model_aliases=key_model_aliases,
+                object_type="user",
+            )
+
+
+def personal_key_owner_model_access_applies(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    requested_team_object: LiteLLM_TeamTableCachedObj | None,
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+) -> bool:
+    return (
+        user_api_key_dict.via_virtual_key
+        and user_api_key_dict.team_id is None
+        and requested_team_object is None
+        and user_api_key_dict.user_id is not None
+        and user_api_key_dict.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
+        and user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        and not key_models
+        and not team_models
+        and not (_is_dashboard_session(user_api_key_dict) and personal_key_team_model_access_applies(user_api_key_dict))
     )
+
+
+async def personal_key_owner_visible_models(
+    *,
+    models: Sequence[str],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: RegistryReader | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+) -> tuple[str, ...]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
+    if user_api_key_cache is None or user_api_key_dict.user_id is None:
+        return ()
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # fail closed if user lookup raises any cache/DB error
+        verbose_proxy_logger.debug(
+            "Failed to load owner models while listing models for a personal virtual key",
+            exc_info=True,
+        )
+        return ()
+
+    grant: Final = read_user_model_grant(owner)
+    match grant:
+        case UnreadableModelGrant():
+            return ()
+        case UnrestrictedModelGrant():
+            return tuple(models)
+        case RestrictedModelGrant():
+            aliases: Final = key_model_aliases_for_auth_check(user_api_key_dict)
+            return tuple(
+                model
+                for model in models
+                if user_grant_allows_model(
+                    model=model,
+                    grant=grant,
+                    llm_router=llm_router,
+                    key_model_aliases=aliases,
+                )
+            )
 
 
 def personal_key_team_model_access_applies(valid_token: UserAPIKeyAuth | None) -> bool:
@@ -6176,34 +6367,22 @@ def personal_key_inherits_team_grants(valid_token: UserAPIKeyAuth | None) -> boo
     )
 
 
-_DASHBOARD_USER_MODELS_ADAPTER: Final[TypeAdapter[Mapping[str, tuple[str, ...]]]] = TypeAdapter(
-    Mapping[str, tuple[str, ...]]
-)
-
-
 def _dashboard_user_grants_model(
     model: str,
     valid_token: UserAPIKeyAuth,
     user_object: LiteLLM_UserTable | None,
     llm_router: RegistryReader | None,
 ) -> bool:
+    from litellm.proxy.auth.resolvers.grants import read_user_model_grant
+
     if not _is_dashboard_session(valid_token) or user_object is None:
         return False
-    try:
-        own_models: Final = _DASHBOARD_USER_MODELS_ADAPTER.validate_python(user_object.model_dump(include={"models"}))[
-            "models"
-        ]
-        if SpecialModelNames.no_default_models.value in own_models:
-            return False
-        return can_object_call_model(
-            model=model,
-            models=list(own_models),
-            llm_router=llm_router,
-            key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-            object_type="user",
-        )
-    except (ProxyException, ValidationError):
-        return False
+    return user_grant_allows_model(
+        model=model,
+        grant=read_user_model_grant(user_object),
+        llm_router=llm_router,
+        key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -7090,37 +7269,25 @@ async def virtual_key_max_budget_check(
             max_budget=valid_token.max_budget,
         )
 
-        ####################################
-        # collect information for alerting #
-        ####################################
-
-        user_email = None
-        # Check if the token has any user id information
-        if user_obj is not None:
-            user_email = user_obj.user_email
-
-        call_info: Final = CallInfo(
-            token=valid_token.token,
-            spend=spend,
-            max_budget=valid_token.max_budget,
-            soft_budget=valid_token.soft_budget,
-            user_id=valid_token.user_id,
-            team_id=valid_token.team_id,
-            organization_id=valid_token.org_id,
-            user_email=user_email,
-            key_alias=valid_token.key_alias,
-            event_group=Litellm_EntityType.KEY,
+        percentage_alert: Final = await virtual_key_max_budget_alert_check(
+            valid_token=valid_token.model_copy(update={"spend": spend}),
+            proxy_logging_obj=proxy_logging_obj,
+            user_obj=user_obj,
         )
-        asyncio.create_task(
-            proxy_logging_obj.budget_alerts(
-                type="token_budget",
-                user_info=call_info,
+        if percentage_alert is None:
+            call_info: Final = CallInfo(
+                token=valid_token.token,
+                spend=spend,
+                max_budget=valid_token.max_budget,
+                soft_budget=valid_token.soft_budget,
+                user_id=valid_token.user_id,
+                team_id=valid_token.team_id,
+                organization_id=valid_token.org_id,
+                user_email=user_obj.user_email if user_obj is not None else None,
+                key_alias=valid_token.key_alias,
+                event_group=Litellm_EntityType.KEY,
             )
-        )
-
-        ####################################
-        # collect information for alerting #
-        ####################################
+            asyncio.create_task(proxy_logging_obj.budget_alerts(type="token_budget", user_info=call_info))
 
         # Defense-in-depth (GHSA-2rv4-xv66-fpjg): spend >= NaN is always False,
         # so a NaN max_budget would silently disable enforcement.  Treat a
@@ -7270,7 +7437,9 @@ async def virtual_key_max_budget_alert_check(
     valid_token: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
     user_obj: LiteLLM_UserTable | None = None,
-) -> None:
+    *,
+    user_email: str | None = None,
+) -> asyncio.Task[None] | None:
     """
     Triggers a budget alert if the token has reached EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE
     (default 80%) of its max budget.
@@ -7279,10 +7448,10 @@ async def virtual_key_max_budget_alert_check(
     """
 
     if valid_token.max_budget is not None and valid_token.spend is not None and valid_token.spend > 0:
-        owner_email: Final = user_obj.user_email if user_obj else None
+        owner_email: Final = user_obj.user_email if user_obj else user_email
         alert_email_config: Final[dict[str, list[str]] | None] = _merge_budget_alert_email_configs(
             global_cfg=litellm.default_key_max_budget_alert_emails,
-            per_key_cfg=(valid_token.metadata or {}).get("max_budget_alert_emails"),
+            per_key_cfg=_valid_alert_threshold_config((valid_token.metadata or {}).get("max_budget_alert_emails")),
         )
 
         if isinstance(alert_email_config, dict) and alert_email_config:
@@ -7308,7 +7477,7 @@ async def virtual_key_max_budget_alert_check(
                 event_group=Litellm_EntityType.KEY,
                 max_budget_alert_emails=alert_email_config,
             )
-            asyncio.create_task(
+            return asyncio.create_task(
                 proxy_logging_obj.budget_alerts(
                     type="max_budget_alert",
                     user_info=call_info,
@@ -7340,7 +7509,7 @@ async def virtual_key_max_budget_alert_check(
                     event_group=Litellm_EntityType.KEY,
                 )
 
-                asyncio.create_task(
+                return asyncio.create_task(
                     proxy_logging_obj.budget_alerts(
                         type="max_budget_alert",
                         user_info=call_info,
@@ -7384,7 +7553,7 @@ def team_member_max_budget_alert_check(
     proxy_logging_obj: ProxyLogging,
     spend: float,
     max_budget: float,
-) -> None:
+) -> asyncio.Task[None] | None:
     raw_config: Final = team_metadata.get(TEAM_MEMBER_MAX_BUDGET_ALERT_EMAILS_KEY) if team_metadata else None
     alert_email_config: Final = _merge_budget_alert_email_configs(
         global_cfg=None, per_key_cfg=_valid_alert_threshold_config(raw_config)
@@ -7405,7 +7574,7 @@ def team_member_max_budget_alert_check(
         event_group=Litellm_EntityType.TEAM_MEMBER,
         max_budget_alert_emails=alert_email_config,
     )
-    asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
+    return asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
 
 
 TEAM_MAX_BUDGET_ALERT_EMAILS_KEY: Final = "max_budget_alert_emails"
@@ -7450,7 +7619,7 @@ def team_max_budget_alert_check(
     max_budget: float | None,
     proxy_logging_obj: ProxyLogging,
     spend: float,
-) -> None:
+) -> asyncio.Task[None] | None:
     if max_budget is None or not math.isfinite(max_budget) or max_budget <= 0:
         return
     if spend <= 0:
@@ -7473,7 +7642,7 @@ def team_max_budget_alert_check(
         event_group=Litellm_EntityType.TEAM,
         max_budget_alert_emails=alert_email_config,
     )
-    asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
+    return asyncio.create_task(proxy_logging_obj.budget_alerts(type="max_budget_alert", user_info=call_info))
 
 
 _team_member_max_budget_alert_check: Final = team_member_max_budget_alert_check
@@ -7907,6 +8076,7 @@ async def _project_max_budget_check(
                 token=valid_token.token,
                 spend=project_spend,
                 max_budget=max_budget,
+                project_id=project_object.project_id,
                 user_id=valid_token.user_id,
                 team_id=valid_token.team_id,
                 team_alias=valid_token.team_alias,
@@ -7956,6 +8126,7 @@ async def _project_soft_budget_check(
                 spend=project_object.spend,
                 max_budget=None,
                 soft_budget=soft_budget,
+                project_id=project_object.project_id,
                 user_id=valid_token.user_id,
                 team_id=valid_token.team_id,
                 team_alias=valid_token.team_alias,
@@ -8175,32 +8346,233 @@ async def tag_max_budget_check_for_tags(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    # Check budget for each tag
-    for tag_name in tags:
-        tag_object = tag_objects.get(tag_name)
-        if tag_object is None:
-            continue
+    from litellm.proxy.proxy_server import get_current_spend
 
-        # Check if tag has budget limits
-        if tag_object.litellm_budget_table is not None and tag_object.litellm_budget_table.max_budget is not None:
-            from litellm.proxy.proxy_server import get_current_spend
-
-            tag_spend = await get_current_spend(
+    budgeted: Final = tuple(
+        (tag_name, tag_object, budget)
+        for tag_name in tags
+        if (tag_object := tag_objects.get(tag_name)) is not None
+        and (budget := tag_object.litellm_budget_table) is not None
+        and (budget.max_budget is not None or budget.soft_budget is not None)
+    )
+    spends: Final = tuple(
+        [
+            await get_current_spend(
                 counter_key=tag_counter(tag_name),
                 fallback_spend=tag_object.spend or 0.0,
-                max_budget=tag_object.litellm_budget_table.max_budget,
+                max_budget=budget.max_budget,
                 fallback_authoritative=True,
             )
+            for tag_name, tag_object, budget in budgeted
+        ]
+    )
+    for (tag_name, tag_object, budget), tag_spend in zip(budgeted, spends, strict=True):
+        _alert_if_soft_budget_crossed(
+            check="tag_soft",
+            call_info=CallInfo(
+                spend=max(tag_spend, tag_object.spend or 0.0),
+                soft_budget=budget.soft_budget,
+                tag=tag_name,
+                event_group=Litellm_EntityType.TAG,
+            ),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    for (tag_name, _, budget), tag_spend in zip(budgeted, spends, strict=True):
+        if budget.max_budget is not None:
             native = _native_budget_decision(
-                {
-                    "check": "tag",
-                    "spend": tag_spend,
-                    "max_budget": tag_object.litellm_budget_table.max_budget,
-                    "tag": tag_name,
-                }
+                {"check": "tag", "spend": tag_spend, "max_budget": budget.max_budget, "tag": tag_name}
             )
             if native.refused:
                 raise native.error()
+
+
+def _model_max_budget_of(budget_table: LiteLLM_BudgetTable | None) -> Mapping[str, object] | None:
+    return (
+        as_str_mapping(
+            budget_table.model_max_budget  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # LiteLLM_BudgetTable.model_max_budget is an untyped dict
+        )
+        or None
+        if budget_table is not None
+        else None
+    )
+
+
+async def _organization_model_max_budgets(
+    valid_token: UserAPIKeyAuth,
+    team_object: LiteLLM_TeamTable | None,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> Mapping[str, Mapping[str, object]]:
+    org_id: Final = valid_token.org_id or (team_object.organization_id if team_object is not None else None)
+    if org_id is None:
+        return {}
+    try:
+        org_table: Final = await get_org_object(
+            org_id=org_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            include_budget_table=True,
+        )
+    except Exception:  # noqa: BLE001  # matches organization_max_budget_check, which skips an org it cannot load
+        return {}
+    model_max_budget: Final = _model_max_budget_of(org_table.litellm_budget_table) if org_table is not None else None
+    return {org_id: model_max_budget} if model_max_budget else {}
+
+
+async def _organization_project_tag_model_budget_check(
+    model: str | Sequence[str] | None,
+    request_body: Mapping[str, object],
+    valid_token: UserAPIKeyAuth | None,
+    team_object: LiteLLM_TeamTable | None,
+    project_object: LiteLLM_ProjectTableCachedObj | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    enforce: bool,
+) -> None:
+    if valid_token is None or prisma_client is None or not (enforce or model):
+        return
+    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    organization_budgets: Final = await _organization_model_max_budgets(
+        valid_token=valid_token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    project_model_max_budget: Final = (
+        _model_max_budget_of(project_object.litellm_budget_table) if project_object is not None else None
+    )
+    project_budgets: Final = (
+        {project_object.project_id: project_model_max_budget}
+        if project_object is not None and project_model_max_budget
+        else {}
+    )
+    tags: Final = list(
+        dict.fromkeys(
+            (
+                *get_tags_from_request_body(request_body=request_body),
+                *LiteLLMProxyRequestSetup.get_inherited_tags(valid_token),
+            )
+        )
+    )
+    tag_objects: Final = (
+        await get_tag_objects_batch(
+            tag_names=tags,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if tags
+        else {}
+    )
+    tag_budgets: Final = {
+        tag_name: tag_model_max_budget
+        for tag_name, tag_object in tag_objects.items()
+        if (tag_model_max_budget := _model_max_budget_of(tag_object.litellm_budget_table))
+    }
+    valid_token.organization_model_max_budgets = organization_budgets or None  # rebind-ok: request-scoped credential
+    valid_token.project_model_max_budgets = project_budgets or None  # rebind-ok: request-scoped credential
+    valid_token.tag_model_max_budgets = tag_budgets or None  # rebind-ok: request-scoped credential
+
+    if not enforce:
+        return
+    for model_name in (model,) if isinstance(model, str) else model or ():
+        for organization_id, organization_model_max_budget in organization_budgets.items():
+            await model_max_budget_limiter.is_organization_within_model_budget(
+                organization_id=organization_id,
+                organization_model_max_budget=organization_model_max_budget,
+                model=model_name,
+                team_id=valid_token.team_id,
+            )
+        for project_id, project_budget in project_budgets.items():
+            await model_max_budget_limiter.is_project_within_model_budget(
+                project_id=project_id,
+                project_model_max_budget=project_budget,
+                model=model_name,
+                team_id=valid_token.team_id,
+            )
+        for tag_name, tag_budget in tag_budgets.items():
+            await model_max_budget_limiter.is_tag_within_model_budget(
+                tag=tag_name,
+                tag_model_max_budget=tag_budget,
+                model=model_name,
+                team_id=valid_token.team_id,
+            )
+
+
+def _alert_if_soft_budget_crossed(
+    check: Literal["tag_soft", "model_access_group_soft"], call_info: CallInfo, proxy_logging_obj: ProxyLogging
+) -> None:
+    native: Final = _native_budget_decision(
+        {"check": check, "spend": call_info.spend, "soft_budget": call_info.soft_budget}
+    )
+    if native.alerts:
+        asyncio.create_task(proxy_logging_obj.budget_alerts(type="soft_budget", user_info=call_info))
+
+
+async def _model_access_group_soft_budget_check(
+    matched_model_access_groups: Sequence[str],
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    """Send the soft budget alert for each model access group that authorized the request and is over its
+    soft budget. The request is never refused."""
+    if prisma_client is None or not matched_model_access_groups:
+        return
+
+    budgets: Final = await get_model_access_group_budgets_batch(
+        access_group_names=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
+
+    from litellm.proxy.proxy_server import get_current_spend
+
+    for group in matched_model_access_groups:
+        budget = budgets.get(group)
+        if budget is None or budget.soft_budget is None:
+            continue
+        _alert_if_soft_budget_crossed(
+            check="model_access_group_soft",
+            call_info=CallInfo(
+                spend=await get_current_spend(
+                    counter_key=model_access_group_counter(group),
+                    fallback_spend=budget.spend,
+                    max_budget=budget.soft_budget,
+                    fallback_authoritative=True,
+                ),
+                soft_budget=budget.soft_budget,
+                model_access_group=group,
+                event_group=Litellm_EntityType.MODEL_ACCESS_GROUP,
+            ),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+
+async def _model_access_group_budget_checks(
+    matched_model_access_groups: Sequence[str],
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    await _model_access_group_soft_budget_check(
+        matched_model_access_groups=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    await _model_access_group_max_budget_check(
+        matched_model_access_groups=matched_model_access_groups,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
 
 
 async def _model_access_group_max_budget_check(
@@ -8687,6 +9059,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
     llm_router: Router | None = None,
 ):
@@ -8738,8 +9111,30 @@ async def vector_store_access_check(
         )
     )
     if isinstance(requested_ids, _UnreadableVectorStoreIds):
-        if _restricts_vector_stores(
-            await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+        project_grant_on_unreadable: Final = (
+            await _cached_object_permission(
+                project_object.object_permission_id,
+                project_object.object_permission,
+                prisma_client,
+                user_api_key_cache,
+            )
+            if project_object is not None
+            else None
+        )
+        project_restricts_on_unreadable: Final = (
+            project_object is None and valid_token is not None and valid_token.project_id is not None
+        ) or (
+            project_object is not None
+            and (
+                (project_grant_on_unreadable is not None and bool(project_grant_on_unreadable.vector_stores))
+                or (project_object.object_permission_id is not None and project_grant_on_unreadable is None)
+            )
+        )
+        if (
+            _restricts_vector_stores(
+                await _vector_store_grants(valid_token, team_object, None, prisma_client, user_api_key_cache)
+            )
+            or project_restricts_on_unreadable
         ):
             raise _malformed_vector_store_ids()
         return True
@@ -8770,6 +9165,36 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
@@ -8819,11 +9244,22 @@ async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], calle
         if prisma_client is not None and "user" in _strict_grant_layers(deny_by_default, caller, team)
         else None
     )
+    project: Final = (
+        await get_project_object(
+            project_id=caller.project_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        if prisma_client is not None and caller.project_id is not None
+        else None
+    )
     await vector_store_access_check(
         request_body={"vector_store_ids": list(store_ids)},
         team_object=team,
         valid_token=caller,
         user_object=user,
+        project_object=project,
         deny_by_default=deny_by_default,
         llm_router=llm_router,
     )
@@ -8836,12 +9272,12 @@ def _provider_vector_store_id(vector_store_id: str) -> str:
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True

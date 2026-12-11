@@ -17,7 +17,7 @@
 //! ciphertexts.
 //!
 //! Boot never fails over the database. When `store_model_in_db` is on and the stored config
-//! cannot be read, or the settings rows that may turn it on cannot be read, the native app runs
+//! cannot be read, or the settings rows that may turn it on cannot be read, the Rust app runs
 //! the file alone and [`StoredConfig::Unread`] has `admit` refuse every request until a later read
 //! loads it.
 
@@ -50,7 +50,7 @@ const MASTER_KEY: &str = "LITELLM_MASTER_KEY";
 /// What reads every `os.environ/` reference of the config, made fresh for each resolve.
 pub(crate) type Secrets = dyn Fn() -> SecretResolver + Send + Sync;
 
-/// Whether the config the proxy stores in its database is part of the config the native app runs.
+/// Whether the config the proxy stores in its database is part of the config the Rust app runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredConfig {
     /// `store_model_in_db` is off, so the proxy reads no config from its database.
@@ -59,17 +59,19 @@ pub enum StoredConfig {
     /// of the other objects the proxy loads with it the database holds.
     Loaded(StoredObjects),
     /// It is on, or the settings rows that may turn it on could not be read, and the database could
-    /// not be read, so the native app runs the file alone and serves nothing.
+    /// not be read, so the Rust app runs the file alone and serves nothing.
     Unread,
-    /// It is off and the UI settings could not be read or layered in, so the native app runs the
+    /// It is off and the UI settings could not be read or layered in, so the Rust app runs the
     /// file alone and serves nothing. No stored model is ever loaded for it.
     UiSettingsUnread,
+    /// A transient database outage prevented the first policy read.
+    Unavailable,
 }
 
 /// Whether `objects` holds an `object` the proxy loads beside the stored config into something a
-/// request the native app serves reaches, while the native app does not read it. The stored
+/// request the Rust app serves reaches, while the Rust app does not read it. The stored
 /// `mcp_semantic_tool_filter` and `websearch_interception_params` are `litellm_settings` keys, so
-/// the settings check reads them in the layered config instead, and the native app reads the rest.
+/// the settings check reads them in the layered config instead, and the Rust app reads the rest.
 pub(crate) fn holds(objects: StoredObjects, object: DbObject) -> bool {
     let StoredObjects {
         default_on_guardrails,
@@ -102,7 +104,7 @@ pub(crate) fn holds(objects: StoredObjects, object: DbObject) -> bool {
     }
 }
 
-/// A config the native app is built from, and whether it holds the config the proxy stores in its
+/// A config the Rust app is built from, and whether it holds the config the proxy stores in its
 /// database.
 pub struct Loaded {
     pub config: Config,
@@ -123,15 +125,15 @@ pub(crate) struct Fetched {
 
 /// The rows the stored config is read from.
 pub(crate) trait StoredRows {
-    async fn settings(&self) -> Result<Vec<ConfigParam>, litellm_db::Error>;
-    async fn models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error>;
-    async fn credentials(&self) -> Result<Vec<Credential>, litellm_db::Error>;
-    async fn ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error>;
-    async fn objects(&self) -> Result<StoredObjects, litellm_db::Error>;
+    async fn find_settings(&self) -> Result<Vec<ConfigParam>, litellm_db::Error>;
+    async fn find_models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error>;
+    async fn find_credentials(&self) -> Result<Vec<Credential>, litellm_db::Error>;
+    async fn find_ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error>;
+    async fn find_objects(&self) -> Result<StoredObjects, litellm_db::Error>;
 }
 
 impl StoredRows for Database {
-    async fn settings(&self) -> Result<Vec<ConfigParam>, litellm_db::Error> {
+    async fn find_settings(&self) -> Result<Vec<ConfigParam>, litellm_db::Error> {
         let sections: Vec<String> = <Section as strum::VariantArray>::VARIANTS
             .iter()
             .map(|section| <&str>::from(*section).to_owned())
@@ -141,19 +143,19 @@ impl StoredRows for Database {
             .await
     }
 
-    async fn models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
-        ProxyModelRepository::new(self.clone()).all().await
+    async fn find_models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
+        ProxyModelRepository::new(self.clone()).find_all().await
     }
 
-    async fn credentials(&self) -> Result<Vec<Credential>, litellm_db::Error> {
-        CredentialRepository::new(self.clone()).all().await
+    async fn find_credentials(&self) -> Result<Vec<Credential>, litellm_db::Error> {
+        CredentialRepository::new(self.clone()).find_all().await
     }
 
-    async fn ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error> {
+    async fn find_ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error> {
         UiSettingsRepository::new(self.clone()).find().await
     }
 
-    async fn objects(&self) -> Result<StoredObjects, litellm_db::Error> {
+    async fn find_objects(&self) -> Result<StoredObjects, litellm_db::Error> {
         StoredObjectsRepository::new(self.clone()).find().await
     }
 }
@@ -167,7 +169,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let file = document.clone().resolve(secrets()).await?;
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
-    let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let connected = crate::db::connect(&file, &resources.secrets, None).await?;
     let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
@@ -187,7 +189,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
         &*environment,
         &SettingsRows::default(),
     );
-    let (loaded, fetched) = layered(
+    let (loaded, fetched) = load_stored_config(
         document.clone(),
         file,
         &*environment,
@@ -220,7 +222,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
 /// With it off nothing stored but the UI settings is ever layered in, and they are not read again.
 fn reads_again(stored: StoredConfig) -> bool {
     match stored {
-        StoredConfig::Loaded(_) | StoredConfig::Unread => true,
+        StoredConfig::Loaded(_) | StoredConfig::Unread | StoredConfig::Unavailable => true,
         StoredConfig::Unused | StoredConfig::UiSettingsUnread => false,
     }
 }
@@ -230,7 +232,7 @@ fn reads_again(stored: StoredConfig) -> bool {
 /// the same document resolved alone. A UI settings row that cannot be read leaves every request to
 /// Python, since one of its flags may change how the proxy answers. `environment` is the file's
 /// `environment_variables` in front of the process environment.
-pub(crate) async fn layered(
+pub(crate) async fn load_stored_config(
     document: Document,
     file: Config,
     environment: &dyn Lookup,
@@ -240,31 +242,30 @@ pub(crate) async fn layered(
 ) -> (Loaded, Option<Fetched>) {
     let switched_on = file.general_settings.store_model_in_db;
     let readable_key = key.as_ref().ok().and_then(Option::as_ref);
-    let ui_settings = match rows.ui_settings().await {
-        Ok(column) => Some(column.map(|column| UiSettings::from_json(column.get()))),
+    let ui_settings = match rows.find_ui_settings().await {
+        Ok(column) => Ok(column.map(|column| UiSettings::from_json(column.get()))),
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
                 "could not read the UI settings the proxy stores in its database"
             );
-            None
+            Err(error)
         }
     };
-    let settings = match rows.settings().await {
+    let settings = match rows.find_settings().await {
         Ok(found) => settings_rows(&found, readable_key),
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
                 "could not read the settings the proxy stores in its database, so whether store_model_in_db is on is unknown and python answers every request"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     let on = store_model_in_db(switched_on, environment, &settings);
     let ui_settings = match (on, ui_settings) {
-        (_, Some(ui_settings)) => ui_settings,
-        (true, None) => return (without_stored(file, true), None),
-        (false, None) => return (ui_settings_unread(file), None),
+        (_, Ok(ui_settings)) => ui_settings,
+        (_, Err(error)) => return (unread_database(file, on, &error), None),
     };
     if !on {
         return (
@@ -293,7 +294,7 @@ pub(crate) async fn layered(
                 error = %Report::new(&error),
                 "could not read the models the proxy stores in its database, so python answers every request until a later read loads them"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     match build(document, &fetched, secrets).await {
@@ -356,6 +357,21 @@ pub(crate) async fn ui_settings_only(
     document.overlay(&rows).0.resolve(secrets()).await
 }
 
+fn unread_database(file: Config, on: bool, error: &litellm_db::Error) -> Loaded {
+    if file.general_settings.allow_requests_on_db_unavailable && error.is_unavailable() {
+        return Loaded {
+            config: file,
+            stored: StoredConfig::Unavailable,
+            source: None,
+        };
+    }
+    if on {
+        without_stored(file, true)
+    } else {
+        ui_settings_unread(file)
+    }
+}
+
 /// `file` alone, for a proxy that reads no stored config but whose UI settings could not be read
 /// or layered in. One of their flags may change how the proxy answers, so Python answers every
 /// request. Nothing reads the stored config again for it, as the proxy reloads only with
@@ -391,7 +407,7 @@ pub(crate) async fn fetch(
     let (overlaid, _) = document.clone().overlay(&settings);
     let models: Vec<DbModel> = match overlaid.supported_db_objects().loads(DbObject::Models) {
         true => rows
-            .models()
+            .find_models()
             .await?
             .into_iter()
             .filter_map(|row| stored_model(row, key))
@@ -399,12 +415,12 @@ pub(crate) async fn fetch(
         false => Vec::new(),
     };
     let credentials: Vec<DbCredential> = rows
-        .credentials()
+        .find_credentials()
         .await?
         .into_iter()
         .filter_map(|row| stored_credential(row, key))
         .collect();
-    let objects = rows.objects().await?;
+    let objects = rows.find_objects().await?;
     Ok(Fetched {
         settings,
         models,
@@ -457,7 +473,7 @@ async fn without_unloadable_models(
     credentials: Vec<DbCredential>,
     secrets: &Secrets,
 ) -> Result<(Config, Box<[MissingCredential]>), litellm_config_load::Error> {
-    let whole = merged(
+    let whole = resolve_with_stored(
         document.clone(),
         models.clone(),
         credentials.clone(),
@@ -470,7 +486,7 @@ async fn without_unloadable_models(
     let stored = models.len();
     let mut loadable = Vec::with_capacity(stored);
     for model in models {
-        let alone = merged(
+        let alone = resolve_with_stored(
             document.clone(),
             [model.clone()],
             credentials.clone(),
@@ -490,10 +506,10 @@ async fn without_unloadable_models(
     if loadable.len() == stored {
         return Err(error);
     }
-    merged(document, loadable, credentials, secrets).await
+    resolve_with_stored(document, loadable, credentials, secrets).await
 }
 
-async fn merged(
+async fn resolve_with_stored(
     document: Document,
     models: impl IntoIterator<Item = DbModel>,
     credentials: impl IntoIterator<Item = DbCredential>,
@@ -510,21 +526,21 @@ async fn merged(
 pub(crate) enum Unkeyed {
     #[error("general_settings.fips_mode is not a boolean")]
     FipsModeNotABoolean,
-    #[error("general_settings.fips_mode is on and LITELLM_SALT_KEY is not set")]
+    #[error("fips_mode is on and LITELLM_SALT_KEY is not set")]
     NoSaltKeyInFipsMode,
     #[error("the salt key does not give a cipher key")]
     Key(#[from] KeyError),
 }
 
 /// The key the proxy decrypts stored values with, `None` when it decrypts nothing. With
-/// `general_settings.fips_mode` on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
+/// fips_mode on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
 /// `fips_mode_refusal` and `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key
 /// of `LITELLM_SALT_KEY`, else of the master key the proxy runs with, which is the file's
 /// `general_settings.master_key` with its `os.environ/` reference read, else
 /// `LITELLM_MASTER_KEY`.
 fn salt_key(environment: &dyn Lookup, file: &Config) -> Result<Option<AtRestKey>, Unkeyed> {
     let salt_key = environment.get(SALT_KEY).map(SecretValue::new);
-    match FipsMode::of(&file.general_settings) {
+    match FipsMode::of(&file.general_settings, environment) {
         FipsMode::NotABoolean => Err(Unkeyed::FipsModeNotABoolean),
         FipsMode::On => {
             let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
@@ -542,7 +558,7 @@ fn salt_key(environment: &dyn Lookup, file: &Config) -> Result<Option<AtRestKey>
 }
 
 /// `value` decrypted when it is a string that decrypts under `key`, and as stored otherwise.
-fn decrypted(value: Value, key: Option<&AtRestKey>) -> Value {
+fn decrypt_value(value: Value, key: Option<&AtRestKey>) -> Value {
     match (value, key) {
         (Value::String(stored), Some(key)) => {
             Value::String(key.decrypt_or_original(&stored).into_value().into_owned())
@@ -560,7 +576,7 @@ fn decrypted_object(column: &RawJson, key: Option<&AtRestKey>) -> Option<Object>
     Some(
         object(column)?
             .into_iter()
-            .map(|(name, value)| (name, decrypted(value, key)))
+            .map(|(name, value)| (name, decrypt_value(value, key)))
             .collect(),
     )
 }
@@ -581,7 +597,7 @@ pub(crate) fn settings_rows(rows: &[ConfigParam], key: Option<&AtRestKey>) -> Se
         litellm_settings: section(Section::LitellmSettings).into_iter().collect(),
         environment_variables: section(Section::EnvironmentVariables)
             .into_iter()
-            .filter_map(|(name, value)| match decrypted(value, key) {
+            .filter_map(|(name, value)| match decrypt_value(value, key) {
                 Value::String(text) => Some((name, SecretValue::new(text))),
                 _ => None,
             })
@@ -671,7 +687,7 @@ mod tests {
             .await
             .unwrap();
         let key = salt_key(&environment(variables), &config);
-        layered(
+        load_stored_config(
             document,
             config,
             &environment(variables),
@@ -952,7 +968,7 @@ mod tests {
     #[tokio::test]
     async fn a_ui_settings_flag_python_honors_sends_requests_to_python() {
         let rows = Rows {
-            ui_settings: Ok(Some(FORWARD_HEADERS)),
+            ui_settings: Ok(Some(r#"{"forward_llm_provider_auth_headers": true}"#)),
             ..rows_with(None, true, true)
         };
         let loaded = layered_over(FILE, &rows, &[]).await;
@@ -971,7 +987,7 @@ mod tests {
 
         assert_eq!(
             refused.as_deref(),
-            Some("general_settings.forward_client_headers_to_llm_api")
+            Some("general_settings.forward_llm_provider_auth_headers")
         );
     }
 
@@ -1033,6 +1049,12 @@ mod tests {
     #[case::fips_mode_decrypts_a_value_written_in_fips_mode(
         "true",
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
+        StoredConfig::Loaded(StoredObjects::default()),
+        Some("fips-key")
+    )]
+    #[case::the_fips_mode_variable_decrypts_a_value_written_in_fips_mode(
+        "false",
+        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY), ("LITELLM_FIPS_MODE", "true")],
         StoredConfig::Loaded(StoredObjects::default()),
         Some("fips-key")
     )]

@@ -1,9 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
+use litellm_cache_redis::RedisCache;
+use litellm_cache_response::{ResponseCache, ResponseCacheCodec, ResponseCacheConfig};
+use litellm_callbacks_prometheus::services::Services;
 use litellm_circuit_breaker::Config as BreakerConfig;
-use litellm_config::{CacheSettings, Config, Environment, RedisSettings};
+use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSettings};
 use litellm_env::Lookup;
-use litellm_gateway_inference::RoutingCache;
+use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
 use litellm_python_compat::{
     flags::{lower_is_true, str_to_bool_or_truthy},
@@ -17,12 +20,17 @@ use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
 use serde::Deserialize;
 
-use crate::{Error, Resources};
+use crate::{Error, Resources, services::RedisCalls};
 
 const ENVIRONMENT_PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// `BaseCache`'s `default_ttl`, which `RedisCache` keeps while `litellm.default_redis_ttl` is unset.
 const ROUTER_REDIS_DEFAULT_TTL: Duration = Duration::from_secs(60);
 type Params = Resolution;
+/// The name `_is_call_type_supported_by_cache` reads for a `/v1/messages` call: the `@client`
+/// function the proxy's router calls.
+const MESSAGES_CALL_TYPE: &str = "anthropic_messages";
+/// What the native cache's keys start with, under the Redis client's namespace.
+const RESPONSE_CACHE_PREFIX: &str = "litellm";
 
 #[derive(Clone, Default)]
 pub struct RedisClients {
@@ -80,16 +88,27 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
     })
 }
 
-pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<RedisClients, Error> {
+/// The Redis clients `config` names, whose calls are recorded in `services` when it is set.
+pub(crate) async fn connect(
+    config: &Config,
+    resources: &Resources,
+    services: Option<Arc<Services>>,
+) -> Result<RedisClients, Error> {
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
     let breaker = breaker_config(environment)?;
-    let events: Arc<dyn RedisEvents> = Arc::new(TracingEvents::new(environment));
+    let hosts = RedisHosts::default();
+    let calls = Arc::new(RedisCalls {
+        logged: Arc::new(TracingEvents::new(environment)),
+        services,
+        breakers: hosts.breaker_registry(),
+        runtime: tokio::runtime::Handle::current(),
+    });
+    let events: Arc<dyn RedisEvents> = calls.clone();
     let http = resources
         .core
         .pool
         .client(&resources.http, ClientVariant::Provider)?;
-    let hosts = RedisHosts::default();
     let client = |params: Params| -> Result<RedisClient, Error> {
         Ok(hosts.client(
             params,
@@ -125,6 +144,7 @@ pub(crate) async fn connect(config: &Config, resources: &Resources) -> Result<Re
         Some(params) => Some(client(params)?),
         None => coordination.clone(),
     };
+    calls.record_breaker_phases();
     Ok(RedisClients {
         coordination,
         transaction_buffer,
@@ -158,6 +178,28 @@ pub(crate) fn routing(redis: &RedisClients, environment: &Environment) -> Routin
         default_ttl: ROUTER_REDIS_DEFAULT_TTL,
     });
     RoutingCache::new(remote, router_tiers(environment))
+}
+
+/// The response cache `/v1/messages` is served from: the `cache_params` Redis, while its settings
+/// cache Messages calls without the caller opting in, as `litellm.Cache` would.
+pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<ResponseCaching> {
+    let client = redis.response_cache.clone()?;
+    let settings = redis_cache_params(config)?.response_cache().ok()?;
+    let cached = settings.mode == CacheMode::DefaultOn && settings.caches(MESSAGES_CALL_TYPE);
+    cached.then(|| ResponseCaching {
+        service: Arc::new(
+            ResponseCache::new(Arc::new(RedisCache::new(
+                client,
+                ResponseCacheCodec,
+                settings.ttl,
+            )))
+            .with_config(ResponseCacheConfig {
+                namespace: RESPONSE_CACHE_PREFIX.to_owned(),
+                max_entry_bytes: usize::MAX,
+            }),
+        ),
+        max_messages: settings.max_messages,
+    })
 }
 
 fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {
@@ -303,7 +345,7 @@ mod tests {
         config: &Config,
         environment: &[(&str, &str)],
     ) -> Result<super::RedisClients, Error> {
-        super::connect(config, &resources(config, environment)).await
+        super::connect(config, &resources(config, environment), None).await
     }
 
     fn standalone(name: &str, port: u16, db: i64) -> litellm_redis_client::Target {
@@ -623,7 +665,7 @@ mod tests {
         ))
         .unwrap();
         let resources = resources(&config, &[]);
-        let clients = super::connect(&config, &resources).await.unwrap();
+        let clients = super::connect(&config, &resources, None).await.unwrap();
         let routing = super::routing(&clients, &Environment::default());
 
         routing

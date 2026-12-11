@@ -487,7 +487,7 @@ pub fn drop_non_string_system_texts(
                 .into_iter()
                 .filter(|block| !is_non_string_raw_text(block))
                 .collect();
-            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
+            (!kept.is_empty()).then(|| reparsed(Value::Array(kept)))
         }
         system => Some(system),
     }
@@ -1083,10 +1083,11 @@ pub fn map_messages_rejecting_emptied(
     Ok(kept)
 }
 
-fn reparsed(message: Value) -> Recognized<Message> {
-    match Message::deserialize(&message) {
+/// A value a raw rewrite cleaned, typed again when it now parses.
+fn reparsed<T: serde::de::DeserializeOwned>(value: Value) -> Recognized<T> {
+    match T::deserialize(&value) {
         Ok(parsed) => Recognized::Known(parsed),
-        Err(_) => Recognized::Unrecognized(message),
+        Err(_) => Recognized::Unrecognized(value),
     }
 }
 
@@ -1340,16 +1341,16 @@ pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
             .filter_map(|block| block.get("id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             .collect();
-        let answers_advisor = |id: Option<&Value>| {
+        let matches_advisor = |id: Option<&Value>| {
             id.and_then(Value::as_str)
                 .is_some_and(|id| advisor_ids.contains(id))
         };
         let kept = blocks
             .iter()
             .filter(|block| {
-                let advisor_use = is_raw_advisor_use(block) && answers_advisor(block.get("id"));
+                let advisor_use = is_raw_advisor_use(block) && matches_advisor(block.get("id"));
                 let advisor_result = raw_block_type(block) == Some("advisor_tool_result")
-                    && answers_advisor(block.get("tool_use_id"));
+                    && matches_advisor(block.get("tool_use_id"));
                 !advisor_use && !advisor_result
             })
             .cloned()
@@ -1376,7 +1377,8 @@ fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
+/// Whether [`strip_raw_encrypted_reasoning_blocks`] takes `block` out.
+pub fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
     let field = match raw_block_type(block) {
         Some("thinking") => block.get("signature"),
         Some("redacted_thinking") => block.get("data"),
@@ -1511,8 +1513,23 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
             .filter_map(without_thinking_value_blocks)
             .collect();
     }
-    body.shift_remove("thinking");
+    if !has_clear_thinking_edit(&body) {
+        body.shift_remove("thinking");
+    }
     Value::Object(body)
+}
+
+fn has_clear_thinking_edit(body: &serde_json::Map<String, Value>) -> bool {
+    body.get("context_management")
+        .and_then(|context_management| context_management.get("edits"))
+        .and_then(Value::as_array)
+        .is_some_and(|edits| {
+            edits.iter().any(|edit| {
+                edit.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
+            })
+        })
 }
 
 static CLAUDE_STRICT_TOOLS_REJECTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -3556,12 +3573,14 @@ mod tests {
                 supports_reasoning: false,
                 supports_adaptive_thinking: false,
                 thinking_always_on: false,
+                supports_between_tools_thinking: false,
                 thinking_on_by_default: false,
                 supports_legacy_thinking: false,
                 supports_output_config: false,
                 supports_sampling_params: true,
                 supports_speed: false,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 effort_tiers: tiers(false, false, false, false, false, false),
                 bedrock: Default::default(),
             }
