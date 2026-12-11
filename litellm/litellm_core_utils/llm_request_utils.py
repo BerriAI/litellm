@@ -1,6 +1,7 @@
+import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -9,6 +10,9 @@ import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
+
+if TYPE_CHECKING:
+    from litellm.types.utils import ModelInfo
 
 
 def _form_field_value(value: object) -> str:
@@ -215,11 +219,24 @@ def _row_costs(
             continue
         if model_info.get("mode") not in modes:
             continue
-        yield (
-            model,
-            (model_info.get("input_cost_per_token") or 0.0) + (model_info.get("output_cost_per_token") or 0.0),
-            is_cost_map_model_past_deprecation_date(model_info["key"]),
-        )
+        yield (model, _row_price(model_info), is_cost_map_model_past_deprecation_date(model_info["key"]))
+
+
+def _row_price(model_info: "ModelInfo") -> float:
+    token_price: Final = (model_info.get("input_cost_per_token") or 0.0) + (
+        model_info.get("output_cost_per_token") or 0.0
+    )
+    if token_price or model_info.get("mode") == "chat":
+        return token_price
+    unit_price: Final = (
+        (model_info.get("input_cost_per_query") or 0.0)
+        + (model_info.get("input_cost_per_second") or 0.0)
+        + (model_info.get("output_cost_per_second") or 0.0)
+        + (model_info.get("input_cost_per_character") or 0.0)
+        + (model_info.get("input_cost_per_image") or 0.0)
+        + (model_info.get("ocr_cost_per_page") or 0.0)
+    )
+    return unit_price or math.inf
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:

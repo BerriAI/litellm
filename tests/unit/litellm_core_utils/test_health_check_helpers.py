@@ -2491,6 +2491,32 @@ async def test_rerank_mode_wildcard_health_check_probes_a_served_rerank_model_on
 
 
 @pytest.mark.asyncio
+async def test_rerank_mode_wildcard_health_check_tries_query_priced_models_cheapest_first_and_unpriced_ones_last(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    rows: Final = {
+        "rerank-fixture-a": {"input_cost_per_query": 2e-3},
+        "rerank-fixture-b": {},
+        "rerank-fixture-c": {"input_cost_per_query": 1e-3},
+    }
+    for model, prices in rows.items():
+        monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "cohere", "mode": "rerank", **prices})
+    monkeypatch.setitem(litellm.models_by_provider, "cohere", tuple(rows))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.cohere.com/v2/rerank").respond(
+        404, json={"message": "fixture model not found"}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "cohere/rerank-fixture-*", "api_key": "fake-key"}, mode="rerank", prompt="health check"
+    )
+
+    assert "error" in response, response
+    assert _sent_models(upstream) == ["rerank-fixture-c", "rerank-fixture-a", "rerank-fixture-b"]
+
+
+@pytest.mark.asyncio
 async def test_decisions_mode_wildcard_health_check_probes_legacy_evaluation_rows_on_the_decisions_api(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

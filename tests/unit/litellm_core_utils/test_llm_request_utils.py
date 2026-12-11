@@ -230,6 +230,23 @@ def test_pick_cheapest_chat_models_keeps_the_provider_listing_order_for_equal_pr
     assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=2) == list(listed_order)
 
 
+def test_pick_cheapest_chat_models_ranks_chat_rows_by_token_price_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows: Final = {
+        "deepseek/fake-token-priced-chat": {"input_cost_per_token": 1e-12, "output_cost_per_token": 1e-12},
+        "deepseek/fake-query-priced-chat": {"input_cost_per_query": 1e-3},
+        "deepseek/fake-unpriced-chat": {},
+    }
+    for name, row in rows.items():
+        monkeypatch.setitem(litellm.model_cost, name, {**row, "mode": "chat", "litellm_provider": PICKER_PROVIDER})
+    monkeypatch.setitem(litellm.models_by_provider, PICKER_PROVIDER, tuple(rows))
+
+    assert pick_cheapest_chat_models_from_llm_provider(PICKER_PROVIDER, n=3) == [
+        "deepseek/fake-query-priced-chat",
+        "deepseek/fake-unpriced-chat",
+        "deepseek/fake-token-priced-chat",
+    ]
+
+
 def test_rank_chat_models_flags_a_retired_model_the_provider_lists_without_its_cost_map_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
