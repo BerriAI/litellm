@@ -92,9 +92,9 @@ def test_the_audit_page_lists_an_update_row_whose_state_before_was_stored_as_jso
         assert object_value(by_id.json())["before_value"] == _before_values_of_updates(stored)[0], by_id.text
 
 
-def _warning_ignore_row_ids(count: int) -> list[JsonValue]:
+def _warning_ignore_row_ids(candidate: Gateway, count: int) -> list[JsonValue]:
     rows: Final = eventually(
-        lambda: read_rows(WARNING_IGNORE_ROWS_SQL, (WARNING_IGNORES_OBJECT_ID,)),
+        lambda: candidate.rows(WARNING_IGNORE_ROWS_SQL, (WARNING_IGNORES_OBJECT_ID,)),
         lambda found: len(found) == count,
         seconds=30,
     )
@@ -114,23 +114,18 @@ def test_the_audit_page_lists_the_rows_written_by_snoozing_and_restoring_a_deplo
     gateway: Gateway, tmp_path: Path
 ) -> None:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: audit logs are an enterprise feature"
-    with owned_proxy_process(
-        gateway,
-        tmp_path,
-        {"DATABASE_URL": os.environ["DATABASE_URL"], "LITELLM_STORE_AUDIT_LOGS": "true"},
-        remove_environment=("DATABASE_URL_READ_REPLICA",),
-    ) as owned:
+    with owned_proxy_process(gateway, tmp_path, {"LITELLM_STORE_AUDIT_LOGS": "true"}) as owned:
         candidate: Final = owned.gateway
-        earlier: Final = len(read_rows(WARNING_IGNORE_ROWS_SQL, (WARNING_IGNORES_OBJECT_ID,)))
+        assert candidate.database_url, "the proxy must own a private database: the warning ignores are instance-wide"
         warning_path: Final = f"/health/deployment_warnings/{WARNING_ID}"
         try:
             snoozed: Final = candidate.request("PATCH", warning_path, {"ignored": True, "snooze_seconds": 604800})
             assert snoozed.status_code == 200, snoozed.text
-            snooze_row_id: Final = _warning_ignore_row_ids(earlier + 1)[-1]
+            snooze_row_id: Final = _warning_ignore_row_ids(candidate, 1)[-1]
         finally:
             restored: Final = candidate.request("PATCH", warning_path, {"ignored": False})
         assert restored.status_code == 200, restored.text
-        restore_row_id: Final = _warning_ignore_row_ids(earlier + 2)[-1]
+        restore_row_id: Final = _warning_ignore_row_ids(candidate, 2)[-1]
 
         unfiltered: Final = candidate.request("GET", "/audit", params={"page": "1", "page_size": "100"})
         assert unfiltered.status_code == 200, unfiltered.text

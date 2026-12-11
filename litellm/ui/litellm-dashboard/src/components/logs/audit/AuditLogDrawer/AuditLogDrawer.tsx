@@ -18,7 +18,7 @@ interface AuditLogDrawerProps {
   log: AuditLogEntry | null;
 }
 
-function isJsonObject(value: unknown): value is Record<string, any> {
+function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -134,7 +134,7 @@ function DiffSection({ log }: { log: AuditLogEntry }) {
               {value.token !== undefined && (
                 <p>
                   <span className="text-muted-foreground">{t("logs.audit.drawer.token")}</span>{" "}
-                  {value.token ?? t("logs.audit.drawer.notAvailable")}
+                  {String(value.token ?? t("logs.audit.drawer.notAvailable"))}
                 </p>
               )}
               {value.spend !== undefined && (
