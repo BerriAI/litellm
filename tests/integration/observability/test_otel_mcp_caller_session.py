@@ -322,8 +322,10 @@ def test_a_session_header_the_server_forwards_upstream_still_names_the_session(
             seconds=60,
         )
 
-    assert _sessions(listed_spans, _is_transport, _is_tool_listing) == [session, session]
-    assert _sessions(called_spans, _is_transport, _is_tool_call) == [session, session]
+    assert _sessions(listed_spans, _is_transport) == [session]
+    assert _sessions(listed_spans, _is_tool_listing) == [session]
+    assert _sessions(called_spans, _is_transport) == [session]
+    assert _sessions(called_spans, _is_tool_call) == [session]
     assert {row["session_id"] for row in spend_logs if row["call_type"] in ("list_mcp_tools", "call_mcp_tool")} == {
         session
     }
