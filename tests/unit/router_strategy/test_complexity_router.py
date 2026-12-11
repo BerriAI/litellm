@@ -6576,6 +6576,76 @@ class TestSemanticKeywordTierRules:
         )
         assert router._semantic_routelayer is first_layer
 
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_does_not_spawn_duplicate_builds(self, basic_config):
+        """A CancelledError mid-cold-start must not release the build gate.
+
+        Before the fix, awaiting asyncio.to_thread() directly inside
+        async with self._semantic_routelayer_lock caused CancelledError to unwind
+        the lock while the worker thread kept running. Every subsequent caller
+        then re-acquired the unlocked lock and spawned another build. The fix
+        wraps the build in a shared asyncio.Task shielded from cancellation,
+        mirroring AutoRouter._ensure_routelayer (PR #39954).
+
+        Regression: revert _ensure_semantic_routelayer to the bare await pattern
+        and this test produces started_builds > 1.
+        """
+        import threading
+
+        gate = threading.Event()
+        builds_started = 0
+        builds_lock = threading.Lock()
+
+        class BlockingFakeEmbeddingRouter(FakeEmbeddingRouter):
+            def embedding(self, input, model, **kwargs):
+                nonlocal builds_started
+                with builds_lock:
+                    builds_started += 1
+                gate.wait(timeout=5.0)
+                return super().embedding(input, model, **kwargs)
+
+        config = {
+            **basic_config,
+            "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+            "semantic_keyword_matching": True,
+            "embedding_model": "fake-embed",
+            "match_threshold": 0.5,
+        }
+        fake = BlockingFakeEmbeddingRouter()
+        router = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake),
+            complexity_router_config=config,
+        )
+        msg = [{"role": "user", "content": "roll out my k8s cluster"}]
+
+        cancelled_tasks = []
+        for _ in range(4):
+            task = asyncio.ensure_future(
+                router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=msg)
+            )
+            while builds_started < 1:
+                await asyncio.sleep(0)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            cancelled_tasks.append(task)
+
+        healthy = asyncio.ensure_future(
+            router.async_pre_routing_hook(model="test-model", request_kwargs={}, messages=msg)
+        )
+        gate.set()
+        await healthy
+        await asyncio.sleep(0.05)
+
+        route_utterance = "kubernetes deployment"
+        assert fake.utterance_embedding_count(route_utterance) == 1, (
+            f"expected exactly 1 route-index build, got {fake.utterance_embedding_count(route_utterance)}"
+        )
+
 
 class TestSemanticConfigValidation:
     """Test config validation for semantic_keyword_matching."""

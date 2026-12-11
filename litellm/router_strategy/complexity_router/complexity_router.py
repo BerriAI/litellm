@@ -1595,6 +1595,7 @@ class ComplexityRouter(CustomLogger):
         # construct the index and fire duplicate embedding calls.
         self._semantic_routelayer: SemanticRouter | None = None
         self._semantic_routelayer_lock = asyncio.Lock()
+        self._semantic_routelayer_build_task: "asyncio.Task[SemanticRouter] | None" = None
 
         # Pre-compile regex patterns for efficiency
         # Use non-greedy .*? to prevent ReDoS on pathological inputs
@@ -4301,21 +4302,43 @@ class ComplexityRouter(CustomLogger):
         self._semantic_routelayer = routelayer
         return routelayer
 
-    async def _ensure_semantic_routelayer(self) -> SemanticRouter:
-        """Return the cached route layer, building it once under a lock if needed.
+    def _clear_semantic_build_task_on_failure(
+        self, build_task: "asyncio.Task[SemanticRouter]"
+    ) -> None:
+        """Done-callback: clear the shared task ref if the build failed or was cancelled.
 
-        The build embeds the static route utterances via the encoder's synchronous path,
-        so it runs in a worker thread to avoid blocking the event loop. A double-checked
-        asyncio lock ensures concurrent cold-start requests build it exactly once rather
-        than each firing duplicate embedding calls.
+        Runs even when no caller is awaiting, so a failure is never cached forever and
+        the next request can retry.
+        """
+        if (
+            build_task is self._semantic_routelayer_build_task
+            and not build_task.cancelled()
+            and build_task.exception()
+        ):
+            self._semantic_routelayer_build_task = None
+
+    async def _ensure_semantic_routelayer(self) -> SemanticRouter:
+        """Return the cached route layer, building it exactly once across concurrent callers.
+
+        The build runs in a worker thread to avoid blocking the event loop. A shared
+        asyncio.Task (wrapped in asyncio.shield) keeps the build alive when a caller is
+        cancelled mid-cold-start (e.g. cancel_on_disconnect), so the cancellation only
+        detaches that one caller without releasing the lock and triggering duplicate builds.
+        Mirrors the cancellation-safe pattern in AutoRouter._ensure_routelayer (PR #39954).
         """
         if self._semantic_routelayer is not None:
             return self._semantic_routelayer
         async with self._semantic_routelayer_lock:
-            routelayer = self._semantic_routelayer
-            if routelayer is None:
-                routelayer = await asyncio.to_thread(self._get_or_create_semantic_routelayer)
-            return routelayer
+            if self._semantic_routelayer is not None:
+                return self._semantic_routelayer
+            build_task = self._semantic_routelayer_build_task
+            if build_task is None:
+                build_task = asyncio.ensure_future(
+                    asyncio.to_thread(self._get_or_create_semantic_routelayer)
+                )
+                build_task.add_done_callback(self._clear_semantic_build_task_on_failure)
+                self._semantic_routelayer_build_task = build_task
+        return await asyncio.shield(build_task)
 
     async def _semantic_tier_override(
         self, user_message: str, request_kwargs: dict[str, object]
