@@ -86,13 +86,24 @@ export function PersonalMCPSignIn({ server, accessToken, userId }: ConnectionPro
         {t("mcpServers.agentSetup.retryStatus")}
       </Button>
     );
-  if (credential.data?.has_credential && !credential.data.is_expired) {
-    return (
-      <div className="flex flex-wrap items-center gap-2">
+  const saved = credential.data?.has_credential;
+  const expired = credential.data?.is_expired;
+  const working = flow.status === "authorizing" || flow.status === "exchanging";
+  const signInLabel = saved ? t("chat.page.reconnect") : t("mcpServers.agentSetup.signInTo", { name });
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {saved && (
         <span className="inline-flex items-center gap-1 text-sm">
           <Check className="size-4 text-success" />
-          {t("mcpServers.agentSetup.accountReady")}
+          {t(expired ? "mcpServers.agentSetup.accountSaved" : "mcpServers.agentSetup.accountReady")}
         </span>
+      )}
+      {(!saved || expired) && (
+        <Button size="sm" variant="outline" onClick={flow.startOAuthFlow} disabled={working}>
+          {working ? t("chat.mcpAppsPanel.connecting") : signInLabel}
+        </Button>
+      )}
+      {saved && (
         <AlertDialog open={confirm} onOpenChange={setConfirm}>
           <AlertDialogTrigger render={<Button variant="ghost" size="sm" />}>
             {t("chat.mcpAppsPanel.disconnect")}
@@ -112,18 +123,7 @@ export function PersonalMCPSignIn({ server, accessToken, userId }: ConnectionPro
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
-      </div>
-    );
-  }
-  const working = flow.status === "authorizing" || flow.status === "exchanging";
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {credential.data?.is_expired && (
-        <span className="text-xs text-muted-foreground">{t("mcpServers.agentSetup.expired")}</span>
       )}
-      <Button size="sm" variant="outline" onClick={flow.startOAuthFlow} disabled={working}>
-        {working ? t("chat.mcpAppsPanel.connecting") : t("mcpServers.agentSetup.signInTo", { name })}
-      </Button>
     </div>
   );
 }

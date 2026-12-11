@@ -3,7 +3,7 @@
     {
       "name": "github",
       "title": "GitHub",
-      "description": "Manage repos, issues, PRs, and workflows through natural language",
+      "description": "Work with repositories, issues, and pull requests.",
       "icon_url": "/ui/assets/logos/github.svg",
       "category": "Developer Tools",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.github%2Fgithub-mcp-server",
@@ -13,7 +13,7 @@
       "auth_type": "oauth2",
       "oauth_client": {
         "setup_url": "https://github.com/settings/applications/new",
-        "scopes": ["read:user"]
+        "scopes": ["repo", "read:user"]
       }
     },
     {

@@ -15141,7 +15141,7 @@
       "connectClient": "Connect a coding agent",
       "allServers": "Browse MCP servers",
       "accountReady": "Signed in",
-      "expired": "Sign-in expired",
+      "accountSaved": "Account saved",
       "signIn": "Sign in",
       "unavailable": "Could not check sign-in",
       "goToSetup": "Connect to toolset",

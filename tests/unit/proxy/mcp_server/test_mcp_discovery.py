@@ -73,6 +73,12 @@ class TestMCPRegistryFile:
             if server["transport"] in ("http", "sse"):
                 assert server.get("url") or (server.get("self_hosted") and server.get("http_setup_url")), server["name"]
 
+    def test_github_preset_requests_repository_access(self, registry_path: str) -> None:
+        with open(registry_path) as f:
+            registry: Final = json.load(f)
+        github: Final = next(server for server in registry["servers"] if server["name"] == "github")
+        assert "repo" in github["oauth_client"]["scopes"]
+
     def test_linear_uses_streamable_http(self, registry_path):
         """Linear's MCP server should default to streamable HTTP at /mcp, not SSE at /sse."""
         with open(registry_path, "r") as f:

@@ -15096,7 +15096,7 @@
       "connectClient": "连接编程代理",
       "allServers": "浏览 MCP 服务器",
       "accountReady": "已登录",
-      "expired": "登录已过期",
+      "accountSaved": "账号已保存",
       "signIn": "登录",
       "unavailable": "无法检查登录状态",
       "goToSetup": "连接到工具集",
