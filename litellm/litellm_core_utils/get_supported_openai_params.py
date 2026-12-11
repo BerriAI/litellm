@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING
+from litellm._lazy_exports import is_loaded_instance
 from litellm._providers import providers as _lazy_providers
 from typing import Final, Literal
 
@@ -63,7 +64,7 @@ def get_supported_openai_params(
     if provider_config and request_type == "chat_completion":
         azure_ai_gpt_5_base_model: Final = (
             provider_config.gpt_5_base_model(model, base_model)
-            if isinstance(provider_config, litellm.AzureAIStudioConfig)
+            if is_loaded_instance(provider_config, "litellm.llms.azure_ai.chat.transformation", "AzureAIStudioConfig")
             else None
         )
         supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)

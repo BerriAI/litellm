@@ -146,6 +146,43 @@ def generate_id() -> str:
 _generate_id = generate_id
 
 
+def __getattr__(name: str) -> object:
+    if name == "ResponsesAPIResponse":
+        from .llms.openai_responses import ResponsesAPIResponse
+
+        return ResponsesAPIResponse
+    if name == "LiteLLMSendMessageResponse":
+        from .agents import LiteLLMSendMessageResponse
+
+        return LiteLLMSendMessageResponse
+    if name == "LiteLLMFineTuningJob":
+        from .fine_tuning_job import LiteLLMFineTuningJob
+
+        return LiteLLMFineTuningJob
+    if name == "FineTuningJob":
+        from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
+
+        return FineTuningJob
+    if name == "LLMResponseTypes":
+        from .fine_tuning_job import LiteLLMFineTuningJob
+        from .agents import LiteLLMSendMessageResponse
+        from .llms.openai_responses import ResponsesAPIResponse
+
+        return globals().setdefault(
+            name,
+            ModelResponse
+            | EmbeddingResponse
+            | ImageResponse
+            | OpenAIFileObject
+            | LiteLLMBatch
+            | LiteLLMFineTuningJob
+            | AnthropicMessagesResponse
+            | ResponsesAPIResponse
+            | LiteLLMSendMessageResponse,
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 class SafeAttributeModel:
     """
     A base model that provides safe attribute access.
@@ -5508,41 +5545,6 @@ class DataResidency(Enum):
     FEDRAMP = "fedramp"
 
 
-def __getattr__(name: str) -> object:
-    if name == "ResponsesAPIResponse":
-        from .llms.openai_responses import ResponsesAPIResponse
-
-        return ResponsesAPIResponse
-    if name == "LiteLLMSendMessageResponse":
-        from .agents import LiteLLMSendMessageResponse
-
-        return LiteLLMSendMessageResponse
-    if name == "LiteLLMFineTuningJob":
-        from .fine_tuning_job import LiteLLMFineTuningJob
-
-        return LiteLLMFineTuningJob
-    if name == "FineTuningJob":
-        from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
-
-        return FineTuningJob
-    if name == "LLMResponseTypes":
-        from .fine_tuning_job import LiteLLMFineTuningJob
-        from .agents import LiteLLMSendMessageResponse
-        from .llms.openai_responses import ResponsesAPIResponse
-
-        return globals().setdefault(
-            name,
-            ModelResponse
-            | EmbeddingResponse
-            | ImageResponse
-            | OpenAIFileObject
-            | LiteLLMBatch
-            | LiteLLMFineTuningJob
-            | AnthropicMessagesResponse
-            | ResponsesAPIResponse
-            | LiteLLMSendMessageResponse,
-        )
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class DynamicPromptManagementParamLiteral(str, Enum):

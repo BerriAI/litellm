@@ -163,7 +163,7 @@ def get_usage_object(
     if _is_decisions_response(completion_response):
         decision_usage: Final = getattr(completion_response, "usage", None)
         return None if decision_usage is None else decisions_usage(decision_usage)
-    if isinstance(completion_response, ExtractionResponse):
+    if is_loaded_instance(completion_response, "litellm.types.extraction", "ExtractionResponse"):
         return extraction_usage(completion_response.usage)
     if isinstance(completion_response, HttpxBinaryResponseContent):
         return completion_response.usage
@@ -277,9 +277,9 @@ def is_known_usage_objects(usage_obj: object) -> bool:
     return (
         isinstance(usage_obj, litellm.Usage)
         or isinstance(usage_obj, ResponseAPIUsage)
-        or isinstance(usage_obj, DecisionsUsage)
-        or isinstance(usage_obj, OpenAIDecisionUsage)
-        or isinstance(usage_obj, ExtractionUsage)
+        or is_loaded_instance(usage_obj, "litellm.types.decisions", "DecisionsUsage")
+        or is_loaded_instance(usage_obj, "litellm.types.decisions", "OpenAIDecisionUsage")
+        or is_loaded_instance(usage_obj, "litellm.types.extraction", "ExtractionUsage")
         or TranscriptionUsageObjectTransformation.is_transcription_usage_object(usage_obj)
     )
 
@@ -293,9 +293,9 @@ class ResponseTokenCounts:
 
 
 def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
-    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
+    if is_loaded_instance(usage_obj, "litellm.types.decisions", "DecisionsUsage") or is_loaded_instance(usage_obj, "litellm.types.decisions", "OpenAIDecisionUsage"):
         return decisions_usage(usage_obj).model_dump()
-    if isinstance(usage_obj, ExtractionUsage):
+    if is_loaded_instance(usage_obj, "litellm.types.extraction", "ExtractionUsage"):
         return extraction_usage(usage_obj).model_dump()
     if usage_obj is None:
         return {}
@@ -365,7 +365,7 @@ def infer_call_type(call_type: CallTypesLiteral | None, completion_response: obj
         return "send_message"
     elif _is_decisions_response(completion_response):
         return "adecisions"
-    elif isinstance(completion_response, ExtractionResponse):
+    elif is_loaded_instance(completion_response, "litellm.types.extraction", "ExtractionResponse"):
         return "aextraction"
 
     return call_type

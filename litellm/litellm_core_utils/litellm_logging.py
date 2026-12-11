@@ -4601,23 +4601,23 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, ModelResponseStream)
             or isinstance(logging_result, EmbeddingResponse)
             or isinstance(logging_result, ImageResponse)
-            or isinstance(logging_result, TranscriptionResponse)
+            or is_loaded_instance(logging_result, "litellm.types.utils", "TranscriptionResponse")
             or isinstance(logging_result, TextCompletionResponse)
-            or isinstance(logging_result, HttpxBinaryResponseContent)  # tts
-            or isinstance(logging_result, RerankResponse)
+            or is_loaded_instance(logging_result, "litellm.types.llms.openai", "HttpxBinaryResponseContent")  # tts
+            or is_loaded_instance(logging_result, "litellm.types.rerank", "RerankResponse")
             or is_loaded_instance(logging_result, "openai.types.fine_tuning.fine_tuning_job", "FineTuningJob")
-            or isinstance(logging_result, LiteLLMBatch)
+            or is_loaded_instance(logging_result, "litellm.types.utils", "LiteLLMBatch")
             or is_loaded_instance(logging_result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse")
-            or isinstance(logging_result, OpenAIFileObject)
-            or isinstance(logging_result, LiteLLMRealtimeStreamLoggingObject)
-            or isinstance(logging_result, OpenAIModerationResponse)
-            or isinstance(logging_result, OCRResponse)  # OCR
-            or isinstance(logging_result, SearchResponse)  # Search API
-            or isinstance(logging_result, DecisionsResponse)
-            or isinstance(logging_result, OpenAIDecisionResponse)
-            or isinstance(logging_result, ExtractionResponse)
+            or is_loaded_instance(logging_result, "litellm.types.llms.openai", "OpenAIFileObject")
+            or is_loaded_instance(logging_result, "litellm.types.utils", "LiteLLMRealtimeStreamLoggingObject")
+            or is_loaded_instance(logging_result, "litellm.types.llms.openai", "OpenAIModerationResponse")
+            or is_loaded_instance(logging_result, "litellm.llms.base_llm.ocr.transformation", "OCRResponse")  # OCR
+            or is_loaded_instance(logging_result, "litellm.llms.base_llm.search.transformation", "SearchResponse")  # Search API
+            or is_loaded_instance(logging_result, "litellm.types.decisions", "DecisionsResponse")
+            or is_loaded_instance(logging_result, "litellm.types.decisions", "OpenAIDecisionResponse")
+            or is_loaded_instance(logging_result, "litellm.types.extraction", "ExtractionResponse")
             or (
-                isinstance(logging_result, InteractionsAPIResponse)
+                is_loaded_instance(logging_result, "litellm.types.interactions.generated", "InteractionsAPIResponse")
                 and logging_result.usage is not None
                 and self._is_interactions_create_call_type()
             )
@@ -4625,9 +4625,9 @@ class Logging(LiteLLMLoggingBaseClass):
             and logging_result.get("object") == "vector_store.search_results.page"
             or isinstance(logging_result, dict)
             and logging_result.get("object") == "search"  # Search API (dict format)
-            or isinstance(logging_result, VideoObject)
-            or isinstance(logging_result, ContainerObject)
-            or isinstance(logging_result, LiteLLMSendMessageResponse)  # A2A
+            or is_loaded_instance(logging_result, "litellm.types.videos.main", "VideoObject")
+            or is_loaded_instance(logging_result, "litellm.types.containers.main", "ContainerObject")
+            or is_loaded_instance(logging_result, "litellm.types.agents", "LiteLLMSendMessageResponse")  # A2A
             or (self.call_type == CallTypes.call_mcp_tool.value)
         ):
             return True
