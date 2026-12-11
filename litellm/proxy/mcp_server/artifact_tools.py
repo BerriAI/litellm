@@ -76,8 +76,9 @@ _VISIBILITY_SCHEMA: Final = {
     "type": "string",
     "enum": [visibility.value for visibility in ArtifactVisibility],
     "description": "private: only you and the people invited. team: the team of the key the page was published "
-    "with. everyone: every signed-in user of this gateway. public: anyone with the link, when the gateway admin "
-    "allows public links.",
+    "with. org: signed-in members of the page's organization who have the link. everyone: every signed-in user "
+    "of this gateway. public: anyone with the link, when the gateway admin allows public links. An admin can "
+    "limit which of these a page may use.",
 }
 
 _SHARE_DESCRIPTION: Final = (
@@ -456,7 +457,8 @@ async def _run(
 
             return GatewayNativeToolRun(_result(_listed(prepared.artifact).model_dump_json()), commit)
         case _ListArguments():
-            page: Final = await service.list_own(prisma_client, viewer, offset=call.offset)
+            gateway: Final = await service.sharing_for(prisma_client, settings)
+            page: Final = await service.list_own(prisma_client, viewer, gateway, offset=call.offset)
             return GatewayNativeToolRun(
                 _result(
                     _ArtifactListing(
@@ -495,7 +497,7 @@ async def _run(
                             for artifact in shared.artifacts
                         ),
                         has_more=shared.has_more,
-                        next_offset=call.offset + len(shared.artifacts) if shared.has_more else None,
+                        next_offset=shared.next_offset,
                     ).model_dump_json()
                 )
             )

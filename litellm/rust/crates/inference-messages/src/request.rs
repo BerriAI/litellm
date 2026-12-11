@@ -228,7 +228,11 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                shaping.settings.module_api_key.as_ref(),
+                if config.skips_module_api_key(&connection_params) {
+                    None
+                } else {
+                    shaping.settings.module_api_key.as_ref()
+                },
             ),
             api_base: api_base.as_deref(),
             connection_params: &connection_params,

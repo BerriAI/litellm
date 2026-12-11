@@ -2,6 +2,7 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -214,6 +215,71 @@ class FakeUsers:
         return None if user is None else {"user_id": where["user_id"], **user}
 
 
+class FakeTeams:
+    def __init__(self, organizations: dict[str, str | None]) -> None:
+        self.organizations = organizations
+
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[SimpleNamespace]:
+        teams = [SimpleNamespace(team_id=team, organization_id=org) for team, org in self.organizations.items()]
+        return [team for team in teams if matches(team, where)]
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return next(iter(await self.find_many(where)), None)
+
+
+class FakeOrganizations:
+    """The organizations some team is in or some user is a member of."""
+
+    def __init__(self, teams: dict[str, str | None], users: dict[str, dict[str, object]]) -> None:
+        self.teams = teams
+        self.users = users
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        known = {*self.teams.values(), *(org for user in self.users.values() for org in user.get("orgs", ()))}
+        wanted = where["organization_id"]
+        return SimpleNamespace(organization_id=wanted) if wanted in known else None
+
+
+class FakeMemberships:
+    """A user's ``orgs`` are the organizations the user is a member of."""
+
+    def __init__(self, users: dict[str, dict[str, object]]) -> None:
+        self.users = users
+
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[SimpleNamespace]:
+        memberships = [
+            SimpleNamespace(user_id=user_id, organization_id=org)
+            for user_id, user in self.users.items()
+            for org in user.get("orgs", ())
+        ]
+        return [membership for membership in memberships if matches(membership, where)]
+
+
+class FakeConfig:
+    """The ``LiteLLM_Config`` rows, by name, and a transaction on them. The lock an edit takes first holds off
+    nothing here, since one test is one caller."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, object] = {}
+        self.litellm_config = self
+
+    async def __aenter__(self) -> "FakeConfig":
+        return self
+
+    async def __aexit__(self, *_: object) -> bool:
+        return False
+
+    async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        return []
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        name = where["param_name"]
+        return SimpleNamespace(param_name=name, param_value=json.dumps(self.rows[name])) if name in self.rows else None
+
+    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> None:
+        self.rows[where["param_name"]] = json.loads(data["update"]["param_value"])
+
+
 class FakeUISettings:
     def __init__(self) -> None:
         self.ui_settings: dict[str, object] = {}
@@ -272,12 +338,21 @@ class FakeTransaction:
         ]
 
 
-def fake_prisma(users: Mapping[str, Mapping[str, object]] | None = None) -> SimpleNamespace:
+def fake_prisma(
+    users: Mapping[str, Mapping[str, object]] | None = None, team_organizations: Mapping[str, str] | None = None
+) -> SimpleNamespace:
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
+    organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
+    config = FakeConfig()
     database = SimpleNamespace(
-        litellm_artifacttable=FakeArtifacts(people, {"team-a", "team-b"}),
+        litellm_artifacttable=FakeArtifacts(people, set(organizations)),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
+        litellm_teamtable=FakeTeams(organizations),
+        litellm_organizationtable=FakeOrganizations(organizations, people),
+        litellm_organizationmembership=FakeMemberships(people),
+        litellm_config=config,
+        tx=lambda: config,
     )
     transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
