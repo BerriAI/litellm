@@ -669,7 +669,7 @@ def _url_credentials(merged: Mapping[str, object]) -> tuple[str | None, str | No
     query: Final = dict(parse_qsl(parts.query))
     return (
         (unquote(parts.username) if parts.username else None) or query.get("username") or None,
-        parts.password or query.get("password") or None,
+        (unquote(parts.password) if parts.password else None) or query.get("password") or None,
     )
 
 

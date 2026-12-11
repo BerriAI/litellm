@@ -3556,6 +3556,18 @@ def test_password_refresh_says_when_it_can_only_re_read_the_process_environment(
     assert "from-the-environment" not in caplog.text
 
 
+def test_password_refresh_reads_an_escaped_password_out_of_a_redis_url(
+    clean_redis_environment, password_read_every_connection
+):
+    escaped_url = "redis://cache-user:" + "%40".join(("pass", "word")) + "@redis-host:6379/0"
+
+    with patch.dict(os.environ, {"CACHE_REDIS_URL": escaped_url}):
+        redis_kwargs = _get_redis_client_logic(url="os.environ/CACHE_REDIS_URL", password_refresh=True)
+        credentials = redis_kwargs["credential_provider"].get_credentials()
+
+    assert credentials == ("cache-user", "@".join(("pass", "word")))
+
+
 def test_password_refresh_keeps_a_url_written_in_the_config_fixed_and_says_so(
     clean_redis_environment, password_read_every_connection, caplog
 ):

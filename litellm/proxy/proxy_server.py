@@ -5381,6 +5381,9 @@ def environment_has_redis_connection_target() -> bool:
 _environment_has_redis_connection_target: Final = environment_has_redis_connection_target
 
 
+_REFRESHED_ENVIRONMENT_SETTINGS: Final = frozenset({"password", "url"})
+
+
 def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     """
     Builds a standalone coordination Redis from REDIS_* environment variables.
@@ -5395,8 +5398,13 @@ def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     if not environment_has_redis_connection_target():
         return None
     from_environment: Final = litellm._redis._redis_kwargs_from_environment()
+    if not litellm._redis.password_refresh_enabled(None):
+        return build_redis_usage_cache(from_environment)
     return build_redis_usage_cache(
-        without(from_environment, "password") if litellm._redis.password_refresh_enabled(None) else from_environment
+        {
+            key: f"os.environ/REDIS_{key.upper()}" if key in _REFRESHED_ENVIRONMENT_SETTINGS else value
+            for key, value in from_environment.items()
+        }
     )
 
 

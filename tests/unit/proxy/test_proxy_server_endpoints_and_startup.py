@@ -13963,23 +13963,37 @@ def _run_init_coordination_redis(config, env=None):
 
 
 @pytest.mark.parametrize(
-    ("refresh", "passes_password"), [("true", False), ("false", True)], ids=["refresh on", "refresh off"]
+    ("environment", "expected"),
+    [
+        pytest.param(
+            {"REDIS_HOST": "environment-host", "REDIS_PASSWORD": "read-at-startup", "REDIS_PASSWORD_REFRESH": "true"},
+            {"host": "environment-host", "password": "os.environ/REDIS_PASSWORD"},
+            id="password, refresh on",
+        ),
+        pytest.param(
+            {"REDIS_HOST": "environment-host", "REDIS_PASSWORD": "read-at-startup", "REDIS_PASSWORD_REFRESH": "false"},
+            {"host": "environment-host", "password": "read-at-startup"},
+            id="password, refresh off",
+        ),
+        pytest.param(
+            {"REDIS_URL": "redis://environment-host:6379/0", "REDIS_PASSWORD_REFRESH": "true"},
+            {"url": "os.environ/REDIS_URL"},
+            id="url, refresh on",
+        ),
+    ],
 )
-def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the_client(
-    monkeypatch, refresh, passes_password
-):
-    """With REDIS_PASSWORD_REFRESH on, the Redis client re-reads REDIS_PASSWORD by name. Handing it the value read
-    here would make that password a fixed one."""
-    monkeypatch.setenv("REDIS_HOST", "environment-host")
-    monkeypatch.setenv("REDIS_PASSWORD", "read-at-startup")
-    monkeypatch.setenv("REDIS_PASSWORD_REFRESH", refresh)
-    with _patched_coordination_redis_module_state(
-        spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the_client(environment, expected):
+    """With REDIS_PASSWORD_REFRESH on, the Redis client re-reads REDIS_PASSWORD, or REDIS_URL when the url holds the
+    password, by name. Handing it the value read here would make that password a fixed one."""
+    with (
+        patch.dict(os.environ, environment),
+        _patched_coordination_redis_module_state(
+            spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+        ),
     ):
         usage_cache = proxy_server_module._build_redis_usage_cache_from_environment()
 
-    assert usage_cache.init_kwargs["host"] == "environment-host"
-    assert ("password" in usage_cache.init_kwargs) is passes_password
+    assert {key: usage_cache.init_kwargs.get(key) for key in expected} == expected
 
 
 def test_init_coordination_redis_explicit_block_builds_standalone_client():
