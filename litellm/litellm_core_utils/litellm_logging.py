@@ -159,6 +159,7 @@ from litellm.litellm_core_utils.classifier_logging import (
     is_classifier_call,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     claude_subscription_covers_cost,
@@ -166,6 +167,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     finite_cost,
     get_metadata_variable_name_from_kwargs,
+    get_or_create_metadata_bucket,  # pyright: ignore[reportUnknownVariableType]  # only creates the shared metadata bucket here
     get_parent_otel_span_from_kwargs,
     get_provider_response_headers_from_hidden_params,
     has_attributes,
@@ -1091,24 +1093,6 @@ def _guardrail_action_metrics_enabled() -> bool:
 
     logger: Final = PrometheusLogger.get_instance()
     return logger is not None and logger.guardrail_action_metrics_enabled
-
-
-def _should_emit_post_mcp_guardrail_metrics(callback: CustomLogger, request_data: Mapping[str, object]) -> bool:
-    if not isinstance(callback, CustomGuardrail):
-        return False
-    if (
-        type(callback).async_post_mcp_tool_call_hook  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs on CustomLogger hook
-        is CustomLogger.async_post_mcp_tool_call_hook  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs on CustomLogger hook
-    ):
-        return False
-    if not _guardrail_action_metrics_enabled():
-        return False
-    from litellm.types.guardrails import GuardrailEventHooks
-
-    return (
-        callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call)  # pyright: ignore[reportUnknownMemberType]  # should_run_guardrail accepts bare dict
-        is True
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2776,20 +2760,50 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     @staticmethod
-    def _recorded_guardrail_count(request_data: object) -> int:
+    def _recorded_guardrail_entries(request_data: object) -> Sequence[object]:
         mapping: Final = as_str_mapping(request_data)
         if mapping is None:
-            return 0
+            return ()
         metadata_key: Final = get_metadata_variable_name_from_kwargs(mapping)
         bucket: Final = as_str_mapping(mapping.get(metadata_key))
         recorded: Final = bucket.get("standard_logging_guardrail_information") if bucket is not None else None
-        return len(object_items(recorded))
+        entries: Final = as_object_list(recorded)
+        return entries if entries is not None else object_items(recorded)
+
+    @staticmethod
+    def _recorded_guardrail_count(request_data: object) -> int:
+        return len(Logging._recorded_guardrail_entries(request_data))
+
+    def _post_mcp_guardrail_ran(
+        self, callback: CustomGuardrail, request_data: Mapping[str, object], recorded_before: int
+    ) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        name: Final = callback.guardrail_name or type(callback).__name__
+        new_entries: Final = self._recorded_guardrail_entries(request_data)[recorded_before:]
+        if any(
+            entry.get("guardrail_name") in (None, name)
+            for entry in map(as_str_mapping, new_entries)
+            if entry is not None
+        ):
+            return True
+        return callback.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_mcp_call) is True  # pyright: ignore[reportUnknownMemberType]  # should_run_guardrail accepts bare dict
 
     async def _post_mcp_tool_call_one(self, run: "_McpToolCallRun", callback: CustomLogger) -> None:
         response_obj: Final = run.response_obj
         structured_result: Final = run.structured_result
-        emit_metrics: Final = _should_emit_post_mcp_guardrail_metrics(callback, run.kwargs)
-        recorded_before: Final = self._recorded_guardrail_count(run.kwargs) if emit_metrics else 0
+
+        guardrail: Final = (
+            callback
+            if isinstance(callback, CustomGuardrail)
+            and _guardrail_action_metrics_enabled()
+            and subclass_overrides_hook(type(callback), "async_post_mcp_tool_call_hook")
+            else None
+        )
+        if guardrail is not None:
+            # Some native hooks copy kwargs before recording their verdict in the shared metadata.
+            get_or_create_metadata_bucket(run.kwargs)
+        recorded_before: Final = self._recorded_guardrail_count(run.kwargs) if guardrail is not None else 0
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for action metrics
         content_modified = False  # rebind-ok: tracks whether hook modified MCP tool call output
         completed = False  # rebind-ok: distinguishes normal completion from BaseException unwind
@@ -2822,9 +2836,13 @@ class Logging(LiteLLMLoggingBaseClass):
             completed = True  # rebind-ok: distinguishes normal completion from BaseException unwind
         finally:
             finished: Final = completed or caught_exc is not None
-            if emit_metrics and finished and isinstance(callback, CustomGuardrail):
+            if (
+                finished
+                and guardrail is not None
+                and self._post_mcp_guardrail_ran(guardrail, run.kwargs, recorded_before)
+            ):
                 self._emit_guardrail_action_metrics(
-                    callback=callback,
+                    callback=guardrail,
                     hook_type="post_mcp_call",
                     request_data=run.kwargs,
                     recorded_before=recorded_before,

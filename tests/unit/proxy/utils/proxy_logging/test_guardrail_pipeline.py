@@ -5583,6 +5583,57 @@ async def test_logging_only_guardrail_verdicts_in_standard_logging_object_are_co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "action"), [("pre_mcp_call", "blocked"), ("during_mcp_call", "masked")])
+async def test_cisco_mcp_output_counts_the_recorded_verdict(
+    monkeypatch: pytest.MonkeyPatch, mode: str, action: str
+) -> None:
+    from datetime import datetime, timezone
+
+    from mcp.types import CallToolResult, TextContent
+
+    from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
+        _make_guardrail,
+        _patch_inspection_post,
+        _redact_response,
+        _violation_response,
+    )
+
+    guardrail: Final = _make_guardrail(name="cisco-example", event_hook=mode)
+    monkeypatch.setattr(litellm, "callbacks", [_fresh_prometheus_logger(), guardrail])
+    monkeypatch.setattr(litellm, "success_callback", [guardrail])
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = LiteLLMLoggingObj(
+        model="example",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=now,
+        litellm_call_id="example",
+        function_id="example",
+    )
+    result: Final = CallToolResult(content=[TextContent(type="text", text="original")])
+    verdict: Final = _violation_response() if action == "blocked" else _redact_response(sanitized_text="replacement")
+    with _patch_inspection_post(guardrail, AsyncMock(return_value=verdict)):
+        returned: Final = await logger.async_post_mcp_tool_call_hook(
+            {"name": "example", "original_response": result}, result, now, now
+        )
+
+    text_block: Final = returned.content[0]
+    assert isinstance(text_block, TextContent)
+    if action == "blocked":
+        assert returned.is_error
+        assert json.loads(text_block.text)["action"] == "block"
+    else:
+        assert text_block.text == "replacement"
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="cisco-example", action=action, team_alias="", hook_type="post_mcp_call"
+        )
+        == 1.0
+    )
+
+
+@pytest.mark.asyncio
 async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled_guardrails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
