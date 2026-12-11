@@ -23,7 +23,7 @@ from tests.integration._support.client import JSON_OBJECT, Scenario, eventually,
 from tests.integration._support.upstream import CONTROL_URL, ScenarioHandle, delete_scenario, register_scenario
 from tests.integration.cost_calculation.cost_tracking_case import JsonResponse, SseResponse
 
-CACHE_KEY: Final = re.compile(r"^[0-9a-f]{64}$")
+CACHE_KEY: Final = re.compile(r"[0-9a-f]{64}(?::[0-9a-f]{64})?")
 PROVIDER_KEY: Final = "integration-provider-key"
 CHAT_MODEL: Final = "openai/gpt-4o-mini"
 TEXT_MODEL: Final = "openai/gpt-3.5-turbo-instruct"
@@ -275,26 +275,26 @@ def prompt() -> str:
     return f"cache probe {uuid.uuid4().hex}"
 
 
-def redis_store() -> Redis:
+def redis_store() -> Redis[bytes]:
     return Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
 
 
-def entry_keys(store: Redis, needle: str) -> Iterator[str]:
+def entry_keys(store: Redis[bytes], needle: str) -> Iterator[str]:
     for raw_key in store.scan_iter(count=1000):
         key: Final = raw_key.decode()
-        if not CACHE_KEY.match(key) or store.type(key) != b"string":
+        if not CACHE_KEY.fullmatch(key) or store.type(key) != b"string":
             continue
         value: Final = store.get(key)
         if value is not None and needle.encode() in value:
             yield key
 
 
-def entry_key(store: Redis, needle: str) -> str | None:
-    """The response cache key (a bare sha256) whose stored value names ``needle``, or ``None``."""
+def entry_key(store: Redis[bytes], needle: str) -> str | None:
+    """The SDK or caller-partitioned proxy cache key whose stored value names ``needle``, or ``None``."""
     return next(entry_keys(store, needle), None)
 
 
-def await_entry(store: Redis, needle: str) -> str:
+def await_entry(store: Redis[bytes], needle: str) -> str:
     key: Final = eventually(lambda: entry_key(store, needle), lambda found: found is not None)
     assert key is not None
     return key

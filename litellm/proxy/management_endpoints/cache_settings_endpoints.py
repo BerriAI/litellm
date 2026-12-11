@@ -12,10 +12,11 @@ import asyncio
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import Field, TypeAdapter
+from typing_extensions import TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._redis import _redis_kwargs_from_environment
@@ -29,7 +30,9 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
+from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.repositories.table_repositories import CacheConfigRepository
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints import (
     CACHE_SETTINGS_FIELDS,
@@ -84,7 +87,11 @@ _REDACTED_VALUE: Final = "***REDACTED***"
 _URL_OVERRIDDEN_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset({"host", "port", "db", "password", "username"})
 
 
-def _resolve_cache_url_precedence(settings: Mapping[str, object]) -> dict[str, Any]:
+class _CacheSettings(TypedDict, total=False, extra_items=object):
+    pass
+
+
+def _resolve_cache_url_precedence(settings: Mapping[str, object]) -> _CacheSettings:
     """Return cache settings with the url-vs-discrete-fields ambiguity resolved.
 
     When a full ``url`` is supplied it wins: the discrete
@@ -97,8 +104,8 @@ def _resolve_cache_url_precedence(settings: Mapping[str, object]) -> dict[str, A
     url: Final = settings.get("url")
     has_url: Final = isinstance(url, str) and url.strip() != ""
     if not has_url or settings.get("redis_startup_nodes"):
-        return dict(settings)
-    return {k: v for k, v in settings.items() if k not in _URL_OVERRIDDEN_CONNECTION_FIELDS}
+        return _CacheSettings(**settings)
+    return _CacheSettings(**{k: v for k, v in settings.items() if k not in _URL_OVERRIDDEN_CONNECTION_FIELDS})
 
 
 def _parse_stored_settings(cache_settings_value: object) -> dict[str, object]:
@@ -257,6 +264,8 @@ def _merge_over_saved(incoming: Mapping[str, object], saved: Mapping[str, object
             # nothing stored to reuse, or the caller is pointing at a different
             # target: never persist/replay the marker or the stored secret
             merged.pop(field, None)
+    if EXACT_CACHE_SCOPE_PARAM not in incoming and EXACT_CACHE_SCOPE_PARAM in saved:
+        merged[EXACT_CACHE_SCOPE_PARAM] = saved[EXACT_CACHE_SCOPE_PARAM]
     return merged
 
 
@@ -313,16 +322,19 @@ async def _emit_cache_settings_audit_log(
 
     task: Final = asyncio.create_task(
         create_audit_log_for_update(
-            request_data=LiteLLM_AuditLogs(
-                id=str(uuid.uuid4()),
-                updated_at=datetime.now(timezone.utc),
-                changed_by=litellm_changed_by or user_api_key_dict.user_id or litellm_proxy_admin_name,
-                changed_by_api_key=user_api_key_dict.api_key,
-                table_name=LitellmTableNames.CACHE_CONFIG_TABLE_NAME,
-                object_id="cache_config",
-                action=action,
-                updated_values=json.dumps({"settings": _redact_settings(after_settings)}, default=str),
-                before_value=json.dumps({"settings": _redact_settings(before_settings)}, default=str),
+            request_data=with_audit_actor(
+                LiteLLM_AuditLogs(
+                    id=str(uuid.uuid4()),
+                    updated_at=datetime.now(timezone.utc),
+                    changed_by=litellm_changed_by or user_api_key_dict.user_id or litellm_proxy_admin_name,
+                    changed_by_api_key=user_api_key_dict.api_key,
+                    table_name=LitellmTableNames.CACHE_CONFIG_TABLE_NAME,
+                    object_id="cache_config",
+                    action=action,
+                    updated_values=json.dumps({"settings": _redact_settings(after_settings)}, default=str),
+                    before_value=json.dumps({"settings": _redact_settings(before_settings)}, default=str),
+                ),
+                user_api_key_dict,
             )
         )
     )
@@ -346,7 +358,7 @@ class CacheSettingsManager:
 
         # Normalize by removing None values and UI-only fields
         def normalize(params: dict[str, object]) -> dict[str, object]:
-            normalized: Final = {}
+            normalized: Final[dict[str, object]] = {}
             for k, v in params.items():
                 if k == "redis_type":  # Skip UI-only field
                     continue
@@ -553,6 +565,7 @@ async def test_cache_connection(
             )
 
         # Create temporary cache instance
+        cache_settings.pop(EXACT_CACHE_SCOPE_PARAM, None)
         temp_cache: Final = Cache(**cache_settings)
 
         # Use the cache's test_connection method
@@ -624,6 +637,11 @@ async def update_cache_settings(
         # Preserve stored secrets behind any redacted or omitted credential, then
         # resolve the url-vs-discrete-fields precedence.
         cache_settings: Final = _resolve_cache_url_precedence(_merge_over_saved(request.cache_settings, saved_settings))
+        if EXACT_CACHE_SCOPE_PARAM in cache_settings:
+            try:
+                ExactCacheScope(cache_settings[EXACT_CACHE_SCOPE_PARAM])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid {EXACT_CACHE_SCOPE_PARAM}: {exc}") from exc
 
         # Encrypt sensitive fields (keep redis_type for storage)
         encrypted_settings: Final = proxy_config.encrypt_env_variables(environment_variables=cache_settings)
@@ -675,6 +693,8 @@ async def update_cache_settings(
             "status": "success",
             "settings": _redact_credentials(cache_settings),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         verbose_proxy_logger.error("Error updating cache settings: %s", e)
         raise HTTPException(status_code=500, detail=f"Error updating cache settings: {e}")

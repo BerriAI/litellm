@@ -35,6 +35,8 @@ COMPACT_USAGE: Final[Mapping[str, JsonValue]] = MappingProxyType(
         "total_tokens": 10,
     }
 )
+# gpt-5 bills 1.25e-06 per input token and 1e-05 per output token
+COMPACT_COST: Final = 7 * 1.25e-06 + 3 * 1e-05
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 PROXY_WORKERS: Final = max(1, int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1")))
 SPEND_MARKER_HEADER: Final = "x-litellm-spend-logs-metadata"
@@ -322,7 +324,7 @@ def assert_compacted(compacted: CompactedResponse, model: str, text: str) -> Non
                 "encrypted_content": COMPACT_STATE,
             }
         ],
-        "usage": dict(COMPACT_USAGE),
+        "usage": {**COMPACT_USAGE, "cost": COMPACT_COST},
     }, compacted.model_dump_json()
 
 

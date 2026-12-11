@@ -1,6 +1,7 @@
 import sys
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import ModuleType
 from typing import Final
 
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from litellm.proxy._lazy_features import (
+    LAZY_FEATURES,
     LazyFeature,
     LazyFeatureMiddleware,
     attach_lazy_features,
@@ -64,6 +66,11 @@ def _paths(app: FastAPI) -> tuple[str, ...]:
 
 def _has_lazy_middleware(app: FastAPI) -> bool:
     return any(middleware.cls is LazyFeatureMiddleware for middleware in app.user_middleware)
+
+
+def test_a2a_feature_matches_v1_message_stream() -> None:
+    feature: Final = next(feature for feature in LAZY_FEATURES if feature.name == "a2a")
+    assert feature.matches("/v1/a2a/x/message/stream")
 
 
 @pytest.mark.parametrize("disable_lazy_routes", ("false", "true"))
@@ -128,6 +135,20 @@ def test_flag_registers_every_feature_at_startup(monkeypatch: pytest.MonkeyPatch
         assert client.get("/beta/list").json() == {"feature": "beta"}
         assert client.post("/lazy/warm/alpha").status_code == 404
         assert _paths(app) == at_startup, "first feature request changed the table"
+
+
+@pytest.mark.parametrize("root_path", ["/v1/", "/", ""])
+def test_a_feature_loads_on_its_first_request_under_a_root_path_starlette_does_not_take_off(
+    monkeypatch: pytest.MonkeyPatch, root_path: str
+) -> None:
+    monkeypatch.setenv(FLAG, "false")
+    app: Final = FastAPI(root_path=root_path)
+    attach_lazy_features(app, (_feature_module(monkeypatch, "eta", "/v1/messages"),))
+
+    with TestClient(app) as client:
+        response: Final = client.get("/v1/messages")
+
+    assert response.json() == {"feature": "eta"}
 
 
 def test_flag_registers_before_the_inner_lifespan_and_after_late_routes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -437,3 +458,45 @@ def test_root_authorization_server_metadata_is_the_gateways_not_the_byok_connect
     assert root.json()["token_endpoint"] == "https://gateway.example.com/token"
     assert connector.status_code == 200
     assert connector.json()["token_endpoint"] == "https://gateway.example.com/v1/mcp/oauth/token"
+
+
+@pytest.mark.parametrize(
+    "load_order",
+    (("/realtime/unrouted", "/mcp/unrouted"), ("/mcp/unrouted", "/realtime/unrouted")),
+    ids=("realtime_first", "realtime_last"),
+)
+def test_realtime_and_mcp_features_keep_every_route_once_in_either_load_order(
+    monkeypatch: pytest.MonkeyPatch, load_order: tuple[str, str]
+) -> None:
+    monkeypatch.delenv(FLAG, raising=False)
+
+    async def mcp_mount() -> Mapping[str, str]:
+        return {"route": "mcp_mount"}
+
+    mounted_app: Final = FastAPI()
+    mounted_app.add_api_route("/{path:path}", mcp_mount, methods=["GET"])
+    mcp_module: Final = ModuleType("tests.unit.proxy.lazy_fixture_mcp_app")
+    mcp_module.app = mounted_app  # pyright: ignore[reportAttributeAccessIssue]  # fixture module built at test time
+    monkeypatch.setitem(sys.modules, mcp_module.__name__, mcp_module)
+    features: Final = tuple(
+        replace(feature, module_path=mcp_module.__name__) if feature.name == "mcp_app" else feature
+        for feature in LAZY_FEATURES
+        if feature.name in ("mcp_app", "realtime")
+    )
+
+    async def mcp_proxy() -> Mapping[str, str]:
+        return {"route": "mcp_proxy"}
+
+    app: Final = FastAPI()
+    attach_lazy_features(app, features)
+    app.add_api_route("/mcp/proxy", mcp_proxy, methods=["GET"])
+
+    with TestClient(app) as client:
+        for path in load_order:
+            client.get(path)
+        response: Final = client.get("/mcp/proxy")
+
+    assert loaded_lazy_modules(app) == {feature.module_path for feature in features}
+    assert response.json() == {"route": "mcp_proxy"}
+    route_ids: Final = tuple(id(route) for route in app.routes)
+    assert len(route_ids) == len(frozenset(route_ids))
