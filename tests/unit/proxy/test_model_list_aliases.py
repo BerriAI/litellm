@@ -21,6 +21,7 @@ from starlette.requests import Request
 import litellm
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import PROXY_DB_LOOKUP_MAX_CONCURRENCY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
@@ -950,3 +951,33 @@ async def test_v1_models_still_raises_its_own_teams_failure_and_any_cancellation
 
     with pytest.raises(type(failure)):
         await _v1_models(caller, request=_models_request())
+
+
+class _CacheCountingReadsInFlight(UserApiKeyCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_flight = 0
+        self.most_in_flight = 0
+
+    async def async_get_cache(
+        self, key: AuthObject, *, local_only: bool = False, model_type: type[BaseModel] | None = None
+    ) -> object:
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        await asyncio.sleep(0)
+        self.in_flight -= 1
+        return await super().async_get_cache(key, local_only=local_only, model_type=model_type)
+
+
+@pytest.mark.asyncio
+async def test_v1_models_reads_no_more_other_teams_at_once_than_the_database_lookup_bound(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache: Final = _CacheCountingReadsInFlight()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    await _store_teams(cache, _team_a(), _team_b())
+    not_teams: Final = [f"not-a-team-{index}" for index in range(PROXY_DB_LOOKUP_MAX_CONCURRENCY + 5)]
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b", *not_teams]})
+
+    assert await _v1_models(caller, request=_models_request()) == _BOTH_TEAMS_LISTING
+    assert cache.most_in_flight == PROXY_DB_LOOKUP_MAX_CONCURRENCY

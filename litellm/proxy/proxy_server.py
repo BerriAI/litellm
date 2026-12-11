@@ -397,6 +397,7 @@ from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MAX_TIME,
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
+    PROXY_DB_LOOKUP_MAX_CONCURRENCY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     ROUTER_SETTINGS_MANAGED_OUTSIDE_CONFIG,
@@ -13054,10 +13055,13 @@ async def _model_selected_team_listings(
         user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
     )
     other_ids: Final = tuple(team_id for team_id in team_ids if team_id != user_api_key_dict.team_id)
-    outcomes: Final = await asyncio.gather(
-        *(_team_model_listing(user_api_key_dict, team_id, list_models) for team_id in other_ids),
-        return_exceptions=True,
-    )
+    slots: Final = asyncio.Semaphore(PROXY_DB_LOOKUP_MAX_CONCURRENCY)
+
+    async def listed_within_slots(team_id: str) -> tuple[str, _KeyModelListing] | None:
+        async with slots:
+            return await _team_model_listing(user_api_key_dict, team_id, list_models)
+
+    outcomes: Final = await asyncio.gather(*map(listed_within_slots, other_ids), return_exceptions=True)
     for team_id, outcome in zip(other_ids, outcomes, strict=True):
         if isinstance(outcome, Exception):
             verbose_proxy_logger.debug("Could not list models as team %s (%s)", team_id, type(outcome).__name__)
