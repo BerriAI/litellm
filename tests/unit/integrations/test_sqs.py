@@ -166,6 +166,35 @@ async def test_strip_base64_queues_a_stripped_copy_and_leaves_the_shared_payload
     ]
 
 
+class _RefusesCopy:
+    def __copy__(self) -> "_RefusesCopy":
+        raise TypeError("this message object cannot be copied")
+
+
+@pytest.mark.parametrize("hook", ["async_log_success_event", "async_log_failure_event"])
+@pytest.mark.asyncio
+async def test_strip_base64_still_queues_when_a_message_entry_cannot_be_copied(
+    monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    logger: Final = SQSLogger(
+        sqs_queue_url="https://example.com", sqs_region_name="us-west-2", sqs_strip_base64_files=True
+    )
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    shared: Final = {
+        "id": "uncopyable-entry",
+        "messages": [_RefusesCopy(), {"role": "user", "content": [{"type": "text", "text": "kept"}, image]}],
+    }
+
+    await getattr(logger, hook)({"standard_logging_object": shared}, None, None, None)
+
+    assert shared["messages"][1]["content"] == [{"type": "text", "text": "kept"}, image]
+    assert logger.log_queue == [
+        {"id": "uncopyable-entry", "messages": [{"role": "user", "content": [{"type": "text", "text": "kept"}]}]}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_strip_base64_removes_file_and_nontext_entries():
     logger = SQSLogger(sqs_strip_base64_files=True)
@@ -420,4 +449,3 @@ async def test_strip_base64_preserves_responses_api_input_and_output_text() -> N
             ],
         },
     ]
-

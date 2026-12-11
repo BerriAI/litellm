@@ -25,6 +25,7 @@ from litellm.constants import (
     SQS_API_VERSION,
     SQS_SEND_MESSAGE_ACTION,
 )
+from litellm.integrations.custom_logger_v2.derivations import mapping
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
@@ -53,8 +54,13 @@ def _messages_detached(payload: StandardLoggingPayload) -> StandardLoggingPayloa
     detached: Final = copy.copy(payload)
     messages: Final = as_object_list(payload.get("messages"))
     if messages is not None:
-        detached["messages"] = [copy.copy(message) for message in messages]
+        detached["messages"] = [_shallow_copy(message) for message in messages]
     return detached
+
+
+def _shallow_copy(message: object) -> object:
+    entries: Final = mapping(message)
+    return copy.copy(entries) if entries is not None and isinstance(message, dict) else message
 
 
 class SQSLogger(CustomBatchLogger, BaseAWSLLM):
