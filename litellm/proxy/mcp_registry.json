@@ -101,6 +101,7 @@
       "category": "Databases",
       "registry_url": null,
       "transport": "stdio",
+      "http_setup_url": "https://mcp-toolbox.dev/integrations/postgres/prebuilt-configs/postgresql/",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-postgres", "<PostgreSQL URL without a password>"],
       "env_vars": []
@@ -113,6 +114,7 @@
       "category": "Databases",
       "registry_url": null,
       "transport": "stdio",
+      "http_setup_url": "https://mcp-toolbox.dev/integrations/sqlite/prebuilt-configs/sqlite/",
       "command": "uvx",
       "args": ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "<Database file path>"],
       "env_vars": []
@@ -125,17 +127,21 @@
       "category": "Databases",
       "registry_url": null,
       "transport": "stdio",
+      "http_setup_url": "https://mcp-toolbox.dev/integrations/mysql/prebuilt-configs/mysql/",
       "env_vars": [],
       "manual_setup": true
     },
     {
       "name": "mongodb",
       "title": "MongoDB",
-      "description": "Query and manage MongoDB databases and collections",
+      "description": "Connect to MongoDB Atlas with a registered Atlas MCP configuration. For a local database, run the MongoDB MCP server.",
       "icon_url": "https://cdn.simpleicons.org/mongodb",
       "category": "Databases",
       "registry_url": null,
-      "transport": "stdio",
+      "transport": "http",
+      "url": "https://mcp.mongodb.com",
+      "auth_type": "oauth2",
+      "oauth_client": {"setup_url": "https://www.mongodb.com/docs/mcp-server/get-started/", "scopes": []},
       "command": "npx",
       "args": ["-y", "mongodb-mcp-server", "--readOnly"],
       "env_vars": [
@@ -150,10 +156,10 @@
       "category": "Databases",
       "registry_url": null,
       "transport": "stdio",
+      "http_setup_url": "https://github.com/redis/mcp-redis#transports",
       "command": "uvx",
-      "args": ["redis-mcp-server"],
+      "args": ["redis-mcp-server", "--host", "<Redis host>", "--port", "<Redis port>"],
       "env_vars": [
-        {"name": "REDIS_HOST", "description": "Redis host", "secret": false},
         {"name": "REDIS_PWD", "description": "Redis password, or remove if unused", "secret": true}
       ]
     },
@@ -165,6 +171,7 @@
       "category": "Databases",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Snowflake-Labs%2Fmcp",
       "transport": "stdio",
+      "http_setup_url": "https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp",
       "command": "uvx",
       "args": ["snowflake-labs-mcp", "--service-config-file", "<Service configuration file>"],
       "env_vars": [
@@ -276,6 +283,7 @@
       "category": "Search",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.brave%2Fbrave-search-mcp-server",
       "transport": "stdio",
+      "http_setup_url": "https://github.com/brave/brave-search-mcp-server#configuration",
       "command": "npx",
       "args": ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"],
       "env_vars": [
@@ -338,6 +346,7 @@
       "category": "Web & Browser",
       "registry_url": null,
       "transport": "stdio",
+      "http_setup_url": "https://github.com/microsoft/playwright-mcp#standalone-mcp-server",
       "command": "npx",
       "args": ["-y", "@playwright/mcp"],
       "env_vars": []
@@ -345,23 +354,25 @@
     {
       "name": "browserbase",
       "title": "Browserbase",
-      "description": "Cloud browser automation and session management",
+      "description": "Browserbase needs an API key to start a browser. Enter the URL of a Browserbase MCP deployment configured with your key.",
       "icon_url": "https://www.browserbase.com/favicon.svg",
       "category": "Web & Browser",
       "registry_url": null,
       "transport": "http",
       "env_vars": [],
-      "url": "https://mcp.browserbase.com/mcp",
-      "auth_type": "none"
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/browserbase/mcp-server-browserbase#configuration"
     },
     {
       "name": "aws",
       "title": "AWS",
-      "description": "Interact with Amazon Web Services resources and APIs",
+      "description": "Connect to the AWS-managed MCP server with your AWS sign-in. Your IAM permissions control access to AWS resources.",
       "icon_url": "/ui/assets/logos/aws.svg",
       "category": "Cloud",
       "registry_url": null,
-      "transport": "stdio",
+      "transport": "http",
+      "url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
+      "auth_type": "oauth2",
       "command": "uvx",
       "args": ["awslabs.aws-api-mcp-server"],
       "env_vars": [
@@ -390,6 +401,7 @@
       "category": "System",
       "registry_url": null,
       "transport": "stdio",
+      "http_setup_url": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem#streamable-http",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "<Allowed directory>"],
       "env_vars": []

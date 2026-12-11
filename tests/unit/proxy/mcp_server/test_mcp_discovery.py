@@ -69,14 +69,12 @@ class TestMCPRegistryFile:
             if server["transport"] == "stdio":
                 assert bool(server.get("command")) != bool(server.get("manual_setup")), server["name"]
 
-    def test_http_servers_have_url(self, registry_path):
+    def test_http_servers_provide_an_endpoint_or_deployment_instructions(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         for server in data["servers"]:
             if server["transport"] in ("http", "sse"):
-                assert (
-                    "url" in server and server["url"]
-                ), f"HTTP/SSE server {server['name']} missing 'url'"
+                assert server.get("url") or (server.get("self_hosted") and server.get("http_setup_url")), server["name"]
 
     def test_linear_uses_streamable_http(self, registry_path):
         """Linear's MCP server should default to streamable HTTP at /mcp, not SSE at /sse."""
@@ -96,7 +94,7 @@ class TestMCPRegistryFile:
         for server in data["servers"]:
             if server["transport"] == "stdio":
                 assert "auth_type" not in server, server["name"]
-            else:
+            elif not server.get("self_hosted") or server.get("auth_type") is not None:
                 assert server["auth_type"] in supported, server["name"]
 
     @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])

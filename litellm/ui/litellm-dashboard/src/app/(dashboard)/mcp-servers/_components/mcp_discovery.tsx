@@ -104,22 +104,29 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
     }
   }, [isVisible]);
 
+  const visiblePresets = useMemo(() => {
+    const presets = servers.map((server) =>
+      !stdioEnabled && server.transport === "stdio" && server.http_setup_url
+        ? { ...server, transport: "http", self_hosted: true }
+        : server,
+    );
+    return stdioEnabled || searchQuery.trim() ? presets : presets.filter((server) => server.transport !== "stdio");
+  }, [servers, stdioEnabled, searchQuery]);
+  const visibleCategories = categories.filter((category) =>
+    visiblePresets.some((server) => server.category === category),
+  );
+  const activeCategory = visibleCategories.includes(selectedCategory) ? selectedCategory : ALL_CATEGORIES;
+
   const filteredServers = useMemo(() => {
-    let result = servers;
-    if (selectedCategory !== ALL_CATEGORIES) {
-      result = result.filter((s) => s.category === selectedCategory);
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      result = result.filter(
-        (s) =>
-          s.name.toLowerCase().includes(q) ||
-          s.title.toLowerCase().includes(q) ||
-          s.description.toLowerCase().includes(q),
+    const query = searchQuery.trim().toLowerCase();
+    return visiblePresets.filter((server) => {
+      const inCategory = activeCategory === ALL_CATEGORIES || server.category === activeCategory;
+      const matchesQuery = [server.name, server.title, server.description].some((value) =>
+        value.toLowerCase().includes(query),
       );
-    }
-    return result;
-  }, [servers, selectedCategory, searchQuery]);
+      return inCategory && matchesQuery;
+    });
+  }, [visiblePresets, activeCategory, searchQuery]);
 
   const groupedServers = useMemo(() => {
     const groups: Record<string, DiscoverableMCPServer[]> = {};
@@ -153,8 +160,8 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
         <div className="max-h-[70vh] overflow-y-auto">
           {/* Filter pills */}
           <div className="mb-3 flex flex-wrap gap-1.5">
-            {[ALL_CATEGORIES, ...categories].map((cat) => {
-              const isSelected = selectedCategory === cat;
+            {[ALL_CATEGORIES, ...visibleCategories].map((cat) => {
+              const isSelected = activeCategory === cat;
               return (
                 <Button
                   key={cat}
@@ -217,6 +224,9 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                 <div className="grid gap-x-4 sm:grid-cols-2">
                   {categoryServers.map((server) => {
                     const unavailable = server.transport === "stdio" && !stdioEnabled;
+                    const setupLabel = server.self_hosted
+                      ? t("mcpServers.discovery.needsEndpoint")
+                      : t("mcpServers.discovery.manualSetup");
                     const avatar = getInitialAvatar(server.title || server.name);
                     return (
                       <button
@@ -251,11 +261,9 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                           {avatar.initial}
                         </div>
                         <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
-                        {unavailable || server.manual_setup ? (
+                        {unavailable || server.self_hosted || server.manual_setup ? (
                           <span className="ml-2 shrink-0 text-xs text-muted-foreground">
-                            {unavailable
-                              ? t("mcpServers.discovery.requiresStdio")
-                              : t("mcpServers.discovery.manualSetup")}
+                            {unavailable ? t("mcpServers.discovery.requiresStdio") : setupLabel}
                           </span>
                         ) : (
                           <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">

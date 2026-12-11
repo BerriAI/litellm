@@ -396,7 +396,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           availableAccessGroups={uniqueMcpAccessGroups}
           existingServers={mcpServers}
           prefillData={prefillData}
-          stdioEnabled={stdioEnabled}
+          stdioEnabled={stdioEnabled === true}
           onBackToDiscovery={() => {
             setModalVisible(false);
             setPrefillData(null);
@@ -445,7 +445,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onImported={() => refetch()}
         />
         <MCPDiscovery
-          stdioEnabled={stdioEnabled}
+          stdioEnabled={stdioEnabled === true}
           isVisible={isDiscoveryVisible}
           onClose={() => setDiscoveryVisible(false)}
           onSelectServer={(server: DiscoverableMCPServer) => {

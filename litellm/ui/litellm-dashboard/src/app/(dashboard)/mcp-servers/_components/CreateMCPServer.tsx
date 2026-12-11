@@ -822,6 +822,19 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
               >
                 <div className="min-h-0 space-y-4 overflow-y-auto px-1 pb-2">
                   {prefillData && <p className="text-sm text-muted-foreground">{prefillData.description}</p>}
+                  {prefillData?.http_setup_url && transportType === TRANSPORT.HTTP && (
+                    <p className="text-sm text-muted-foreground">
+                      {t("mcpServers.createMcpServer.enterDeploymentUrl")}{" "}
+                      <a
+                        href={prefillData.http_setup_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-info underline"
+                      >
+                        {t("mcpServers.createMcpServer.httpSetupGuide")}
+                      </a>
+                    </p>
+                  )}
                   {!isAdmin && (
                     <div className="rounded-md bg-info/10 border border-info/20 px-4 py-3 text-sm text-info">
                       {t("mcpServers.createMcpServer.reviewNotice")}

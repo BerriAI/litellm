@@ -13545,6 +13545,8 @@
       "connectionSettings": "连接设置",
       "checkFields": "请检查突出显示的字段。",
       "addPreset": "添加 {{name}}",
+      "enterDeploymentUrl": "输入 MCP 部署的 URL，然后选择该部署使用的身份验证方式。",
+      "httpSetupGuide": "HTTP 设置指南",
       "backToCatalog": "返回目录",
       "manualStdio": "请粘贴 MCP 服务器的启动配置。此服务需要自定义命令。",
       "advancedSettings": "服务器设置和权限",
@@ -14331,6 +14333,7 @@
       }
     },
     "discovery": {
+      "needsEndpoint": "需要服务器 URL",
       "requiresStdio": "需要 stdio",
       "manualSetup": "自定义设置",
       "title": "添加 MCP 服务器",

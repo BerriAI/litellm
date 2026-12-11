@@ -13,7 +13,11 @@ describe("bundled discovery presets", () => {
     "$name opens with its advertised connection and authentication",
     (server) => {
       const draft = catalogServerDraft(server);
-      expect(draft).toMatchObject({ server_name: server.name, transport: server.transport, auth_type: server.auth_type });
+      expect(draft).toMatchObject({
+        server_name: server.name,
+        transport: server.transport,
+        auth_type: server.auth_type ?? null,
+      });
       expect(draft.url).toBe(server.self_hosted ? undefined : server.url);
       if (server.oauth_client) expect(draft.credentials).toEqual({ scopes: server.oauth_client.scopes });
     },

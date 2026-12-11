@@ -13590,6 +13590,8 @@
       "connectionSettings": "Connection settings",
       "checkFields": "Check the highlighted field.",
       "addPreset": "Add {{name}}",
+      "enterDeploymentUrl": "Enter the URL of your MCP deployment and choose the authentication it uses.",
+      "httpSetupGuide": "HTTP setup guide",
       "backToCatalog": "Back to catalog",
       "manualStdio": "Paste the launch configuration from your MCP server. This provider requires a custom command.",
       "advancedSettings": "Server settings and permissions",
@@ -14376,6 +14378,7 @@
       }
     },
     "discovery": {
+      "needsEndpoint": "Your server URL required",
       "requiresStdio": "Requires stdio",
       "manualSetup": "Custom setup",
       "title": "Add MCP Server",

@@ -578,6 +578,7 @@ export interface DiscoverableMCPServer {
   auth_type?: string | null;
   manual_setup?: boolean;
   self_hosted?: boolean;
+  http_setup_url?: string;
   oauth_client?: { setup_url: string; scopes: string[]; redirect_uri?: string };
   command?: string | null;
   args?: string[] | null;
