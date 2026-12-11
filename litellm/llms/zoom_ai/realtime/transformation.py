@@ -5,7 +5,9 @@ https://developers.zoom.us/docs/ai-services/voice-agent/live-mode/
 """
 
 import asyncio
+import base64
 import json
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
@@ -41,7 +43,10 @@ _GA_PCM: Final = "audio/pcm"
 _GA_PCM_RATE: Final = 24000
 _ZOOM_PCM: Final = "pcm16"
 _ZOOM_OUTPUT_RATE: Final = 16000
+_GA_PCM_FORMAT: Final = MappingProxyType({"type": _GA_PCM, "rate": _GA_PCM_RATE})
+_ZOOM_OPENING_LISTEN_FORMAT: Final = MappingProxyType({"type": _ZOOM_PCM, "rate": _GA_PCM_RATE})
 _UNSET: Final = object()
+_RatecvState: TypeAlias = tuple[int, tuple[tuple[int, int], ...]]
 
 
 class ZoomAIThinkProvider(BaseModel):
@@ -128,9 +133,9 @@ def _zoom_speaks_pcm(audio_format: object) -> bool:
     return audio_format in (_UNSET, None) or (as_str_mapping(audio_format) or {}).get("type") == _GA_PCM
 
 
-def _zoom_speaks_at_its_rate(audio_format: object) -> bool:
+def _speaks_at_the_ga_rate(audio_format: object) -> bool:
     ga_format: Final = as_str_mapping(audio_format) or {}
-    return ga_format.get("type") != _GA_PCM or ga_format.get("rate") == _ZOOM_OUTPUT_RATE
+    return ga_format.get("type") != _GA_PCM or ga_format.get("rate", _GA_PCM_RATE) == _GA_PCM_RATE
 
 
 def _zoom_can_reason(reasoning: object) -> bool:
@@ -178,7 +183,7 @@ _ZOOM_SETTINGS: Final = (
         for knob, default in _OPENAI_TURN_DETECTION_DEFAULTS.items()
     ),
     _ZoomSetting(("audio", "output", "format"), _zoom_speaks_pcm, droppable=False),
-    _ZoomSetting(("audio", "output", "format"), _zoom_speaks_at_its_rate),
+    _ZoomSetting(("audio", "output", "format"), _speaks_at_the_ga_rate),
     _ZoomSetting(("audio", "output", "voice"), _not_an_openai_voice),
     _ZoomSetting(("audio", "output", "speed"), _unset_or(None, 1.0)),
     _ZoomSetting(("truncation",), _unset_or(None, "auto")),
@@ -237,12 +242,7 @@ def _zoom_listen(audio_input: Mapping[str, object] | None, input_format: Mapping
 
 
 def _zoom_speak(audio_output: Mapping[str, object] | None) -> Mapping[str, object]:
-    return _present(
-        (
-            ("voice", None if audio_output is None else audio_output.get("voice")),
-            ("format", _audio_format(_child(audio_output, "format"), from_type=_GA_PCM, to_type=_ZOOM_PCM)),
-        )
-    )
+    return _present((("voice", None if audio_output is None else audio_output.get("voice")),))
 
 
 def zoom_session(
@@ -282,12 +282,7 @@ def _ga_audio_input(listen: Mapping[str, object] | None) -> Mapping[str, object]
 def _ga_audio_output(speak: Mapping[str, object] | None) -> Mapping[str, object] | None:
     if speak is None:
         return None
-    return _present(
-        (
-            ("format", _audio_format(_child(speak, "format"), from_type=_ZOOM_PCM, to_type=_GA_PCM)),
-            ("voice", speak.get("voice")),
-        )
-    )
+    return _present((("format", _GA_PCM_FORMAT), ("voice", speak.get("voice"))))
 
 
 def ga_session(session: Mapping[str, object], model: str) -> Mapping[str, object]:
@@ -312,10 +307,16 @@ def ga_session(session: Mapping[str, object], model: str) -> Mapping[str, object
 def ga_server_event(event: Mapping[str, object], model: str) -> Mapping[str, object]:
     # Zoom documents a `{"type", "payload"}` envelope around server events
     inner: Final = as_str_mapping(event.get("payload")) or event
+    session: Final = as_str_mapping(inner.get("session"))
     match inner.get("type"):
-        case "session.created" | "session.updated":
-            session: Final = as_str_mapping(inner.get("session"))
-            return inner if session is None else {**inner, "session": ga_session(session, model)}
+        case "session.created" if session is not None:
+            # The proxy sets listen.format before Zoom reads any client audio
+            opened: Final = _with_setting(session, ("listen", "format"), _ZOOM_OPENING_LISTEN_FORMAT)
+            return {**inner, "session": ga_session(opened, model)}
+        case "session.updated" if session is not None:
+            return {**inner, "session": ga_session(session, model)}
+        case "response.created" | "response.done":
+            return _with_setting(inner, ("response", "audio", "output", "format"), _GA_PCM_FORMAT)
         case "conversation.item.created":
             return {**inner, "type": "conversation.item.added"}
         case _:
@@ -332,9 +333,7 @@ class _ZoomSessionSettings:
     text_only: bool
 
 
-_DEFAULT_SESSION_SETTINGS: Final = _ZoomSessionSettings(
-    input_format=MappingProxyType({"type": _GA_PCM, "rate": _GA_PCM_RATE}), text_only=False
-)
+_DEFAULT_SESSION_SETTINGS: Final = _ZoomSessionSettings(input_format=_GA_PCM_FORMAT, text_only=False)
 _DEFAULT_SESSION_UPDATE: Final = MappingProxyType({"type": "session.update"})
 
 
@@ -357,6 +356,7 @@ class ZoomAIVoiceAgentBackend:
     """The Zoom websocket, seen by the rest of LiteLLM as an OpenAI Realtime GA backend
 
     Zoom refuses every event until it accepts a session.update, so client events wait here until it has.
+    Zoom answers an update without naming it, so a later update waits for that answer to know what it builds on.
     """
 
     def __init__(
@@ -374,9 +374,11 @@ class ZoomAIVoiceAgentBackend:
         self._held: tuple[_HeldMessage, ...] = ()
         self._session_accepted = False
         self._accepted_settings = _DEFAULT_SESSION_SETTINGS
-        self._pending_settings: _ZoomSessionSettings | None = None
-        self._pending_update_is_default = False
+        self._sent_settings = _DEFAULT_SESSION_SETTINGS
+        self._awaiting_answer = False
+        self._awaiting_default_answer = False
         self._zoom_refused_default_session = False
+        self._speech_resample_state: _RatecvState | None = None
 
     async def __aenter__(self) -> "ZoomAIVoiceAgentBackend":
         await self._backend.__aenter__()
@@ -404,7 +406,7 @@ class ZoomAIVoiceAgentBackend:
 
     async def _forward_held(self) -> None:
         async with self._forward_lock:
-            while self._held and not self._waiting_for_first_session():
+            while self._held and not self._must_wait(self._held[0]):
                 if self._needs_default_session(self._held[0]):
                     await self._send_session_update(_DEFAULT_SESSION_UPDATE, {}, default=True)
                     continue
@@ -412,8 +414,8 @@ class ZoomAIVoiceAgentBackend:
                 self._held = tuple(rest)
                 await self._forward(message)
 
-    def _waiting_for_first_session(self) -> bool:
-        return not self._session_accepted and self._pending_settings is not None
+    def _must_wait(self, message: _HeldMessage) -> bool:
+        return self._awaiting_answer and (not self._session_accepted or isinstance(message, _HonoredSessionUpdate))
 
     def _needs_default_session(self, message: _HeldMessage) -> bool:
         return (
@@ -435,7 +437,7 @@ class ZoomAIVoiceAgentBackend:
     async def _send_session_update(
         self, event: Mapping[str, object], session: Mapping[str, object], *, default: bool
     ) -> None:
-        current: Final = self._pending_settings or self._accepted_settings
+        current: Final = self._accepted_settings
         settings: Final = _ZoomSessionSettings(
             input_format=as_str_mapping(_setting(session, ("audio", "input", "format"))) or current.input_format,
             text_only=session["output_modalities"] == ["text"] if "output_modalities" in session else current.text_only,
@@ -449,9 +451,21 @@ class ZoomAIVoiceAgentBackend:
                 session, input_format=settings.input_format, text_only=settings.text_only, think_provider=think_provider
             ),
         }
-        self._pending_settings = settings
-        self._pending_update_is_default = default
+        self._sent_settings = settings
+        self._awaiting_answer = True
+        self._awaiting_default_answer = default
         await self._backend.send(_json(zoom_event))
+
+    def _speech_at_ga_rate(self, zoom_delta: str) -> str:
+        import audioop
+
+        pcm: Final = base64.b64decode(zoom_delta)
+        native: Final = pcm if sys.byteorder == "little" else audioop.byteswap(pcm, 2)
+        resampled, self._speech_resample_state = audioop.ratecv(
+            native, 2, 1, _ZOOM_OUTPUT_RATE, _GA_PCM_RATE, self._speech_resample_state
+        )
+        wire: Final = resampled if sys.byteorder == "little" else audioop.byteswap(resampled, 2)
+        return base64.b64encode(wire).decode("ascii")
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
         message: Final = await self._backend.recv(decode=decode)
@@ -459,18 +473,18 @@ class ZoomAIVoiceAgentBackend:
         if event is None:
             return message
         ga_event: Final = ga_server_event(event, self._model)
-        match ga_event.get("type"):
-            case "session.updated":
+        match ga_event:
+            case {"type": "session.updated"}:
                 self._session_accepted = True
-                self._accepted_settings = self._pending_settings or self._accepted_settings
-                self._pending_settings = None
+                self._accepted_settings = self._sent_settings
+                self._awaiting_answer = False
                 await self._forward_held()
-            case "error" if self._pending_settings is not None:
-                self._zoom_refused_default_session = (
-                    self._zoom_refused_default_session or self._pending_update_is_default
-                )
-                self._pending_settings = None
+            case {"type": "error"} if self._awaiting_answer:
+                self._zoom_refused_default_session = self._zoom_refused_default_session or self._awaiting_default_answer
+                self._awaiting_answer = False
                 await self._forward_held()
+            case {"type": "response.output_audio.delta", "delta": str(zoom_delta)}:
+                return _json({**ga_event, "delta": self._speech_at_ga_rate(zoom_delta)})
             case _:
                 pass
         return message if ga_event is event else _json(ga_event)

@@ -116,7 +116,7 @@ async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deploym
             "id": "sess_1",
             "model": "voice-agent-byol",
             "output_modalities": ["audio"],
-            "audio": {"output": {"voice": "jenna"}},
+            "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "jenna"}},
         },
     }
 

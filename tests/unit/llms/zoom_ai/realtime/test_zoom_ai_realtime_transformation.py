@@ -1,4 +1,7 @@
+import base64
 import json
+import math
+import struct
 from collections.abc import Mapping
 from types import TracebackType
 from typing import Final
@@ -104,7 +107,7 @@ async def test_a_ga_session_update_reaches_zoom_as_listen_think_and_speak() -> N
                         "transcription": {"language": "en"},
                         "turn_detection": {"type": "server_vad", "interrupt_response": False},
                     },
-                    "output": {"format": {"type": "audio/pcm", "rate": 16000}, "voice": "ava"},
+                    "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "ava"},
                 },
             },
         },
@@ -126,7 +129,7 @@ async def test_a_ga_session_update_reaches_zoom_as_listen_think_and_speak() -> N
                     "tool_choice": "auto",
                     "response_token_limit": 200,
                 },
-                "speak": {"voice": "ava", "format": {"type": "pcm16", "rate": 16000}},
+                "speak": {"voice": "ava"},
             },
         }
     ]
@@ -222,8 +225,7 @@ async def test_under_drop_params_a_turn_detection_sent_after_turning_it_off_turn
         ({"audio": {"input": {"turn_detection": {"type": "near_field_vad"}}}}, "audio.input.turn_detection.type"),
         ({"audio": {"input": {"turn_detection": {"threshold": 0.7}}}}, "audio.input.turn_detection.threshold"),
         ({"audio": {"input": {"turn_detection": {"silence_duration_ms": 200}}}}, "audio.input.turn_detection.silence_duration_ms"),
-        ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}}, "audio.output.format"),
-        ({"audio": {"output": {"format": {"type": "audio/pcm"}}}}, "audio.output.format"),
+        ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16000}}}}, "audio.output.format"),
         ({"audio": {"output": {"voice": "Marin"}}}, "audio.output.voice"),
         ({"audio": {"output": {"speed": 1.5}}}, "audio.output.speed"),
         ({"truncation": "disabled"}, "truncation"),
@@ -337,7 +339,7 @@ async def test_default_values_of_settings_zoom_cannot_honor_pass() -> None:
                             "idle_timeout_ms": None,
                         },
                     },
-                    "output": {"speed": 1, "format": {"type": "audio/pcm", "rate": 16000}},
+                    "output": {"speed": 1, "format": {"type": "audio/pcm", "rate": 24000}},
                 },
             },
         },
@@ -349,7 +351,7 @@ async def test_default_values_of_settings_zoom_cannot_honor_pass() -> None:
             "session": {
                 "listen": {**_LISTEN_24K, "turn_detection": {"create_response": True, "interrupt_response": True}},
                 "think": {},
-                "speak": {"format": {"type": "pcm16", "rate": 16000}},
+                "speak": {},
             },
         }
     ]
@@ -493,6 +495,123 @@ async def test_an_update_zoom_refuses_leaves_the_audio_rate_and_output_as_zoom_l
 
 
 @pytest.mark.asyncio
+async def test_an_error_for_another_event_leaves_the_update_zoom_then_accepts_in_force() -> None:
+    zoom: Final = _FakeZoomSocket(
+        _SESSION_UPDATED,
+        json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "No active response"}}),
+        _SESSION_UPDATED,
+        _SESSION_UPDATED,
+    )
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_each_and_read_zoom_answer(backend, {"type": "session.update", "session": {"instructions": "Be brief."}})
+    await _send_all(
+        backend, {"type": "response.cancel"}, {"type": "session.update", "session": {"output_modalities": ["text"]}}
+    )
+    await backend.recv()
+    await backend.recv()
+    await _send_each_and_read_zoom_answer(backend, {"type": "session.update", "session": {"instructions": "One word."}})
+
+    assert [event.get("session", {}).get("speak", "-") for event in zoom.sent_events()] == [{}, "-", None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zoom_answer", "next_update"),
+    (
+        (_REFUSED_VOICE, ({"format": {"type": "pcm16", "rate": 16000}}, {})),
+        (_SESSION_UPDATED, ({"format": {"type": "pcm16", "rate": 8000}}, None)),
+    ),
+)
+async def test_an_update_sent_before_zoom_answers_the_last_one_waits_and_builds_on_that_answer(
+    zoom_answer: str, next_update: tuple[Mapping[str, object], object]
+) -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, zoom_answer, _SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    instructions_only: Final = {"type": "session.update", "session": {"instructions": "One word."}}
+
+    await _send_each_and_read_zoom_answer(
+        backend,
+        {"type": "session.update", "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}}},
+    )
+    await _send_all(
+        backend,
+        {
+            "type": "session.update",
+            "session": {
+                "output_modalities": ["text"],
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 8000}}, "output": {"voice": "bob"}},
+            },
+        },
+        instructions_only,
+        _ITEM,
+    )
+    sent_before_zoom_answered: Final = len(zoom.sent)
+    await backend.recv()
+
+    assert sent_before_zoom_answered == 2
+    assert zoom.sent_events()[2:] == [
+        {
+            "type": "session.update",
+            "session": {"listen": next_update[0], "think": {"instructions": "One word."}, "speak": next_update[1]},
+        },
+        _ITEM,
+    ]
+
+
+def _pcm16(samples: tuple[int, ...]) -> str:
+    return base64.b64encode(struct.pack(f"<{len(samples)}h", *samples)).decode()
+
+
+def _samples(delta: object) -> tuple[int, ...]:
+    assert isinstance(delta, str)
+    pcm: Final = base64.b64decode(delta)
+    return struct.unpack(f"<{len(pcm) // 2}h", pcm)
+
+
+@pytest.mark.asyncio
+async def test_zoom_speech_reaches_the_client_at_the_ga_24_khz_rate_without_a_seam_between_deltas() -> None:
+    tone: Final = tuple(round(10000 * math.sin(2 * math.pi * 500 * index / 16000)) for index in range(3200))
+    backend: Final = ZoomAIVoiceAgentBackend(
+        _FakeZoomSocket(
+            *(
+                json.dumps({"type": "response.output_audio.delta", "item_id": "item_1", "delta": _pcm16(chunk)})
+                for chunk in (tone[:1650], tone[1650:])
+            )
+        )
+    )
+
+    first: Final = _JSON.validate_json(await backend.recv())
+    second: Final = _JSON.validate_json(await backend.recv())
+    assert isinstance(first, dict) and isinstance(second, dict)
+    heard: Final = _samples(first["delta"]) + _samples(second["delta"])
+    upward_zero_crossings: Final = sum(1 for before, after in zip(heard, heard[1:]) if before < 0 <= after)
+
+    assert first["item_id"] == "item_1"
+    assert abs(len(heard) - 4800) <= 2
+    assert upward_zero_crossings / (len(heard) / 24000) == pytest.approx(500, rel=0.03)
+    assert max(abs(after - before) for before, after in zip(heard, heard[1:])) < 1500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ("response.created", "response.done"))
+async def test_response_events_name_the_24_khz_rate_the_client_hears(event_type: str) -> None:
+    zoom_response: Final = {
+        "id": "resp_1",
+        "audio": {"output": {"format": {"rate": 16000, "type": "audio/pcm"}, "voice": "jenna"}},
+        "output_modalities": ["audio"],
+    }
+    backend: Final = ZoomAIVoiceAgentBackend(
+        _FakeZoomSocket(json.dumps({"type": event_type, "response": zoom_response}))
+    )
+
+    assert _JSON.validate_json(await backend.recv()) == {
+        "type": event_type,
+        "response": {**zoom_response, "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "jenna"}}},
+    }
+
+
+@pytest.mark.asyncio
 async def test_the_byol_key_goes_in_every_session_update_until_zoom_accepts_it() -> None:
     zoom: Final = _FakeZoomSocket(
         json.dumps({"type": "error", "error": {"message": "unsupported voice 'bob'"}}),
@@ -570,11 +689,11 @@ async def test_zoom_session_events_reach_the_client_as_ga_sessions_naming_the_bi
             "tool_choice": "auto",
             "audio": {
                 "input": {
-                    "format": {"type": "audio/pcm", "rate": 16000},
+                    "format": {"type": "audio/pcm", "rate": 24000},
                     "transcription": {"language": "en"},
                     "turn_detection": {"type": "semantic_vad", "create_response": True, "interrupt_response": True},
                 },
-                "output": {"format": {"type": "audio/pcm", "rate": 16000}, "voice": "jenna"},
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "jenna"},
             },
         },
     }
