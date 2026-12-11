@@ -117,7 +117,7 @@ from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
@@ -1084,6 +1084,15 @@ def _standard_logging_guardrail_entries(request_data: object) -> tuple[object, .
     return object_items(recorded)
 
 
+def _guardrail_action_metrics_enabled() -> bool:
+    if "litellm.integrations.prometheus" not in sys.modules:
+        return False
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    logger: Final = PrometheusLogger.get_instance()
+    return logger is not None and logger.guardrail_action_metrics_enabled
+
+
 def _should_emit_post_mcp_guardrail_metrics(callback: CustomLogger, request_data: Mapping[str, object]) -> bool:
     if not isinstance(callback, CustomGuardrail):
         return False
@@ -1091,6 +1100,8 @@ def _should_emit_post_mcp_guardrail_metrics(callback: CustomLogger, request_data
         type(callback).async_post_mcp_tool_call_hook  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs on CustomLogger hook
         is CustomLogger.async_post_mcp_tool_call_hook  # pyright: ignore[reportUnknownMemberType]  # untyped kwargs on CustomLogger hook
     ):
+        return False
+    if not _guardrail_action_metrics_enabled():
         return False
     from litellm.types.guardrails import GuardrailEventHooks
 
@@ -2681,98 +2692,63 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> Awaitable[None] | None:
         return self._post_mcp_tool_call_one(run, callback) if isinstance(callback, CustomLogger) else None
 
-    def _run_sync_logging_guardrail(self, prepared: _LogHookRun, callback: CustomGuardrail) -> None:
-        before: Final = prepared.details
+    @contextmanager
+    def _logging_guardrail_run(
+        self,
+        callback: CustomGuardrail,
+        details: dict[str, object],  # mutable-ok: legacy logging hooks take and return the live call details
+        result: object,
+        hook_name: str,
+    ) -> Generator[_LogHookRun, None, None]:
         self.shadow_eval_request_snapshot = None
-        content_before_hook: Final = logged_content_fingerprint(before, prepared.result)
-        snapshot_before_hook: Final = self._guardrail_logging_content_snapshot(before, prepared.result)
-        recorded_before: Final = self._recorded_guardrail_count(before)
-        slo_before: Final = len(_standard_logging_guardrail_entries(before))
-        caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for action metrics
-        content_modified = False  # rebind-ok: tracks whether logging_only hook masked content
-        completed = False  # rebind-ok: distinguishes normal completion from BaseException unwind
-        try:
-            hooked_details, hooked_result = callback.logging_hook(
-                kwargs=before,
-                result=prepared.result,
-                call_type=self.call_type,
+        fingerprint: Final = logged_content_fingerprint(details, result)
+        run: Final = _LogHookRun(details=details, result=result)
+        if _guardrail_action_metrics_enabled():
+            recorded_before: Final = self._recorded_guardrail_count(details)
+            slo_before: Final = len(_standard_logging_guardrail_entries(details))
+            snapshot: Final = (
+                self._guardrail_logging_content_snapshot(details, result)
+                if subclass_overrides_hook(type(callback), hook_name, CustomGuardrail)
+                else None
             )
-            content_modified = (  # rebind-ok: tracks whether logging_only hook masked content
-                self._guardrail_logging_content_snapshot(hooked_details, hooked_result) != snapshot_before_hook
-            )
-            self.logging_only_guardrail_masked, prepared.details, prepared.result = (
-                logs_without_prompt_fields_once_masked(
-                    self.logging_only_guardrail_masked,
-                    content_before_hook,
-                    hooked_details,
-                    hooked_result,
-                )
-            )
-        except Exception as e:
-            caught_exc = e  # rebind-ok: captured across try/except for action metrics
-            raise
-        else:
-            completed = True  # rebind-ok: distinguishes normal completion from BaseException unwind
-        finally:
-            if completed or caught_exc is not None:
+
+            def content_changed() -> bool:
+                if snapshot is None:
+                    return False
+                after: Final = self._guardrail_logging_content_snapshot(run.details, run.result)
+                return after is not None and after != snapshot
+
+            def record(exc: Exception | None) -> None:
                 self._emit_guardrail_action_metrics(
                     callback=callback,
                     hook_type="logging_only",
-                    request_data=prepared.details,
+                    request_data=run.details,
                     recorded_before=recorded_before,
-                    status="error" if caught_exc is not None else "success",
-                    exc=caught_exc,
-                    content_modified=content_modified,
-                    extra_new_entries=_standard_logging_guardrail_entries(prepared.details)[slo_before:],
+                    status="success" if exc is None else "error",
+                    exc=exc,
+                    content_modified=content_changed,
+                    extra_new_entries=_standard_logging_guardrail_entries(run.details)[slo_before:],
                 )
 
-    async def _run_async_logging_guardrail(self, prepared: _LogHookRun, callback: CustomGuardrail) -> None:
-        self.shadow_eval_request_snapshot = None
-        content_before_hook: Final = logged_content_fingerprint(self.model_call_details, prepared.result)
-        snapshot_before_hook: Final = self._guardrail_logging_content_snapshot(self.model_call_details, prepared.result)
-        recorded_before: Final = self._recorded_guardrail_count(self.model_call_details)
-        slo_before: Final = len(_standard_logging_guardrail_entries(self.model_call_details))
-        caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for action metrics
-        content_modified = False  # rebind-ok: tracks whether logging_only hook masked content
-        completed = False  # rebind-ok: distinguishes normal completion from BaseException unwind
-        try:
-            hooked_details, hooked_result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
-                kwargs=self.model_call_details,
-                result=prepared.result,
-                call_type=self.call_type,
-            )
-            content_modified = (  # rebind-ok: tracks whether logging_only hook masked content
-                self._guardrail_logging_content_snapshot(hooked_details, hooked_result) != snapshot_before_hook
-            )
-            self.logging_only_guardrail_masked, self.model_call_details, prepared.result = (
-                logs_without_prompt_fields_once_masked(
-                    self.logging_only_guardrail_masked,
-                    content_before_hook,
-                    hooked_details,
-                    hooked_result,
-                )
-            )
-        except Exception as e:
-            caught_exc = e  # rebind-ok: captured across try/except for action metrics
-            raise
+            try:
+                yield run
+            except Exception as exc:
+                record(exc)
+                raise
+            else:
+                record(None)
         else:
-            completed = True  # rebind-ok: distinguishes normal completion from BaseException unwind
-        finally:
-            if completed or caught_exc is not None:
-                self._emit_guardrail_action_metrics(
-                    callback=callback,
-                    hook_type="logging_only",
-                    request_data=self.model_call_details,
-                    recorded_before=recorded_before,
-                    status="error" if caught_exc is not None else "success",
-                    exc=caught_exc,
-                    content_modified=content_modified,
-                    extra_new_entries=_standard_logging_guardrail_entries(self.model_call_details)[slo_before:],
-                )
+            yield run
+        self.logging_only_guardrail_masked, run.details, run.result = logs_without_prompt_fields_once_masked(
+            self.logging_only_guardrail_masked, fingerprint, run.details, run.result
+        )
 
     @staticmethod
-    def _guardrail_logging_content_snapshot(details: Mapping[str, object], result: object) -> str:
-        return repr((details.get("messages"), result))
+    def _guardrail_logging_content_snapshot(details: Mapping[str, object], result: object) -> str | None:
+        try:
+            return repr((details.get("messages"), result))
+        except Exception:  # noqa: BLE001  # a custom payload's repr must not prevent a logging guardrail from running
+            return None
 
     @staticmethod
     def _emit_guardrail_action_metrics(
@@ -2782,10 +2758,10 @@ class Logging(LiteLLMLoggingBaseClass):
         recorded_before: int,
         status: str,
         exc: BaseException | None,
-        content_modified: bool = False,
+        content_modified: Callable[[], bool] | bool = False,
         extra_new_entries: Sequence[object] = (),
     ) -> None:
-        if not any(type(cb).__name__ == "PrometheusLogger" for cb in litellm.callbacks):
+        if not _guardrail_action_metrics_enabled():
             return
         try:
             from litellm.proxy.utils import ProxyLogging
@@ -5152,7 +5128,11 @@ class Logging(LiteLLMLoggingBaseClass):
             ):
                 return None
 
-            self._run_sync_logging_guardrail(prepared, callback)
+            with self._logging_guardrail_run(callback, before, prepared.result, "logging_hook") as run:
+                run.details, run.result = callback.logging_hook(
+                    kwargs=before, result=prepared.result, call_type=self.call_type
+                )
+            prepared.details, prepared.result = run.details, run.result
         elif isinstance(callback, CustomLogger):
             prepared.details, prepared.result = callback.logging_hook(  # pyright: ignore[reportUnknownMemberType]  # logging_hook is typed with a bare dict
                 kwargs=before,
@@ -5818,7 +5798,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 ):
                     return None
 
-                await self._run_async_logging_guardrail(prepared, callback)
+                with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
+                    run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
+                        kwargs=before, result=prepared.result, call_type=self.call_type
+                    )
+                self.model_call_details, prepared.result = run.details, run.result
             else:
                 prepared.result = redact_message_input_output_from_custom_logger(
                     result=prepared.result, litellm_logging_obj=self, custom_logger=callback

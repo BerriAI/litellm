@@ -4414,8 +4414,7 @@ class ProxyLogging:
 
     @staticmethod
     def _read_mapping_value(source: object, key: str) -> object:
-        mapping: Final = object_mapping(source)
-        return mapping.get(key) if mapping is not None else None
+        return _as_str_mapping(source).get(key)
 
     @staticmethod
     def _read_mapping_str(source: object, key: str) -> str | None:
@@ -4470,171 +4469,121 @@ class ProxyLogging:
         return (team_alias, api_key_alias)
 
     @staticmethod
-    def _bedrock_assessment_anonymized_patterns(assessment: object) -> tuple[str, ...]:
-        policy: Final = ProxyLogging._read_mapping_value(assessment, "sensitiveInformationPolicy")
-        pii_entities: Final = object_items(ProxyLogging._read_mapping_value(policy, "piiEntities"))
-        regexes: Final = object_items(ProxyLogging._read_mapping_value(policy, "regexes"))
-        pii_patterns: Final = (
-            pii_type
-            for entity in pii_entities
-            if ProxyLogging._read_mapping_str(entity, "action") == "ANONYMIZED"
-            and (pii_type := ProxyLogging._read_mapping_str(entity, "type"))
-        )
-        regex_patterns: Final = (
-            regex_name
-            for regex in regexes
-            if ProxyLogging._read_mapping_str(regex, "action") == "ANONYMIZED"
-            and (regex_name := ProxyLogging._read_mapping_str(regex, "name"))
-        )
-        return tuple(dict.fromkeys((*pii_patterns, *regex_patterns)))
+    def _masked_entity_names(entry: Mapping[str, object]) -> Iterator[str]:
+        counts: Final = _as_str_mapping(entry.get("masked_entity_count"))
+        return (name for name, count in counts.items() if name and isinstance(count, (int, float)) and count > 0)
 
     @staticmethod
-    def _extract_bedrock_anonymized_patterns(guardrail_response: object) -> tuple[str, ...]:
-        response_map: Final = object_mapping(guardrail_response)
-        if response_map is None or response_map.get("action") != "GUARDRAIL_INTERVENED":
-            return ()
-        assessments: Final = object_items(response_map.get("assessments"))
-        return tuple(
-            dict.fromkeys(
-                chain.from_iterable(
-                    ProxyLogging._bedrock_assessment_anonymized_patterns(assessment) for assessment in assessments
-                )
+    def _recorded_guardrail_action(entry: Mapping[str, object]) -> str | None:
+        status: Final = entry.get("guardrail_status")
+        if status == "guardrail_intervened":
+            return "blocked"
+        if status == "guardrail_flagged":
+            return "flagged"
+        if status in ("guardrail_failed_to_respond", "failure"):
+            return "error"
+
+        response: Final = entry.get("guardrail_response")
+        provider_action: Final = entry.get("guardrail_action")
+        match provider_action.lower() if isinstance(provider_action, str) else None:
+            case "mask" | "masked":
+                return "masked"
+            case "block" | "blocked":
+                return "blocked"
+            case "flagged" | "detect":
+                return "flagged"
+            case ("error" | "intervened") as recorded:
+                return recorded
+            case "allow" | "passed" | "none":
+                return "passed"
+            case _:
+                pass
+        if response == "allow":
+            return "passed"
+        if response == "mask" or any(ProxyLogging._masked_entity_names(entry)):
+            return "masked"
+        if (
+            provider_action == "GUARDRAIL_INTERVENED"
+            or _as_str_mapping(response).get("action") == "GUARDRAIL_INTERVENED"
+        ):
+            return "masked"
+        return None
+
+    @staticmethod
+    def _bedrock_pattern_names(response: Mapping[str, object], masked: bool) -> Iterator[str]:
+        if response.get("action") != "GUARDRAIL_INTERVENED":
+            return
+        sensitive_fields: Final = (
+            ("sensitiveInformationPolicy", "piiEntities", "type"),
+            ("sensitiveInformationPolicy", "regexes", "name"),
+        )
+        fields: Final = (
+            sensitive_fields
+            if masked
+            else (
+                ("topicPolicy", "topics", "name"),
+                ("contentPolicy", "filters", "type"),
+                ("wordPolicy", "managedWordLists", "type"),
+                *sensitive_fields,
+                ("contextualGroundingPolicy", "filters", "type"),
             )
         )
+        action: Final = "ANONYMIZED" if masked else "BLOCKED"
+        for assessment in map(_as_str_mapping, object_items(response.get("assessments"))):
+            for policy, items, label in fields:
+                for finding in map(_as_str_mapping, object_items(_as_str_mapping(assessment.get(policy)).get(items))):
+                    if finding.get("action") == action and isinstance(name := finding.get(label), str) and name:
+                        yield name
 
     @staticmethod
-    def _has_bedrock_masking_intervention(entries: Sequence[object]) -> bool:
-        return any(
-            ProxyLogging._read_mapping_str(
-                ProxyLogging._read_mapping_value(entry, "guardrail_response"),
-                "action",
-            )
-            == "GUARDRAIL_INTERVENED"
-            for entry in entries
+    def _recorded_pattern_names(entry: Mapping[str, object], action: str) -> Iterator[str]:
+        response: Final = entry.get("guardrail_response")
+        if action == "masked":
+            counts: Final = tuple(ProxyLogging._masked_entity_names(entry))
+            yield from counts or ProxyLogging._bedrock_pattern_names(_as_str_mapping(response), masked=True)
+            return
+        categories: Final = tuple(
+            name for name in object_items(entry.get("violation_categories")) if isinstance(name, str) and name
         )
-
-    @staticmethod
-    def _entry_masked_patterns(entry: object) -> tuple[str, ...]:
-        masked_counts: Final = object_mapping(ProxyLogging._read_mapping_value(entry, "masked_entity_count")) or {}
-        counted: Final = (
-            entity_name
-            for entity_name, count in masked_counts.items()
-            if entity_name and isinstance(count, (int, float)) and count > 0
-        )
-        bedrock: Final = ProxyLogging._extract_bedrock_anonymized_patterns(
-            ProxyLogging._read_mapping_value(entry, "guardrail_response")
-        )
-        return tuple(dict.fromkeys((*counted, *bedrock)))
-
-    @staticmethod
-    def _extract_masked_patterns(entries: Sequence[object]) -> tuple[str, ...]:
-        return tuple(
-            dict.fromkeys(chain.from_iterable(ProxyLogging._entry_masked_patterns(entry) for entry in entries))
-        )
-
-    @staticmethod
-    def _bedrock_assessment_blocked_patterns(assessment: object) -> tuple[str, ...]:
-        assessment_map: Final = object_mapping(assessment)
-        if assessment_map is None:
-            return ()
-        topic_policy: Final = object_mapping(assessment_map.get("topicPolicy"))
-        topic_patterns: Final = (
-            topic_name
-            for topic in (object_items(topic_policy.get("topics")) if topic_policy is not None else ())
-            if ProxyLogging._read_mapping_str(topic, "action") == "BLOCKED"
-            and (topic_name := ProxyLogging._read_mapping_str(topic, "name"))
-        )
-        content_policy: Final = object_mapping(assessment_map.get("contentPolicy"))
-        content_patterns: Final = (
-            filter_type
-            for item in (object_items(content_policy.get("filters")) if content_policy is not None else ())
-            if ProxyLogging._read_mapping_str(item, "action") == "BLOCKED"
-            and (filter_type := ProxyLogging._read_mapping_str(item, "type"))
-        )
-        word_policy: Final = object_mapping(assessment_map.get("wordPolicy"))
-        custom_words: Final = (
-            word_match
-            for word in (object_items(word_policy.get("customWords")) if word_policy is not None else ())
-            if ProxyLogging._read_mapping_str(word, "action") == "BLOCKED"
-            and (word_match := ProxyLogging._read_mapping_str(word, "match"))
-        )
-        managed_words: Final = (
-            word_type
-            for word in (object_items(word_policy.get("managedWordLists")) if word_policy is not None else ())
-            if ProxyLogging._read_mapping_str(word, "action") == "BLOCKED"
-            and (word_type := ProxyLogging._read_mapping_str(word, "type"))
-        )
-        sensitive_policy: Final = object_mapping(assessment_map.get("sensitiveInformationPolicy"))
-        pii_patterns: Final = (
-            pii_type
-            for entity in (object_items(sensitive_policy.get("piiEntities")) if sensitive_policy is not None else ())
-            if ProxyLogging._read_mapping_str(entity, "action") == "BLOCKED"
-            and (pii_type := ProxyLogging._read_mapping_str(entity, "type"))
-        )
-        regex_patterns: Final = (
-            regex_name
-            for regex in (object_items(sensitive_policy.get("regexes")) if sensitive_policy is not None else ())
-            if ProxyLogging._read_mapping_str(regex, "action") == "BLOCKED"
-            and (regex_name := ProxyLogging._read_mapping_str(regex, "name"))
-        )
-        grounding_policy: Final = object_mapping(assessment_map.get("contextualGroundingPolicy"))
-        grounding_patterns: Final = (
-            grounding_type
-            for item in (object_items(grounding_policy.get("filters")) if grounding_policy is not None else ())
-            if ProxyLogging._read_mapping_str(item, "action") == "BLOCKED"
-            and (grounding_type := ProxyLogging._read_mapping_str(item, "type"))
-        )
-        return tuple(
-            dict.fromkeys(
-                (
-                    *topic_patterns,
-                    *content_patterns,
-                    *custom_words,
-                    *managed_words,
-                    *pii_patterns,
-                    *regex_patterns,
-                    *grounding_patterns,
-                )
-            )
-        )
-
-    @staticmethod
-    def _extract_bedrock_blocked_patterns(guardrail_response: object) -> tuple[str, ...]:
-        response_map: Final = object_mapping(guardrail_response)
-        if response_map is None or response_map.get("action") != "GUARDRAIL_INTERVENED":
-            return ()
-        assessments: Final = object_items(response_map.get("assessments"))
-        return tuple(
-            dict.fromkeys(
-                chain.from_iterable(
-                    ProxyLogging._bedrock_assessment_blocked_patterns(assessment) for assessment in assessments
-                )
-            )
-        )
-
-    @staticmethod
-    def _entry_detected_patterns(entry: object) -> tuple[str, ...]:
-        guardrail_response: Final = ProxyLogging._read_mapping_value(entry, "guardrail_response")
-        items: Final = object_items(guardrail_response)
-        listed: Final = (
-            raw_pattern
-            for item in items
+        if categories:
+            yield from categories
+            return
+        for finding in map(_as_str_mapping, object_items(response)):
             if (
-                raw_pattern := (
-                    ProxyLogging._read_mapping_str(item, "pattern_name")
-                    or ProxyLogging._read_mapping_str(item, "entity_type")
-                    or ProxyLogging._read_mapping_str(item, "category")
+                isinstance(
+                    name := finding.get("pattern_name") or finding.get("entity_type") or finding.get("category"), str
                 )
-            )
-        )
-        bedrock: Final = ProxyLogging._extract_bedrock_blocked_patterns(guardrail_response)
-        return tuple(dict.fromkeys((*listed, *bedrock)))
+                and name
+            ):
+                yield name
+        yield from ProxyLogging._bedrock_pattern_names(_as_str_mapping(response), masked=False)
 
     @staticmethod
-    def _extract_detected_patterns(entries: Sequence[object]) -> tuple[str, ...]:
-        return tuple(
-            dict.fromkeys(chain.from_iterable(ProxyLogging._entry_detected_patterns(entry) for entry in entries))
-        )
+    def _guardrail_action(
+        entries: Sequence[Mapping[str, object]],
+        status: str,
+        exc: BaseException | None,
+        content_modified: Callable[[], bool] | bool,
+    ) -> str:
+        if isinstance(exc, SensitiveDataRouteException) or status == "intervened":
+            return "intervened"
+        if exc is not None:
+            if isinstance(exc, (ModifyResponseException, RejectedRequestError, BlockedPiiEntityError)):
+                return "blocked"
+            if isinstance(exc, Exception) and is_guardrail_intervention(exc):
+                return "blocked"
+            return (
+                "blocked"
+                if any(entry.get("guardrail_status") == "guardrail_intervened" for entry in entries)
+                else "error"
+            )
+
+        recorded: Final = {ProxyLogging._recorded_guardrail_action(entry) for entry in entries}
+        for action in ("blocked", "error", "masked", "flagged", "intervened", "passed"):
+            if action in recorded:
+                return action
+        changed: Final = content_modified() if callable(content_modified) else content_modified
+        return "masked" if changed else "passed"
 
     @staticmethod
     def _extract_guardrail_action_and_patterns(
@@ -4642,61 +4591,24 @@ class ProxyLogging:
         new_entries: Sequence[object],
         status: str,
         exc: BaseException | None,
-        content_modified: bool = False,
+        content_modified: Callable[[], bool] | bool = False,
+        include_patterns: bool = True,
     ) -> tuple[str, tuple[str, ...]]:
-        named_entries: Final = tuple(
-            entry
-            for entry in new_entries
-            if ProxyLogging._read_mapping_value(entry, "guardrail_name") == guardrail_name
-        )
-        matched_entries: Final = (
-            named_entries
-            if named_entries
-            else tuple(
-                entry for entry in new_entries if ProxyLogging._read_mapping_value(entry, "guardrail_name") is None
+        entries: Final = tuple(map(_as_str_mapping, new_entries))
+        named: Final = tuple(entry for entry in entries if entry.get("guardrail_name") == guardrail_name)
+        matched: Final = named or tuple(entry for entry in entries if entry.get("guardrail_name") is None)
+        action: Final = ProxyLogging._guardrail_action(matched, status, exc, content_modified)
+        if not include_patterns or action in ("passed", "error"):
+            return action, ("",)
+        names: Final = chain.from_iterable(ProxyLogging._recorded_pattern_names(entry, action) for entry in matched)
+        exc_names: Final = (exc.entity_type,) if isinstance(exc, BlockedPiiEntityError) and exc.entity_type else ()
+        patterns: Final = tuple(dict.fromkeys(chain(names, exc_names)))
+        if not patterns and action in ("blocked", "intervened"):
+            fallback: Final = chain.from_iterable(
+                ProxyLogging._recorded_pattern_names(entry, "masked") for entry in matched
             )
-        )
-
-        masked_patterns: Final = ProxyLogging._extract_masked_patterns(matched_entries)
-        exc_patterns: Final[tuple[str, ...]] = (
-            (exc.entity_type,) if isinstance(exc, BlockedPiiEntityError) and exc.entity_type else ()
-        )
-        detected_patterns: Final = tuple(
-            dict.fromkeys((*ProxyLogging._extract_detected_patterns(matched_entries), *exc_patterns))
-        )
-        statuses: Final = frozenset(
-            entry_status
-            for entry in matched_entries
-            if (entry_status := ProxyLogging._read_mapping_str(entry, "guardrail_status")) is not None
-        )
-
-        if isinstance(exc, SensitiveDataRouteException) or status == "intervened":
-            return ("intervened", detected_patterns or masked_patterns or ("",))
-
-        if isinstance(exc, ModifyResponseException):
-            return ("blocked", detected_patterns or masked_patterns or ("",))
-
-        if exc is not None:
-            is_block: Final = (
-                isinstance(exc, (RejectedRequestError, BlockedPiiEntityError))
-                or (isinstance(exc, Exception) and is_guardrail_intervention(exc))
-                or "guardrail_intervened" in statuses
-            )
-            if is_block:
-                return ("blocked", detected_patterns or masked_patterns or ("",))
-            return ("error", ("",))
-
-        if masked_patterns:
-            return ("masked", masked_patterns)
-        if "guardrail_intervened" in statuses:
-            return ("blocked", detected_patterns or ("",))
-        if "guardrail_flagged" in statuses:
-            return ("flagged", detected_patterns or ("",))
-        if "guardrail_failed_to_respond" in statuses or "failure" in statuses:
-            return ("error", ("",))
-        if content_modified or ProxyLogging._has_bedrock_masking_intervention(matched_entries):
-            return ("masked", ("",))
-        return ("passed", ("",))
+            return action, tuple(dict.fromkeys(fallback)) or ("",)
+        return action, patterns or ("",)
 
     @staticmethod
     def emit_guardrail_action_metrics(
@@ -4707,14 +4619,14 @@ class ProxyLogging:
         status: str,
         exc: BaseException | None,
         user_api_key_dict: object = None,
-        content_modified: bool = False,
+        content_modified: Callable[[], bool] | bool = False,
         extra_new_entries: Sequence[object] = (),
     ) -> None:
-        prom_callback: Final = next((cb for cb in litellm.callbacks if isinstance(cb, PrometheusLogger)), None)
-        if prom_callback is None:
+        prom_callback: Final = PrometheusLogger.get_instance()
+        if prom_callback is None or not prom_callback.guardrail_action_metrics_enabled:
             return
-        request_mapping: Final = object_mapping(request_data)
-        all_entries: Final = recorded_guardrail_information(request_mapping) if request_mapping is not None else ()
+        request_mapping: Final = _as_str_mapping(request_data)
+        all_entries: Final = recorded_guardrail_information(request_mapping)
         new_entries: Final = (*all_entries[recorded_before:], *extra_new_entries)
         action, patterns = ProxyLogging._extract_guardrail_action_and_patterns(
             guardrail_name=guardrail_name,
@@ -4722,6 +4634,7 @@ class ProxyLogging:
             status=status,
             exc=exc,
             content_modified=content_modified,
+            include_patterns=prom_callback.guardrail_action_pattern_enabled,
         )
         team_alias, api_key_alias = ProxyLogging._extract_guardrail_caller_aliases(
             request_data=request_mapping,

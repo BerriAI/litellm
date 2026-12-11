@@ -28,6 +28,7 @@ from litellm.exceptions import SensitiveDataRouteException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    log_guardrail_information,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
@@ -4403,6 +4404,82 @@ def _guardrail_action_sample(
 
 
 @pytest.mark.asyncio
+async def test_pre_call_action_counter_agrees_with_the_recorded_verdict(
+    proxy_logging: ProxyLogging, make_user_api_key_auth: Callable[..., UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ExampleFilter(CustomGuardrail):
+        @log_guardrail_information
+        async def async_pre_call_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+        ) -> dict[str, object]:
+            return {**data, "messages": [{"role": "user", "content": "allowed"}]}
+
+    guardrail: Final = ExampleFilter(
+        guardrail_name="example-filter", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_fresh_prometheus_logger(), guardrail])
+    auth: Final = make_user_api_key_auth(team_alias="example-team")
+    for message, verdict, action in (("replace me", "mask", "masked"), ("allowed", "allow", "passed")):
+        result: Final = await proxy_logging.pre_call_hook(
+            user_api_key_dict=auth,
+            data={"model": "example", "messages": [{"role": "user", "content": message}], "metadata": {}},
+            call_type="completion",
+        )
+        assert result is not None
+        assert [entry.get("guardrail_response") for entry in recorded_guardrail_information(result)] == [verdict]
+        assert (
+            _guardrail_action_sample(
+                guardrail_name="example-filter", action=action, team_alias="example-team", hook_type="pre_call"
+            )
+            == 1.0
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_prometheus", [False, True])
+async def test_logging_guardrail_skips_content_comparisons_when_the_action_counter_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, with_prometheus: bool
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging, _LogHookRun
+
+    class LoggedResult:
+        def __init__(self) -> None:
+            self.formatted = False
+
+        def __repr__(self) -> str:
+            self.formatted = True
+            return "example result"
+
+    class CustomMask(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            return kwargs, "masked"
+
+    guardrail: Final = CustomMask(
+        guardrail_name="example-filter", event_hook=GuardrailEventHooks.logging_only, default_on=True
+    )
+    monkeypatch.setattr(litellm, "prometheus_exclude_metrics", ["litellm_guardrail_actions_total"])
+    monkeypatch.setattr(
+        litellm, "callbacks", [_fresh_prometheus_logger(), guardrail] if with_prometheus else [guardrail]
+    )
+    logger: Final = Logging(
+        model="example",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=None,
+        litellm_call_id="example",
+        function_id="test",
+    )
+    original: Final = LoggedResult()
+    run: Final = _LogHookRun(details=logger.model_call_details, result=original)
+    await logger._async_logging_hook(run, guardrail)
+    assert run.result == "masked"
+    assert not original.formatted
+
+
+@pytest.mark.asyncio
 async def test_guardrail_action_metric_records_masked_patterns_and_caller_aliases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5197,6 +5274,7 @@ def test_guardrail_action_metric_extracts_presidio_and_bedrock_block_patterns():
                 {
                     "topicPolicy": {"topics": [{"name": "financial-advice", "action": "BLOCKED"}]},
                     "contentPolicy": {"filters": [{"type": "HATE", "action": "BLOCKED"}]},
+                    "wordPolicy": {"customWords": [{"match": "example input text", "action": "BLOCKED"}]},
                 }
             ],
         },
@@ -5562,4 +5640,3 @@ async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled
             )
             is None
         )
-

@@ -4273,6 +4273,14 @@ class PrometheusLogger(CustomLogger):
             if label is not None
         )
 
+    @property
+    def guardrail_action_metrics_enabled(self) -> bool:
+        return not isinstance(self.litellm_guardrail_actions_total, NoOpMetric)
+
+    @property
+    def guardrail_action_pattern_enabled(self) -> bool:
+        return "pattern_name" in self._guardrail_action_labelnames and "pattern_name" not in self.exclude_labels
+
     def record_guardrail_action_metrics(
         self,
         guardrail_name: str,
@@ -4282,11 +4290,10 @@ class PrometheusLogger(CustomLogger):
         api_key_alias: str = "",
         hook_type: str = "",
     ) -> None:
-        include_pattern: Final = (
-            "pattern_name" in self._guardrail_action_labelnames and "pattern_name" not in self.exclude_labels
-        )
         include_api_key: Final = "api_key_alias" in self._guardrail_action_labelnames
-        pattern_label: Final = ",".join(dict.fromkeys(p for p in patterns if p)) if include_pattern else ""
+        pattern_label: Final = (
+            ",".join(dict.fromkeys(p for p in patterns if p)) if self.guardrail_action_pattern_enabled else ""
+        )
         try:
             candidate_labels: Final[Mapping[str, str]] = {
                 "guardrail_name": guardrail_name,
