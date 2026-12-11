@@ -112,7 +112,7 @@ def _live_cost_map_unless(model_cost: CostMap | None) -> CostMap:
 
 
 def declared_prompt_cache_breakpoint(model_info: Mapping[str, object] | None) -> bool | None:
-    declared: Final = None if model_info is None else model_info.get("supports_prompt_cache_breakpoint")
+    declared: Final = None if model_info is None else _openai_breakpoint_flag(model_info)
     return declared if isinstance(declared, bool) else None
 
 

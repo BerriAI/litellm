@@ -388,6 +388,8 @@ def test_native_chat_sends_the_client_cache_breakpoint_untouched_without_drop_pa
         ("global.openai.gpt-7-sol", None, False),
         ("vendor.native-model-v1:0", {"supports_prompt_cache_breakpoint": True}, True),
         ("global.openai.gpt-6.1-sol", {"supports_prompt_cache_breakpoint": False}, False),
+        ("global.openai.gpt-6.1-sol", {"supports_openai_prompt_cache_breakpoint": False}, False),
+        ("vendor.native-model-v1:0", {"supports_openai_prompt_cache_breakpoint": True}, True),
         ("global.openai.gpt-5.5", None, False),
         ("openai.gpt-oss-20b-1:0", None, False),
         ("us.xai.grok-4.6", None, False),
