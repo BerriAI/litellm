@@ -211,6 +211,18 @@ def _trust_system_certificates() -> None:
     import truststore
 
     truststore.inject_into_ssl()
+    _reload_requests_ca_bundle_into_its_preloaded_truststore_context()
+
+
+def _reload_requests_ca_bundle_into_its_preloaded_truststore_context() -> None:
+    import requests.adapters
+    import requests.utils
+    import truststore
+
+    preloaded: Final[object] = getattr(requests.adapters, "_preloaded_ssl_context", None)
+    ca_bundle: Final[object] = getattr(requests.utils, "DEFAULT_CA_BUNDLE_PATH", None)
+    if isinstance(preloaded, truststore.SSLContext) and isinstance(ca_bundle, str):
+        preloaded.load_verify_locations(ca_bundle)
 
 
 def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:

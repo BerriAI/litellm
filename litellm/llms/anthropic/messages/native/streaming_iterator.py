@@ -200,6 +200,8 @@ def _anthropic_event_payload(chunk: object, event_type: str) -> Mapping[str, obj
     if isinstance(chunk, dict):
         return chunk if chunk.get("type") == event_type else None
     if isinstance(chunk, (bytes, bytearray)):
+        if event_type.encode() not in chunk:
+            return None
         decoded_lines: Final = (_decoded_sse_data_line(line) for line in chunk.splitlines())
         return next(
             (
