@@ -5035,7 +5035,7 @@ async def _log_through_a_logging_only_guardrail_with_message_logging_off(
             texts: Final = tuple(inputs.get("texts") or ())
             seen.extend((input_type, text) for text in texts)
             self.add_standard_logging_guardrail_information_to_request_data(
-                guardrail_json_response={"scanned": texts},
+                guardrail_json_response=[{"pattern_name": text} for text in texts],
                 request_data=request_data,
                 guardrail_status="guardrail_flagged",
             )
@@ -5079,6 +5079,15 @@ async def _log_through_a_logging_only_guardrail_with_message_logging_off(
 async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_redacted_verdict(
     monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
+    from prometheus_client import REGISTRY
+
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public reset
+        REGISTRY.unregister(collector)
+    monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", ["pattern_name"])
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+
     seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, False, stream)
 
     assert seen == [("request", "raw prompt"), ("response", "raw reply")]
@@ -5088,6 +5097,14 @@ async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_red
     ] * 2
     assert "raw prompt" not in json.dumps(logged, default=str)
     assert "raw reply" not in json.dumps(logged, default=str)
+    flagged_without_prompt_text: Final = {
+        "guardrail_name": "scan",
+        "action": "flagged",
+        "pattern_name": "",
+        "team_alias": "",
+        "hook_type": "logging_only",
+    }
+    assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", flagged_without_prompt_text) == 1.0
 
 
 @pytest.mark.asyncio
@@ -19247,3 +19264,101 @@ def test_non_fireworks_provider_ignores_firerouter_served_model_header():
     )
     assert slp is not None
     assert slp["model"] == "gpt-4o"
+
+
+def test_guardrail_logging_content_snapshot_detects_message_or_result_change():
+    before: Final = LitellmLogging._guardrail_logging_content_snapshot(
+        {"messages": [{"role": "user", "content": "raw"}]},
+        "ok",
+    )
+    same: Final = LitellmLogging._guardrail_logging_content_snapshot(
+        {"messages": [{"role": "user", "content": "raw"}]},
+        "ok",
+    )
+    redacted: Final = LitellmLogging._guardrail_logging_content_snapshot(
+        {"messages": [{"role": "user", "content": "[REDACTED]"}]},
+        "ok",
+    )
+    assert before == same
+    assert before != redacted
+
+
+def test_recorded_guardrail_count_reads_metadata_entries_and_ignores_invalid_inputs():
+    assert LitellmLogging._recorded_guardrail_count(None) == 0
+    assert LitellmLogging._recorded_guardrail_count({"metadata": {}}) == 0
+    assert (
+        LitellmLogging._recorded_guardrail_count(
+            {
+                "metadata": {
+                    "standard_logging_guardrail_information": [
+                        {"guardrail_name": "g1"},
+                        {"guardrail_name": "g2"},
+                    ]
+                }
+            }
+        )
+        == 2
+    )
+
+
+def test_emit_guardrail_action_metrics_handles_missing_proxy_extra_and_records_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from prometheus_client import REGISTRY
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]
+        REGISTRY.unregister(collector)
+
+    guardrail: Final = CustomGuardrail(guardrail_name="logging-masker")
+    request_data: Final = {
+        "metadata": {"user_api_key_team_alias": "platform-eng"},
+    }
+    labels: Final = {
+        "guardrail_name": "logging-masker",
+        "action": "masked",
+        "team_alias": "platform-eng",
+        "hook_type": "logging_only",
+    }
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    LitellmLogging._emit_guardrail_action_metrics(
+        callback=guardrail,
+        hook_type="logging_only",
+        request_data=request_data,
+        recorded_before=0,
+        status="success",
+        exc=None,
+        content_modified=True,
+    )
+
+    prom_logger: Final = PrometheusLogger()
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger])
+
+    with monkeypatch.context() as missing_proxy_ctx:
+        missing_proxy_ctx.setitem(sys.modules, "litellm.proxy.utils", None)
+        LitellmLogging._emit_guardrail_action_metrics(
+            callback=guardrail,
+            hook_type="logging_only",
+            request_data=request_data,
+            recorded_before=0,
+            status="success",
+            exc=None,
+            content_modified=True,
+        )
+
+    assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", labels) is None
+
+    LitellmLogging._emit_guardrail_action_metrics(
+        callback=guardrail,
+        hook_type="logging_only",
+        request_data=request_data,
+        recorded_before=0,
+        status="success",
+        exc=None,
+        content_modified=True,
+    )
+
+    assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", labels) == 1.0

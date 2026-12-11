@@ -12861,6 +12861,73 @@ async def test_blocked_cached_key_is_refused_before_the_body_is_read() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+async def test_cached_key_refused_before_the_body_keeps_its_status_when_team_callback_settings_are_malformed(
+    blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "legacy-team-callbacks-key"
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key),
+        blocked=blocked,
+        rpm_limit=1,
+        models=["gpt-5.6"],
+        team_metadata={
+            "callback_settings": {"success_callback": ["langfuse"], "callback_vars": {"not_a_real_callback_var": "x"}}
+        },
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+
+    refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+@pytest.mark.parametrize(
+    "team_entry",
+    (
+        pytest.param({"team_id": "team-config", "success_callback": "langfuse"}, id="lone-callback-name"),
+        pytest.param({"team_id": "team-config", "success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"),
+        pytest.param({"team_id": "team-config", "callback_vars": "x"}, id="callback-vars-not-an-object"),
+        pytest.param({"success_callback": ["langfuse"]}, id="entry-without-team-id"),
+    ),
+)
+async def test_cached_key_refused_before_the_body_keeps_its_status_when_config_team_settings_are_malformed(
+    team_entry: dict[str, object], blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "config-team-callbacks-key"
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key), blocked=blocked, rpm_limit=1, models=["gpt-5.6"], team_id="team-config"
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [team_entry]}}
+
+    with patch("litellm.proxy.proxy_server.proxy_config", proxy_config):
+        refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke"))
 @pytest.mark.parametrize("blocked", (True, False), ids=("blocked", "rate-limited"))
 async def test_preflight_rejection_preserves_failure_logging_context(body_mode: str, blocked: bool) -> None:
