@@ -827,6 +827,7 @@ async def test_same_name_guardrail_outside_the_router_pool_still_runs(outside_po
         (("heavy", "light"), {"masked-east", "masked-west"}),
         ((-1, 1), {"masked-west"}),
         (("inf", "1"), {"masked-west"}),
+        ((False, True), {"masked-east", "masked-west"}),
     ),
 )
 async def test_config_weights_steer_the_pick(

@@ -54,6 +54,8 @@ def init_guardrails_v2(
 
 
 def _numeric_weight(weight: object) -> float | None:
+    if isinstance(weight, bool):
+        return None
     if isinstance(weight, (int, float)):
         return weight
     if not isinstance(weight, str):
