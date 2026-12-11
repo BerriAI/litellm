@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Activation, Callback, CallbackError, Field, FieldSet, Hook, HookInput, HookOutput,
-    LimiterRequest, LoggedKeyIdentity, Manifest, MetadataKind, Outcome, Patch, Scalar, Selection,
-    Subscription, Verdict, typed,
+    Activation, CallOutcome, Callback, CallbackError, Field, FieldSet, Hook, HookEvent, HookInput,
+    HookOutput, LifecycleKind, LimiterRequest, LoggedKeyIdentity, Manifest, MetadataKind, Outcome,
+    Patch, Scalar, Selection, Subscription, Verdict, typed,
 };
 use litellm_callbacks_parallel_request_limiter::EMBEDDING_CALL_TYPES;
 use litellm_redis_store::RequestRedis;
@@ -197,11 +197,11 @@ impl ModelCapacity {
                             Field::DeprecatedResponseObj,
                         ]),
                         writes: FieldSet::of(&[Field::Response]),
-                        ..Subscription::on(Hook::PostCallSuccess)
+                        ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Success)
                     },
                     Subscription {
                         awaited: true,
-                        ..Subscription::on(Hook::PostCallFailure)
+                        ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure)
                     },
                     Subscription {
                         reads: FieldSet::of(&[
@@ -212,7 +212,7 @@ impl ModelCapacity {
                             Field::DeprecatedKwargs,
                         ]),
                         awaited: true,
-                        ..Subscription::on(Hook::AttemptEnded)
+                        ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                     },
                 ],
                 has_request_state: false,
@@ -455,11 +455,15 @@ impl ModelCapacity {
         redis: Option<&RequestRedis>,
         facts: &Facts,
     ) -> HookOutput {
-        match input.hook {
-            Hook::PreCall => self.pre_call(input, state, redis, facts).await,
-            Hook::PostCallSuccess => self.post_call_success(input).await,
-            Hook::PostCallFailure => self.post_call_failure(state, redis, facts).await,
-            Hook::AttemptEnded => self.attempt_ended(input, state, redis, facts).await,
+        match (input.hook, input.event) {
+            (Hook::PreCall, _) => self.pre_call(input, state, redis, facts).await,
+            (Hook::PostCall, Some(HookEvent::SUCCESS)) => self.post_call_success(input).await,
+            (Hook::PostCall, Some(HookEvent::FAILURE)) => {
+                self.post_call_failure(state, redis, facts).await
+            }
+            (Hook::LifecycleEvent, Some(HookEvent::ATTEMPT_ENDED)) => {
+                self.attempt_ended(input, state, redis, facts).await
+            }
             _ => Ok(None),
         }
     }

@@ -12,8 +12,8 @@ use axum::{
 };
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Abort, Callback, CallbackError, ErasedCallback, Field, FieldSet, Hook, HookInput, HookOutput,
-    Manifest, Patch, Selection, Subscription, Verdict,
+    Abort, CallOutcome, Callback, CallbackError, ErasedCallback, Field, FieldSet, Hook, HookEvent,
+    HookInput, HookOutput, LifecycleKind, Manifest, Patch, Selection, Subscription, Verdict,
 };
 use litellm_gateway_inference::{RateLimited, refused_before_body};
 use parking_lot::Mutex;
@@ -34,13 +34,35 @@ const STREAM: &str = concat!(
     "data: {\"type\":\"message_stop\"}\n\n",
 );
 
-type HookBehavior = fn(Hook) -> HookOutput;
+type HookBehavior = fn(Told) -> HookOutput;
+
+/// The point of the call a hook was told for: its hook, with the outcome or kind it fired with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    PreCall,
+    PostCallSuccess,
+    ResponseHeaders,
+    PostCallFailure,
+    AttemptEnded,
+    Other,
+}
+
+fn told(input: &HookInput) -> Told {
+    match (input.hook, input.event) {
+        (Hook::PreCall, None) => Told::PreCall,
+        (Hook::PostCall, Some(HookEvent::SUCCESS)) => Told::PostCallSuccess,
+        (Hook::ResponseHeaders, None) => Told::ResponseHeaders,
+        (Hook::PostCall, Some(HookEvent::FAILURE)) => Told::PostCallFailure,
+        (Hook::LifecycleEvent, Some(HookEvent::ATTEMPT_ENDED)) => Told::AttemptEnded,
+        _ => Told::Other,
+    }
+}
 
 /// A callback on every hook the route tells, which records each one with what it read and
 /// answers as `behavior` says.
 struct Recording {
     manifest: Manifest,
-    seen: Mutex<Vec<(Hook, Value)>>,
+    seen: Mutex<Vec<(Told, Value)>>,
     behavior: HookBehavior,
 }
 
@@ -62,18 +84,18 @@ impl Recording {
                         may_abort: true,
                         ..Subscription::on(Hook::PreCall)
                     },
-                    Subscription::on(Hook::PostCallSuccess),
+                    Subscription::on_outcome(Hook::PostCall, CallOutcome::Success),
                     Subscription {
                         writes: FieldSet::of(&[Field::ResponseHeaders]),
                         ..Subscription::on(Hook::ResponseHeaders)
                     },
                     Subscription {
                         reads: FieldSet::of(&[Field::Outcome]),
-                        ..Subscription::on(Hook::PostCallFailure)
+                        ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure)
                     },
                     Subscription {
                         reads: FieldSet::of(&ENDED),
-                        ..Subscription::on(Hook::AttemptEnded)
+                        ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                     },
                 ],
                 has_request_state: false,
@@ -88,7 +110,7 @@ impl Recording {
     }
 
     /// The hooks seen once `count` of them were, since the success log runs after the answer.
-    async fn seen(&self, count: usize) -> Vec<(Hook, Value)> {
+    async fn seen(&self, count: usize) -> Vec<(Told, Value)> {
         for _ in 0..200 {
             if self.seen.lock().len() >= count {
                 break;
@@ -126,8 +148,8 @@ impl Callback for Recording {
         if let Some(Some(class)) = failed_with {
             read.insert("FailedWith".to_owned(), Value::from(class));
         }
-        self.seen.lock().push((input.hook, Value::Object(read)));
-        Box::pin(async move { (self.behavior)(input.hook) })
+        self.seen.lock().push((told(input), Value::Object(read)));
+        Box::pin(async move { (self.behavior)(told(input)) })
     }
 }
 
@@ -170,7 +192,7 @@ fn message() -> ResponseTemplate {
         "usage": {"input_tokens": 8, "output_tokens": 14, "cache_read_input_tokens": 100}}))
 }
 
-fn hooks(seen: &[(Hook, Value)]) -> Vec<Hook> {
+fn hooks(seen: &[(Told, Value)]) -> Vec<Told> {
     seen.iter().map(|(hook, _)| *hook).collect()
 }
 
@@ -205,10 +227,10 @@ async fn a_complete_answer_runs_the_hooks_in_the_proxys_order_and_logs_what_it_u
         (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
         (
             vec![
-                Hook::PreCall,
-                Hook::PostCallSuccess,
-                Hook::ResponseHeaders,
-                Hook::AttemptEnded
+                Told::PreCall,
+                Told::PostCallSuccess,
+                Told::ResponseHeaders,
+                Told::AttemptEnded
             ],
             Some(ended("success", 108, 14, 100))
         )
@@ -235,8 +257,8 @@ async fn a_stream_is_logged_when_its_body_ends_and_never_reaches_post_call_succe
             seen.last().map(|(_, read)| read.clone())
         ),
         (
-            vec![Hook::PreCall, Hook::ResponseHeaders],
-            vec![Hook::PreCall, Hook::ResponseHeaders, Hook::AttemptEnded],
+            vec![Told::PreCall, Told::ResponseHeaders],
+            vec![Told::PreCall, Told::ResponseHeaders, Told::AttemptEnded],
             Some(ended("success", 3, 5, 0))
         )
     );
@@ -288,7 +310,7 @@ async fn the_success_log_reads_the_price_of_what_the_call_used(
         .and_then(|cost| cost["response_cost"].as_f64());
     assert_eq!(
         (*hook, cost.map(nanodollars)),
-        (Hook::AttemptEnded, expected.map(nanodollars))
+        (Told::AttemptEnded, expected.map(nanodollars))
     );
 }
 
@@ -316,7 +338,7 @@ async fn a_stream_the_client_drops_after_its_first_event_is_logged_once_with_wha
     assert_eq!(
         (hooks(&seen), seen.last().map(|(_, read)| read.clone())),
         (
-            vec![Hook::PreCall, Hook::ResponseHeaders, Hook::AttemptEnded],
+            vec![Told::PreCall, Told::ResponseHeaders, Told::AttemptEnded],
             Some(disconnected)
         )
     );
@@ -334,7 +356,7 @@ async fn a_stream_the_client_drops_before_its_first_event_tells_neither_log() {
 
     assert_eq!(
         hooks(&recording.seen(3).await),
-        vec![Hook::PreCall, Hook::ResponseHeaders]
+        vec![Told::PreCall, Told::ResponseHeaders]
     );
 }
 
@@ -348,11 +370,11 @@ async fn what_the_hooks_change_reaches_the_provider_and_the_client() {
         .await;
     let recording = Recording::with_behavior(|hook| {
         Ok(match hook {
-            Hook::PreCall => Some(Verdict::Patch(Patch::default().merge(
+            Told::PreCall => Some(Verdict::Patch(Patch::default().merge(
                 Field::OptionalParams,
                 Map::from_iter([("max_tokens".to_owned(), json!(5))]),
             ))),
-            Hook::ResponseHeaders => Some(Verdict::Patch(Patch::default().merge(
+            Told::ResponseHeaders => Some(Verdict::Patch(Patch::default().merge(
                 Field::ResponseHeaders,
                 Map::from_iter([("x-litellm-test-hook".to_owned(), json!("seen"))]),
             ))),
@@ -371,13 +393,13 @@ async fn what_the_hooks_change_reaches_the_provider_and_the_client() {
     );
 }
 
-fn refuses(hook: Hook) -> HookOutput {
-    Ok((hook == Hook::PreCall).then(|| Verdict::Abort(Abort::new(429, "slow down"))))
+fn refuses(hook: Told) -> HookOutput {
+    Ok((hook == Told::PreCall).then(|| Verdict::Abort(Abort::new(429, "slow down"))))
 }
 
-fn fails(hook: Hook) -> HookOutput {
+fn fails(hook: Told) -> HookOutput {
     match hook {
-        Hook::PreCall => Err(CallbackError::Failed(
+        Told::PreCall => Err(CallbackError::Failed(
             "the counter store is down".to_owned(),
         )),
         _ => Ok(None),
@@ -419,7 +441,7 @@ async fn a_call_a_pre_call_hook_ends_is_answered_for_it_and_never_reaches_the_pr
             expected_status,
             json!({"type": "error", "error": {"type": kind, "message": message}}),
             0,
-            vec![Hook::PreCall, Hook::PostCallFailure, Hook::AttemptEnded],
+            vec![Told::PreCall, Told::PostCallFailure, Told::AttemptEnded],
             Some(json!("failure"))
         )
     );
@@ -478,16 +500,16 @@ async fn a_call_that_fails_tells_the_failure_hooks_how_it_failed(
     let _ = to_bytes(response.into_body(), 4096).await;
 
     let seen = recording.seen(told).await;
-    let after_the_call: Vec<(Hook, Value, Value)> = seen
+    let after_the_call: Vec<(Told, Value, Value)> = seen
         .into_iter()
-        .filter(|(hook, _)| !matches!(hook, Hook::PreCall | Hook::ResponseHeaders))
+        .filter(|(hook, _)| !matches!(hook, Told::PreCall | Told::ResponseHeaders))
         .map(|(hook, read)| (hook, read["Outcome"].clone(), read["FailedWith"].clone()))
         .collect();
     assert_eq!(
         after_the_call,
         vec![
-            (Hook::PostCallFailure, json!("failure"), json!(class)),
-            (Hook::AttemptEnded, json!("failure"), json!(class))
+            (Told::PostCallFailure, json!("failure"), json!(class)),
+            (Told::AttemptEnded, json!("failure"), json!(class))
         ]
     );
 }
@@ -520,7 +542,7 @@ async fn a_body_that_cannot_be_read_tells_the_failure_hooks() {
         ),
         (
             true,
-            vec![Hook::PostCallFailure, Hook::AttemptEnded],
+            vec![Told::PostCallFailure, Told::AttemptEnded],
             vec![json!("failure"), json!("failure")],
             0
         )
@@ -550,7 +572,7 @@ async fn a_call_a_limit_refuses_before_its_body_tells_the_failure_hooks_of_the_r
     )
     .await;
 
-    let told: Vec<(Hook, Value, Value)> = recording
+    let told: Vec<(Told, Value, Value)> = recording
         .seen(2)
         .await
         .into_iter()
@@ -560,12 +582,12 @@ async fn a_call_a_limit_refuses_before_its_body_tells_the_failure_hooks_of_the_r
         told,
         vec![
             (
-                Hook::PostCallFailure,
+                Told::PostCallFailure,
                 json!("failure"),
                 json!("ProxyRateLimitError")
             ),
             (
-                Hook::AttemptEnded,
+                Told::AttemptEnded,
                 json!("failure"),
                 json!("ProxyRateLimitError")
             )
@@ -597,7 +619,7 @@ async fn every_route_asks_the_pre_call_hook_before_it_reaches_a_provider(#[case]
         (
             429,
             0,
-            vec![Hook::PreCall, Hook::PostCallFailure, Hook::AttemptEnded]
+            vec![Told::PreCall, Told::PostCallFailure, Told::AttemptEnded]
         )
     );
 }
@@ -627,7 +649,7 @@ impl Callback for Facts {
             selection: Selection::with_name("facts"),
             subscriptions: vec![Subscription {
                 reads: FieldSet::of(&FACTS),
-                ..Subscription::on(Hook::AttemptEnded)
+                ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
             }],
             has_request_state: false,
         })

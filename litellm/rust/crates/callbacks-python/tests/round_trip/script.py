@@ -25,6 +25,7 @@ from litellm.integrations.custom_logger_v2 import (
     Dispatcher,
     Field,
     Hook,
+    LifecycleKind,
     InProcessSink,
     Patch,
     RequestSelection,
@@ -33,6 +34,7 @@ from litellm.integrations.custom_logger_v2 import (
     build_manifest,
     plan_hook,
 )
+from litellm.integrations.custom_logger_v2.hooks import filter_of
 from litellm.integrations.custom_logger_v2.rust import rust_logger
 from litellm.integrations.custom_logger_v2.planner import Entry
 
@@ -52,14 +54,15 @@ async def done(result):
     return result
 
 
-def legacy(name, hook, patch=None):
+def legacy(name, hook, patch=None, event=None):
     def call(binding, fields):
-        seen.append(f"{name} {hook.value} {fields.get(Field.model)}")
+        seen.append(f"{name} {(event or hook).value} {fields.get(Field.model)}")
         return done(patch)
 
     subscription = Subscription(
         hook=hook,
         handler="call",
+        filter=filter_of(event),
         reads=frozenset({Field.deprecated_kwargs}),
         writes=frozenset({Field.deprecated_kwargs}) if hook is Hook.pre_call else frozenset(),
         may_abort=hook is Hook.pre_call,
@@ -68,16 +71,18 @@ def legacy(name, hook, patch=None):
     return CallbackManifest(
         logger=Legacy(),
         selection=Selection(name=name, activation=Activation.required),
-        subscriptions={hook: subscription},
+        subscriptions=(subscription,),
         request_state=None,
         legacy_call=call,
     )
 
 
-def line(hook, first_patch=None):
-    manifests = (legacy("first", hook, first_patch), example, legacy("last", hook))
+def line(hook, first_patch=None, event=None):
+    manifests = (legacy("first", hook, first_patch, event), example, legacy("last", hook, None, event))
     return plan_hook(
-        tuple(Entry(position, manifest, manifest.subscriptions[hook]) for position, manifest in enumerate(manifests))
+        tuple(
+            Entry(position, manifest, manifest.subscription(hook, event)) for position, manifest in enumerate(manifests)
+        )
     )
 
 
@@ -99,7 +104,15 @@ async def request(model, call_id):
     )
     if pre_call.outcome is not None:
         return pre_call
-    await scope.run_plan(Hook.attempt_ended, line(Hook.attempt_ended), pre_call.fields, facts(call_id), ignore)
+    ended = LifecycleKind.attempt_ended
+    await scope.run_plan(
+        Hook.lifecycle_event,
+        line(Hook.lifecycle_event, event=ended),
+        pre_call.fields,
+        facts(call_id),
+        ignore,
+        event=ended,
+    )
     await dispatcher.sink.drain()
     return pre_call
 

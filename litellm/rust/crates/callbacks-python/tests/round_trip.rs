@@ -6,8 +6,8 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Abort, Activation, Callback, Field, FieldSet, Hook, HookInput, HookOutput, Manifest, Patch,
-    Selection, Subscription, Verdict, typed,
+    Abort, Activation, Callback, Field, FieldSet, Hook, HookEvent, HookInput, HookOutput,
+    LifecycleKind, Manifest, Patch, Selection, Subscription, Verdict, typed,
 };
 use litellm_callbacks_python::RustCallback;
 use pyo3::{prelude::*, types::PyDict};
@@ -38,7 +38,7 @@ impl Example {
                     },
                     Subscription {
                         reads: FieldSet::of(&[Field::Model]),
-                        ..Subscription::on(Hook::AttemptEnded)
+                        ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                     },
                 ],
                 has_request_state: true,
@@ -99,9 +99,11 @@ impl Callback for Example {
         state: Option<&'a Seen>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
-            match input.hook {
-                Hook::PreCall => self.pre_call(input, state),
-                Hook::AttemptEnded => self.attempt_ended(input, state),
+            match (input.hook, input.event) {
+                (Hook::PreCall, _) => self.pre_call(input, state),
+                (Hook::LifecycleEvent, Some(HookEvent::ATTEMPT_ENDED)) => {
+                    self.attempt_ended(input, state)
+                }
                 _ => Ok(None),
             }
         })
@@ -203,7 +205,7 @@ fn a_panicking_rust_callback_raises_a_runtime_error_python_can_contain() {
         selection: Selection::with_name("rust_panicking"),
         subscriptions: vec![Subscription {
             reads: FieldSet::of(&[Field::Usage]),
-            ..Subscription::on(Hook::AttemptEnded)
+            ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
         }],
         has_request_state: true,
     }));
@@ -219,7 +221,7 @@ def raised(run):
     return None
 
 async def handle():
-    return await rust.handle("attempt_ended", {}, None, None)
+    return await rust.handle("lifecycle_event", "attempt_ended", {}, None, None)
 
 handled = raised(lambda: asyncio.run(handle()))
 state = raised(rust.request_state)

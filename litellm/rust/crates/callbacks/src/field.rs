@@ -273,10 +273,14 @@ mod tests {
     #[rstest]
     fn no_hook_writes_a_derived_only_field() {
         for hook in <crate::Hook as strum::VariantArray>::VARIANTS {
-            assert!(
-                hook.writable().intersection(DERIVED_ONLY).is_empty(),
-                "{hook:?}"
-            );
+            for event in std::iter::once(None).chain(hook.events().into_iter().map(Some)) {
+                assert!(
+                    hook.writable_on(event)
+                        .intersection(DERIVED_ONLY)
+                        .is_empty(),
+                    "{hook:?} {event:?}"
+                );
+            }
         }
     }
 

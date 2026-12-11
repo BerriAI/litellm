@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{
     field::{Field, FieldSet, TypedField},
-    hook::Hook,
+    hook::{Hook, HookEvent},
     payload::PayloadRef,
 };
 
@@ -162,6 +162,8 @@ impl FieldValues {
 
 pub struct HookInput {
     pub hook: Hook,
+    /// Which variant of `hook` fired, for the hooks that have them.
+    pub event: Option<HookEvent>,
     pub fields: FieldValues,
     pub call: Option<CallFacts>,
 }

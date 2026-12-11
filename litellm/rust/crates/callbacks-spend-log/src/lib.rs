@@ -37,9 +37,9 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Activation, BilledRetryAttempt, BudgetReservation, Callback, CallbackError, Cost, Field,
-    FieldSet, Hook, HookInput, HookOutput, Host, Manifest, Outcome, Patch, Selection, SpendLogId,
-    Subscription, Verdict, typed,
+    Activation, BilledRetryAttempt, BudgetReservation, CallOutcome, Callback, CallbackError, Cost,
+    Field, FieldSet, Hook, HookEvent, HookInput, HookOutput, Host, LifecycleKind, Manifest,
+    Outcome, Patch, Selection, SpendLogId, Subscription, Verdict, typed,
 };
 use litellm_callbacks_budgets::Budgets;
 use litellm_redaction::TokenRedactor;
@@ -69,7 +69,7 @@ fn manifest() -> Manifest {
                     Field::BudgetReservation,
                 ]),
                 writes,
-                ..Subscription::on(Hook::AttemptEnded)
+                ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
             },
             Subscription {
                 reads: FieldSet::of(&[
@@ -80,7 +80,7 @@ fn manifest() -> Manifest {
                     Field::BudgetReservation,
                 ]),
                 writes,
-                ..Subscription::on(Hook::PostCallFailure)
+                ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure)
             },
         ],
         has_request_state: false,
@@ -134,7 +134,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         host: Host,
         redis: Option<&RequestRedis>,
     ) -> HookOutput {
-        if input.hook == Hook::AttemptEnded
+        if input.event == Some(HookEvent::ATTEMPT_ENDED)
             && matches!(
                 input.fields.get::<typed::Outcome>()?,
                 Some(Outcome::Failure | Outcome::FallbackFailure)
@@ -155,7 +155,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         let fields = Typed {
             spend_log_id: input.fields.get::<typed::SpendLogId>()?,
             cost: input.fields.get::<typed::Cost>()?,
-            attempts: if input.hook == Hook::PostCallFailure {
+            attempts: if (input.hook, input.event) == (Hook::PostCall, Some(HookEvent::FAILURE)) {
                 input
                     .fields
                     .get::<typed::BilledRetryAttempts>()?
@@ -167,12 +167,16 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         let mut reservation: Option<BudgetReservation> =
             input.fields.get::<typed::BudgetReservation>()?;
         let before = reservation.clone();
-        match (input.hook, parsed) {
-            (Hook::AttemptEnded, SpendLogInput::Success(success)) => {
+        match (input.hook, input.event, parsed) {
+            (
+                Hook::LifecycleEvent,
+                Some(HookEvent::ATTEMPT_ENDED),
+                SpendLogInput::Success(success),
+            ) => {
                 self.on_success(*success, &fields, &mut reservation, &host, redis)
                     .await;
             }
-            (Hook::PostCallFailure, SpendLogInput::Failure(failure)) => {
+            (Hook::PostCall, Some(HookEvent::FAILURE), SpendLogInput::Failure(failure)) => {
                 self.on_failure(*failure, &fields, &mut reservation, &host, redis)
                     .await;
             }

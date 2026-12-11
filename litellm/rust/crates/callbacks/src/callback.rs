@@ -176,6 +176,7 @@ mod tests {
     fn input() -> HookInput {
         HookInput {
             hook: Hook::PreCall,
+            event: None,
             fields: FieldValues::default(),
             call: None,
         }

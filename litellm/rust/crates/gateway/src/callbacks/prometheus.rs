@@ -32,8 +32,8 @@ use axum::{
 };
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Activation, Callback, CallbackError, Field, FieldSet, Hook, HookInput, HookOutput, Manifest,
-    Selection, Subscription,
+    Activation, CallOutcome, Callback, CallbackError, Field, FieldSet, Hook, HookEvent, HookInput,
+    HookOutput, LifecycleKind, Manifest, Selection, Subscription,
 };
 use litellm_callbacks_prometheus::{
     Attempt, AttemptFacts, Event, HostFacts, Level, LogLine, LogSink, Moment, Prometheus, READS,
@@ -196,7 +196,7 @@ impl Metrics {
                 subscriptions: vec![
                     Subscription {
                         reads: FieldSet::of(&reads),
-                        ..Subscription::on(Hook::AttemptEnded)
+                        ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                     },
                     Subscription {
                         reads: FieldSet::of(&[
@@ -204,7 +204,7 @@ impl Metrics {
                             Field::Error,
                             Field::Model,
                         ]),
-                        ..Subscription::on(Hook::PostCallFailure)
+                        ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure)
                     },
                 ]
                 .into_iter()
@@ -242,6 +242,7 @@ impl Metrics {
         logged_fields::derive(&payload, &mut fields);
         let logged = HookInput {
             hook: input.hook,
+            event: input.event,
             fields,
             call: input.call.clone(),
         };
@@ -620,10 +621,12 @@ impl Callback for Recording {
         state: Option<&'a SentStream>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
-            match input.hook {
-                Hook::PreCall => pre_call(input, state),
-                Hook::AttemptEnded => self.metrics.attempt_ended(input, &self.configured),
-                Hook::PostCallFailure => {
+            match (input.hook, input.event) {
+                (Hook::PreCall, _) => pre_call(input, state),
+                (Hook::LifecycleEvent, Some(HookEvent::ATTEMPT_ENDED)) => {
+                    self.metrics.attempt_ended(input, &self.configured)
+                }
+                (Hook::PostCall, Some(HookEvent::FAILURE)) => {
                     self.metrics
                         .post_call_failure(input, &self.configured, state)
                 }
@@ -838,7 +841,8 @@ mod tests {
             fields.insert(field, value);
         }
         HookInput {
-            hook: Hook::AttemptEnded,
+            hook: Hook::LifecycleEvent,
+            event: Some(HookEvent::ATTEMPT_ENDED),
             fields,
             call: Some(CallFacts::default()),
         }
@@ -1035,7 +1039,8 @@ mod tests {
             fields.insert(Field::Error, error);
         }
         let input = HookInput {
-            hook: Hook::PostCallFailure,
+            hook: Hook::PostCall,
+            event: Some(HookEvent::FAILURE),
             fields,
             call: Some(CallFacts::default()),
         };
@@ -1078,7 +1083,8 @@ mod tests {
         fields.insert(Field::StandardLoggingPayload, payload);
         fields.insert(Field::Model, json!("claude"));
         let input = HookInput {
-            hook: Hook::PostCallFailure,
+            hook: Hook::PostCall,
+            event: Some(HookEvent::FAILURE),
             fields,
             call: Some(CallFacts::default()),
         };

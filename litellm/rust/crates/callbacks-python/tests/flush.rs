@@ -6,8 +6,8 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Callback, Field, FieldSet, Hook, HookInput, HookOutput, Manifest, Selection, Subscription,
-    typed,
+    Callback, Field, FieldSet, HookInput, HookOutput, LifecycleKind, Manifest, Selection,
+    Subscription, typed,
 };
 use litellm_callbacks_python::RustCallback;
 use pyo3::{prelude::*, types::PyDict};
@@ -33,7 +33,7 @@ impl Queueing {
                 subscriptions: vec![Subscription {
                     reads: FieldSet::of(&[Field::Model]),
                     awaited: true,
-                    ..Subscription::on(Hook::AttemptEnded)
+                    ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                 }],
                 has_request_state: false,
             },
@@ -93,7 +93,7 @@ if "litellm" not in sys.modules:
 
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.rust import flush_rust_loggers, rust_logger
 
 errors = []
@@ -113,7 +113,9 @@ broken = rust_logger(globals()["broken"])
 async def main():
     for model in ("gpt-a", "gpt-b"):
         view = FieldView({Field.model: model})
-        await queueing.on_attempt_ended(view, CallContext(hook=Hook.attempt_ended, call=None, state=None))
+        await queueing.on_lifecycle_event_attempt_ended(
+            view, CallContext(hook=Hook.lifecycle_event, event=LifecycleKind.attempt_ended, call=None, state=None)
+        )
     await flush_rust_loggers(["s3_v2", broken, queueing, queueing, object()])
 
 

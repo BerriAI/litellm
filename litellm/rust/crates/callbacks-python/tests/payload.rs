@@ -6,8 +6,8 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Callback, Field, FieldSet, Hook, HookInput, HookOutput, Manifest, PayloadRef, RenderOptions,
-    Selection, Subscription,
+    Callback, Field, FieldSet, HookInput, HookOutput, LifecycleKind, Manifest, PayloadRef,
+    RenderOptions, Selection, Subscription,
 };
 use litellm_callbacks_python::{RustCallback, payload};
 use pyo3::{prelude::*, types::PyDict};
@@ -100,7 +100,9 @@ copy = dict(payload)
 
 
 async def handle():
-    return await rust.handle("attempt_ended", {"standard_logging_payload_ref": copy}, None, None)
+    return await rust.handle(
+        "lifecycle_event", "attempt_ended", {"standard_logging_payload_ref": copy}, None, None
+    )
 
 
 asyncio.run(handle())
@@ -119,7 +121,7 @@ fn keeper() -> Arc<Keeper> {
             selection: Selection::with_name("payload_keeper"),
             subscriptions: vec![Subscription {
                 reads: FieldSet::of(&[Field::StandardLoggingPayloadRef]),
-                ..Subscription::on(Hook::AttemptEnded)
+                ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
             }],
             has_request_state: false,
         },

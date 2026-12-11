@@ -12,7 +12,7 @@ mod verdict;
 
 pub use callback::{Callback, CallbackError, ErasedCallback, HookOutput};
 pub use field::{BY_REFERENCE, DERIVED_ONLY, Field, FieldSet, FieldTier, TypedField, typed};
-pub use hook::{Hook, OutcomeKind};
+pub use hook::{CallOutcome, Filter, FilterKind, Hook, HookEvent, LifecycleKind, OutcomeKind};
 pub use host::{
     Host, HostCall, HostCallError, HostException, HostFault, HostReply, HostRequest, Hosted,
     hosted_coroutine,

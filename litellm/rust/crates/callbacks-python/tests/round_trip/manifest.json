@@ -9,6 +9,7 @@
   "subscriptions": [
     {
       "hook": "pre_call",
+      "filter": null,
       "reads": ["model"],
       "writes": ["model"],
       "may_abort": true,
@@ -17,7 +18,8 @@
       "activation": null
     },
     {
-      "hook": "attempt_ended",
+      "hook": "lifecycle_event",
+      "filter": {"kinds": ["attempt_ended"]},
       "reads": ["model"],
       "writes": [],
       "may_abort": false,

@@ -284,7 +284,9 @@ impl HostCallHandler for RustSpendLogHost {
 
 #[cfg(test)]
 mod tests {
-    use litellm_callbacks::{ErasedCallback, Field, FieldSet, FieldValues, Hook, HookInput};
+    use litellm_callbacks::{
+        ErasedCallback, Field, FieldSet, FieldValues, Hook, HookEvent, HookInput,
+    };
     use litellm_callbacks_budgets::Budgets;
     use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
     use litellm_redaction::TokenRedactor;
@@ -370,7 +372,8 @@ mod tests {
             None => fields,
         };
         HookInput {
-            hook: Hook::AttemptEnded,
+            hook: Hook::LifecycleEvent,
+            event: Some(HookEvent::ATTEMPT_ENDED),
             fields,
             call: None,
         }

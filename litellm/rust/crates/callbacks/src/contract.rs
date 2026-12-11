@@ -3,7 +3,10 @@ mod tests {
     use serde_json::{Value, json};
     use strum::VariantArray;
 
-    use crate::{Activation, BY_REFERENCE, DERIVED_ONLY, Field, FieldTier, Hook, OptOutBy};
+    use crate::{
+        Activation, BY_REFERENCE, CallOutcome, DERIVED_ONLY, Field, FieldTier, Hook, LifecycleKind,
+        OptOutBy,
+    };
 
     const CONTRACT: &str = include_str!("../contract.json");
 
@@ -26,9 +29,17 @@ mod tests {
                 "bit": hook.bit(),
                 "request_path": hook.request_path(),
                 "subscribable": hook.subscribable(),
-                "writes": sorted_names(hook.writable().iter()),
-                "outcomes": sorted_names(hook.outcomes().iter()),
+                "filter": hook.filter_kind().map(name),
+                "writes": sorted_names(hook.writable_for(None).iter()),
+                "outcomes": sorted_names(hook.outcomes_for(None).into_iter()),
+                "events": hook.events().into_iter().map(|event| json!({
+                    "name": name(event),
+                    "writes": sorted_names(hook.writable_on(Some(event)).iter()),
+                    "outcomes": sorted_names(hook.outcomes_on(Some(event)).iter()),
+                })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
+            "call_outcomes": CallOutcome::VARIANTS.iter().map(name).collect::<Vec<_>>(),
+            "lifecycle_kinds": LifecycleKind::VARIANTS.iter().map(name).collect::<Vec<_>>(),
             "fields": Field::VARIANTS.iter().map(|field| json!({
                 "name": name(field),
                 "bit": field.bit(),

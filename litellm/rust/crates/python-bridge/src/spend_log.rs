@@ -53,16 +53,17 @@ impl RustSpendLog {
     /// One hook run as an execution the proxy drives, `host` answering its host calls. The
     /// counter increments ride `request`'s post-call batch, which tracks the request's own
     /// committed charge until it lands.
-    #[pyo3(signature = (hook, fields, call, host, request, /))]
+    #[pyo3(signature = (hook, event, fields, call, host, request, /))]
     fn start<'py>(
         &self,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         host: Py<PyAny>,
         request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Execution> {
-        let input = hook_input(Callback::manifest(&*self.0), hook, fields, call)?;
+        let input = hook_input(Callback::manifest(&*self.0), hook, event, fields, call)?;
         let redis_call = RedisCall::caller(fields.py(), None)?;
         let callback = Arc::clone(&self.0);
         let redis = request.map(|request| request.0.clone());

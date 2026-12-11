@@ -2,8 +2,8 @@ use std::{any::Any, panic::AssertUnwindSafe, sync::Arc};
 
 use futures_util::FutureExt;
 use litellm_callbacks::{
-    CallFacts, ErasedCallback, Field, FieldValues, Hook, HookInput, Manifest, ManifestError,
-    RequestState, Verdict,
+    CallFacts, ErasedCallback, Field, FieldValues, Hook, HookEvent, HookInput, Manifest,
+    ManifestError, RequestState, Verdict,
 };
 use litellm_host_python::{Execution, from_py, json_from_py, json_to_py, run_async_value};
 use pyo3::{
@@ -105,16 +105,17 @@ impl RustCallback {
         catch_panic(|| Ok(self.callback.request_state().map(RustRequestState)))
     }
 
-    #[pyo3(signature = (hook, fields, call, state, /))]
+    #[pyo3(signature = (hook, event, fields, call, state, /))]
     fn handle<'py>(
         &self,
         py: Python<'py>,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         state: Option<PyRef<'py, RustRequestState>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let input = catch_panic(|| self.input(hook, fields, call))?;
+        let input = catch_panic(|| self.input(hook, event, fields, call))?;
         let state = state.map(|state| Arc::clone(&state.0));
         let render_loop = matches!(input.fields.payload(), Ok(Some(_)))
             .then(|| payload::running_loop(py))
@@ -148,17 +149,19 @@ impl RustCallback {
         })
     }
 
-    #[pyo3(signature = (hook, fields, call, state, host, /))]
+    #[pyo3(signature = (hook, event, fields, call, state, host, /))]
+    #[allow(clippy::too_many_arguments)]
     fn start<'py>(
         &self,
         py: Python<'py>,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         state: Option<PyRef<'py, RustRequestState>>,
         host: Py<PyAny>,
     ) -> PyResult<Execution> {
-        let input = catch_panic(|| self.input(hook, fields, call))?;
+        let input = catch_panic(|| self.input(hook, event, fields, call))?;
         let state = state.map(|state| Arc::clone(&state.0));
         let render_loop = matches!(input.fields.payload(), Ok(Some(_)))
             .then(|| payload::running_loop(py))
@@ -174,25 +177,40 @@ impl RustCallback {
     fn input<'py>(
         &self,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<HookInput> {
-        hook_input(self.callback.manifest(), hook, fields, call)
+        hook_input(self.callback.manifest(), hook, event, fields, call)
     }
 }
 
-/// The input of one `hook` run from the proxy's field values and call facts, read by the hook's
-/// subscription in `manifest`. For a host that starts a callback's hook itself.
+/// The hook and event named on the wire, checked to belong together.
+pub fn hook_event(hook: &str, event: Option<&str>) -> PyResult<(Hook, Option<HookEvent>)> {
+    let hook: Hook = named(hook)?;
+    let event: Option<HookEvent> = event.map(named).transpose()?;
+    if !hook.accepts(event) {
+        return Err(PyValueError::new_err(format!(
+            "{hook:?} does not fire with {event:?}"
+        )));
+    }
+    Ok((hook, event))
+}
+
+/// The input of one `hook` run with `event` from the proxy's field values and call facts, read
+/// by the subscription in `manifest` that runs on it. For a host that starts a callback's hook
+/// itself.
 pub fn hook_input<'py>(
     manifest: &Manifest,
     hook: &str,
+    event: Option<&str>,
     fields: &Bound<'py, PyDict>,
     call: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<HookInput> {
-    let hook: Hook = named(hook)?;
-    let subscription = manifest
-        .subscription(hook)
-        .ok_or_else(|| PyValueError::new_err(format!("{hook:?} has no subscription")))?;
+    let (hook, event) = hook_event(hook, event)?;
+    let subscription = manifest.subscription(hook, event).ok_or_else(|| {
+        PyValueError::new_err(format!("{hook:?} on {event:?} has no subscription"))
+    })?;
     let mut values = FieldValues::new(subscription.reads);
     for (name, value) in fields {
         let field: Field = named(&name.extract::<String>()?)?;
@@ -204,6 +222,7 @@ pub fn hook_input<'py>(
     }
     Ok(HookInput {
         hook,
+        event,
         fields: values,
         call: call.map(from_py::<CallFacts>).transpose()?,
     })

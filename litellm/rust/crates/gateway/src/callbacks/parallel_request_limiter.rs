@@ -18,8 +18,9 @@ use std::{
 use futures_util::future::BoxFuture;
 use litellm_call_scope::spawn_in_call;
 use litellm_callbacks::{
-    Abort, Activation, Callback, Field, FieldSet, Hook, HookInput, HookOutput, Manifest, Outcome,
-    Patch, Scalar, Selection, Subscription, UsageRecord, Verdict, typed,
+    Abort, Activation, CallOutcome, Callback, Field, FieldSet, Hook, HookEvent, HookInput,
+    HookOutput, LifecycleKind, Manifest, Outcome, Patch, Scalar, Selection, Subscription,
+    UsageRecord, Verdict, typed,
 };
 use litellm_callbacks_model_capacity::RATE_LIMIT_ERROR as CAPACITY_RATE_LIMITED;
 use litellm_callbacks_parallel_request_limiter::{
@@ -429,12 +430,12 @@ fn manifest() -> Manifest {
                 may_abort: true,
                 ..Subscription::on(Hook::PreCall)
             },
-            Subscription::on(Hook::PostCallSuccess),
+            Subscription::on_outcome(Hook::PostCall, CallOutcome::Success),
             Subscription {
                 writes: FieldSet::of(&[Field::ResponseHeaders]),
                 ..Subscription::on(Hook::ResponseHeaders)
             },
-            Subscription::on(Hook::PostCallFailure),
+            Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure),
             Subscription {
                 reads: FieldSet::of(&[
                     Field::Outcome,
@@ -442,7 +443,7 @@ fn manifest() -> Manifest {
                     Field::Model,
                     Field::LoggedModelGroup,
                 ]),
-                ..Subscription::on(Hook::AttemptEnded)
+                ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
             },
         ],
         has_request_state: true,
@@ -726,16 +727,16 @@ impl Callback for KeyLimiter {
                 return Ok(None);
             };
             let phase = *admission.phase.lock();
-            match (input.hook, phase) {
-                (Hook::PreCall, Phase::Pending) => self.pre_call(input, admission).await,
-                (Hook::PostCallSuccess, Phase::Admitted) => {
+            match (input.hook, input.event, phase) {
+                (Hook::PreCall, _, Phase::Pending) => self.pre_call(input, admission).await,
+                (Hook::PostCall, Some(HookEvent::SUCCESS), Phase::Admitted) => {
                     self.limiter
                         .post_call_success(&admission.state, PostCallSuccessFacts::default())
                         .await;
                     *admission.phase.lock() = Phase::Succeeded;
                     Ok(None)
                 }
-                (Hook::ResponseHeaders, Phase::Succeeded) => {
+                (Hook::ResponseHeaders, _, Phase::Succeeded) => {
                     let statuses = admission
                         .state
                         .stash()
@@ -747,16 +748,18 @@ impl Callback for KeyLimiter {
                         Verdict::Patch(Patch::default().merge(Field::ResponseHeaders, statuses))
                     }))
                 }
-                (Hook::PostCallFailure, Phase::Admitted | Phase::Succeeded) => {
+                (Hook::PostCall, Some(HookEvent::FAILURE), Phase::Admitted | Phase::Succeeded) => {
                     self.limiter
                         .post_call_failure(&admission.state, PostCallFailureFacts::default())
                         .await;
                     *admission.phase.lock() = Phase::Settled;
                     Ok(None)
                 }
-                (Hook::AttemptEnded, Phase::Admitted | Phase::Succeeded)
-                    if input.fields.get::<typed::Outcome>()? == Some(Outcome::Success) =>
-                {
+                (
+                    Hook::LifecycleEvent,
+                    Some(HookEvent::ATTEMPT_ENDED),
+                    Phase::Admitted | Phase::Succeeded,
+                ) if input.fields.get::<typed::Outcome>()? == Some(Outcome::Success) => {
                     *admission.phase.lock() = Phase::Settled;
                     self.log_success(input, admission).await
                 }
