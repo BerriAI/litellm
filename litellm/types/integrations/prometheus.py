@@ -293,8 +293,19 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_pod_lock_manager_size",
     "litellm_in_memory_daily_spend_update_queue_size",
     "litellm_redis_daily_spend_update_queue_size",
+    "litellm_redis_daily_end_user_spend_update_queue_size",
+    "litellm_redis_daily_org_spend_update_queue_size",
+    "litellm_redis_daily_team_spend_update_queue_size",
+    "litellm_redis_daily_agent_spend_update_queue_size",
+    "litellm_redis_daily_customer_member_spend_update_queue_size",
+    "litellm_redis_daily_tag_spend_update_queue_size",
     "litellm_in_memory_spend_update_queue_size",
     "litellm_redis_spend_update_queue_size",
+    "litellm_redis_window_spend_update_queue_size",
+    "litellm_redis_tool_discovery_queue_size",
+    "litellm_redis_spend_logs_queue_size",
+    "litellm_redis_gateway_requests_queue_size",
+    "litellm_redis_request_errors_queue_size",
     "litellm_request_queue_time_seconds",
     "litellm_guardrail_latency_seconds",
     "litellm_guardrail_errors_total",
@@ -913,9 +924,31 @@ class PrometheusMetricLabels:
 
     litellm_redis_daily_spend_update_queue_size: list[str] = []
 
+    litellm_redis_daily_end_user_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_org_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_team_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_agent_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_customer_member_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_daily_tag_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
     litellm_in_memory_spend_update_queue_size: list[str] = []
 
     litellm_redis_spend_update_queue_size: list[str] = []
+
+    litellm_redis_window_spend_update_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_tool_discovery_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_spend_logs_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_gateway_requests_queue_size: ClassVar[tuple[str, ...]] = ()
+
+    litellm_redis_request_errors_queue_size: ClassVar[tuple[str, ...]] = ()
 
     # Cache metrics - track cache hits, misses, and tokens served from cache
     _cache_metric_labels = [
