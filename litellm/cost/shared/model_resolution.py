@@ -430,7 +430,6 @@ def _model_contains_known_llm_provider(model: str) -> bool:
 
 
 LOGGED_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
-_LOGGED_METADATA: Final = TypeAdapter(Mapping[object, object])
 
 
 def configured_search_cost_per_query(call: LoggedCall | None) -> float | None:
@@ -466,6 +465,10 @@ def model_info_with_rates(model_info: Mapping[str, object], rates: Mapping[str, 
     return cast(ModelInfo, {**model_info, **rates})  # cast-ok: the rates override same-named ModelInfo fields
 
 
+def _logged_model_info(metadata: object) -> object:
+    return cast("Mapping[object, object]", metadata).get("model_info")  # cast-ok: read as logged, raises without get
+
+
 def deployment_model_info(
     call: LoggedCall | None,
     custom_pricing: bool | None,
@@ -485,8 +488,8 @@ def deployment_model_info(
         (
             cast(ModelInfo, model_info)  # cast-ok: the deployment row the router logged, read as it stands
             for metadata_key in ("metadata", "litellm_metadata")
-            if isinstance(metadata := litellm_params.get(metadata_key), Mapping)
-            and (model_info := _LOGGED_METADATA.validate_python(metadata).get("model_info")) is not None
+            if (metadata := litellm_params.get(metadata_key))
+            and (model_info := _logged_model_info(metadata)) is not None
         ),
         None,
     )

@@ -2309,6 +2309,44 @@ def test_completion_cost_image_generation_reads_deployment_price_beside_a_non_st
     assert cost == pytest.approx(0.08)
 
 
+class _LoggedMetadataWithOnlyGet:
+    def __init__(self, model_info: Mapping[str, object]) -> None:
+        self._model_info: Final = model_info
+
+    def get(self, key: str) -> object:
+        return self._model_info if key == "model_info" else None
+
+
+def test_completion_cost_image_generation_reads_deployment_price_from_metadata_that_only_has_get(
+    _local_model_cost_map: None,
+) -> None:
+    cost = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="fal_ai/fal-ai/unlisted-image-model",
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={"metadata": _LoggedMetadataWithOnlyGet({"output_cost_per_image": 0.08})}
+        ),
+    )
+
+    assert cost == pytest.approx(0.08)
+
+
+@pytest.mark.parametrize("metadata", ["caller tag", ["caller tag"]])
+def test_completion_cost_custom_pricing_raises_for_metadata_without_get(
+    _local_model_cost_map: None, metadata: object
+) -> None:
+    with pytest.raises(AttributeError, match="has no attribute 'get'"):
+        completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+            model="fal_ai/fal-ai/unlisted-image-model",
+            call_type="image_generation",
+            custom_pricing=True,
+            litellm_logging_obj=SimpleNamespace(litellm_params={"metadata": metadata}),
+        )
+
+
 def test_completion_cost_image_generation_registered_deployment_price_keeps_map_token_rates(
     _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
