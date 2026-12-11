@@ -3,10 +3,10 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use moka::sync::Cache;
-use sha2::{Digest, Sha256};
 
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::ProvideCredentials;
+use aws_lc_rs::digest::{SHA256, digest};
 use aws_sigv4::http_request::{
     SignableBody, SignableRequest, SigningParams, SigningSettings, sign,
 };
@@ -121,9 +121,7 @@ pub enum AwsAuthFlow {
 }
 
 fn cache_key(config: &AwsAuthConfig, flow: &AwsAuthFlow) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{config:?}:{flow:?}"));
-    format!("{:x}", hasher.finalize())
+    hex::encode(digest(&SHA256, format!("{config:?}:{flow:?}").as_bytes()))
 }
 
 impl AwsAuthService {

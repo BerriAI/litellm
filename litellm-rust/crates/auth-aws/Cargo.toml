@@ -6,13 +6,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+hex.workspace = true
 litellm-auth-types.workspace = true
 litellm-http.workspace = true
 
 moka = { workspace = true, features = ["sync"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-sha2.workspace = true
 thiserror.workspace = true
 veil.workspace = true
 

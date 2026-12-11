@@ -3372,10 +3372,12 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-sdk-sts",
  "aws-sigv4",
  "aws-smithy-runtime-api",
  "aws-types",
+ "hex",
  "litellm-auth-types",
  "litellm-http",
  "moka",
@@ -3383,7 +3385,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 2.0.19",
  "tokio",
  "veil",
@@ -3393,13 +3394,14 @@ dependencies = [
 name = "litellm-auth-azure"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "azure_core",
  "azure_identity",
+ "hex",
  "litellm-auth-types",
  "moka",
  "rstest",
  "serde_json",
- "sha2 0.10.9",
  "strum",
  "tokio",
  "url",
@@ -3409,6 +3411,7 @@ dependencies = [
 name = "litellm-auth-gcp"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "gcp_auth",
  "google-cloud-auth",
@@ -3418,7 +3421,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "veil",

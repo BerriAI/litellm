@@ -1,10 +1,10 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
+use aws_lc_rs::digest::{SHA256, SHA256_OUTPUT_LEN, digest};
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use litellm_auth_types::{CredentialPlacement, Error, ErrorDetail, http::apply_credential};
 use moka::future::Cache;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::{
     config::{
@@ -212,18 +212,20 @@ fn validate_request_credentials(configured: &str) -> Result<&str, Error> {
 impl CredentialSource {
     fn cache_key(&self) -> CredentialCacheKey {
         match self {
-            Self::Inline(configured) => {
-                CredentialCacheKey::Inline(Sha256::digest(configured.expose()).into())
-            }
-            Self::Trusted(configured) => {
-                CredentialCacheKey::Trusted(Sha256::digest(configured.expose()).into())
-            }
+            Self::Inline(configured) => CredentialCacheKey::Inline(sha256(configured.expose())),
+            Self::Trusted(configured) => CredentialCacheKey::Trusted(sha256(configured.expose())),
             Self::ApplicationCredentials(path) => {
                 CredentialCacheKey::ApplicationCredentials(path.clone())
             }
             Self::Adc => CredentialCacheKey::Adc,
         }
     }
+}
+
+fn sha256(text: &str) -> [u8; SHA256_OUTPUT_LEN] {
+    let mut out = [0; SHA256_OUTPUT_LEN];
+    out.copy_from_slice(digest(&SHA256, text.as_bytes()).as_ref());
+    out
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -263,6 +265,19 @@ mod tests {
     use litellm_auth_types::SecretValue;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case::ascii(
+        "abc",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )]
+    #[case::empty("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")]
+    fn credentials_text_digest_is_its_sha256(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(
+            sha256(text).map(|byte| format!("{byte:02x}")).concat(),
+            expected
+        );
+    }
 
     #[rstest::rstest]
     #[case::canonical_endpoint(r#"{"token_uri":"https://oauth2.googleapis.com/token"}"#, true)]
