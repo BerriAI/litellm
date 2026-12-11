@@ -5250,7 +5250,9 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
     return dict(
         litellm._redis.resolve_secret_references(
             raw_params,
-            keeps_password_reference=litellm._redis.password_refresh_enabled(raw_params.get("password_refresh")),
+            kept_reference=litellm._redis.refreshed_reference_key(raw_params)
+            if litellm._redis.password_refresh_enabled(raw_params.get("password_refresh"))
+            else None,
         )
     )
 
@@ -5270,44 +5272,55 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _refreshed_password_reference(raw_block: Mapping[str, object], refreshes: bool, switch: object) -> str | None:
-    """The `os.environ/` reference a Redis block's password refresh re-reads, or None when the block asks for no
-    refresh or `refreshes` says its cache type takes the password as a value. `switch` is the config's own
-    `REDIS_PASSWORD_REFRESH`, which decides for a block that does not set `password_refresh`."""
-    password: Final = raw_block.get("password")
-    if not refreshes or not (isinstance(password, str) and password.startswith("os.environ/")):
+def _kept_reference(raw_block: Mapping[str, object], setting: object, password_key: str, url_key: str) -> str | None:
+    if not litellm._redis.password_refresh_enabled(setting):
         return None
-    setting: Final = raw_block.get("password_refresh")
-    return password if litellm._redis.password_refresh_enabled(switch if setting is None else setting) else None
+    return litellm._redis.refreshed_reference_key(raw_block, password_key, url_key)
+
+
+def _block_keeping_refreshed_reference(
+    resolved_block: Mapping[str, object], raw_block: Mapping[str, object], kept: str | None
+) -> Mapping[str, object] | None:
+    return None if kept is None else {**resolved_block, kept: raw_block[kept]}
+
+
+def _router_settings_keeping_refreshed_reference(
+    resolved: Mapping[str, object], raw: Mapping[str, object], switch: object
+) -> Mapping[str, object] | None:
+    cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
+    setting: Final = cache_kwargs.get("password_refresh")
+    kept: Final = _kept_reference(raw, switch if setting is None else setting, "redis_password", "redis_url")
+    return _block_keeping_refreshed_reference(resolved, raw, kept)
 
 
 def _section_keeping_refreshed_password(section: str, settings: object, raw_settings: object, switch: object) -> object:
-    block_name: Final = _REDIS_BLOCK_OF_SECTION.get(section)
     resolved_settings: Final = _str_keyed(settings)
     raw: Final = _str_keyed(raw_settings)
-    if block_name is None or resolved_settings is None or raw is None:
+    if resolved_settings is None or raw is None:
         return settings
-    resolved_block: Final = _str_keyed(resolved_settings.get(block_name))
-    raw_block: Final = _str_keyed(raw.get(block_name))
-    if resolved_block is None or raw_block is None:
+    if section == "router_settings":
+        return _router_settings_keeping_refreshed_reference(resolved_settings, raw, switch) or settings
+    block_name: Final = _REDIS_BLOCK_OF_SECTION.get(section)
+    resolved_block: Final = None if block_name is None else _str_keyed(resolved_settings.get(block_name))
+    raw_block: Final = None if block_name is None else _str_keyed(raw.get(block_name))
+    if block_name is None or resolved_block is None or raw_block is None:
         return settings
-    reference: Final = _refreshed_password_reference(
-        raw_block,
-        refreshes=section != "litellm_settings" or resolved_block.get("type", "redis") == "redis",
-        switch=switch,
+    if section == "litellm_settings" and resolved_block.get("type", "redis") != "redis":
+        return settings
+    setting: Final = raw_block.get("password_refresh")
+    kept_block: Final = _block_keeping_refreshed_reference(
+        resolved_block, raw_block, _kept_reference(raw_block, switch if setting is None else setting, "password", "url")
     )
-    if reference is None:
-        return settings
-    return {**resolved_settings, block_name: {**resolved_block, "password": reference}}
+    return settings if kept_block is None else {**resolved_settings, block_name: kept_block}
 
 
 def keeping_refreshed_redis_passwords(
     resolved: Mapping[str, object], raw: Mapping[str, object]
 ) -> Mapping[str, object]:
     """`resolved` with the password of each Redis block that has password refresh on put back as the `os.environ/`
-    reference `raw` wrote, because the refresh re-reads the password by that name on every new connection. A
-    `REDIS_PASSWORD_REFRESH` in the config's `environment_variables` counts here, since that block is applied to
-    the process environment only after this runs."""
+    reference `raw` wrote, or its url when the url holds the password, because the refresh re-reads it by that name
+    on every new connection. A `REDIS_PASSWORD_REFRESH` in the config's `environment_variables` counts here, since
+    that block is applied to the process environment only after this runs."""
     config_environment: Final = _str_keyed(raw.get("environment_variables")) or {}
     switch: Final = config_environment.get("REDIS_PASSWORD_REFRESH")
     return {
@@ -5319,10 +5332,11 @@ def keeping_refreshed_redis_passwords(
 def _resolved_cache_params(cache_params: Mapping[str, object]) -> Mapping[str, object]:
     """Resolve `os.environ/VAR` references in `cache_params`. A Redis cache with password refresh on keeps its
     password as the reference the refresh re-reads."""
+    refreshes: Final = cache_params.get("type", "redis") == "redis" and litellm._redis.password_refresh_enabled(
+        cache_params.get("password_refresh")
+    )
     return litellm._redis.resolve_secret_references(
-        cache_params,
-        keeps_password_reference=cache_params.get("type", "redis") == "redis"
-        and litellm._redis.password_refresh_enabled(cache_params.get("password_refresh")),
+        cache_params, kept_reference=litellm._redis.refreshed_reference_key(cache_params) if refreshes else None
     )
 
 

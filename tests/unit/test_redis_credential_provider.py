@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from litellm._logging import verbose_logger
 from litellm._redis_credential_provider import ElastiCacheIAMCredentialProvider, RefreshingPasswordCredentialProvider
 
 
@@ -268,6 +269,7 @@ def _refreshing_provider(secret: _Secret, clock: _Clock, username: str | None = 
         refresh_seconds=30.0,
         username=username,
         clock=clock,
+        read_wait_seconds=30.0,
     )
 
 
@@ -398,7 +400,7 @@ def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_re
         return "rotated"
 
     provider = RefreshingPasswordCredentialProvider(
-        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock
+        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock, read_wait_seconds=30.0
     )
     provider.get_credentials()
     clock.now += 30.0
@@ -412,6 +414,58 @@ def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_re
 
     assert started, "the slow read never began"
     assert (meanwhile, refreshed, provider.get_credentials()) == (("last-good",), ("rotated",), ("rotated",))
+
+
+def test_refreshing_password_provider_stops_waiting_for_a_slow_read_and_uses_the_last_password():
+    release = threading.Event()
+    secret, clock = _Secret("last-good"), _Clock()
+
+    def read(secret_name: str) -> str | None:
+        if secret.asked:
+            release.wait(timeout=5)
+        return secret(secret_name)
+
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock, read_wait_seconds=0.0
+    )
+    provider.get_credentials()
+    secret.value = "rotated"
+    clock.now += 30.0
+
+    while_the_read_hangs = provider.get_credentials()
+    release.set()
+
+    assert (while_the_read_hangs, provider.read_credentials()) == (("last-good",), ("rotated",))
+
+
+def test_refreshing_password_provider_logs_a_secret_manager_outage_once(caplog):
+    secret, clock = _Secret("last-good"), _Clock()
+
+    def read(secret_name: str) -> str | None:
+        if secret.error is not None:
+            verbose_logger.error("secret manager client could not reach the service for %s", secret_name)
+        return secret(secret_name)
+
+    provider = RefreshingPasswordCredentialProvider(
+        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock, read_wait_seconds=30.0
+    )
+    provider.get_credentials()
+    secret.error = RuntimeError("connection refused")
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        for _ in range(4):
+            clock.now += 30.0
+            provider.get_credentials()
+        secret.error = None
+        clock.now += 30.0
+        provider.get_credentials()
+        secret.error = RuntimeError("connection refused")
+        clock.now += 30.0
+        provider.get_credentials()
+
+    client_errors = [record for record in caplog.records if "could not reach the service" in record.getMessage()]
+    refresh_warnings = [record for record in caplog.records if "password refresh could not read" in record.getMessage()]
+    assert (len(client_errors), len(refresh_warnings), len(secret.asked)) == (2, 2, 7)
 
 
 def test_refreshing_password_provider_reads_now_for_a_client_that_asks_on_a_timer():

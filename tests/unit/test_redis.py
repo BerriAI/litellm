@@ -35,6 +35,7 @@ from litellm._redis import (
     merge_redis_kwargs,
     _sentinel_auth_kwargs,
     password_refresh_enabled,
+    refreshed_reference_key,
     resolve_secret_references,
     secret_manager_cache_warning,
 )
@@ -3534,7 +3535,28 @@ def test_password_refresh_prefers_the_username_setting_over_the_one_in_the_url(
     assert redis_kwargs["credential_provider"].get_credentials() == ("acl-user", "rotating-password")
 
 
-def test_password_refresh_leaves_a_password_that_only_the_url_holds_fixed_and_says_so(
+def test_password_refresh_says_when_it_can_only_re_read_the_process_environment(
+    clean_redis_environment, password_read_every_connection, caplog
+):
+    litellm._redis._warn_once.cache_clear()
+
+    with (
+        patch.dict(os.environ, {"CACHE_PASSWORD": "from-the-environment"}),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        _get_redis_client_logic(
+            host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
+        )
+
+    warnings = [
+        record.getMessage() for record in caplog.records if "from the process environment" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "CACHE_PASSWORD" in warnings[0]
+    assert "from-the-environment" not in caplog.text
+
+
+def test_password_refresh_keeps_a_url_written_in_the_config_fixed_and_says_so(
     clean_redis_environment, password_read_every_connection, caplog
 ):
     litellm._redis._warn_once.cache_clear()
@@ -3544,11 +3566,30 @@ def test_password_refresh_leaves_a_password_that_only_the_url_holds_fixed_and_sa
         redis_kwargs = _get_redis_client_logic(**settings)
         _get_redis_client_logic(**settings)
 
-    warnings = [record.getMessage() for record in caplog.records if "inside the Redis url" in record.getMessage()]
+    warnings = [record.getMessage() for record in caplog.records if "as a fixed value" in record.getMessage()]
     assert redis_kwargs["url"] == _url_with_credentials("url-user")
     assert "credential_provider" not in redis_kwargs
     assert len(warnings) == 1
     assert _URL_PASSWORD not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("configured", "secret_name"),
+    [({}, "REDIS_URL"), ({"url": "os.environ/CACHE_REDIS_URL"}, "CACHE_REDIS_URL")],
+    ids=["REDIS_URL from the environment", "url given as a reference"],
+)
+def test_password_refresh_re_reads_a_password_that_only_the_url_holds(
+    clean_redis_environment, password_read_every_connection, configured, secret_name
+):
+    with patch.dict(os.environ, {secret_name: _url_with_credentials("url-user")}):
+        redis_kwargs = _get_redis_client_logic(**configured, password_refresh=True)
+        before = redis_kwargs["credential_provider"].get_credentials()
+        rotated = _url_with_credentials("url-user").replace(_URL_PASSWORD, "rotated-in-the-url")
+        with patch.dict(os.environ, {secret_name: rotated}):
+            after = redis_kwargs["credential_provider"].get_credentials()
+
+    assert (before, after) == (("url-user", _URL_PASSWORD), ("url-user", "rotated-in-the-url"))
+    assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
 
 
 def test_password_refresh_keeps_a_password_written_in_the_config_fixed(
@@ -3820,7 +3861,9 @@ def test_resolving_a_redis_config_keeps_only_a_refreshed_password_as_a_reference
     monkeypatch.setenv("CACHE_HOST", "cache.example.com")
     params = {"host": "os.environ/CACHE_HOST", "port": 6379, "password": "os.environ/CACHE_PASSWORD"}
 
-    resolved = resolve_secret_references(params, keeps_password_reference=password_refresh_enabled(password_refresh))
+    resolved = resolve_secret_references(
+        params, kept_reference=refreshed_reference_key(params) if password_refresh_enabled(password_refresh) else None
+    )
 
     assert resolved == {"host": "cache.example.com", "port": 6379, "password": expected_password}
 

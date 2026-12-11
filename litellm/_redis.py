@@ -57,6 +57,7 @@ _UNWRAPPED_INIT: Final = TypeAdapter(object)
 _PASSWORD_REFRESH_SETTING: Final = "password_refresh"
 _SECRET_REFERENCE_PREFIX: Final = "os.environ/"
 _DEFAULT_PASSWORD_SECRET: Final = "REDIS_PASSWORD"
+_DEFAULT_URL_SECRET: Final = "REDIS_URL"
 
 _AWS_IAM_KWARG_NAMES: Final = (
     "aws_iam_auth",
@@ -542,14 +543,30 @@ def password_refresh_enabled(setting: object) -> bool:
     return _coerces_to_true(os.environ.get("REDIS_PASSWORD_REFRESH"))
 
 
-def resolve_secret_references(params: Mapping[str, object], keeps_password_reference: bool) -> Mapping[str, object]:
-    """Resolve the `os.environ/` references in a Redis config. A password that password refresh re-reads by name
-    stays a reference."""
+def _reference_name(value: object) -> str | None:
+    if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX):
+        return value.removeprefix(_SECRET_REFERENCE_PREFIX)
+    return None
+
+
+def refreshed_reference_key(
+    params: Mapping[str, object], password_key: str = "password", url_key: str = "url"
+) -> str | None:
+    """The setting whose `os.environ/` reference password refresh re-reads: the password, or the url when no
+    password is set."""
+    if _reference_name(params.get(password_key)) is not None:
+        return password_key
+    if params.get(password_key) is None and _reference_name(params.get(url_key)) is not None:
+        return url_key
+    return None
+
+
+def resolve_secret_references(params: Mapping[str, object], kept_reference: str | None) -> Mapping[str, object]:
+    """Resolve the `os.environ/` references in a Redis config, except `kept_reference`, the setting password
+    refresh re-reads by name."""
     return {
         key: get_secret(value)
-        if isinstance(value, str)
-        and value.startswith(_SECRET_REFERENCE_PREFIX)
-        and not (key == "password" and keeps_password_reference)
+        if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX) and key != kept_reference
         else value
         for key, value in params.items()
     }
@@ -559,6 +576,11 @@ def _read_refreshed_password(secret_name: str) -> str | None:
     if secret_manager_would_be_consulted(secret_name):
         return read_secret_from_manager(secret_name)
     return os.environ.get(secret_name)
+
+
+def _read_refreshed_url_password(secret_name: str) -> str | None:
+    url: Final = _read_refreshed_password(secret_name)
+    return None if url is None else _url_credentials({"url": url})[1]
 
 
 _SECRET_MANAGER_READ_CACHES: Final = MappingProxyType(
@@ -595,15 +617,24 @@ def secret_manager_cache_warning(
 
 
 @lru_cache(maxsize=None)
-def _refreshing_password_provider(secret_name: str, username: str | None) -> RefreshingPasswordCredentialProvider:
+def _refreshing_password_provider(
+    secret_name: str, username: str | None, holds_a_url: bool = False
+) -> RefreshingPasswordCredentialProvider:
     cache_warning: Final = secret_manager_cache_warning(
         configured_key_management_system(), REDIS_PASSWORD_REFRESH_SECONDS
     )
-    if cache_warning is not None and secret_manager_would_be_consulted(secret_name):
+    reads_the_manager: Final = secret_manager_would_be_consulted(secret_name)
+    if cache_warning is not None and reads_the_manager:
         _warn_once(cache_warning)
+    if not reads_the_manager:
+        _warn_once(
+            f"Redis password_refresh reads {secret_name} from the process environment, which does not change while "
+            f"the proxy runs. Set key_management_system, and list {secret_name} in hosted_keys when hosted_keys is "
+            "set, so the refresh reads the secret manager."
+        )
     return RefreshingPasswordCredentialProvider(
         secret_name=secret_name,
-        read=_read_refreshed_password,
+        read=_read_refreshed_url_password if holds_a_url else _read_refreshed_password,
         refresh_seconds=REDIS_PASSWORD_REFRESH_SECONDS,
         username=username,
     )
@@ -614,16 +645,16 @@ def _warn_once(message: str) -> None:
     verbose_logger.warning(message)
 
 
-def _refreshed_secret_name(configured_password: object) -> str | None:
-    if configured_password is None:
-        return _DEFAULT_PASSWORD_SECRET
-    if isinstance(configured_password, str) and configured_password.startswith(_SECRET_REFERENCE_PREFIX):
-        return configured_password.removeprefix(_SECRET_REFERENCE_PREFIX)
-    _warn_once(
-        "Redis password_refresh is on, but a Redis client was given its password as a fixed value instead of an "
-        "os.environ/ reference, so that password cannot be re-read and stays fixed."
-    )
-    return None
+def _refreshed_secret_name(configured: object, default: str, what: str) -> str | None:
+    if configured is None:
+        return default
+    reference: Final = _reference_name(configured)
+    if reference is None:
+        _warn_once(
+            f"Redis password_refresh is on, but a Redis client was given its {what} as a fixed value instead of an "
+            "os.environ/ reference, so that password cannot be re-read and stays fixed."
+        )
+    return reference
 
 
 _URL_QUERY_CREDENTIALS: Final = frozenset({"username", "password"})
@@ -651,31 +682,39 @@ def _url_without_query_credentials(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
 
 
-def _with_refreshing_password(merged: Mapping[str, object], configured_password: object) -> Mapping[str, object]:
-    password: Final = _setting_text(merged, "password")
-    url_username, url_password = _url_credentials(merged)
-    if password is None and url_password:
-        _warn_once(
-            "Redis password_refresh is on, but the password is inside the Redis url, so it cannot be re-read and "
-            "stays fixed. Set the password as its own os.environ/ reference to refresh it."
-        )
-    names_a_secret: Final = isinstance(configured_password, str) and configured_password.startswith(
-        _SECRET_REFERENCE_PREFIX
-    )
-    if password is None and (url_password or not names_a_secret):
-        return merged
-    secret_name: Final = _refreshed_secret_name(configured_password)
-    if secret_name is None:
-        return merged
-    provider: Final = _refreshing_password_provider(secret_name, _setting_text(merged, "username") or url_username)
-    if password is not None:
-        provider.seed(password)
+def _with_provider(
+    merged: Mapping[str, object], provider: RefreshingPasswordCredentialProvider
+) -> Mapping[str, object]:
     url: Final = _setting_text(merged, "url")
     return {
         **{k: v for k, v in merged.items() if k != "password"},
-        **({} if url is None else {"url": _url_without_query_credentials(url)}),
+        **({} if url is None else {"url": _url_without_userinfo(_url_without_query_credentials(url))}),
         "credential_provider": provider,
     }
+
+
+def _with_refreshing_password(
+    merged: Mapping[str, object], configured_password: object, configured_url: object
+) -> Mapping[str, object]:
+    password: Final = _setting_text(merged, "password")
+    url_username, url_password = _url_credentials(merged)
+    username: Final = _setting_text(merged, "username") or url_username
+    if password is None and url_password:
+        url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
+        if url_secret is None:
+            return merged
+        url_provider: Final = _refreshing_password_provider(url_secret, username, holds_a_url=True)
+        url_provider.seed(url_password)
+        return _with_provider(merged, url_provider)
+    if password is None and _reference_name(configured_password) is None:
+        return merged
+    secret_name: Final = _refreshed_secret_name(configured_password, _DEFAULT_PASSWORD_SECRET, "password")
+    if secret_name is None:
+        return merged
+    provider: Final = _refreshing_password_provider(secret_name, username)
+    if password is not None:
+        provider.seed(password)
+    return _with_provider(merged, provider)
 
 
 def merge_redis_kwargs(
@@ -741,7 +780,7 @@ def merge_redis_kwargs(
     iam_enabled: Final = gcp_enabled or azure_enabled or _coerces_to_true(layered.get("aws_iam_auth"))
     if iam_enabled or not password_refresh_enabled(env_overrides.get(_PASSWORD_REFRESH_SETTING)):
         return merged
-    return dict(_with_refreshing_password(merged, env_overrides.get("password")))
+    return dict(_with_refreshing_password(merged, env_overrides.get("password"), env_overrides.get("url")))
 
 
 def _get_redis_client_logic(**env_overrides: object) -> dict[str, object]:

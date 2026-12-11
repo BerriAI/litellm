@@ -14150,6 +14150,44 @@ def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_varia
     ) == (expected, expected)
 
 
+@pytest.mark.parametrize(
+    ("router_settings", "environment_variables", "expected"),
+    [
+        pytest.param(
+            {"cache_kwargs": {"password_refresh": True}}, {}, "os.environ/ROUTER_REDIS_PASSWORD", id="cache_kwargs"
+        ),
+        pytest.param({}, {"REDIS_PASSWORD_REFRESH": "true"}, "os.environ/ROUTER_REDIS_PASSWORD", id="config switch"),
+        pytest.param({}, {}, "read-at-startup", id="refresh off"),
+    ],
+)
+def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
+    router_settings, environment_variables, expected
+):
+    raw_router = {
+        "redis_host": "router-redis",
+        "redis_port": 6379,
+        "redis_password": "os.environ/ROUTER_REDIS_PASSWORD",
+    }
+    raw = {"router_settings": {**raw_router, **router_settings}, "environment_variables": environment_variables}
+    resolved = {**raw, "router_settings": {**raw["router_settings"], "redis_password": "read-at-startup"}}
+
+    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["router_settings"]["redis_password"] == expected
+    assert config["router_settings"]["redis_host"] == "router-redis"
+
+
+def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password():
+    block = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True}
+    raw = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
+    resolved = _redis_blocks_config({**block, "url": "resolved-url"}, {"url": "resolved-url", "password": "resolved"})
+
+    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["litellm_settings"]["cache_params"]["url"] == "os.environ/CACHE_REDIS_URL"
+    assert config["general_settings"]["coordination_redis"] == {"url": "resolved-url", "password": "resolved"}
+
+
 def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved():
     """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
     name, and it must load the way it did before the refresh existed."""

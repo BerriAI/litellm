@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as ReadStillRunning
 from typing import TYPE_CHECKING, Final, Protocol
 from urllib.parse import urlencode
 
@@ -129,11 +132,32 @@ class GCPIAMCredentialProvider(CredentialProvider):
         return (token,)
 
 
+_SLOW_READ_WAIT_SECONDS: Final = 1.0
+
+
+class _ReadThread(threading.local):
+    repeats_a_failed_read: bool = False
+
+
+_READ_THREAD: Final = _ReadThread()
+
+
+class _OneLogPerOutage(logging.Filter):
+    """Drops what a secret manager client logs while a password refresh repeats a read that already failed."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _READ_THREAD.repeats_a_failed_read
+
+
+verbose_logger.addFilter(_OneLogPerOutage())
+
+
 class RefreshingPasswordCredentialProvider(CredentialProvider):
     """Re-reads a static Redis password by its secret name, so a rotated password reaches every new connection.
 
-    A password is reused for `refresh_seconds`. One caller reads at a time. The rest use the last password read,
-    or wait for the read when there is none yet. A read that fails or finds nothing keeps the last password read.
+    A password is reused for `refresh_seconds`. One read runs at a time, on its own thread. A connection waits for
+    it when no password was read yet, and otherwise for at most `read_wait_seconds` before it goes on with the last
+    password read. A read that fails or finds nothing keeps the last password read, and an outage is logged once.
     """
 
     def __init__(
@@ -143,15 +167,18 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         refresh_seconds: float,
         username: str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        read_wait_seconds: float = _SLOW_READ_WAIT_SECONDS,
     ) -> None:
         self._secret_name: Final = secret_name
         self._read: Final = read
         self._refresh_seconds: Final = refresh_seconds
         self._username: Final = username
         self._clock: Final = clock
+        self._read_wait_seconds: Final = read_wait_seconds
         self._lock: Final = threading.Lock()
         self._held: tuple[str, float] | None = None
         self._read_is_failing: bool = False
+        self._reading: Future[str] | None = None
 
     def seed(self, password: str) -> None:
         """Start from a password the caller already read, unless one is held."""
@@ -164,39 +191,62 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         return held[0] if held is not None and self._clock() < held[1] else None
 
     def _read_outcome(self) -> tuple[str | None, str]:
+        _READ_THREAD.repeats_a_failed_read = self._read_is_failing
         try:
-            return self._read(self._secret_name) or None, "the secret has no value"
+            return self._read(self._secret_name) or None, "the read returned no value"
         except Exception as error:  # noqa: BLE001  # each secret manager client raises its own SDK's errors
             return None, type(error).__name__
+        finally:
+            _READ_THREAD.repeats_a_failed_read = False
+
+    def _kept(self, read: str | None, problem: str) -> str:
+        with self._lock:
+            if read is None and not self._read_is_failing:
+                verbose_logger.warning(
+                    "Redis password refresh could not read secret %s (%s). Keeping the last password read.",
+                    self._secret_name,
+                    problem,
+                )
+            self._read_is_failing = read is None
+            password: Final = read if read is not None else (None if self._held is None else self._held[0])
+            if password is None:
+                raise RuntimeError(f"Unable to read the Redis password from secret {self._secret_name}")
+            self._held = (password, self._clock() + self._refresh_seconds)
+            return password
+
+    def _run_read(self, reading: Future[str]) -> None:
+        try:
+            reading.set_result(self._kept(*self._read_outcome()))
+        except RuntimeError as error:
+            reading.set_exception(error)
+        finally:
+            with self._lock:
+                self._reading = None
+
+    def _started_read(self) -> Future[str]:
+        reading: Final = Future[str]()
+        self._reading = reading
+        threading.Thread(target=self._run_read, args=(reading,), name="redis-password-refresh", daemon=True).start()
+        return reading
 
     def _password(self) -> str:
         fresh: Final = self._fresh_password()
         if fresh is not None:
             return fresh
-        held: Final = self._held
-        if held is not None and not self._lock.acquire(blocking=False):
-            return held[0]
+        with self._lock:
+            fresh_now: Final = self._fresh_password()
+            if fresh_now is not None:
+                return fresh_now
+            held: Final = self._held
+            if self._reading is not None and held is not None:
+                return held[0]
+            reading: Final = self._reading or self._started_read()
         if held is None:
-            _ = self._lock.acquire()
+            return reading.result()
         try:
-            return self._fresh_password() or self._refreshed_password()
-        finally:
-            self._lock.release()
-
-    def _refreshed_password(self) -> str:
-        read, problem = self._read_outcome()
-        if read is None and not self._read_is_failing:
-            verbose_logger.warning(
-                "Redis password refresh could not read secret %s (%s). Keeping the last password read.",
-                self._secret_name,
-                problem,
-            )
-        self._read_is_failing = read is None
-        password: Final = read if read is not None else (None if self._held is None else self._held[0])
-        if password is None:
-            raise RuntimeError(f"Unable to read the Redis password from secret {self._secret_name}")
-        self._held = (password, self._clock() + self._refresh_seconds)
-        return password
+            return reading.result(timeout=self._read_wait_seconds)
+        except ReadStillRunning:
+            return held[0]
 
     def _credentials(self, password: str) -> tuple[str] | tuple[str, str]:
         return (self._username, password) if self._username else (password,)
@@ -212,7 +262,8 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
     def read_credentials(self) -> tuple[str] | tuple[str, str]:
         """Credentials from a read made now, for a client that asks on a timer instead of once per connection."""
         with self._lock:
-            return self._credentials(self._refreshed_password())
+            reading: Final = self._reading or self._started_read()
+        return self._credentials(reading.result())
 
     def get_credentials(self) -> tuple[str] | tuple[str, str]:
         return self._credentials(self._password())
