@@ -123,7 +123,7 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         "storage_url": None,
         "updated_at": revision,
         "shares": [],
-        "pages": [SimpleNamespace(html="<p>v1</p>")],
+        "pages": [SimpleNamespace(html="<p>v1</p>", markdown=None)],
     }
     assert published == Artifact(
         artifact_id=published.artifact_id,
@@ -694,6 +694,22 @@ async def test_a_publish_that_lands_between_the_limit_check_and_the_write_still_
 
     assert "You already have 1 artifacts" in _refusal(refused)
     assert [row.title for row in prisma.db.litellm_artifacttable.rows.values()] == ["landed first"]
+
+
+@pytest.mark.asyncio
+async def test_bucket_markdown_keeps_its_source_and_replaced_objects_are_removed(monkeypatch):
+    prisma = fake_prisma()
+    settings = s3_settings()
+    source = "    indented & <b>literal</b>\n"
+    with fake_s3(monkeypatch) as objects:
+        published = await _publish(prisma, config=settings, html=None, markdown=source)
+        original = await service.opened(prisma, settings, OWNER, published.artifact_id)
+        assert original is not None and original.markdown == source and original.html == ""
+        assert b"<b>" not in next(iter(objects.values()))
+        await _publish(prisma, config=settings, artifact_id=published.artifact_id, html="<p>Replacement</p>")
+        replacement = await service.opened(prisma, settings, OWNER, published.artifact_id)
+        assert replacement is not None and replacement.markdown is None and replacement.html == "<p>Replacement</p>"
+        assert list(objects.values()) == [b"<p>Replacement</p>"]
 
 
 @pytest.mark.asyncio

@@ -90,6 +90,29 @@ describe("Artifact viewer page", () => {
     expect(asked).toEqual(["/artifact/art-1"]);
   });
 
+  it("opens a Markdown document with nested sections, distinct duplicate headings, and inert author content", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        html: "",
+        content_hash: "a".repeat(64),
+        markdown:
+          "# Review\n\n## Results\n\n### Timing\n\nFirst sample.\n\n## Results\n\n![Chart](https://example.org/chart.png) [Source](https://example.org) <b>literal</b>",
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByRole("heading", { name: "Review" })).toBeVisible();
+    expect(screen.getByText(/<b>literal<\/b>/)).toBeVisible();
+    expect(screen.queryByRole("img", { name: "Chart" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Source" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Outline" }));
+    const results = await screen.findAllByRole("link", { name: "Results" });
+    expect(results.map((link) => link.getAttribute("href"))).toEqual(["#section-results", "#section-results-1"]);
+    expect(screen.getByRole("link", { name: "Timing" })).toHaveAttribute("href", "#section-timing");
+  });
+
   it("falls back to the owner's user id in the notice when the owner has no email", async () => {
     answers["/artifact/art-1"] = { status: 200, body: { ...ARTIFACT, owner_user_email: null } };
 

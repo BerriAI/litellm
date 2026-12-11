@@ -2010,6 +2010,14 @@
         "actions": "操作"
       }
     },
+    "reader": {
+      "outline": "大纲",
+      "linkSelection": "链接到所选文本",
+      "copied": "段落链接已复制",
+      "address": "请从地址栏复制段落链接。",
+      "stale": "此文档在创建段落链接后已更改。",
+      "author": "由 {{owner}} 发布"
+    },
     "viewer": {
       "loading": "正在加载制品…",
       "notice": "此页面由用户 {{owner}} 通过此网关发布，并非网关本身提供。切勿在此页面输入密码或 API 密钥。",

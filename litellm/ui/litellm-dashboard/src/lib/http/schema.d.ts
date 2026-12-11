@@ -45431,8 +45431,12 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /** Content Hash */
+            content_hash?: string | null;
             /** Html */
             html: string;
+            /** Markdown */
+            markdown?: string | null;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */

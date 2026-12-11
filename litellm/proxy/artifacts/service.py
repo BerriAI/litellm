@@ -1,16 +1,16 @@
-"""Artifacts: HTML pages an agent publishes through the gateway's MCP tools and people open in the dashboard.
+"""Artifacts: HTML pages and Markdown documents an agent publishes through the gateway's MCP tools and people open in the dashboard.
 
 Three rules keep this small. A key is its user, as everywhere else on the gateway, so whoever holds a user's key
 can do what that user can. The database removes an artifact with its owner and an invite with its invited user,
 through foreign keys. A page kept in S3 or Azure Blob that could not be deleted is logged and left behind."""
 
-import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
+from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -54,6 +54,7 @@ MAX_SHARE_CHANGES: Final = 10
 _MATCHES_SHOWN: Final = 5
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
+_MARKDOWN_OBJECT: Final = TypeAdapter(str)
 _WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
@@ -130,17 +131,6 @@ class PublishRequest(BaseModel):
             raise ValueError(f"the page is larger than {MAX_ARTIFACT_BYTES} bytes")
         return content
 
-    async def page_html(self) -> str | Refused:
-        if self.html is not None:
-            return self.html
-        assert self.markdown is not None
-        from litellm.proxy.artifacts.markdown import render_markdown
-
-        page: Final = await asyncio.to_thread(render_markdown, self.markdown, self.title)
-        if len(page.encode()) > MAX_ARTIFACT_BYTES:
-            return Refused(f"The rendered page is larger than {MAX_ARTIFACT_BYTES} bytes.")
-        return page
-
 
 class ArtifactSharingUpdate(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
@@ -180,6 +170,8 @@ class Artifact(BaseModel):
 
 class OpenedArtifact(Artifact):
     html: str
+    markdown: str | None = None
+    content_hash: str | None = None
     allow_public_links: bool = False
     allow_sharing_with_everyone: bool = False
 
@@ -402,17 +394,24 @@ def _storage_holding(storage_url: str, settings: ArtifactSettings) -> BaseFileSt
 
 
 async def _stored(
-    settings: ArtifactSettings, artifact_id: str, html: str, *, replacing: bool
+    settings: ArtifactSettings, artifact_id: str, request: PublishRequest, *, replacing: bool
 ) -> Mapping[str, object] | Refused:
     """What to write so the artifact holds this page: its page row in Postgres, or where it went in object
     storage. ``replacing`` clears the page row an earlier version left."""
     cleared: Final[Mapping[str, object]] = {"deleteMany": {}} if replacing else {}
     if settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME:
-        return {"storage_url": None, "pages": {**cleared, "create": [{"html": html}]}}
+        page: Final = {"html": request.html or "", "markdown": request.markdown}
+        return {"storage_url": None, "pages": {**cleared, "create": [page]}}
+    if request.markdown is None:
+        assert request.html is not None
+        extension, content = "html", request.html.encode()
+    else:
+        # Older gateways display every object as HTML. Escape markup in the JSON string for rolling upgrades.
+        extension, content = "json", _MARKDOWN_OBJECT.dump_json(request.markdown).replace(b"<", b"\\u003c")
     try:
         storage_url: Final = await _object_storage(settings).upload_file(
-            html.encode(),
-            f"{artifact_id}.html",
+            content,
+            f"{artifact_id}.{extension}",
             _STORED_CONTENT_TYPE,
             path_prefix="artifacts" if settings.storage_backend == "azure_storage" else artifact_id,
             file_naming_strategy="uuid",
@@ -860,10 +859,7 @@ async def prepare_publish(
     )
 
     async def save() -> Artifact | Refused:
-        page: Final = await request.page_html()
-        if isinstance(page, Refused):
-            return page
-        stored: Final = await _stored(settings, artifact_id, page, replacing=existing is not None)
+        stored: Final = await _stored(settings, artifact_id, request, replacing=existing is not None)
         if isinstance(stored, Refused):
             return stored
         fields: Final = {
@@ -1027,16 +1023,22 @@ async def _visible_page(
 async def _open_revision(
     row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
 ) -> OpenedArtifact:
-    html: Final = (
-        "".join(page.html for page in row.pages or ())
-        if row.storage_url is None
-        else (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
-    )
+    if row.storage_url is None:
+        html, markdown = next(((page.html, page.markdown) for page in row.pages or ()), ("", None))
+    else:
+        content: Final = await _storage_holding(row.storage_url, settings).download_file(row.storage_url)
+        html, markdown = (
+            ("", _MARKDOWN_OBJECT.validate_json(content))
+            if row.storage_url.endswith(".json")
+            else (content.decode(), None)
+        )
     artifact: Final = _as_artifact(row, viewer, sharing)
     return OpenedArtifact.model_validate(
         {
             **artifact.model_dump(),
             "html": html,
+            "markdown": markdown,
+            "content_hash": sha256(markdown.encode()).hexdigest() if markdown is not None else None,
             "allow_public_links": sharing.opens_public_links if artifact.can_edit else False,
             "allow_sharing_with_everyone": sharing.opens_to_everyone if artifact.can_edit else False,
         }

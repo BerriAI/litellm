@@ -23,6 +23,7 @@ import { getRequestBaseUrl } from "@/lib/http/runtime";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
+import { MarkdownReader } from "./MarkdownReader";
 
 function Message({ title, body }: { title: string; body?: string }) {
   const { t } = useTranslation();
@@ -73,27 +74,42 @@ function ArtifactFrameView({
     },
   });
 
+  const share = artifact.can_edit && (
+    <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
+      <Share2 />
+      {t("artifacts.table.actions.share")}
+    </Button>
+  );
+  const owner = artifact.owner_user_email || artifact.owner_user_id;
   return (
-    <div className="flex h-screen flex-col">
-      <div
-        role="note"
-        className="flex flex-none items-center justify-between gap-3 border-b bg-muted px-3 py-1.5 text-xs text-foreground"
-      >
-        <span>{t("artifacts.viewer.notice", { owner: artifact.owner_user_email || artifact.owner_user_id })}</span>
-        {artifact.can_edit && (
-          <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
-            <Share2 />
-            {t("artifacts.table.actions.share")}
-          </Button>
-        )}
-      </div>
-      <iframe
-        title={t("artifacts.viewer.frameTitle", { title: artifact.title })}
-        className="min-h-0 w-full flex-1 border-0"
-        sandbox="allow-scripts"
-        referrerPolicy="no-referrer"
-        srcDoc={artifactFrameDocument(artifact.html)}
-      />
+    <>
+      {artifact.markdown != null && artifact.content_hash ? (
+        <MarkdownReader
+          key={artifact.content_hash}
+          source={artifact.markdown}
+          fingerprint={artifact.content_hash}
+          title={artifact.title}
+          notice={t("artifacts.reader.author", { owner })}
+          share={share}
+        />
+      ) : (
+        <div className="flex h-screen flex-col">
+          <div
+            role="note"
+            className="flex flex-none items-center justify-between gap-3 border-b bg-muted px-3 py-1.5 text-xs text-foreground"
+          >
+            <span>{t("artifacts.viewer.notice", { owner })}</span>
+            {share}
+          </div>
+          <iframe
+            title={t("artifacts.viewer.frameTitle", { title: artifact.title })}
+            className="min-h-0 w-full flex-1 border-0"
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            srcDoc={artifactFrameDocument(artifact.html)}
+          />
+        </div>
+      )}
       {artifact.can_edit && (
         <ArtifactShareDialog
           scope={scope}
@@ -108,7 +124,7 @@ function ArtifactFrameView({
           }}
         />
       )}
-    </div>
+    </>
   );
 }
 
