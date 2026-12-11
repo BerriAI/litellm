@@ -7,7 +7,7 @@ from itertools import chain, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Required
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 
@@ -52,6 +52,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -412,6 +413,31 @@ def apply_grounding_request_counts(
 _ChunkT = TypeVar("_ChunkT")
 
 
+class _ChoiceLogprobsView(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+    logprobs: ChoiceLogprobs | None = None
+
+
+class _ChunkLogprobsView(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+    choices: tuple[_ChoiceLogprobsView, ...] = ()
+
+
+def _first_choice_logprobs(chunk: object) -> ChoiceLogprobs | None:
+    try:
+        choices: Final = _ChunkLogprobsView.model_validate(chunk).choices
+    except ValidationError:
+        return None
+    return choices[0].logprobs if choices else None
+
+
+def _streamed_chat_logprobs(chunks: Sequence[object]) -> ChoiceLogprobs | None:
+    sent: Final = tuple(logprobs for logprobs in map(_first_choice_logprobs, chunks) if logprobs is not None)
+    if not sent:
+        return None
+    return ChoiceLogprobs(content=_joined_or_none(logprobs.content for logprobs in sent))
+
+
 class ChunkProcessor:
     def __init__(self, chunks: list, messages: Sequence[object] | None = None):
         self.chunks = self._sort_chunks(chunks)
@@ -578,6 +604,7 @@ class ChunkProcessor:
     def build_base_choice(index: int, chunks: Sequence["_BaseChunk"]) -> Choices:
         choices: Final = tuple(chain.from_iterable(chunk.get("choices") or () for chunk in chunks))
         provider_specific_fields: Final = _last_provider_specific_fields(choices)
+        logprobs: Final = _streamed_chat_logprobs(chunks)
         return Choices(
             index=index,
             finish_reason=ChunkProcessor._finish_reason_of_chunks(
@@ -586,6 +613,7 @@ class ChunkProcessor:
             message={"role": ChunkProcessor._get_role_from_chunks(chunks), "content": ""},
             provider_specific_fields=dict(provider_specific_fields) if provider_specific_fields is not None else None,
             **_streamed_vllm_choice_fields(choices),
+            **(MappingProxyType({"logprobs": logprobs}) if logprobs is not None else MappingProxyType({})),
         )
 
     @staticmethod
@@ -626,6 +654,7 @@ class ChunkProcessor:
         model: Final = ChunkProcessor._get_model_from_chunks(chunks, first_chunk_model)
         system_fingerprint: Final = chunk.get("system_fingerprint", None)
         service_tier: Final = ChunkProcessor._get_service_tier_from_chunks(chunks)
+        logprobs: Final = _streamed_chat_logprobs(chunks)
 
         role: Final = ChunkProcessor._get_role_from_chunks(chunks)
         finish_reason: Final = ChunkProcessor._finish_reason_of_chunks(chunks)
@@ -663,6 +692,11 @@ class ChunkProcessor:
                                 dict(single_choice_fields) if single_choice_fields is not None else None
                             ),
                             **_streamed_vllm_choice_fields(_first_choices(chunks)),
+                            **(
+                                MappingProxyType({"logprobs": logprobs})
+                                if logprobs is not None
+                                else MappingProxyType({})
+                            ),
                         }
                     ]
                 ),
