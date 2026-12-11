@@ -522,6 +522,9 @@ class ZoomAIVoiceAgentBackend:
                 else:
                     self._zoom_refused_the_update()
                     await self._forward_held()
+            case {"type": "response.created"}:
+                self._speech_resample_state = None
+                self._speech_odd_byte = b""
             case {"type": "response.output_audio.delta", "delta": str(zoom_delta)}:
                 return _json({**ga_event, "delta": self._speech_at_ga_rate(zoom_delta)})
             case _:

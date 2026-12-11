@@ -692,6 +692,26 @@ async def test_zoom_speech_reaches_the_client_at_the_ga_24_khz_rate_without_a_se
 
 
 @pytest.mark.asyncio
+async def test_speech_from_an_answer_cut_off_mid_sample_never_bleeds_into_the_next_answer() -> None:
+    tone: Final = tuple(round(10000 * math.sin(2 * math.pi * 500 * index / 16000)) for index in range(1600))
+    cut_off_speech: Final = base64.b64encode(base64.b64decode(_pcm16(tone))[:3199]).decode()
+    next_answer: Final = json.dumps({"type": "response.output_audio.delta", "item_id": "item_2", "delta": _pcm16(tone)})
+    backend: Final = ZoomAIVoiceAgentBackend(
+        _FakeZoomSocket(
+            json.dumps({"type": "response.output_audio.delta", "item_id": "item_1", "delta": cut_off_speech}),
+            json.dumps({"type": "response.created", "response": {"id": "resp_2"}}),
+            next_answer,
+        )
+    )
+    alone: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket(next_answer))
+
+    await backend.recv()
+    await backend.recv()
+
+    assert await backend.recv() == await alone.recv()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", ("response.created", "response.done"))
 async def test_response_events_name_the_24_khz_rate_the_client_hears(event_type: str) -> None:
     zoom_response: Final = {
