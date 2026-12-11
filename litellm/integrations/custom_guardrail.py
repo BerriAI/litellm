@@ -1894,8 +1894,8 @@ class CustomGuardrail(CustomLogger):
         raise e
 
     def _inputs_were_modified(self, original_inputs: Mapping[str, object], response: Mapping[str, object]) -> bool:
-        """True when any content key of either mapping differs between them (mask), False otherwise (allow)."""
-        compared_keys: Final = (original_inputs.keys() | response.keys()) - _STREAM_CONTROL_KEYS
+        """True when any returned content key differs from the original input (mask), False otherwise (allow)."""
+        compared_keys: Final = response.keys() - _STREAM_CONTROL_KEYS
         return any(original_inputs.get(key) != response.get(key) for key in compared_keys)
 
     def mask_content_in_string(
