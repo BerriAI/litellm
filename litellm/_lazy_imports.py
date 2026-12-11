@@ -62,12 +62,12 @@ _LAZY_ATTRIBUTE: Final = TypeAdapter(object)
 
 
 def _cached(namespace: str, name: str) -> object:
-    namespace_attributes: Final[Mapping[str, object]] = MappingProxyType(vars(sys.modules[namespace]))
+    namespace_attributes: Final[Mapping[str, object]] = MappingProxyType(vars(importlib.import_module(namespace)))
     return namespace_attributes.get(name, _NOT_LOADED)
 
 
 def _cache(namespace: str, name: str, value: object) -> object:
-    setattr(sys.modules[namespace], name, value)
+    setattr(importlib.import_module(namespace), name, value)
     return value
 
 

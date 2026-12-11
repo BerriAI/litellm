@@ -148,3 +148,35 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+_FIRST_USES_IN_A_FRESH_PROCESS: Final = {
+    "a litellm.utils name imported from litellm": (
+        "from litellm import get_supported_openai_params\n"
+        "print('temperature' in get_supported_openai_params('gpt-4o', custom_llm_provider='openai'))\n"
+    ),
+    "an interaction bridged to the Responses API": (
+        "from litellm.interactions.litellm_responses_transformation.handler import (\n"
+        "    LiteLLMResponsesInteractionsHandler,\n"
+        ")\n"
+        "response = LiteLLMResponsesInteractionsHandler().interactions_api_handler(\n"
+        "    model='gpt-4o-mini', input='hi', optional_params={}, mock_response='pong', api_key='unused'\n"
+        ")\n"
+        "print(response.outputs == [{'type': 'text', 'text': 'pong'}])\n"
+    ),
+    "litellm.utils without the gateway's JSON parser": (
+        "import sys\n"
+        "sys.modules['meteorjson'] = None\n"
+        "import litellm.utils\n"
+        "print(bool(litellm.utils.get_bundled_model_cost_map()))\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("script", _FIRST_USES_IN_A_FRESH_PROCESS.values(), ids=_FIRST_USES_IN_A_FRESH_PROCESS)
+def test_first_use_works_in_fresh_process(script: str):
+    result: Final = run_child_interpreter(
+        script, env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "True"
