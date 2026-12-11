@@ -616,8 +616,9 @@ def test_responses_websocket_bills_completed_svg_authoring(
 
 @pytest.mark.parametrize("websocket", [False, True])
 @pytest.mark.parametrize("custom_author_rates", [False, True])
+@pytest.mark.parametrize("routing_prefix", ["", "responses/"], ids=["bare", "responses-prefix"])
 def test_responses_svg_author_uses_deployment_rates_before_list_price(
-    local_model_cost_map: None, websocket: bool, custom_author_rates: bool
+    local_model_cost_map: None, websocket: bool, custom_author_rates: bool, routing_prefix: str
 ) -> None:
     author: Final = "gpt-6-luna"
     author_group: Final = "svg-author"
@@ -626,7 +627,7 @@ def test_responses_svg_author_uses_deployment_rates_before_list_price(
         model_list=[
             {
                 "model_name": author_group,
-                "litellm_params": {"model": f"openai/{author}"},
+                "litellm_params": {"model": f"openai/{routing_prefix}{author}"},
                 "model_info": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.003}
                 if custom_author_rates
                 else {},

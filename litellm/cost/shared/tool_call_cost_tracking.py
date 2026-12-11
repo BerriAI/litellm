@@ -90,7 +90,7 @@ def _deployment_serves_svg_author(deployment: Mapping[str, object], reported_mod
     prefix, slash, upstream_model = model.partition("/")
     if slash and prefix != provider:
         return False
-    author: Final = upstream_model if slash else model
+    author: Final = upstream_model.removeprefix("responses/") if slash else model
     reported: Final = reported_model.removeprefix(f"{provider}/")
     return re.fullmatch(rf"{re.escape(author)}(-\d{{4}}-\d{{2}}-\d{{2}})?", reported) is not None
 
