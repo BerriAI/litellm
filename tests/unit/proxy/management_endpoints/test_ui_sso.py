@@ -10624,6 +10624,25 @@ async def test_cli_callback_checks_the_configured_team_on_the_writer_before_prov
 
 
 @pytest.mark.asyncio
+async def test_cli_membership_only_callback_returns_503_when_account_lookup_fails(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    flow: Final = {CLI_SSO_DEFAULT_TEAM_ID: "company-team"}
+    kwargs: Final = _cli_callback_kwargs(flow)
+    prisma: Final = kwargs["prisma_client"]
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[LiteLLM_TeamTable(team_id="company-team")]
+    )
+    rust_auth_stores.user.error = RuntimeError("user lookup failed")
+
+    with pytest.raises(HTTPException) as error:
+        await _complete_cli_sso_callback_session(**kwargs)
+
+    assert (error.value.status_code, error.value.detail) == (503, "User membership is temporarily unavailable")
+    assert "session_data" not in flow
+
+
+@pytest.mark.asyncio
 async def test_cli_completion_drops_teams_whose_rows_no_longer_exist():
     """A membership pointing at a deleted team must not be offered for selection.
 

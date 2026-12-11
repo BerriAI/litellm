@@ -162,6 +162,7 @@ from litellm.proxy.utils import (
     get_server_root_path,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SSOConfigRepository
@@ -2092,15 +2093,8 @@ async def get_existing_user_info_from_db(
     proxy_logging_obj: ProxyLogging,
     raise_database_outage: bool = False,
     email_verified: bool | None = None,
-    read_only: bool = False,
 ) -> LiteLLM_UserTable | None:
     try:
-        if read_only:
-            return (
-                None
-                if user_id is None
-                else await find_sso_user_read_only(prisma_client, user_id, user_email, email_verified)
-            )
         user_info = await get_user_object(
             user_id=user_id,
             user_email=user_email,
@@ -2150,8 +2144,6 @@ async def get_user_info_from_db(
     user_email: str | None,
     user_defined_values: SSOUserDefinedValues | None,
     alternate_user_id: str | None = None,
-    *,
-    provision_user: bool = True,
 ) -> LiteLLM_UserTable | NewUserResponse | None:
     mapped_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
     resolved_by_database_only: Final = user_defined_values is not None and (
@@ -2179,15 +2171,11 @@ async def get_user_info_from_db(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
-                raise_database_outage=resolved_by_database_only or not provision_user,
+                raise_database_outage=resolved_by_database_only,
                 email_verified=email_verified,
-                read_only=not provision_user,
             )
             if user_info is not None:
                 break
-
-        if not provision_user:
-            return user_info
 
         verbose_proxy_logger.debug(
             "user_info: %s; litellm.default_internal_user_params: %s", user_info, litellm.default_internal_user_params
@@ -2222,8 +2210,6 @@ async def get_user_info_from_db(
     except _SSOUserAdmissionError:
         raise
     except Exception as e:
-        if not provision_user and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
-            raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from e
         if resolved_by_database_only and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
             verbose_proxy_logger.exception("SSO login failed: the database could not resolve the account: %s", e)
             raise HTTPException(status_code=500, detail="Failed to retrieve user information from SSO") from e
@@ -2312,30 +2298,84 @@ def _build_sso_user_update_data(
 async def _sync_admitted_cli_sso_user(
     prisma_client: PrismaClient,
     result: CustomOpenID | _SsoUserNames | Mapping[str, object],
-    user_info: LiteLLM_UserTable | NewUserResponse,
-    user_id: str,
+    user_info: LiteLLM_UserTable,
+    sso_user_id: str,
     user_email: str | None,
     team_id: str,
 ) -> LiteLLM_UserTable:
+    user_id: Final = _require_sso_user_id(user_info.user_id)
     stored_email: Final = user_info.user_email
     email_taken: Final = await _sso_email_taken(prisma_client, user_email, user_id, stored_email)
     update_data: Final = _build_sso_user_update_data(
         result=result,
         user_email=stored_email if email_taken else user_email,
         user_id=user_id,
-        existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
+        existing_user_alias=user_info.user_alias,
     )
+    repository: Final = UserRepository(prisma_client, use_writer=True)
+    stored_sso_id: Final = user_info.sso_user_id
     try:
-        updated_user: Final = await UserRepository(prisma_client, use_writer=True).update(
-            user_id, update_data, id_field="user_id"
+        changed: Final = await repository.table.update_many(
+            where={"user_id": user_id, "sso_user_id": stored_sso_id},
+            data={**update_data, "sso_user_id": sso_user_id} if stored_sso_id is None else update_data,
         )
+        updated_user: Final = await repository.find_by_id(user_id) if changed else None
     except Exception as error:
+        if is_unique_violation(error):
+            raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id)) from error
         if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(error):
             raise HTTPException(status_code=503, detail="User information is temporarily unavailable") from error
         raise
     if updated_user is None:
         raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
     return updated_user
+
+
+async def _find_cli_sso_user_for_admission(
+    prisma_client: PrismaClient,
+    result: object,
+    alternate_user_id: str | None,
+) -> tuple[LiteLLM_UserTable, str] | None:
+    claims: Final[Mapping[str, object]] = (
+        cast(Mapping[str, object], result)  # cast-ok: read known keys from the IdP result
+        if isinstance(result, dict)
+        else {
+            "id": getattr(result, "id", None),
+            "email": getattr(result, "email", None),
+            "email_verified": getattr(result, "email_verified", None),
+        }
+    )
+    provider_id: Final = claims.get("id")
+    email: Final = claims.get("email")
+    email_verified: Final = read_email_verified(claims.get("email_verified"))
+    for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None):
+        try:
+            user: LiteLLM_UserTable | None = await find_sso_user_read_only(
+                prisma_client, sso_id, normalize_email(email) if isinstance(email, str) else None, email_verified
+            )
+        except Exception as error:
+            raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from error
+        if user is not None:
+            return user, sso_id
+    return None
+
+
+async def _admit_cli_sso_user(
+    prisma_client: PrismaClient,
+    result: CustomOpenID | Mapping[str, object],
+    alternate_user_id: str | None,
+    user_email: str | None,
+    team_id: str,
+) -> tuple[LiteLLM_UserTable, CliSsoTeamDetail]:
+    matched: Final = await _find_cli_sso_user_for_admission(prisma_client, result, alternate_user_id)
+    if matched is None:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
+    matched_user: Final = matched[0]
+    team: Final = await _require_claude_sso_team(prisma_client, _require_sso_user_id(matched_user.user_id), team_id)
+    user: Final = await _sync_admitted_cli_sso_user(
+        prisma_client, result, matched_user, matched[1], user_email, team_id
+    )
+    return user, team
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
@@ -2827,41 +2867,31 @@ async def _complete_cli_sso_callback_session(
         )
         raise HTTPException(status_code=403, detail=detail)
     user_email: Final = parsed_openid_result.get("user_email")
-    user_info: Final = await get_user_info_from_db(
-        result=result,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        user_email=user_email,
-        user_defined_values=user_defined_values,
-        alternate_user_id=user_id,
-        provision_user=not require_existing_membership,
+    typed_result: Final = cast(CustomOpenID | Mapping[str, object], result)  # cast-ok: OpenID is untyped in lint
+    admission: Final = (
+        await _admit_cli_sso_user(prisma_client, typed_result, user_id, user_email, default_team_id)
+        if default_team_id is not None and require_existing_membership
+        else None
     )
-    if user_info is None and default_team_id is not None and require_existing_membership:
-        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(default_team_id))
+    existing_team: Final = None if admission is None else admission[1]
+    user_info: Final = (
+        admission[0]
+        if admission is not None
+        else await get_user_info_from_db(
+            result=result,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            user_email=user_email,
+            user_defined_values=user_defined_values,
+            alternate_user_id=user_id,
+        )
+    )
     if user_info is None:
         if user_defined_values is not None:
             _require_sso_user_id(user_defined_values["user_id"])
         raise HTTPException(status_code=500, detail="Failed to retrieve user information from SSO")
     resolved_user_id: Final = _require_sso_user_id(user_info.user_id)
-
-    existing_team: Final = (
-        await _require_claude_sso_team(prisma_client, resolved_user_id, default_team_id)
-        if default_team_id is not None and require_existing_membership
-        else None
-    )
-    session_user: Final = (
-        await _sync_admitted_cli_sso_user(
-            prisma_client,
-            cast(_SsoUserNames | Mapping[str, object], result),  # cast-ok: OpenID is untyped in the lint environment
-            user_info,
-            resolved_user_id,
-            user_email,
-            default_team_id,
-        )
-        if default_team_id is not None and existing_team is not None
-        else user_info
-    )
 
     retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
     await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
@@ -2898,8 +2928,8 @@ async def _complete_cli_sso_callback_session(
         key=key,
         flow=flow,
         user_id=resolved_user_id,
-        user_role=session_user.user_role,
-        models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(session_user.models),
+        user_role=user_info.user_role,
+        models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(user_info.models),
         user_email=user_email,
         team_details=team_details,
         attribution_metadata=attribution_metadata,

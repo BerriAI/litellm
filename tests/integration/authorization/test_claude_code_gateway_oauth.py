@@ -815,6 +815,10 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
             return
 
         assert callback.status_code == 200, callback.text
+        if case == "member-by-email":
+            assert gateway.rows('SELECT sso_user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == [
+                {"sso_user_id": _USER_ID}
+            ]
         if case == "existing-member":
             assert gateway.rows('SELECT user_role FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == [
                 {"user_role": "internal_user"}
