@@ -6576,6 +6576,61 @@ class TestSemanticKeywordTierRules:
         )
         assert router._semantic_routelayer is first_layer
 
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_caller_does_not_trigger_a_second_route_index_build(self, basic_config):
+        import threading
+
+        class BlockingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.second_build_started = threading.Event()
+                self.release = threading.Event()
+
+            def embedding(self, input, model, **kwargs):
+                (self.second_build_started if self.first_build_started.is_set() else self.first_build_started).set()
+                self.release.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router = BlockingEmbeddingRouter()
+        router = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        disconnected_call = route()
+        assert await asyncio.to_thread(fake_router.first_build_started.wait, 30), "cold-start build never started"
+        disconnected_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await disconnected_call
+
+        next_call = route()
+        duplicate_build_started = await asyncio.to_thread(fake_router.second_build_started.wait, 0.5)
+        fake_router.release.set()
+        result = await next_call
+
+        assert not duplicate_build_started, "a second route-index build started while the first was still running"
+        assert result is not None
+        assert result.model == "o1-preview"
+        assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
 
 class TestSemanticConfigValidation:
     """Test config validation for semantic_keyword_matching."""

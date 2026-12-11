@@ -4234,21 +4234,22 @@ class ComplexityRouter(CustomLogger):
         self._semantic_routelayer = routelayer
         return routelayer
 
+    async def _build_semantic_routelayer_once(self) -> None:
+        async with self._semantic_routelayer_lock:
+            await asyncio.to_thread(self._get_or_create_semantic_routelayer)
+
     async def _ensure_semantic_routelayer(self) -> SemanticRouter:
         """Return the cached route layer, building it once under a lock if needed.
 
         The build embeds the static route utterances via the encoder's synchronous path,
-        so it runs in a worker thread to avoid blocking the event loop. A double-checked
-        asyncio lock ensures concurrent cold-start requests build it exactly once rather
-        than each firing duplicate embedding calls.
+        so it runs in a worker thread to avoid blocking the event loop. The lock is held by
+        a shielded build rather than by the caller, because a cancelled caller (e.g.
+        `cancel_on_disconnect`) can't stop the worker thread and would otherwise release
+        the lock mid-build, letting the next request start a duplicate build.
         """
-        if self._semantic_routelayer is not None:
-            return self._semantic_routelayer
-        async with self._semantic_routelayer_lock:
-            routelayer = self._semantic_routelayer
-            if routelayer is None:
-                routelayer = await asyncio.to_thread(self._get_or_create_semantic_routelayer)
-            return routelayer
+        if self._semantic_routelayer is None:
+            await asyncio.shield(self._build_semantic_routelayer_once())
+        return self._get_or_create_semantic_routelayer()
 
     async def _semantic_tier_override(
         self, user_message: str, request_kwargs: dict[str, object]
