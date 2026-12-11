@@ -114,6 +114,34 @@ def test_master_key_rotation_with_a_salt_key_keeps_db_models_and_credentials_wor
 
 
 @pytest.mark.timeout(300)
+def test_master_key_rotation_reencrypts_config_version_snapshots(gateway: Gateway, tmp_path: Path) -> None:
+    new_master_key: Final = uuid.uuid4().hex
+    snapshot: Final = json.dumps({"description": "saved configuration"})
+    encrypted: Final = json.dumps(encrypt_value_helper(snapshot, gateway.key))
+    with scratch_database() as database_url:
+        with owned_proxy(
+            gateway, tmp_path, {"DATABASE_URL": database_url}, remove_environment=("LITELLM_SALT_KEY",)
+        ) as proxy:
+            write_rows(
+                'INSERT INTO "LiteLLM_ConfigVersion" (entity_type, entity_id, version, snapshot, change_type, created_by) '
+                "VALUES ('mcp_server', 'shared', 1, %s::jsonb, 'create', 'admin'), "
+                "('mcp_server', 'shared', 2, %s::jsonb, 'update', 'admin'), "
+                "('guardrail', 'shared', 1, %s::jsonb, 'create', 'admin'), "
+                "('guardrail', 'other', 1, %s::jsonb, 'create', 'admin')",
+                (encrypted,) * 4,
+                database_url=database_url,
+            )
+            rotated: Final = proxy.post("/key/regenerate", {"key": gateway.key, "new_master_key": new_master_key})
+            assert rotated["key"] == new_master_key
+
+        rows: Final = read_rows('SELECT snapshot FROM "LiteLLM_ConfigVersion"', (), database_url=database_url)
+        assert (
+            tuple(decrypt_if_encrypted_with(string_value(row["snapshot"]), new_master_key) for row in rows)
+            == (snapshot,) * 4
+        )
+
+
+@pytest.mark.timeout(300)
 @pytest.mark.parametrize(
     ("salt_key", "reject_write"),
     [(None, None), (SALT_KEY, None), (None, "constraint"), (None, "skip")],

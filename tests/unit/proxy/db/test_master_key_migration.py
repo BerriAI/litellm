@@ -68,18 +68,20 @@ class _FakeDatabase:
                 if secret_column.table not in self.tables_missing_from_the_schema
             ]
         select = re.fullmatch(
-            r'SELECT "(\w+)", "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)( ORDER BY "\1" COLLATE "C")?', query
+            r'SELECT ("\w+"(?:, "\w+")*), "(\w+)" FROM "(\w+)" WHERE "\2" IS NOT NULL(.*?)( ORDER BY "\w+" COLLATE "C")?',
+            query,
         )
         assert select is not None, query
-        primary_key, column, table, row_filter, ordered = select.groups()
+        selected_keys, column, table, row_filter, ordered = select.groups()
+        keys = re.findall(r'"(\w+)"', selected_keys)
         assert row_filter in ("", f" AND \"{column}\"::text LIKE '%litellm_enc::%'")
         assert table not in self.tables_missing_from_the_schema, f'relation "{table}" does not exist'
         rows = [
-            {primary_key: row[primary_key], column: json.loads(json.dumps(row[column]))}
+            {**{key: row[key] for key in keys}, column: json.loads(json.dumps(row[column]))}
             for row in self.tables.get(table, [])
             if row.get(column) is not None and (not row_filter or "litellm_enc::" in json.dumps(row[column]))
         ]
-        return sorted(rows, key=lambda row: str(row[primary_key])) if ordered else rows
+        return sorted(rows, key=lambda row: str(row[keys[0]])) if ordered else rows
 
     async def execute_raw(self, query: str, *args: object) -> int:
         update = re.fullmatch(r'UPDATE "(\w+)" SET "(\w+)" = \$1(::jsonb|) WHERE "(\w+)" = \$2 AND "\2" = \$3\3', query)

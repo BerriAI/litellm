@@ -277,7 +277,7 @@ def is_tool_allowed_for_server(tool_name: str, server: MCPServer) -> bool:
     )
 
 
-def validate_and_normalize_mcp_server_payload(payload: McpServerPayloadLike) -> None:
+def validate_and_normalize_mcp_server_payload(payload: McpServerPayloadLike, *, default_alias: bool = True) -> None:
     """
     Validate and normalize MCP server payload fields (server_name, alias, and
     tool_name_to_display_name).
@@ -286,10 +286,11 @@ def validate_and_normalize_mcp_server_payload(payload: McpServerPayloadLike) -> 
     1. Validates that server_name and alias don't contain the MCP_TOOL_PREFIX_SEPARATOR
     2. Validates that tool_name_to_display_name values satisfy Bedrock's tool-name pattern
     3. Normalizes alias by replacing spaces with underscores
-    4. Sets default alias if not provided (using server_name as base)
+    4. Sets default alias if not provided and default_alias is enabled (using server_name as base)
 
     Args:
         payload: The payload object containing server_name and alias fields
+        default_alias: Whether to fill a missing alias from the server name
 
     Raises:
         HTTPException: If validation fails
@@ -310,7 +311,7 @@ def validate_and_normalize_mcp_server_payload(payload: McpServerPayloadLike) -> 
     alias: str | None = getattr(payload, "alias", None)
     server_name: Final[str | None] = getattr(payload, "server_name", None)
 
-    if not alias and server_name:
+    if not alias and server_name and default_alias:
         alias = normalize_server_name(server_name)
     elif alias:
         alias = normalize_server_name(alias)

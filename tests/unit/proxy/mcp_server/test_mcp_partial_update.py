@@ -1150,7 +1150,6 @@ async def test_register_and_update_bodies_never_write_pinned_tools():
 @pytest.mark.asyncio
 async def test_set_mcp_server_pinned_tools_writes_the_snapshot_and_null_clears_it():
     mock_prisma = _mock_prisma()
-    mock_prisma.db.litellm_mcpservertable.find_unique = AsyncMock(return_value=MagicMock())
     pinned = {"list_notes": PinnedMCPTool(description="List notes", input_schema={"type": "object"})}
 
     record = await set_mcp_server_pinned_tools(mock_prisma, "test-server", pinned, "admin")
