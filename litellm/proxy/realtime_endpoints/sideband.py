@@ -160,6 +160,11 @@ class SidebandAlreadyAttached:
 
 
 @dataclass(frozen=True, slots=True)
+class SidebandClaimsUnreachable:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class SidebandCallGone:
     pass
 
@@ -175,7 +180,7 @@ class SidebandNotJoined:
 
 
 SidebandJoin: TypeAlias = SidebandJoined | SidebandCallGone | SidebandRefusedByProxy | SidebandNotJoined
-CallSidebandStart: TypeAlias = SidebandJoin | SidebandAlreadyAttached
+CallSidebandStart: TypeAlias = SidebandJoin | SidebandAlreadyAttached | SidebandClaimsUnreachable
 
 
 class SidebandClaimStore(Protocol):
@@ -195,9 +200,10 @@ class SidebandClaim:
 class SidebandClaims:
     """Lets one sideband meter a call across the proxy's workers.
 
-    A claim is taken in the shared store when there is one, and in this worker when there is none or it fails.
+    A claim is taken in the shared store when there is one, and in this worker when there is none. While the
+    shared store is unreachable a claim is refused, or taken in this worker when `fall_back_here` asks for that.
     The shared claim lapses after `SIDEBAND_CLAIM_TTL_SECONDS` unless its sideband renews it, so a worker that
-    stops mid-call frees the call for a new attach.
+    stops mid-call frees the call for a new attach, and a renewal takes back a claim the store lost.
     """
 
     def __init__(
@@ -209,15 +215,18 @@ class SidebandClaims:
         self._sleep: Final = sleep
         self._here: Final[dict[str, str]] = {}  # mutable-ok: holds each claim this worker took until it is released
 
-    async def claim(self, call_id: str) -> SidebandClaim | None:
+    async def claim(
+        self, call_id: str, *, fall_back_here: bool
+    ) -> SidebandClaim | SidebandAlreadyAttached | SidebandClaimsUnreachable:
         claim: Final = SidebandClaim(key=f"{_SIDEBAND_CLAIM_KEY_PREFIX}{call_id}", claimant=uuid.uuid4().hex)
         if claim.key in self._here:
-            return None
+            return SidebandAlreadyAttached()
         self._here[claim.key] = claim.claimant
-        if await self._shared_claimant(claim) == claim.claimant:
+        claimant: Final = await self._shared_claimant(claim)
+        if claimant == claim.claimant or (claimant is None and fall_back_here):
             return claim
         self._forget_here(claim)
-        return None
+        return SidebandClaimsUnreachable() if claimant is None else SidebandAlreadyAttached()
 
     async def held_while(self, claim: SidebandClaim, running: Coroutine[object, object, None]) -> None:
         """Renew the claim while `running` runs, and release it once that ends."""
@@ -245,16 +254,16 @@ class SidebandClaims:
             del self._here[claim.key]
 
     async def _shared_claimant(self, claim: SidebandClaim) -> object:
+        """Who holds the claim in the shared store, or None when the store could not say."""
         store: Final = self._shared_store()
         if store is None:
             return claim.claimant
         try:
             _ = await store.async_set_cache(claim.key, claim.claimant, nx=True, ttl=SIDEBAND_CLAIM_TTL_SECONDS)
-            stored: Final = await store.async_get_cache(claim.key)
-        except Exception as e:  # noqa: BLE001  # a Redis outage keeps the claim in this worker, as DualCache's writes do
-            verbose_proxy_logger.warning("Realtime sideband: shared call claim failed, claiming in this worker: %s", e)
-            return claim.claimant
-        return claim.claimant if stored is None else stored
+            return await store.async_get_cache(claim.key)
+        except Exception as e:  # noqa: BLE001  # an unreachable store is an answer the caller decides on
+            verbose_proxy_logger.warning("Realtime sideband: the shared call claim store is unreachable: %s", e)
+            return None
 
     async def _renewed(self, claim: SidebandClaim) -> None:
         while True:
@@ -266,8 +275,11 @@ class SidebandClaims:
         if store is None:
             return
         try:
-            if await store.async_get_cache(claim.key) == claim.claimant:
-                _ = await store.async_set_cache(claim.key, claim.claimant, nx=False, ttl=SIDEBAND_CLAIM_TTL_SECONDS)
+            stored: Final = await store.async_get_cache(claim.key)
+            if stored is None or stored == claim.claimant:
+                _ = await store.async_set_cache(
+                    claim.key, claim.claimant, nx=stored is None, ttl=SIDEBAND_CLAIM_TTL_SECONDS
+                )
         except Exception as e:  # noqa: BLE001  # the next renewal tries again before the claim lapses
             verbose_proxy_logger.warning("Realtime sideband: renewing a shared call claim failed: %s", e)
 
