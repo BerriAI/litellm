@@ -551,3 +551,11 @@ def test_resolve_refresh_source_handles_ref_override_for_repo_and_browser_urls()
 
     invalid_ref: Final = resolve_refresh_source(repo_source, "../bad ref")
     assert isinstance(invalid_ref, SkillImportError) and invalid_ref.status == 400
+
+    legacy_ghe: Final = SkillImportSource(url="https://ghe.corp.example/org/skills", skill="pdf-summarizer")
+    resolved_ghe: Final = resolve_refresh_source(legacy_ghe, git_host_override="github")
+    assert not isinstance(resolved_ghe, SkillImportError)
+    parsed_ghe, stored_ghe = resolved_ghe
+    assert parsed_ghe.kind == "github"
+    assert "/api/v3/repos/org/skills/zipball/" in parsed_ghe.archive_url
+    assert stored_ghe.git_host == "github"

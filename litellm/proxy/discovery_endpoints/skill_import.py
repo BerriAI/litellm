@@ -279,19 +279,25 @@ def read_import_source(manifest: Mapping[str, object]) -> SkillImportSource | No
 
 
 def resolve_refresh_source(
-    stored: SkillImportSource, ref_override: str | None = None
+    stored: SkillImportSource,
+    ref_override: str | None = None,
+    git_host_override: SkillHostKind | None = None,
 ) -> tuple[GitHubSkillSource, SkillImportSource] | SkillImportError:
+    effective_git_host: Final = git_host_override if git_host_override is not None else stored.git_host
     parsed: Final = parse_skill_source(
         stored.url,
         skill=stored.skill,
         ref=stored.ref,
         path=stored.path,
-        git_host=stored.git_host,
+        git_host=effective_git_host,
     )
     if isinstance(parsed, SkillImportError):
         return parsed
+    updated_stored: Final = (
+        stored.model_copy(update={"git_host": effective_git_host}) if effective_git_host != stored.git_host else stored
+    )
     if ref_override is None or ref_override == parsed.ref:
-        return parsed, stored
+        return parsed, updated_stored
     if not _valid_ref(ref_override):
         return SkillImportError(400, "The git ref must be a branch, tag, or commit")
     updated_parsed: Final = replace(parsed, ref=ref_override)
@@ -300,10 +306,10 @@ def resolve_refresh_source(
         skill=stored.skill,
         ref=ref_override,
         path=stored.path,
-        git_host=stored.git_host,
+        git_host=effective_git_host,
     )
     if not isinstance(reparsed, SkillImportError):
-        return updated_parsed, stored.model_copy(update={"ref": ref_override})
+        return updated_parsed, updated_stored.model_copy(update={"ref": ref_override})
     repo_path: Final = parsed.project_path or f"{parsed.owner}/{parsed.repository}"
     canonical_host: Final[SkillHostKind | None] = None if parsed.host in ("github.com", "gitlab.com") else parsed.kind
     return (

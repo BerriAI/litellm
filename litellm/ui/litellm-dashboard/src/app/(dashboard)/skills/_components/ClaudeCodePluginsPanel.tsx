@@ -108,7 +108,7 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
-        canRefresh={canWrite && detail.isSuccess && !detail.isFetching}
+        canRefresh={canWrite && detail.isSuccess}
         onRefreshed={(response) => {
           if (!isPendingSkill(response)) {
             queryClient.setQueryData(detailKey, response);

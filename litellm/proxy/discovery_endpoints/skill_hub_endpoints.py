@@ -74,6 +74,7 @@ from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
 )
 from litellm.proxy.discovery_endpoints.skill_import import (
     MAX_IMPORT_BYTES,
+    GitHubSkillSource,
     SkillImportError,
     fetch_skill_source,
     parse_skill_source,
@@ -522,12 +523,19 @@ async def import_skill(
             RegisterPluginRequest.model_validate(body.model_dump()),
         )
     store: Final = _require_store(uploads)
-    archive: Final = await import_archive(body, client)
+    archive, parsed_source = await _import_archive_with_source(body, client)
+    selected_skill: Final = (
+        body.skill
+        if body.skill is not None
+        else None
+        if parsed_source.path is not None or parsed_source.skill is not None
+        else archive.declared_name
+    )
     import_source: Final = SkillImportSource(
         url=body.url,
         ref=body.ref,
         path=body.path,
-        skill=body.skill,
+        skill=selected_skill,
         git_host=body.git_host,
     )
     return await _publish(
@@ -557,7 +565,7 @@ async def refresh_skill(
     )
     if stored_source is None:
         raise HTTPException(409, "This skill was not imported from a remote Git source and cannot be refreshed")
-    resolved: Final = resolve_refresh_source(stored_source, request_body.ref)
+    resolved: Final = resolve_refresh_source(stored_source, request_body.ref, request_body.git_host)
     if isinstance(resolved, SkillImportError):
         raise HTTPException(resolved.status, resolved.message)
     parsed_source, updated_source = resolved
@@ -584,7 +592,9 @@ async def refresh_skill(
     return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
 
 
-async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:
+async def _import_archive_with_source(
+    body: ImportSkillRequest, client: httpx.AsyncClient
+) -> tuple[SkillArchive, GitHubSkillSource]:
     source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host)
     if isinstance(source, SkillImportError):
         raise HTTPException(source.status, source.message)
@@ -594,6 +604,11 @@ async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) ->
     archive: Final = await asyncio.to_thread(select_imported_skill, content, source)
     if isinstance(archive, SkillImportError):
         raise HTTPException(archive.status, archive.message)
+    return archive, source
+
+
+async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:
+    archive, _ = await _import_archive_with_source(body, client)
     return archive
 
 
@@ -794,7 +809,15 @@ async def prepare_skill_replacement(
     if declared is not None and (archive is None or archive.declared_name != declared.name):
         raise HTTPException(422, "Replacement SKILL.md must declare the existing skill name and a description")
     if archive is not None:
-        return await _prepare_agent_skill_replacement(request, archive, declared, existing, version, created_by)
+        return await _prepare_agent_skill_replacement(
+            request,
+            archive,
+            declared,
+            existing,
+            version,
+            created_by,
+            read_import_source(existing.manifest),
+        )
     metadata: Final = SkillHubUpload.model_validate(
         {
             "name": existing.name,

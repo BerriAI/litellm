@@ -2016,7 +2016,7 @@ async def test_refresh_cached_skill_from_stored_source_updates_archive_and_prese
             (url_utils.socket.AF_INET, url_utils.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
         ],
     )
-    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["gitlab.local"])
+    monkeypatch.setattr(litellm, "user_url_validation", False)
 
     v1_files: Final = {
         "SKILL.md": (
@@ -2047,17 +2047,15 @@ async def test_refresh_cached_skill_from_stored_source_updates_archive_and_prese
         "url": "https://gitlab.local/team/sub/skills",
         "ref": "main",
         "path": None,
-        "skill": None,
+        "skill": NAME,
         "git_host": None,
     }
     hub.plugins.find_unique.return_value = _stored_upload(hub)
 
-    # Unchanged upstream is idempotent and does not bump version
     unchanged: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
     assert unchanged.status_code == 200, unchanged.text
     assert unchanged.json()["version"] == "1.0.0"
 
-    # Upstream changes: refresh bumps patch version, updates archive, preserves registry metadata, and never stores token
     hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "skills-main/"))
     refresh_token: Final = "unit-test-" + "refresh-gitlab-token"
     refreshed: Final = await hub.client.post(
@@ -2104,7 +2102,6 @@ async def test_refresh_supports_legacy_origin_only_skill_and_ref_override(hub: H
         json={"url": "https://github.com/example/skills"},
     )
     assert imported.status_code == 200, imported.text
-    # Simulate a legacy manifest that only stored agent_skill.origin (pre-import_source)
     record: Final = _stored_upload(hub)
     manifest: Final = json.loads(record.manifest_json)
     manifest["agent_skill"].pop("import_source", None)
@@ -2163,3 +2160,95 @@ async def test_refresh_rejects_uploaded_skill_stale_timestamp_and_non_admin_crea
     submitted: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MEMBER_KEY))
     assert submitted.status_code == 200, submitted.text
     assert submitted.json()["status"] == "pending_review"
+
+
+@pytest.mark.asyncio
+async def test_refresh_survives_second_skill_added_to_upstream_repo(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://gitlab.local/team/skills", "ref": "main"},
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["import_source"]["skill"] == NAME
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    multi_skill_v2: Final = {
+        f"skills/{NAME}/SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Updated in multi-skill repo.\n---\n\nVersion 2 body.\n"
+        ).encode(),
+        "skills/second-skill/SKILL.md": (
+            b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"
+        ),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(multi_skill_v2, "skills-main/"))
+    refreshed: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["version"] == "1.0.1"
+    assert refreshed.json()["description"] == "Updated in multi-skill repo."
+
+
+@pytest.mark.asyncio
+async def test_refresh_legacy_github_enterprise_import_accepts_git_host_override(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://ghe.corp.example/org/skills", "git_host": "github"},
+    )
+    assert imported.status_code == 200, imported.text
+    record: Final = _stored_upload(hub)
+    manifest: Final = json.loads(record.manifest_json)
+    manifest["agent_skill"].pop("import_source", None)
+    hub.plugins.find_unique.return_value = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+
+    v2_files: Final = {
+        "SKILL.md": (f"---\nname: {NAME}\ndescription: Updated on GHE.\n---\n\nGHE v2.\n").encode(),
+    }
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "skills-main/"))
+    ghe_token: Final = "unit-test-" + "ghe-refresh-token"
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"git_host": "github", "access_token": ghe_token},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["version"] == "1.0.1"
+    assert refreshed.json()["import_source"]["git_host"] == "github"
+    upstream_req: Final = hub.upstream.call_args.args[0]
+    assert "/api/v3/repos/org/skills/zipball/" in str(upstream_req.url)
+    assert upstream_req.headers["authorization"] == f"Bearer {ghe_token}"
+
+
+@pytest.mark.asyncio
+async def test_zip_replace_preserves_import_source_for_future_refresh(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "skills-main/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import",
+        headers=_headers(MASTER_KEY),
+        json={"url": "https://gitlab.local/team/skills", "ref": "main"},
+    )
+    assert imported.status_code == 200, imported.text
+    hub.plugins.find_unique.return_value = _stored_upload(hub)
+
+    manual_files: Final = {
+        "SKILL.md": (f"---\nname: {NAME}\ndescription: Temporary hotfix.\n---\n\nHotfix body.\n").encode(),
+    }
+    replaced: Final = await hub.client.put(
+        f"{HUB}/{NAME}/upload",
+        headers=_headers(MASTER_KEY),
+        files={"file": ("skill.zip", _zip(manual_files), "application/zip")},
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["import_source"]["url"] == "https://gitlab.local/team/skills"
+    assert replaced.json()["import_source"]["skill"] == NAME

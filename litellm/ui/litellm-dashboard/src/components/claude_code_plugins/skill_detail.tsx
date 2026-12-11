@@ -277,6 +277,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
 }) => {
   const { t, i18n: locale } = useTranslation();
   const [activeTab, setActiveTab] = useState("overview");
+  const showRefresh = Boolean(canRefresh && accessToken && skill.import_source);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [installOpen, setInstallOpen] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
@@ -364,7 +365,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h1 className="m-0 text-[28px] font-normal leading-tight text-foreground">{skill.name}</h1>
           <div className="flex items-center gap-2">
-            {canRefresh && accessToken && skill.import_source && (
+            {showRefresh && (
               <Button variant="outline" onClick={() => setRefreshOpen(true)}>
                 <RefreshCw className="size-4" />
                 {t("skills.refresh.button")}
@@ -388,7 +389,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
         )}
       </div>
 
-      {canRefresh && accessToken && skill.import_source && (
+      {showRefresh && accessToken && (
         <SkillRefreshDialog
           key={skill.id}
           skill={skill}

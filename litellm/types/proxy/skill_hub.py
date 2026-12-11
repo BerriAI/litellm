@@ -121,6 +121,13 @@ class RefreshSkillRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     ref: str | None = Field(default=None, description="Optional git commit, tag, or branch override for this refresh")
+    git_host: SkillHostKind | None = Field(
+        default=None,
+        description=(
+            "Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, "
+            "useful for legacy GitHub Enterprise imports that did not store git_host"
+        ),
+    )
     access_token: SecretStr | None = Field(
         default=None,
         description=(

@@ -63001,6 +63001,22 @@
               "description": "Published updated_at read by the caller. A stale value returns 409",
               "title": "Expected Updated At"
             },
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, useful for legacy GitHub Enterprise imports that did not store git_host",
+              "title": "Git Host"
+            },
             "ref": {
               "anyOf": [
                 {

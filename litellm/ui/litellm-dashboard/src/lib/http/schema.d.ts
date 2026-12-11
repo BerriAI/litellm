@@ -48108,6 +48108,11 @@ export interface components {
              */
             expected_updated_at?: string | null;
             /**
+             * Git Host
+             * @description Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, useful for legacy GitHub Enterprise imports that did not store git_host
+             */
+            git_host?: ("github" | "gitlab") | null;
+            /**
              * Ref
              * @description Optional git commit, tag, or branch override for this refresh
              */
