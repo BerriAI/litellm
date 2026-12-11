@@ -402,12 +402,12 @@ async def _stored(
     if settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME:
         page: Final = {"html": request.html or "", "markdown": request.markdown}
         return {"storage_url": None, "pages": {**cleared, "create": [page]}}
-    if request.markdown is None:
-        assert request.html is not None
-        extension, content = "html", request.html.encode()
-    else:
-        # Older gateways display every object as HTML. Escape markup in the JSON string for rolling upgrades.
-        extension, content = "json", _MARKDOWN_OBJECT.dump_json(request.markdown).replace(b"<", b"\\u003c")
+    # Older gateways display every object as HTML. Escape markup in the JSON string for rolling upgrades.
+    extension, content = (
+        ("json", _MARKDOWN_OBJECT.dump_json(request.markdown).replace(b"<", b"\\u003c"))
+        if request.markdown is not None
+        else ("html", (request.html or "").encode())
+    )
     try:
         storage_url: Final = await _object_storage(settings).upload_file(
             content,
@@ -1020,18 +1020,19 @@ async def _visible_page(
     return (current, sharing) if current is not None and can_view(current, viewer, sharing) else None
 
 
+async def _read_page(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings) -> tuple[str, str | None]:
+    if row.storage_url is None:
+        return next(((page.html, page.markdown) for page in row.pages or ()), ("", None))
+    content: Final = await _storage_holding(row.storage_url, settings).download_file(row.storage_url)
+    if row.storage_url.endswith(".json"):
+        return "", _MARKDOWN_OBJECT.validate_json(content)
+    return content.decode(), None
+
+
 async def _open_revision(
     row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
 ) -> OpenedArtifact:
-    if row.storage_url is None:
-        html, markdown = next(((page.html, page.markdown) for page in row.pages or ()), ("", None))
-    else:
-        content: Final = await _storage_holding(row.storage_url, settings).download_file(row.storage_url)
-        html, markdown = (
-            ("", _MARKDOWN_OBJECT.validate_json(content))
-            if row.storage_url.endswith(".json")
-            else (content.decode(), None)
-        )
+    html, markdown = await _read_page(row, settings)
     artifact: Final = _as_artifact(row, viewer, sharing)
     return OpenedArtifact.model_validate(
         {

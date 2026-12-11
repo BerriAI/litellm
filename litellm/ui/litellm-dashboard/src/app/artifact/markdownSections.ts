@@ -14,6 +14,7 @@ export function markdownSections() {
     const used = new Set<string>();
     const suffixes = new Map<string, number>();
     for (const node of tree.children) {
+      if (node.type === "doctype") continue;
       const level = node.type === "element" && /^h[1-6]$/.test(node.tagName) ? Number(node.tagName[1]) : 0;
       if (level && node.type === "element" && !(level === 1 && root.children.length === 0)) {
         while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
