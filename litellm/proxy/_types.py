@@ -483,6 +483,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills",
         "/skill-hub/skills/upload",
         "/skill-hub/skills/import",
+        "/skill-hub/skills/scan",
         "/skill-hub/skills/{name}",
         "/skill-hub/skills/{name}/archive",
         "/skill-hub/skills/{name}/content",
@@ -3868,6 +3869,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
+    instructions: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),

@@ -55,14 +55,7 @@ export const auditActionLabel = (action: string, t: TFunction): string => {
   return option ? t(option.labelKey) : action;
 };
 
-interface AuditLogsTableColumnsDeps {
-  onViewLog: (log: AuditLogEntry) => void;
-}
-
-export const getAuditLogsTableColumns = (
-  { onViewLog }: AuditLogsTableColumnsDeps,
-  t: TFunction,
-): ColumnDef<AuditLogEntry>[] => [
+export const getAuditLogsTableColumns = (t: TFunction): ColumnDef<AuditLogEntry>[] => [
   {
     id: "updated_at",
     accessorKey: "updated_at",
@@ -104,9 +97,8 @@ export const getAuditLogsTableColumns = (
     cell: ({ row }) => (
       <IdentityCell
         title={row.original.object_id}
-        titleClassName="font-mono text-xs font-normal text-primary"
+        titleClassName="font-mono text-xs font-normal"
         className="max-w-72"
-        onClick={() => onViewLog(row.original)}
       />
     ),
   },
