@@ -321,7 +321,7 @@ def _slices() -> tuple[Slice, ...]:
     return tuple(
         Slice(job=f"{path.name}:{job}", globs=globs, named=named, required=required, excluded=excluded, understood=understood)
         for path in _config_files()
-        for job, body in yaml.safe_load(path.read_text()).get("jobs", {}).items()
+        for job, body in yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs", {}).items()
         for text in ("\n".join(_strings(body)),)
         if "pytest" in text
         for globs in (tuple(token for token in TEST_TOKEN_RE.findall(text) if GLOB_CHARS & set(token)),)
@@ -342,7 +342,7 @@ def _matchable_names(relative_path: str) -> frozenset[str]:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # test files carry stray escapes; their names still parse
-            tree: Final = ast.parse((REPO_ROOT / relative_path).read_text())
+            tree: Final = ast.parse((REPO_ROOT / relative_path).read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
         return frozenset({relative_path})
     return frozenset({relative_path}) | frozenset(
@@ -527,7 +527,7 @@ def _check_shards() -> int:
 
 
 def _integration_groups(runner: pathlib.Path) -> dict[str, tuple[str, ...]]:
-    module: Final = ast.parse(runner.read_text())
+    module: Final = ast.parse(runner.read_text(encoding="utf-8"))
     literal: Final = next(
         node.value
         for node in module.body
@@ -538,7 +538,7 @@ def _integration_groups(runner: pathlib.Path) -> dict[str, tuple[str, ...]]:
 
 
 def _integration_github_files(runner: pathlib.Path) -> frozenset[str]:
-    module: Final = ast.parse(runner.read_text())
+    module: Final = ast.parse(runner.read_text(encoding="utf-8"))
     literal: Final = next(
         (
             node.value
@@ -589,17 +589,19 @@ def _integration_ownership(
     github_files: Final = _integration_github_files(runner)
     integration_root: Final = repo_root / "tests/integration"
     paths: Final = frozenset(
-        str(path.relative_to(repo_root))
+        path.relative_to(repo_root).as_posix()
         for folders in groups.values()
         for folder in folders
         for path in (integration_root / folder).rglob("test_*.py")
-        if str(path.relative_to(repo_root)) not in github_files
+        if path.relative_to(repo_root).as_posix() not in github_files
     )
     browser_manifest: Final = repo_root / "tests/e2e/ui/tests/integrationCritical/expected.json"
-    browser_nodes: Final = json.loads(browser_manifest.read_text()) if browser_manifest.exists() else ()
+    browser_nodes: Final = json.loads(browser_manifest.read_text(encoding="utf-8")) if browser_manifest.exists() else ()
     browser_paths: Final = frozenset(node.split("::", 1)[0] for node in browser_nodes)
     integration_path: Final = repo_root / ".github/workflows/test-integration.yml"
-    integration: Final = yaml.safe_load(integration_path.read_text()) if integration_path.exists() else {}
+    integration: Final = (
+        yaml.safe_load(integration_path.read_text(encoding="utf-8")) if integration_path.exists() else {}
+    )
     integration_jobs: Final = integration.get("jobs", {})
     invoked: Final = any(
         ".github/scripts/ci/run_integration.sh" in scalar.value
@@ -627,7 +629,7 @@ def _integration_ownership(
     )
     workflow_tokens: Final = MappingProxyType(
         {
-            path.name: _invoked_test_tokens(_scalars(yaml.safe_load(path.read_text()), path.name))
+            path.name: _invoked_test_tokens(_scalars(yaml.safe_load(path.read_text(encoding="utf-8")), path.name))
             for path in (repo_root / ".github/workflows").glob("*.y*ml")
         }
     )
@@ -636,7 +638,7 @@ def _integration_ownership(
         path for path in github_files if any(_token_covers(token, path) for token in gha_tokens)
     )
     grouped: Final = (
-        frozenset(str(path.relative_to(repo_root)) for path in integration_root.rglob("test_*.py")) - github_files
+        frozenset(path.relative_to(repo_root).as_posix() for path in integration_root.rglob("test_*.py")) - github_files
     )
     findings: Final = (
         tuple(
@@ -669,7 +671,7 @@ def _integration_ownership(
         scalar.value
         for path in (repo_root / ".github/workflows").glob("*.y*ml")
         if path.name != "test-integration.yml"
-        for scalar in _scalars(yaml.safe_load(path.read_text()), path.name)
+        for scalar in _scalars(yaml.safe_load(path.read_text(encoding="utf-8")), path.name)
         if scalar.key in {"run", "command"}
     )
     browser_findings: Final = tuple(
@@ -692,12 +694,15 @@ def _integration_ownership(
     exclusion_findings: Final = (
         (
             Finding(
-                str(default_browser.relative_to(repo_root)),
+                default_browser.relative_to(repo_root).as_posix(),
                 "default Playwright selection must exclude integrationCritical",
             ),
         )
         if browser_paths
-        and (not default_browser.exists() or "**/integrationCritical/**" not in default_browser.read_text())
+        and (
+            not default_browser.exists()
+            or "**/integrationCritical/**" not in default_browser.read_text(encoding="utf-8")
+        )
         else ()
     )
     group_findings: Final = tuple(
@@ -706,7 +711,7 @@ def _integration_ownership(
     ) + tuple(Finding(path, "canonical node must have exactly one integration group") for path in sorted(ungrouped))
     if not paths or not invoked or not scheduled:
         return frozenset(), findings + (
-            Finding(str(runner.relative_to(repo_root)), "dedicated GitHub Actions runner is missing"),
+            Finding(runner.relative_to(repo_root).as_posix(), "dedicated GitHub Actions runner is missing"),
         )
     return paths | browser_paths | invoked_github_files, findings + group_findings + browser_findings + exclusion_findings
 
