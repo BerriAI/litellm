@@ -16,7 +16,7 @@ import time
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime as dt_object
@@ -1416,6 +1416,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed: bool = False
         self._failure_log_held_for: asyncio.Future[None] | None = None
         self._failure_priced_so_far: asyncio.Future[None] | None = None
+        self._refused_stream_billing_turn: asyncio.Lock | None = None
         self._failure_payload_before_billing: bool = False
         self._stream_success_refused: bool = False
         self._refusal_closes_stream: bool = False
@@ -3805,6 +3806,7 @@ class Logging(LiteLLMLoggingBaseClass):
         row only once ``billing`` ends, so the row carries every token the provider charges for."""
         self._failure_log_held_for = billing
         self._failure_priced_so_far = priced_so_far
+        self._refused_stream_billing_turn = self._refused_stream_billing_turn or asyncio.Lock()
 
     @property
     def failure_log_held_for(self) -> "asyncio.Future[None] | None":
@@ -3813,6 +3815,11 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def failure_priced_so_far(self) -> "asyncio.Future[None] | None":
         return self._failure_priced_so_far
+
+    def refused_stream_billing_turn(self) -> "asyncio.Lock | nullcontext[None]":
+        """Taken by the failure hooks answering a held failure and by the pricing that runs once the refused stream's
+        provider closes, so the pricing thread never writes the billing fields while the hooks read them."""
+        return self._refused_stream_billing_turn or nullcontext()
 
     async def build_failure_payload_before_billing(self, exception: Exception, traceback_exception: str | None) -> None:
         """Build the failure payload from what the request has billed so far, for the hooks that answer the client
