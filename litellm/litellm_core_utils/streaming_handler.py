@@ -176,7 +176,17 @@ def _reader_in_thread(
 
 
 _NO_CHUNK: Final = object()
-_DELTA_PAYLOAD_FIELDS: Final = ("content", "reasoning_content", "tool_calls", "function_call")
+_DELTA_PAYLOAD_FIELDS: Final = (
+    "content",
+    "reasoning_content",
+    "tool_calls",
+    "function_call",
+    "annotations",
+    "thinking_blocks",
+    "reasoning_details",
+    "reasoning_items",
+    "provider_specific_fields",
+)
 _FinishChunk: TypeAlias = Mapping[str, object] | ChatCompletionChunk | ModelResponseStream
 
 
@@ -209,7 +219,9 @@ def _finish_view(chunk: object) -> _FinishView | None:
             chunk=generic,
             index=generic.get("index", 0),
             finishes=bool(generic.get("is_finished")) and not _has_null_finish_reason(generic),
-            carries_output=bool(generic.get("text")) or generic.get("tool_use") is not None,
+            carries_output=bool(generic.get("text"))
+            or generic.get("tool_use") is not None
+            or bool(generic.get("provider_specific_fields")),
             carries_usage=generic.get("usage") is not None,
         )
     if not isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)) or len(chunk.choices or ()) != 1:

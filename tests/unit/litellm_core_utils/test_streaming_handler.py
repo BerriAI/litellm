@@ -11303,27 +11303,58 @@ async def test_cut_off_tool_call_after_an_early_finish_ends_with_the_last_finish
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
-async def test_citations_on_an_early_finish_chunk_reach_the_caller_when_more_text_follows(
-    logging_obj: Logging, transport: _StreamTransport
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+@pytest.mark.parametrize(
+    ("field", "payload"),
+    [
+        (
+            "annotations",
+            [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0,
+                        "end_index": 9,
+                        "title": "Weather",
+                        "url": "https://example.com/weather",
+                    },
+                }
+            ],
+        ),
+        ("thinking_blocks", [{"type": "thinking", "thinking": "Look it up.", "signature": "sig"}]),
+        ("reasoning_details", [{"type": "reasoning.text", "text": "Look it up."}]),
+        ("provider_specific_fields", {"citations": ["https://example.com/weather"]}),
+    ],
+    ids=["annotations", "thinking_blocks", "reasoning_details", "provider_specific_fields"],
+)
+@pytest.mark.parametrize("final_finishes", [(), ("stop",)], ids=["stream_end", "final_stop"])
+async def test_payload_on_an_early_finish_chunk_keeps_its_place_before_later_text(
+    logging_obj: Logging,
+    kind: str,
+    transport: _StreamTransport,
+    field: str,
+    payload: object,
+    final_finishes: tuple[str, ...],
 ) -> None:
-    citation: Final = {
-        "type": "url_citation",
-        "url_citation": {"start_index": 0, "end_index": 9, "title": "Weather", "url": "https://example.com/weather"},
-    }
     _, received = await _stream_upstream_chunks(
         logging_obj,
-        "litellm",
+        kind,
         transport,
         (
-            _upstream_chunk("litellm", [_upstream_choice({"role": "assistant", "content": "Checking."})]),
-            _upstream_chunk("litellm", [_upstream_choice({"annotations": [citation]}, "stop")]),
-            _upstream_chunk("litellm", [_upstream_choice({"content": " More"}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({field: payload}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice({"content": " More"})]),
+            *(_upstream_chunk(kind, [_upstream_choice({}, reason)]) for reason in final_finishes),
         ),
     )
 
-    assert [
-        annotation for chunk in received for annotation in (getattr(chunk.choices[0].delta, "annotations", None) or ())
-    ] == [citation], received
+    carriers: Final = [
+        position for position, chunk in enumerate(received) if getattr(chunk.choices[0].delta, field, None) == payload
+    ]
+    later_text: Final = [
+        position for position, chunk in enumerate(received) if chunk.choices[0].delta.content == " More"
+    ]
+    assert len(carriers) == 1 and len(later_text) == 1 and carriers[0] < later_text[0], received
     assert "".join(chunk.choices[0].delta.content or "" for chunk in received) == "Checking. More"
     assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["stop"], received
 
@@ -11374,6 +11405,45 @@ async def test_tool_call_streamed_by_a_custom_handler_after_an_empty_finish_ends
     assert litellm.stream_chunk_builder(received).choices[0].message.tool_calls[0].function.arguments == (
         _LATE_ARGUMENTS
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+async def test_provider_fields_on_a_custom_handler_finish_keep_their_place_before_later_text(
+    logging_obj: Logging, transport: _StreamTransport
+) -> None:
+    provider_fields: Final = {"citations": ["https://example.com/weather"]}
+    chunks: Final = (
+        _generic_chunk(text="Checking."),
+        GenericStreamingChunk(
+            text="",
+            tool_use=None,
+            is_finished=True,
+            finish_reason="stop",
+            usage=None,
+            index=0,
+            provider_specific_fields=provider_fields,
+        ),
+        _generic_chunk(text=" More"),
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=_as_async(iter(chunks)) if transport == "async" else iter(chunks),
+        model="my-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="my-custom-llm",
+    )
+    received: Final = await _collect(wrapper, sync_mode=transport == "sync")
+
+    carriers: Final = [
+        position
+        for position, chunk in enumerate(received)
+        if getattr(chunk.choices[0].delta, "provider_specific_fields", None) == provider_fields
+    ]
+    later_text: Final = [
+        position for position, chunk in enumerate(received) if chunk.choices[0].delta.content == " More"
+    ]
+    assert len(carriers) == 1 and len(later_text) == 1 and carriers[0] < later_text[0], received
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["stop"], received
 
 
 def test_unit_test_custom_stream_wrapper_function_call():
