@@ -5008,6 +5008,98 @@ async def test_shadow_snapshot_stays_private_and_is_invalidated_before_logging_g
     assert "snapshot-only" not in json.dumps(logging_obj.model_call_details, default=str)
 
 
+async def _log_through_a_logging_only_guardrail_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch, overrides_logging_hook: bool
+) -> tuple[list[tuple[str, str]], Mapping[str, object]]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    seen: Final[list[tuple[str, str]]] = []
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class ScanningGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            texts: Final = tuple(inputs.get("texts") or ())
+            seen.extend((input_type, text) for text in texts)
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response={"scanned": texts},
+                request_data=request_data,
+                guardrail_status="guardrail_flagged",
+            )
+            return inputs
+
+    class OverridingGuardrail(ScanningGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            seen.append(("request", json.dumps(kwargs["messages"])))
+            seen.append(("response", json.dumps(result, default=str)))
+            return kwargs, result
+
+    guardrail_class: Final = OverridingGuardrail if overrides_logging_hook else ScanningGuardrail
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="logging-only-redacted",
+        function_id="logging-only-redacted",
+        dynamic_async_success_callbacks=[
+            guardrail_class(guardrail_name="scan", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+    assert len(logged) == 1
+    return seen, logged[0]
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_redacted_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, False)
+
+    assert seen == [("request", "raw prompt"), ("response", "raw reply")]
+    verdicts: Final = logged["standard_logging_object"]["guardrail_information"]
+    assert [(entry["guardrail_status"], entry["guardrail_response"]) for entry in verdicts] == [
+        ("guardrail_flagged", REDACTED_BY_LITELLM)
+    ] * 2
+    assert "raw prompt" not in json.dumps(logged, default=str)
+    assert "raw reply" not in json.dumps(logged, default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_guardrail_with_its_own_logging_hook_still_sees_the_redacted_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, True)
+
+    assert "raw" not in json.dumps(seen)
+    assert REDACTED_BY_LITELLM in seen[0][1] and REDACTED_BY_LITELLM in seen[1][1]
+    assert "raw prompt" not in json.dumps(logged, default=str)
+
+
 _VLLM_PHONE: Final = "555-123-4567"
 _VLLM_MASKED_MESSAGES: Final = ({"role": "user", "content": "My phone is [PHONE]"},)
 _VLLM_PROMPT_FIELDS: Final = MappingProxyType(

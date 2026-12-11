@@ -201,6 +201,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    guardrail_information_without_prompt_text,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
@@ -1046,6 +1047,11 @@ async def _deliver_attempt_ended(
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
     result: object
+    unredacted: "_LogHookRun | None" = None
+
+
+def _scans_with_generic_logging_hook(guardrail: CustomGuardrail) -> bool:
+    return next(owner for owner in type(guardrail).__mro__ if "async_logging_hook" in vars(owner)) is CustomGuardrail
 
 
 @dataclass(slots=True, eq=False)
@@ -5572,6 +5578,8 @@ class Logging(LiteLLMLoggingBaseClass):
             self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
         )
 
+        hook_callbacks: Final = tuple(dict.fromkeys((*callbacks, *delivery_callbacks)))
+        unredacted: Final = self._unredacted_call_for_logging_only_scan(hook_callbacks, result)
         result = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
@@ -5581,9 +5589,10 @@ class Logging(LiteLLMLoggingBaseClass):
 
         ## LOGGING HOOK ##
 
-        hook_callbacks: Final = tuple(dict.fromkeys((*callbacks, *delivery_callbacks)))
         include_v2: Final = self.stream is not True or delivers_final_stream_log
-        prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
+        prepared: Final = _LogHookRun(
+            details=self.model_call_details, result=self._with_full_tool_names(result), unredacted=unredacted
+        )
         await _run_callbacks(
             Hook.log_prepare,
             hook_callbacks,
@@ -5627,6 +5636,54 @@ class Logging(LiteLLMLoggingBaseClass):
                 verbose_logger.exception("Could not schedule synchronous success callbacks")
         await flush_post_call_redis_batches()
 
+    def _unredacted_call_for_logging_only_scan(
+        self, callbacks: tuple[object, ...], result: object
+    ) -> _LogHookRun | None:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        if not should_redact_message_logging(self.model_call_details) or not any(
+            isinstance(callback, CustomGuardrail)
+            and _scans_with_generic_logging_hook(callback)
+            and callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # data is untyped
+                data=self.model_call_details, event_type=GuardrailEventHooks.logging_only
+            )
+            for callback in callbacks
+        ):
+            return None
+        return _LogHookRun(
+            details={
+                **self.model_call_details,
+                **{
+                    key: copy.deepcopy(value)
+                    for key, value in self._model_call_details_view.items()
+                    if key in ("complete_streaming_response", "async_complete_streaming_response")
+                },
+            },
+            result=self._with_full_tool_names(result),
+        )
+
+    async def _logged_details_with_unredacted_scan(
+        self, guardrail: CustomGuardrail, unredacted: _LogHookRun
+    ) -> dict[str, object]:  # mutable-ok: loggers take a dict
+        logged: Final = as_str_mapping(self._model_call_details_view.get("standard_logging_object"))
+        scanned_details, _ = await guardrail.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
+            kwargs={**unredacted.details, "standard_logging_object": logged},
+            result=unredacted.result,
+            call_type=self.call_type,
+        )
+        scanned: Final = as_str_mapping(scanned_details.get("standard_logging_object"))
+        if logged is None or scanned is None or scanned is logged:
+            return self.model_call_details
+        return {
+            **self.model_call_details,
+            "standard_logging_object": {
+                **logged,
+                "guardrail_information": guardrail_information_without_prompt_text(
+                    scanned.get("guardrail_information")
+                ),
+            },
+        }
+
     def _async_logging_hook_start(
         self, prepared: _LogHookRun, callback: object, _kwargs: object
     ) -> Awaitable[Patch | None] | None:
@@ -5649,10 +5706,14 @@ class Logging(LiteLLMLoggingBaseClass):
 
                 self.shadow_eval_request_snapshot = None
                 content_before_hook: Final = logged_content_fingerprint(self.model_call_details, prepared.result)
-                hooked_details, hooked_result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
-                    kwargs=self.model_call_details,
-                    result=prepared.result,
-                    call_type=self.call_type,
+                hooked_details, hooked_result = (
+                    (await self._logged_details_with_unredacted_scan(callback, prepared.unredacted), prepared.result)
+                    if prepared.unredacted is not None and _scans_with_generic_logging_hook(callback)
+                    else await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
+                        kwargs=self.model_call_details,
+                        result=prepared.result,
+                        call_type=self.call_type,
+                    )
                 )
                 self.logging_only_guardrail_masked, self.model_call_details, prepared.result = (
                     logs_without_prompt_fields_once_masked(

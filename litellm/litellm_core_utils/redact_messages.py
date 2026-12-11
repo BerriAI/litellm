@@ -360,7 +360,7 @@ def _guardrail_entry_without_prompt_text(entry: object) -> object:
     return redacted if stats is None else {**redacted, "guardrail_response": stats}
 
 
-def _guardrail_information_without_prompt_text(guardrail_information: object) -> object:
+def guardrail_information_without_prompt_text(guardrail_information: object) -> object:
     entries: Final = as_object_list(guardrail_information)
     if entries is None:
         return _guardrail_entry_without_prompt_text(guardrail_information)
@@ -976,7 +976,7 @@ def _redact_standard_logging_object(
         standard_logging_object["messages"] = [{"role": "user", "content": redacted_str}]
     guardrail_information: Final = standard_logging_object.get("guardrail_information")
     if guardrail_information is not None and redact_shared_fields:
-        standard_logging_object["guardrail_information"] = _guardrail_information_without_prompt_text(
+        standard_logging_object["guardrail_information"] = guardrail_information_without_prompt_text(
             guardrail_information
         )
     model_parameters: Final = _as_mapping(standard_logging_object.get("model_parameters"))
