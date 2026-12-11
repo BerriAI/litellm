@@ -1282,8 +1282,8 @@ async def test_an_extra_body_generation_config_replaces_an_output_cap_sent_as_co
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "sends_the_searches"),
-    [("/v1/responses", False), ("/openai_passthrough/v1/responses", True)],
-    ids=["responses", "openai_passthrough"],
+    [("/v1/responses", False), ("/openai_passthrough/v1/responses", True), ("/openai/v1/responses/", True)],
+    ids=["responses", "openai_passthrough", "openai_pass_through_with_trailing_slash"],
 )
 async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them(
     spend_counter_store, route: str, sends_the_searches: bool

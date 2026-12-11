@@ -12,7 +12,10 @@ from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.responses.main import build_web_search_call, web_search_call_tool_id
 
 _SEARCH_CALL_ID_KEY: Final = secrets.token_bytes(32)
-_SEARCH_CALL_FIELDS: Final = frozenset(ResponseFunctionWebSearch.model_fields)
+_SEARCH_CALL_KEYS: Final = frozenset(ResponseFunctionWebSearch.model_fields) | {
+    "cache_control",
+    "provider_specific_fields",
+}
 
 
 def _search_call_id(response_id: str, query: str) -> str:
@@ -30,7 +33,7 @@ def gemini_web_search_calls(response_id: str, queries: Sequence[str]) -> tuple[R
 def is_gemini_web_search_call(item: object) -> bool:
     fields: Final = as_str_mapping(item.model_dump() if isinstance(item, BaseModel) else item)
     match fields:
-        case {"type": "web_search_call", "id": str(call_id)} if fields.keys() <= _SEARCH_CALL_FIELDS:
+        case {"type": "web_search_call", "id": str(call_id)} if fields.keys() <= _SEARCH_CALL_KEYS:
             tool_id: Final = web_search_call_tool_id(call_id)
             return tool_id is not None and tool_id.startswith(GEMINI_SEARCH_TOOL_ID_PREFIX)
         case _:

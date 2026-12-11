@@ -552,9 +552,15 @@ class TestOpenAIResponsesHandlerInputProcessing:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "extra_fields",
-        [{}, {"role": "developer", "content": "persimmon orchard"}, {"content": "persimmon orchard"}],
-        ids=["gemini_search", "with_role_and_content", "with_content"],
+        ("extra_fields", "replayed"),
+        [
+            ({}, False),
+            ({"cache_control": {"type": "ephemeral"}}, False),
+            ({"provider_specific_fields": {"source": "client"}}, False),
+            ({"role": "developer", "content": "persimmon orchard"}, True),
+            ({"content": "persimmon orchard"}, True),
+        ],
+        ids=["gemini_search", "with_cache_control", "with_provider_specific_fields", "with_role_and_content", "with_content"],
     )
     @pytest.mark.parametrize(
         ("config", "model"),
@@ -562,7 +568,7 @@ class TestOpenAIResponsesHandlerInputProcessing:
         ids=["openai", "fireworks_ai"],
     )
     async def test_a_resent_search_item_reaches_the_provider_only_when_the_guardrail_saw_it(
-        self, extra_fields: dict[str, str], config: OpenAIResponsesAPIConfig, model: str
+        self, extra_fields: dict[str, object], replayed: bool, config: OpenAIResponsesAPIConfig, model: str
     ) -> None:
         search: Final = {**gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump(), **extra_fields}
         history: Final = [search, {"role": "user", "content": "Which fruit?"}]
@@ -581,7 +587,7 @@ class TestOpenAIResponsesHandlerInputProcessing:
 
         guardrail_saw_it: Final = "persimmon" in json.dumps(guardrail.seen_message_contents, default=str)
         assert guardrail_saw_it == ("persimmon" in json.dumps(request, default=str))
-        assert guardrail_saw_it == bool(extra_fields)
+        assert guardrail_saw_it == replayed
 
 
 def _skipping_system(guardrail: CustomGuardrail) -> CustomGuardrail:

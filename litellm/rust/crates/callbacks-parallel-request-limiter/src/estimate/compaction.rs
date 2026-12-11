@@ -1,4 +1,4 @@
-//! `billable_input_since_newest_compaction(without_gemini_web_search_calls(input))` from
+//! `without_gemini_web_search_calls(billable_input_since_newest_compaction(input))` from
 //! `litellm/proxy/hooks/parallel_request_limiter_v3.py`: the Responses input a request is charged
 //! for once a compaction item stands in for the turns before it, without the Gemini web search
 //! calls a client resends, which LiteLLM's Responses routes never send to the provider.
@@ -13,7 +13,14 @@ use super::{
 const WRAPPED_PREFIX: &str = "litellm_enc:";
 const INSTRUCTION_ROLES: [&str; 2] = ["system", "developer"];
 const GEMINI_WEB_SEARCH_CALL_ID_PREFIX: &str = "ws_gsearch_";
-const WEB_SEARCH_CALL_FIELDS: [&str; 4] = ["action", "id", "status", "type"];
+const WEB_SEARCH_CALL_KEYS: [&str; 6] = [
+    "action",
+    "id",
+    "status",
+    "type",
+    "cache_control",
+    "provider_specific_fields",
+];
 
 /// `_json_object`: the item when it is a mapping.
 fn object(value: &Value) -> Out<Option<&Map<String, Value>>> {
@@ -281,7 +288,7 @@ fn is_gemini_web_search_call(item: &Value) -> Out<bool> {
                 .is_some_and(|id| id.starts_with(GEMINI_WEB_SEARCH_CALL_ID_PREFIX))
             && fields
                 .keys()
-                .all(|key| WEB_SEARCH_CALL_FIELDS.contains(&key.as_str())),
+                .all(|key| WEB_SEARCH_CALL_KEYS.contains(&key.as_str())),
     )
 }
 
@@ -404,6 +411,21 @@ mod tests {
     fn a_gemini_search_id_on_an_item_with_other_fields_is_billed(#[case] item: Value) {
         let input = json!([item, {"role": "user", "content": "q"}]);
         assert_eq!(billable_input(&input), Ok(input));
+    }
+
+    #[rstest]
+    #[case::cache_control(
+        json!({"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "cache_control": {"type": "ephemeral"}})
+    )]
+    #[case::provider_specific_fields(
+        json!({"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "provider_specific_fields": {"k": "v"}})
+    )]
+    fn a_gemini_search_with_an_item_mark_is_left_out(#[case] item: Value) {
+        let question = json!({"role": "user", "content": "q"});
+        assert_eq!(
+            billable_input(&json!([item, question.clone()])),
+            Ok(json!([question]))
+        );
     }
 
     #[rstest]

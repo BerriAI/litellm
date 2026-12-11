@@ -103,7 +103,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 )
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
-from litellm.types.utils import CallTypes, LlmProviders
+from litellm.types.utils import API_ROUTE_TO_CALL_TYPES, CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
 
 
@@ -355,7 +355,7 @@ async def reserve_budget_for_request(
 
 
 def _sent_responses_body(request_body: Mapping[str, object], route: str) -> Mapping[str, object]:
-    if "input" not in request_body or _RESPONSES_CALL_TYPES.isdisjoint(get_call_types_for_route(route) or ()):
+    if "input" not in request_body or _RESPONSES_CALL_TYPES.isdisjoint(API_ROUTE_TO_CALL_TYPES.get(route, ())):
         return request_body
     return {**request_body, "input": without_gemini_web_search_calls(request_body["input"])}
 

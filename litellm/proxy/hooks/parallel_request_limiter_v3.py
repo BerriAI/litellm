@@ -2990,7 +2990,7 @@ def estimate_tokens_and_unpriced_media(
     )
     messages, prompt, raw_input = selected_fields
     original_input: Final = (
-        billable_input_since_newest_compaction(without_gemini_web_search_calls(raw_input))
+        without_gemini_web_search_calls(billable_input_since_newest_compaction(raw_input))
         if call_type in RESPONSES_API_CALL_TYPES
         else raw_input
     )
