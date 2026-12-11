@@ -87,12 +87,12 @@ def _cost_map_mode(model: str) -> str | None:
 
 
 def default_health_check_mode(requested_model: str, model: str, custom_llm_provider: str) -> str:
-    return (
-        native_health_check_mode(model=model, custom_llm_provider=custom_llm_provider)
-        or _cost_map_mode(requested_model)
-        or _cost_map_mode(model)
-        or "chat"
-    )
+    native_mode: Final = native_health_check_mode(model=model, custom_llm_provider=custom_llm_provider)
+    if native_mode is not None:
+        return native_mode
+    if "*" in model:
+        return "chat"
+    return _cost_map_mode(requested_model) or _cost_map_mode(model) or "chat"
 
 
 def health_check_handler_mode(mode: str) -> str:

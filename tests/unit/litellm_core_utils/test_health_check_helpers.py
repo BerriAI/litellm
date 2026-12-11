@@ -2450,6 +2450,26 @@ async def test_media_generation_mode_wildcard_health_check_keeps_the_chat_probe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_wildcard_without_its_own_mode_keeps_the_chat_probe_when_a_sibling_set_a_mode_on_its_cost_map_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "openai/*", {"litellm_provider": "openai", "mode": "embedding"})
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding)
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+    litellm_params: Final[dict[str, object]] = {"model": "openai/*", "api_key": "fake-key"}
+
+    response: Final = await ahealth_check(
+        update_litellm_params_for_health_check({}, dict(litellm_params)),
+        mode=resolve_health_check_mode({}, litellm_params),
+    )
+
+    assert response == {}
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+    assert not embeddings_route.called
+
+
+@pytest.mark.asyncio
 async def test_wildcard_health_check_with_no_cost_map_model_of_its_mode_or_chat_names_both_in_the_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
