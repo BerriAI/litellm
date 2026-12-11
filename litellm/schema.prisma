@@ -543,6 +543,7 @@ model LiteLLM_UserTable {
     artifacts LiteLLM_ArtifactTable[]
     artifact_shares LiteLLM_ArtifactShareTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
+    @@index([teams], type: Gin)
 }
 
 model LiteLLM_ObjectPermissionTable {
@@ -1031,6 +1032,7 @@ model LiteLLM_TeamMembership {
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
   @@id([user_id, team_id])
+  @@index([team_id])
 }
 
 model LiteLLM_OrganizationMembership {
