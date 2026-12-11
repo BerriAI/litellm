@@ -164,6 +164,10 @@ class MemoryRepository(PrismaTableRepository["prisma_models.LiteLLM_MemoryTable"
     table_name = "litellm_memorytable"
 
 
+class ArtifactRepository(PrismaTableRepository["prisma_models.LiteLLM_ArtifactTable"]):
+    table_name = "litellm_artifacttable"
+
+
 class SearchToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SearchToolsTable"]):
     table_name = "litellm_searchtoolstable"
 

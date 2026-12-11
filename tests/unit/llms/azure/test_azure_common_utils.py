@@ -3627,3 +3627,46 @@ def test_azure_calls_with_the_same_timeout_and_retries_reuse_one_client(is_async
     )
 
     assert BaseAzureLLM().get_azure_openai_client(**resource) is BaseAzureLLM().get_azure_openai_client(**resource)
+
+
+@pytest.mark.parametrize(
+    ("entra_params", "expected_token"),
+    [
+        ({"azure_ad_token": "deployment-entra-token"}, "deployment-entra-token"),
+        ({"azure_ad_token_provider": lambda: "provider-entra-token"}, "provider-entra-token"),
+    ],
+    ids=["static-token", "token-provider"],
+)
+def test_base_validate_azure_environment_prefers_deployment_entra_over_ambient_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    entra_params: dict[str, object],
+    expected_token: str,
+) -> None:
+    monkeypatch.setenv("AZURE_API_KEY", "ambient-azure-key")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "ambient-openai-key")
+    monkeypatch.setattr(litellm, "api_key", "ambient-litellm-key")
+    monkeypatch.setattr(litellm, "azure_key", "ambient-litellm-azure-key")
+
+    headers: Final = BaseAzureLLM.base_validate_azure_environment(
+        headers={},
+        litellm_params=GenericLiteLLMParams(**entra_params),
+    )
+
+    assert headers == {"Authorization": f"Bearer {expected_token}"}
+
+
+def test_base_validate_azure_environment_explicit_api_key_wins_over_deployment_entra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AZURE_API_KEY", "ambient-azure-key")
+
+    headers: Final = BaseAzureLLM.base_validate_azure_environment(
+        headers={},
+        litellm_params=GenericLiteLLMParams(
+            api_key="explicit-deployment-key",
+            azure_ad_token="deployment-entra-token",
+        ),
+    )
+
+    assert headers == {"api-key": "explicit-deployment-key"}
+
