@@ -354,6 +354,17 @@ export const DECISION_MODEL_CARDS: GuardrailCardInfo[] = [
     providerKey: "DecisionModel",
   },
   {
+    id: "dm_bivia",
+    name: "Bivia (Articul8)",
+    description:
+      "Articul8's Bivia multimodal decision model evaluates calibrated yes/no, choice, and policy checks with native abstention.",
+    descriptionKey: "guardrails.gardenCatalog.decisionModel.bivia.description",
+    category: "decision_model",
+    logo: providerLogoMap[Providers.Bivia] ?? "",
+    tags: ["Decision Model", "Bivia", "Multimodal", "Abstention"],
+    providerKey: "DecisionModel",
+  },
+  {
     id: "dm_perplexity",
     name: "Perplexity Decision",
     nameKey: "guardrails.gardenCatalog.decisionModel.perplexity.name",

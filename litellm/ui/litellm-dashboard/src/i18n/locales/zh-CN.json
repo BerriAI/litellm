@@ -12036,6 +12036,9 @@
         "typesafeJev": {
           "description": "TypeSafe 的 Jev 决策模型会针对每个请求回答您设定的是/否问题，例如提示词注入或策略检查。"
         },
+        "bivia": {
+          "description": "Articul8 的 Bivia 多模态决策模型支持原生弃权，并对每个请求执行校准的是/否、选择和策略评估。"
+        },
         "perplexity": {
           "name": "Perplexity 决策",
           "description": "Perplexity 的 pplx-decider 模型会针对每个请求或响应回答您设定的是/否问题。"
@@ -19144,6 +19147,7 @@
         "jev": "使用 TypeSafe System One Choice 评估和您配置的层级",
         "laya": "使用 Laya 和您配置的层级。请在网关上设置 LAYA_API_BASE 以连接您的 Laya 服务器。",
         "bespoke": "使用 Bespoke Nimble 和您配置的层级。请在网关上设置 BESPOKE_API_BASE 以连接您的 Nimble 服务器。",
+        "bivia": "使用 Articul8 Bivia System One Choice 评估和您配置的层级。请在网关上设置 A8_API_KEY。",
         "databricks": "使用 Databricks ai_decide AI Function 或您指定的决策服务端点，并结合您配置的层级。请在网关上将 DATABRICKS_API_BASE 设置为 https://<workspace-host>/serving-endpoints，并设置 DATABRICKS_API_KEY。"
       },
       "model": {

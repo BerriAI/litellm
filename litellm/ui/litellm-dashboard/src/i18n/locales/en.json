@@ -12077,6 +12077,9 @@
         "typesafeJev": {
           "description": "TypeSafe's Jev decision model answers your yes/no questions about each request, such as prompt injection or policy checks."
         },
+        "bivia": {
+          "description": "Articul8's Bivia multimodal decision model evaluates calibrated yes/no, choice, and policy checks with native abstention."
+        },
         "perplexity": {
           "name": "Perplexity Decision",
           "description": "Perplexity's pplx-decider model answers your yes/no questions about each request or response."
@@ -19288,6 +19291,7 @@
         "jev": "Uses TypeSafe System One Choice evaluation with your configured tiers",
         "laya": "Uses Laya with your configured tiers. Set LAYA_API_BASE on the gateway to connect your Laya server.",
         "bespoke": "Uses Bespoke Nimble with your configured tiers. Set BESPOKE_API_BASE on the gateway to connect your Nimble server.",
+        "bivia": "Uses Articul8 Bivia System One Choice evaluation with your configured tiers. Set A8_API_KEY on the gateway.",
         "databricks": "Uses the Databricks ai_decide AI Function, or a decision serving endpoint you name, with your configured tiers. Set DATABRICKS_API_BASE to https://<workspace-host>/serving-endpoints and DATABRICKS_API_KEY on the gateway."
       },
       "model": {

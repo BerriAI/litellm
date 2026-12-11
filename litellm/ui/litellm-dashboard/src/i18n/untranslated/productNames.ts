@@ -15,6 +15,7 @@ export const productNames = {
   laya: "Laya",
   bespokeNimble: "Bespoke Nimble",
   databricks: "Databricks",
+  bivia: "Bivia (Articul8)",
   claudeCode: "Claude Code",
   codex: "Codex",
   cursor: "Cursor",
