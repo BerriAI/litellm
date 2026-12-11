@@ -44,11 +44,9 @@ _NOT_REQUEST_FIELDS: Final = frozenset(
         "additional_drop_params",
         "extra_body",
         "extra_headers",
-        "user",
         "model",
         "input",
         "voice",
-        "priority",
     )
 )
 _PROVIDER_SET_HEADERS: Final = frozenset(("authorization", "content-type"))
@@ -108,7 +106,8 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
         policy: Final = drop_policy(kwargs or {})
         request_params: Final = dict(
             delete_nested_values(
-                {**_openrouter_request_fields(kwargs), **optional_params}, policy.additional_drop_params
+                {"response_format": "mp3", **_openrouter_request_fields(kwargs), **optional_params},
+                policy.additional_drop_params,
             )
         )
         if voice is None or isinstance(voice, str):
@@ -163,7 +162,7 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
     ) -> TextToSpeechRequestData:
         if not isinstance(input, str):
             raise litellm.BadRequestError(
-                message="OpenRouter TTS takes `input` as a string.",
+                message="LiteLLM sends OpenRouter TTS `input` only as a string, not as a list of speaker turns.",
                 model=model,
                 llm_provider="openrouter",
             )
