@@ -107,10 +107,11 @@ pub type Read = fn(&str) -> Reading;
 mod tests {
     use litellm_cost::receipt::Receipt;
     use litellm_host::interceptors::{PricedCost, StreamMeter};
-    use litellm_inference_messages::stream_usage::testing::{final_shapes, started};
+    use litellm_inference_messages::stream_usage::testing::{ending, final_shapes, started};
     use litellm_llms_types::formats::messages::streaming::MessagesStreamUsage;
     use rstest::rstest;
-    use serde_json::{Map, Value};
+    use rstest_reuse::apply;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -125,22 +126,18 @@ mod tests {
         Cost::Metered(meter)
     }
 
-    fn counts(usage: Map<String, Value>) -> Counts {
-        serde_json::from_value::<MessagesStreamUsage>(Value::Object(usage))
+    fn counts(usage: Value) -> Counts {
+        serde_json::from_value::<MessagesStreamUsage>(usage)
             .unwrap()
             .into()
     }
 
-    /// However a stream's last `message_delta` states its usage, the stream counts the usage it ends on
-    #[rstest]
-    fn a_stream_counts_the_usage_its_final_shape_ends_on() {
-        for shape in final_shapes() {
-            let counted = match shape.last {
-                Some(last) => counts(last).over(counts(started())),
-                None => counts(started()),
-            };
-            assert_eq!(counted, counts(shape.ends_on), "{}", shape.name);
-        }
+    #[apply(final_shapes)]
+    fn a_stream_counts_the_usage_its_final_shape_ends_on(
+        #[case] last: Value,
+        #[case] ends_on: Value,
+    ) {
+        assert_eq!(counts(last).over(counts(started())), counts(ends_on));
     }
 
     /// A stream cut short reports `message_start`'s placeholder of 2 output tokens, which the

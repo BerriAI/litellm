@@ -19,16 +19,15 @@ pub struct ServedStream {
 
 impl ServedStream {
     fn see(&mut self, data: &str) {
-        let Some(reported) = self.message.see(data) else {
-            return;
-        };
-        let Ok(later) = serde_json::from_value::<MessagesUsage>(Value::Object(reported)) else {
-            return;
-        };
-        self.usage = stream_usage::over(later, std::mem::take(&mut self.usage));
-        if let Ok(Value::Object(usage)) = serde_json::to_value(&self.usage) {
-            self.message.count(usage);
-        }
+        let usage = &mut self.usage;
+        self.message.see(data, |reported| {
+            let later = serde_json::from_value::<MessagesUsage>(Value::Object(reported)).ok()?;
+            *usage = stream_usage::over(later, std::mem::take(usage));
+            match serde_json::to_value(&*usage) {
+                Ok(Value::Object(fields)) => Some(fields),
+                _ => None,
+            }
+        });
     }
 }
 
@@ -67,8 +66,9 @@ impl ServedMessage {
 
 #[cfg(test)]
 mod tests {
-    use litellm_inference_messages::stream_usage::testing::{final_shapes, started};
+    use litellm_inference_messages::stream_usage::testing::{ending, final_shapes, started};
     use rstest::rstest;
+    use rstest_reuse::apply;
     use serde_json::json;
 
     use super::*;
@@ -118,7 +118,7 @@ mod tests {
         );
     }
 
-    fn logged_usage(last: &Map<String, Value>) -> Value {
+    fn logged_usage(last: &Value) -> Value {
         let mut served = None;
         for event in [
             json!({"type": "message_start", "message": {"id": "msg_1", "model": "claude", "usage": started()}}),
@@ -134,17 +134,12 @@ mod tests {
 
     /// However a stream's last `message_delta` states its usage, the stream logs what one restating the usage it
     /// ends on logs
-    #[rstest]
-    fn a_stream_logs_the_usage_its_final_shape_ends_on() {
-        for shape in final_shapes() {
-            let Some(last) = shape.last else { continue };
-            assert_eq!(
-                logged_usage(&last),
-                logged_usage(&shape.ends_on),
-                "{}",
-                shape.name
-            );
-        }
+    #[apply(final_shapes)]
+    fn a_stream_logs_the_usage_its_final_shape_ends_on(
+        #[case] last: Value,
+        #[case] ends_on: Value,
+    ) {
+        assert_eq!(logged_usage(&last), logged_usage(&ends_on));
     }
 
     #[rstest]

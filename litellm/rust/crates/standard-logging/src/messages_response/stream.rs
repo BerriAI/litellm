@@ -153,12 +153,22 @@ fn non_empty_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<&'a s
 }
 
 impl StreamedMessage {
-    /// Reads one event's `data` and returns the usage it reports. Whoever feeds the stream adds that
-    /// usage to the stream's and hands the sum to [`Self::count`], so the stream logs the usage it
-    /// was priced on. Data that is not a Messages event adds nothing, as Python skips a frame it
+    /// Reads one event's `data`. `so_far` is handed the usage the event reports and returns what the
+    /// stream's usage adds up to with it, which the stream logs, so it logs the usage its feeder
+    /// priced it on. Data that is not a Messages event adds nothing, as Python skips a frame it
     /// cannot decode.
-    #[must_use = "a usage the event reports is logged only once `count` is handed the stream's usage with it"]
-    pub fn see(&mut self, data: &str) -> Option<Map<String, Value>> {
+    pub fn see(
+        &mut self,
+        data: &str,
+        so_far: impl FnOnce(Map<String, Value>) -> Option<Map<String, Value>>,
+    ) {
+        if let Some(usage) = self.read(data).and_then(so_far) {
+            self.count(usage);
+        }
+    }
+
+    /// The usage one event's `data` reports, once the stream holds everything else the event adds.
+    fn read(&mut self, data: &str) -> Option<Map<String, Value>> {
         let event = serde_json::from_str::<Event>(data).ok()?;
         if self.first_model.is_none() {
             self.first_model = Some(match &event {
@@ -524,9 +534,8 @@ impl StreamedMessage {
         self.provider_fields.insert(key.to_owned(), value);
     }
 
-    /// Keeps `usage`, what the stream's usage adds up to after the event [`Self::see`] last read, as
-    /// that usage-bearing chunk's.
-    pub fn count(&mut self, usage: Map<String, Value>) {
+    /// Keeps `usage`, what the stream's usage adds up to so far, as a usage-bearing chunk's.
+    fn count(&mut self, usage: Map<String, Value>) {
         self.usage_chunks.push(UsageChunk {
             usage,
             reasoning_len: (!self.reasoning.is_empty()).then_some(self.reasoning.len()),
@@ -708,10 +717,10 @@ mod tests {
         let mut message = StreamedMessage::default();
         let mut usage = Map::new();
         for event in events {
-            if let Some(reported) = message.see(event) {
+            message.see(event, |reported| {
                 usage.extend(reported);
-                message.count(usage.clone());
-            }
+                Some(usage.clone())
+            });
         }
         message
     }

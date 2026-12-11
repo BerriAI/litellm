@@ -685,9 +685,10 @@ fn ends_on_a_frame(chunk: &[u8]) -> bool {
 mod tests {
     use std::sync::Mutex;
 
-    use crate::stream_usage::testing::{final_shapes, started};
+    use crate::stream_usage::testing::{ending, final_shapes, started};
     use futures_util::TryStreamExt;
     use rstest::{fixture, rstest};
+    use rstest_reuse::apply;
     use serde_json::json;
 
     use super::*;
@@ -1294,49 +1295,45 @@ mod tests {
 
     /// However a stream's last `message_delta` states its usage, the stream is billed, and tells its client it cost,
     /// what a message body with the usage the stream ends on is billed
-    #[rstest]
+    #[apply(final_shapes)]
     #[tokio::test]
-    async fn a_stream_is_billed_on_the_usage_its_final_shape_ends_on() {
-        for shape in final_shapes() {
-            let Some(last) = shape.last else { continue };
-            let billed_as_a_body =
-                priced(opus(false).message(&body(text(), Value::Object(shape.ends_on))));
-            let frames: Vec<Result<Bytes, Error>> = [
-                json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [], "stop_reason": null, "stop_sequence": null, "usage": started()}}),
-                json!({"type": "content_block_start", "index": 0, "content_block": text()}),
-                json!({"type": "content_block_stop", "index": 0}),
-                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": last}),
-                json!({"type": "message_stop"}),
-            ]
+    async fn a_stream_is_billed_on_the_usage_its_final_shape_ends_on(
+        #[case] last: Value,
+        #[case] ends_on: Value,
+    ) {
+        let billed_as_a_body = priced(opus(false).message(&body(text(), ends_on)));
+        let frames: Vec<Result<Bytes, Error>> = [
+            json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [], "stop_reason": null, "stop_sequence": null, "usage": started()}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": text()}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": last}),
+            json!({"type": "message_stop"}),
+        ]
+        .iter()
+        .map(|event| Ok(Bytes::from(format!("data: {event}\n\n"))))
+        .collect();
+        let meter = StreamMeter::default();
+
+        let delivered: Vec<Bytes> = opus(true)
+            .metered_stream(meter.clone(), futures_util::stream::iter(frames).boxed())
+            .try_collect()
+            .await
+            .unwrap();
+
+        let told: Vec<f64> = delivered
             .iter()
-            .map(|event| Ok(Bytes::from(format!("data: {event}\n\n"))))
+            .filter_map(|frame| {
+                let event: Value = serde_json::from_slice(frame.strip_prefix(b"data: ")?).ok()?;
+                event["usage"]["cost"].as_f64()
+            })
             .collect();
-            let meter = StreamMeter::default();
-
-            let delivered: Vec<Bytes> = opus(true)
-                .metered_stream(meter.clone(), futures_util::stream::iter(frames).boxed())
-                .try_collect()
-                .await
-                .unwrap();
-
-            let told: Vec<f64> = delivered
-                .iter()
-                .filter_map(|frame| {
-                    let event: Value =
-                        serde_json::from_slice(frame.strip_prefix(b"data: ")?).ok()?;
-                    event["usage"]["cost"].as_f64()
-                })
-                .collect();
-            assert_eq!(
-                (
-                    meter.settled_cost().map(|priced| priced.receipt.total),
-                    told
-                ),
-                (Some(billed_as_a_body), vec![billed_as_a_body]),
-                "{}",
-                shape.name
-            );
-        }
+        assert_eq!(
+            (
+                meter.settled_cost().map(|priced| priced.receipt.total),
+                told
+            ),
+            (Some(billed_as_a_body), vec![billed_as_a_body])
+        );
     }
 
     /// The proxy's Python injector prices every usage event that reaches it without `usage.cost`, so an event the

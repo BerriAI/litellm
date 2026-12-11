@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:rstest_reuse"]
 
 [dependencies]
 litellm-call-scope.workspace = true
@@ -35,6 +35,7 @@ litellm-secrets.workspace = true
 litellm-redaction.workspace = true
 litellm-tracing.workspace = true
 reqwest.workspace = true
+rstest_reuse = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 strum.workspace = true
@@ -54,6 +55,7 @@ litellm-inference-testing.workspace = true
 litellm-model-catalog.workspace = true
 regex.workspace = true
 rstest.workspace = true
+rstest_reuse.workspace = true
 thiserror.workspace = true
 tokio-util = { version = "0.7", features = ["codec"] }
 wiremock.workspace = true

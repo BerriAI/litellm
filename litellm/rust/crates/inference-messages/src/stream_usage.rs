@@ -107,128 +107,89 @@ pub fn over(later: MessagesUsage, earlier: MessagesUsage) -> MessagesUsage {
 /// The ways a stream's last `message_delta` states its usage, for every reader of a stream's usage to be tested on
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
-    use serde_json::{Map, Value, json};
-
-    /// A stream that starts on [`started`] and whose last `message_delta` reports `last`, `None` for a stream cut
-    /// before it, ends on the usage `ends_on`
-    #[derive(Clone, Debug)]
-    pub struct FinalShape {
-        pub name: &'static str,
-        pub last: Option<Map<String, Value>>,
-        pub ends_on: Map<String, Value>,
-    }
-
-    fn fields(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(fields) => fields,
-            _ => Map::new(),
-        }
-    }
+    use rstest_reuse::template;
+    use serde_json::{Value, json};
 
     /// The usage every shape's `message_start` reports: a prompt with a 1 hour cache write and a cache read, and the
     /// placeholder output count
-    pub fn started() -> Map<String, Value> {
-        fields(json!({
-            "input_tokens": 621,
-            "output_tokens": 1,
-            "cache_creation_input_tokens": 300,
-            "cache_read_input_tokens": 7000,
-            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 300}
-        }))
+    pub fn started() -> Value {
+        ending(621, 1)
     }
 
-    fn ending(input_tokens: u64, output_tokens: u64) -> Map<String, Value> {
-        fields(json!({
+    /// The usage a stream that starts on [`started`] ends on, once its input and output counts are these
+    pub fn ending(input_tokens: u64, output_tokens: u64) -> Value {
+        json!({
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_creation_input_tokens": 300,
             "cache_read_input_tokens": 7000,
             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 300}
-        }))
+        })
     }
 
-    pub fn final_shapes() -> Vec<FinalShape> {
-        let shape = |name, last: Value, ends_on| FinalShape {
-            name,
-            last: Some(fields(last)),
-            ends_on,
-        };
-        vec![
-            shape("omitted", json!({"output_tokens": 20}), ending(621, 20)),
-            shape(
-                "null",
-                json!({
-                    "input_tokens": null, "output_tokens": 20,
-                    "cache_creation_input_tokens": null, "cache_read_input_tokens": null
-                }),
-                ending(621, 20),
-            ),
-            shape(
-                "zero",
-                json!({
-                    "input_tokens": 0, "output_tokens": 20,
-                    "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0
-                }),
-                ending(621, 20),
-            ),
-            shape("restated", Value::Object(ending(621, 20)), ending(621, 20)),
-            shape(
-                "restated_with_a_larger_input",
-                Value::Object(ending(900, 20)),
-                ending(900, 20),
-            ),
-            shape(
-                "partly_restated",
-                json!({"input_tokens": 621, "output_tokens": 20, "cache_read_input_tokens": 0}),
-                ending(621, 20),
-            ),
-            shape(
-                "input_restated_with_null_cache_counts",
-                json!({
-                    "input_tokens": 621, "output_tokens": 20,
-                    "cache_creation_input_tokens": null, "cache_read_input_tokens": null
-                }),
-                ending(621, 20),
-            ),
-            shape(
-                "cache_creation_split_zeroed",
-                json!({
-                    "output_tokens": 20,
-                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}
-                }),
-                ending(621, 20),
-            ),
-            shape("no_output", json!({"output_tokens": 0}), ending(621, 0)),
-            FinalShape {
-                name: "cut_before_the_last_usage",
-                last: None,
-                ends_on: started(),
-            },
-        ]
-    }
+    /// A stream that starts on [`started`] and whose last `message_delta` reports `last` ends on the usage `ends_on`.
+    /// A test applying it imports `json`, [`started`], and [`ending`], which its cases are written in
+    #[template]
+    #[export]
+    #[rstest]
+    #[case::omitted(json!({"output_tokens": 20}), ending(621, 20))]
+    #[case::null(
+        json!({
+            "input_tokens": null, "output_tokens": 20,
+            "cache_creation_input_tokens": null, "cache_read_input_tokens": null
+        }),
+        ending(621, 20)
+    )]
+    #[case::zero(
+        json!({
+            "input_tokens": 0, "output_tokens": 20,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0
+        }),
+        ending(621, 20)
+    )]
+    #[case::restated(ending(621, 20), ending(621, 20))]
+    #[case::restated_with_a_larger_input(ending(900, 20), ending(900, 20))]
+    #[case::partly_restated(
+        json!({"input_tokens": 621, "output_tokens": 20, "cache_read_input_tokens": 0}),
+        ending(621, 20)
+    )]
+    #[case::input_restated_with_null_cache_counts(
+        json!({
+            "input_tokens": 621, "output_tokens": 20,
+            "cache_creation_input_tokens": null, "cache_read_input_tokens": null
+        }),
+        ending(621, 20)
+    )]
+    #[case::cache_creation_split_zeroed(
+        json!({
+            "output_tokens": 20,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}
+        }),
+        ending(621, 20)
+    )]
+    #[case::no_output(json!({"output_tokens": 0}), ending(621, 0))]
+    fn final_shapes(#[case] last: Value, #[case] ends_on: Value) {}
 }
 
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use serde_json::{Map, Value, json};
+    use rstest_reuse::apply;
+    use serde_json::{Value, json};
 
-    use super::testing::{final_shapes, started};
+    use super::testing::{ending, final_shapes, started};
     use super::*;
 
-    fn typed(usage: Map<String, Value>) -> MessagesUsage {
-        serde_json::from_value(Value::Object(usage)).unwrap()
+    fn typed(usage: Value) -> MessagesUsage {
+        serde_json::from_value(usage).unwrap()
     }
 
-    #[rstest]
-    fn a_stream_ends_on_the_usage_its_final_shape_says() {
-        for shape in final_shapes() {
-            let ended = match shape.last {
-                Some(last) => over(typed(last), typed(started())),
-                None => typed(started()),
-            };
-            assert_eq!(ended, typed(shape.ends_on), "{}", shape.name);
-        }
+    #[apply(final_shapes)]
+    fn a_stream_ends_on_the_usage_its_final_shape_says(
+        #[case] last: Value,
+        #[case] ends_on: Value,
+    ) {
+        assert_eq!(over(typed(last), typed(started())), typed(ends_on));
     }
 
     #[rstest]

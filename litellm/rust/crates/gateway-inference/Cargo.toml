@@ -65,6 +65,7 @@ litellm-gateway.workspace = true
 litellm-cache-memory.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 rstest.workspace = true
+rstest_reuse.workspace = true
 tokio-tungstenite.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 wiremock.workspace = true
