@@ -116,6 +116,17 @@ class TestDeleteNestedValue:
         result = delete_nested_value(data, "a.b.c")
         assert result == {"a": {"b": {"d": 2}}}
 
+    def test_delete_escaped_dot_in_key(self):
+        data = {"kubernetes.io": {"namespace": "default", "keep": 1}}
+        result = delete_nested_value(data, "kubernetes\\.io.namespace")
+        assert result == {"kubernetes.io": {"keep": 1}}
+        assert data == {"kubernetes.io": {"namespace": "default", "keep": 1}}
+
+    def test_delete_escaped_dot_key_under_array_wildcard(self):
+        data = {"tools": [{"feature.enabled": True, "keep": 1}, {"feature.enabled": False, "keep": 2}]}
+        result = delete_nested_value(data, "tools[*].feature\\.enabled")
+        assert result == {"tools": [{"keep": 1}, {"keep": 2}]}
+
     def test_delete_array_wildcard(self):
         """Test deleting a field from all array elements."""
         data = {
