@@ -1282,8 +1282,18 @@ async def test_an_extra_body_generation_config_replaces_an_output_cap_sent_as_co
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "sends_the_searches"),
-    [("/v1/responses", False), ("/openai_passthrough/v1/responses", True), ("/openai/v1/responses/", True)],
-    ids=["responses", "openai_passthrough", "openai_pass_through_with_trailing_slash"],
+    [
+        ("/v1/responses", False),
+        ("/openai_passthrough/v1/responses", True),
+        ("/openai/v1/responses/", True),
+        ("/openai/v1/responses/{response_id}", True),
+    ],
+    ids=[
+        "responses",
+        "openai_passthrough",
+        "openai_pass_through_with_trailing_slash",
+        "openai_pass_through_on_a_response_id_path",
+    ],
 )
 async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them(
     spend_counter_store, route: str, sends_the_searches: bool
@@ -1311,6 +1321,44 @@ async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them
     assert held_with_searches > held_as_text_only
     assert reservation["reserved_cost"] == pytest.approx(
         held_with_searches if sends_the_searches else held_as_text_only
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_resent_gemini_web_search_before_a_compaction_is_held_like_any_other_cut_item(
+    spend_counter_store,
+) -> None:
+    def history(search_id: str) -> list[Mapping[str, object]]:
+        return [
+            {"role": "user", "content": "Which persimmon should I plant?"},
+            {"role": "assistant", "content": "persimmon " * 600},
+            {"type": "web_search_call", "id": search_id, "status": "completed"},
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+            {"type": "compaction", "encrypted_content": '{"type": "compaction", "content": "summary"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"role": "user", "content": "Which one fruits first?"},
+        ]
+
+    gemini_search_id: Final = gemini_web_search_calls("resp_1", ["persimmon"])[0].id
+    requested: Final = {"model": "gpt-6.2-sol", "input": history(gemini_search_id), "max_output_tokens": 16}
+    with_an_openai_search: Final = {**requested, "input": history("ws_67f0a1b2")}
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body=requested,
+        route="/v1/responses",
+        llm_router=None,
+        valid_token=UserAPIKeyAuth(token="gemini-search-before-compaction-key", max_budget=10000),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(
+        estimate_request_max_cost(request_body=with_an_openai_search, route="/v1/responses", llm_router=None)
     )
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 

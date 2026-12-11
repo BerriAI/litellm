@@ -37,7 +37,6 @@ from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
-from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import (
     CLAUDE_CODE_GATEWAY_PREFIX,
@@ -93,6 +92,9 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.redis.stores.spend_counters.types import customer_window_counter
+from litellm.responses.litellm_completion_transformation.compaction_items import (
+    without_gemini_web_search_calls_since_newest_compaction,
+)
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
@@ -103,7 +105,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 )
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
-from litellm.types.utils import API_ROUTE_TO_CALL_TYPES, CallTypes, LlmProviders
+from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
 
 
@@ -355,9 +357,9 @@ async def reserve_budget_for_request(
 
 
 def _sent_responses_body(request_body: Mapping[str, object], route: str) -> Mapping[str, object]:
-    if "input" not in request_body or _RESPONSES_CALL_TYPES.isdisjoint(API_ROUTE_TO_CALL_TYPES.get(route, ())):
+    if "input" not in request_body or route not in _RESPONSES_CREATE_ROUTES:
         return request_body
-    return {**request_body, "input": without_gemini_web_search_calls(request_body["input"])}
+    return {**request_body, "input": without_gemini_web_search_calls_since_newest_compaction(request_body["input"])}
 
 
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:
@@ -1774,6 +1776,7 @@ def _largest_int(values: Iterable[object]) -> int | None:
 
 
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.aresponses, CallTypes.responses})
+_RESPONSES_CREATE_ROUTES: Final = frozenset({"/responses", "/v1/responses", "/openai/v1/responses"})
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
 _COMPLETION_CALL_TYPES: Final = frozenset(
     {CallTypes.acompletion, CallTypes.completion, CallTypes.atext_completion, CallTypes.text_completion}

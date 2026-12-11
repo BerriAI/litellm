@@ -327,6 +327,14 @@ def billable_input_since_newest_compaction(input: object) -> object:
     return [_summary_or_item(item) for item in _items_from_newest_compaction(items)]
 
 
+def without_gemini_web_search_calls_since_newest_compaction(input: object) -> object:
+    try:
+        items: Final = _OBJECT_LIST.validate_python(input)
+    except ValidationError:
+        return input
+    return [item for item in _items_from_newest_compaction(items) if not is_gemini_web_search_call(item)]
+
+
 def _as_summary_message(item: _Item) -> _Item | EasyInputMessageParam:
     summary: Final = compaction_summary(item)
     return item if summary is None else EasyInputMessageParam(role="user", content=summary, type="message")
