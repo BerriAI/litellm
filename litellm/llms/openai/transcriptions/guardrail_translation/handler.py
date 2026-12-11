@@ -38,6 +38,10 @@ _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
 _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
+_SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
+_ALNUM_RUN: Final = re.compile(r"[^\W_]+")
+_SHORTEST_INNER_MASK: Final = 3
+_SOURCE_AGREEMENT: Final = 0.75
 _BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉", "《》", "「」", "『』", "【】", "〔〕")
 
 
@@ -229,9 +233,16 @@ def _touching(start: int, end: int) -> tuple[int, int]:
     return (start - 1, end + 1) if start == end else (start, end)
 
 
+def _holds(letters: str, runs: frozenset[str], masked_word: str) -> bool:
+    if masked_word.isascii() and len(masked_word) < _SHORTEST_INNER_MASK:
+        return masked_word in runs
+    return masked_word in letters
+
+
 def _unmasked(copy: str, masked: frozenset[str]) -> str:
     letters: Final = _letters_and_digits((copy,))
-    return "" if any(word in letters for word in masked) else copy
+    runs: Final = frozenset(_ALNUM_RUN.findall(copy.casefold()))
+    return "" if any(_holds(letters, runs, word) for word in masked) else copy
 
 
 def _resplit_copy(copy: str, owned: str | None, overlaps_change: bool, masked: frozenset[str]) -> str:
@@ -371,20 +382,38 @@ def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned:
     return 2 * kept >= min(len(originals), len(returned))
 
 
-def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
+def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
+    if len(returned_texts) != 1:
+        return 0
+    returned: Final = Counter(_tokens(returned_texts[0]))
+    sent: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
+    overlaps: Final = tuple((tokens & returned).total() for tokens in sent)
+    best: Final = max(range(len(overlaps)), key=overlaps.__getitem__)
+    return best if overlaps[best] >= _SOURCE_AGREEMENT * sent[best].total() else 0
+
+
+def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:
+    return range(source, source + 1) if source else range(len(returned_texts))
+
+
+def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...], source: int) -> tuple[str, ...]:
     if returned_texts == sent_texts[: len(returned_texts)]:
         return sent_texts
     if len(returned_texts) == len(sent_texts):
         return returned_texts
     if len(returned_texts) > len(sent_texts):
         return _aligned_texts(sent_texts, returned_texts)
-    originals: Final = _tokens(sent_texts[0])
+    originals: Final = _tokens(sent_texts[source])
     returned: Final = _tokens(returned_texts[0])
     changes: Final = _aligned_texts(originals, returned)
-    unreturned: Final = sent_texts[len(returned_texts) :]
-    if not _mostly_kept(originals, changes, returned):
-        return (*returned_texts, *("" for _ in unreturned))
-    return (*returned_texts, *(_carried_text(copy, originals, changes) for copy in unreturned))
+    written: Final = _written_indexes(returned_texts, source)
+    kept: Final = _mostly_kept(originals, changes, returned)
+    return tuple(
+        returned_texts[index - written.start]
+        if index in written
+        else (_carried_text(copy, originals, changes) if kept else "")
+        for index, copy in enumerate(sent_texts)
+    )
 
 
 def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int, int], ...]:
@@ -417,7 +446,8 @@ def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
 def _tidied(original: str, text: str, punctuated: bool) -> str:
     if text == original or not original.strip():
         return text
-    spaced: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
+    collapsed: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
+    spaced: Final = collapsed if _SPACE_BY_UNSPACED.search(original) else _SPACE_BY_UNSPACED.sub("", collapsed)
     trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
     if punctuated or original.rstrip()[-1] in _SENTENCE_ENDS:
         return trimmed
@@ -450,17 +480,17 @@ def _guardrailed_entries(
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
 
-def _guardrailed_polished(polished: str, guardrailed: Iterator[tuple[str, bool]]) -> str:
-    text, derived = next(guardrailed, (polished, False))
-    return _tidied(polished, text, punctuated=False) if derived else text
+def _guardrailed_text(original: str, guardrailed: Iterator[tuple[str, bool]]) -> str:
+    text, derived = next(guardrailed, (original, False))
+    return _tidied(original, text, punctuated=False) if derived else text
 
 
 def _guardrailed_fields(
     response: "TranscriptionResponse", original_text: str, guardrailed: Iterator[tuple[str, bool]]
 ) -> tuple[tuple[str, object], ...]:
     polished: Final = _polished_text(response)
-    text: Final = (("text", next(guardrailed, (original_text, False))[0]),)
-    polished_field: Final = (("polished_text", _guardrailed_polished(polished[0], guardrailed)),) if polished else ()
+    text: Final = (("text", _guardrailed_text(original_text, guardrailed)),)
+    polished_field: Final = (("polished_text", _guardrailed_text(polished[0], guardrailed)),) if polished else ()
     entry_fields: Final = tuple(
         chain.from_iterable(
             _guardrailed_entries(response, field, key, separator, guardrailed)
@@ -473,9 +503,12 @@ def _guardrailed_fields(
 def _guardrailed_response_fields(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
 ) -> tuple[tuple[str, object], ...]:
-    applied: Final = _applied_texts(sent_texts, returned_texts)
-    derived: Final = (index >= len(returned_texts) for index in range(len(applied)))
-    return _guardrailed_fields(response, sent_texts[0], zip(applied, derived))
+    source: Final = _source_index(sent_texts, returned_texts)
+    applied: Final = _applied_texts(sent_texts, returned_texts, source)
+    written: Final = _written_indexes(returned_texts, source)
+    return _guardrailed_fields(
+        response, sent_texts[0], ((text, index not in written) for index, text in enumerate(applied))
+    )
 
 
 class OpenAIAudioTranscriptionHandler(BaseTranslation):
