@@ -5030,7 +5030,12 @@ class ProxyLogging:
                 await self._post_call_failure_one(
                     run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
                 )
-            return await _with_v3_failure(request_data, original_exception, user_api_key_dict, run.transformed)
+            return await _with_v3_failure(
+                request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+                original_exception,
+                user_api_key_dict,
+                run.transformed,
+            )
         await run_hook_subscribers(
             hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
             with_sources(
@@ -5047,7 +5052,12 @@ class ProxyLogging:
             on_abort=partial(_keep_v2_abort, run),
             call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
         )
-        return await _with_v3_failure(request_data, original_exception, user_api_key_dict, run.transformed)
+        return await _with_v3_failure(
+            request_data,  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+            original_exception,
+            user_api_key_dict,
+            run.transformed,
+        )
 
     async def _post_call_failure_one(
         self,
@@ -5351,7 +5361,8 @@ class ProxyLogging:
         if not v3_callbacks:
             return legacy_response
         return await callbacks_v3.run_post_call_success(
-            callbacks_v3.registry_for(v3_callbacks), data, legacy_response, user_api_key_dict)
+            callbacks_v3.registry_for(v3_callbacks), data, legacy_response, user_api_key_dict
+        )
 
     async def _post_call_success_response(
         self,

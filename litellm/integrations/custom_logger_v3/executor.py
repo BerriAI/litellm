@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -14,7 +13,7 @@ from litellm.integrations.custom_logger_v3.capabilities import (
     Reservation,
 )
 from litellm.integrations.custom_logger_v3.contract import HOOK_SPECS, FailPolicy, Hook, OutcomeKind
-from litellm.integrations.custom_logger_v3.keys import Key, OutputKey, SurfaceKey
+from litellm.integrations.custom_logger_v3.keys import Key, OutputKey
 from litellm.integrations.custom_logger_v3.manifest import CapabilityDecl, Subscription
 from litellm.integrations.custom_logger_v3.outcomes import (
     Abort,
@@ -29,7 +28,7 @@ from litellm.integrations.custom_logger_v3.outcomes import (
     Step,
 )
 from litellm.integrations.custom_logger_v3.plan import HookPlan
-from litellm.integrations.custom_logger_v3.view import SurfaceSource, Values, View
+from litellm.integrations.custom_logger_v3.view import SurfaceSource, Values, View, string_keyed
 
 AskStep: TypeAlias = Callable[[View, BoundCapabilities], Awaitable[object]]
 DecideStep: TypeAlias = Callable[[View, BoundCapabilities, Ask], Awaitable[object]]
@@ -279,7 +278,7 @@ def _apply_op(values: Values, op: PatchOp) -> Values:
 
 
 def _mapping(value: object) -> Mapping[str, object]:
-    return value if isinstance(value, Mapping) else MappingProxyType({})
+    return string_keyed(value) or MappingProxyType({})
 
 
 def _applied(values: Values, patches: Sequence[Patch]) -> Values:
@@ -388,9 +387,7 @@ async def run_hook(
     )
     if done.terminal is not None or not plan.off_path:
         return done
-    task: Final = background.schedule(
-        _off_path(hook, plan.off_path, participants, done.values, caps_host, max_rounds)
-    )
+    task: Final = background.schedule(_off_path(hook, plan.off_path, participants, done.values, caps_host, max_rounds))
     return HookOutcome(
         values=done.values,
         patches=done.patches,

@@ -1,5 +1,5 @@
-from litellm.integrations.custom_logger import CustomLogger
 from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v3.authoring import CallbackV3, hook
 from litellm.integrations.custom_logger_v3.capabilities import (
     BoundCapabilities,
@@ -63,9 +63,7 @@ async def test_a_v3_handler_listed_after_a_v1_logger_sees_its_change():
     request = {"model": "gpt", "messages": [], "metadata": {"tier": "free"}}
     registry = _loaded(TagsTeam(), Observer())
 
-    outcome = await registry.run(
-        Hook.pre_call, ProxySource(request, UserAPIKeyAuth()), LegacyArgs(request=request)
-    )
+    outcome = await registry.run(Hook.pre_call, ProxySource(request, UserAPIKeyAuth()), LegacyArgs(request=request))
 
     assert outcome.changed[SEEN] == {"tier": "free", "team": "core"}
 
@@ -74,9 +72,7 @@ async def test_a_validator_listed_before_a_v1_writer_still_judges_the_written_re
     request = {"model": "gpt", "messages": [], "metadata": {"tier": "free"}}
     registry = _loaded(DeniesFreeTier(), TagsTeam())
 
-    outcome = await registry.run(
-        Hook.pre_call, ProxySource(request, UserAPIKeyAuth()), LegacyArgs(request=request)
-    )
+    outcome = await registry.run(Hook.pre_call, ProxySource(request, UserAPIKeyAuth()), LegacyArgs(request=request))
 
     assert outcome.terminal == Abort(status=402, message="upgrade")
 

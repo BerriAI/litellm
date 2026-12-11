@@ -3,7 +3,28 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Protocol
 
+from pydantic import TypeAdapter, ValidationError
+
 from litellm.integrations.custom_logger_v3.keys import Key, RecordKey
+
+_STRING_KEYED: Final = TypeAdapter(Mapping[str, object])
+_SEQUENCE: Final = TypeAdapter(tuple[object, ...])
+
+
+def string_keyed(value: object) -> Mapping[str, object] | None:
+    try:
+        return _STRING_KEYED.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def items_of(value: object) -> tuple[object, ...] | None:
+    if isinstance(value, str | bytes):
+        return None
+    try:
+        return _SEQUENCE.validate_python(value)
+    except ValidationError:
+        return None
 
 
 class SurfaceSource(Protocol):

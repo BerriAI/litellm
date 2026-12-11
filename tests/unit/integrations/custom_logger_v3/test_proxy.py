@@ -16,7 +16,7 @@ from litellm.integrations.custom_logger_v3.capabilities import (
 from litellm.integrations.custom_logger_v3.contract import Hook, Record, Surface
 from litellm.integrations.custom_logger_v3.keys import OutputKey, RecordKey, SurfaceKey
 from litellm.integrations.custom_logger_v3.manifest import OutputDecl
-from litellm.integrations.custom_logger_v3.outcomes import Abort, CallFailed, Patch, Reroute
+from litellm.integrations.custom_logger_v3.outcomes import Abort, Patch, Reroute
 from litellm.integrations.custom_logger_v3.plan import HookPlan
 from litellm.integrations.custom_logger_v3.planner import InvalidManifest, PlanSet
 from litellm.integrations.custom_logger_v3.proxy import (

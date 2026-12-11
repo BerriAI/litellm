@@ -13,11 +13,11 @@ from litellm.integrations.custom_logger_v3.executor import Participant
 from litellm.integrations.custom_logger_v3.keys import HookValueKey, Key, RecordKey, SurfaceKey
 from litellm.integrations.custom_logger_v3.manifest import Manifest, Selection, Subscription
 from litellm.integrations.custom_logger_v3.outcomes import Abort, CallFailed, Patch, Result, SetValue
-from litellm.integrations.custom_logger_v3.view import View
+from litellm.integrations.custom_logger_v3.view import View, items_of, string_keyed
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import CallTypesLiteral
 
-RequestDict: TypeAlias = dict[str, object]  # mutable-ok: the v1 request dict shape every legacy hook receives
+RequestDict: TypeAlias = dict[str, object]
 
 MESSAGES: Final = SurfaceKey(Surface.request_messages)
 PARAMS: Final = SurfaceKey(Surface.request_params)
@@ -54,8 +54,8 @@ def _metadata_field(data: Mapping[str, object]) -> str:
 
 
 def _headers(data: Mapping[str, object]) -> object:
-    server_request: Final = data.get("proxy_server_request")
-    return server_request.get("headers") if isinstance(server_request, Mapping) else None
+    server_request: Final = string_keyed(data.get("proxy_server_request"))
+    return None if server_request is None else server_request.get("headers")
 
 
 def request_value(data: Mapping[str, object], key: SurfaceKey) -> object:
@@ -75,7 +75,8 @@ def request_value(data: Mapping[str, object], key: SurfaceKey) -> object:
 
 
 def _plain(value: object) -> object:
-    return dict(value) if isinstance(value, Mapping) else value
+    mapping: Final = string_keyed(value)
+    return value if mapping is None else dict(mapping)
 
 
 def _with_surface(data: RequestDict, key: Key, value: object) -> RequestDict:
@@ -87,13 +88,11 @@ def _with_surface(data: RequestDict, key: Key, value: object) -> RequestDict:
         case SurfaceKey(surface=Surface.metadata):
             return {**data, _metadata_field(data): _plain(value)}
         case SurfaceKey(surface=Surface.request_headers):
-            server_request: Final = data.get("proxy_server_request")
-            base: Final = server_request if isinstance(server_request, Mapping) else {}
-            return {**data, "proxy_server_request": {**base, "headers": _plain(value)}}
+            server_request: Final = string_keyed(data.get("proxy_server_request")) or {}
+            return {**data, "proxy_server_request": {**server_request, "headers": _plain(value)}}
         case SurfaceKey(surface=Surface.request_params):
             kept: Final = {name: item for name, item in data.items() if name in NON_PARAM_FIELDS}
-            params: Final = value if isinstance(value, Mapping) else {}
-            return {**kept, **params}
+            return {**kept, **(string_keyed(value) or {})}
         case _:
             return data
 
@@ -124,13 +123,13 @@ def _abort(error: Exception) -> Abort:
 
 
 def _snapshot(value: object) -> object:
-    match value:
-        case Mapping():
-            return {name: _snapshot(item) for name, item in value.items()}
-        case list() | tuple():
-            return [_snapshot(item) for item in value]
-        case _:
-            return value
+    mapping: Final = string_keyed(value)
+    if mapping is not None:
+        return {name: _snapshot(item) for name, item in mapping.items()}
+    items: Final = items_of(value)
+    if items is not None:
+        return [_snapshot(item) for item in items]
+    return value
 
 
 def _request_snapshot(view: View) -> Mapping[SurfaceKey, object]:
@@ -142,13 +141,18 @@ def _request_patch(before: Mapping[SurfaceKey, object], after: Mapping[str, obje
     return Patch(tuple(SetValue(key, request_value(after, key)) for key in changed))
 
 
+async def _v1_pre_call(logger: CustomLogger, args: LegacyArgs, data: RequestDict) -> object:
+    hook: Final = logger.async_pre_call_hook  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # v1 types data as a bare dict
+    return await hook(  # pyright: ignore[reportUnknownVariableType]  # v1 returns a bare dict
+        user_api_key_dict=args.user_api_key_dict, cache=args.cache, data=data, call_type=args.call_type
+    )
+
+
 async def _pre_call(logger: CustomLogger, args: LegacyArgs, view: View, _caps: BoundCapabilities) -> Result:
     before: Final = _request_snapshot(view)
     data: Final = patched_request(args.request, {key: view[key] for key in REQUEST_SURFACES})
     try:
-        returned: Final = await logger.async_pre_call_hook(
-            user_api_key_dict=args.user_api_key_dict, cache=args.cache, data=data, call_type=args.call_type
-        )
+        returned: Final = await _v1_pre_call(logger, args, data)
     except Exception as error:  # noqa: BLE001  # a v1 hook rejects a request by raising
         return _abort(error)
     match returned:
@@ -156,10 +160,8 @@ async def _pre_call(logger: CustomLogger, args: LegacyArgs, view: View, _caps: B
             return _abort(returned)
         case str():
             return Abort(status=400, message=returned)
-        case dict():
-            return _request_patch(before, returned)
         case _:
-            return _request_patch(before, data)
+            return _request_patch(before, string_keyed(returned) or data)
 
 
 async def _post_call(logger: CustomLogger, args: LegacyArgs, view: View, _caps: BoundCapabilities) -> Result:
@@ -175,7 +177,7 @@ async def _post_call_success(logger: CustomLogger, args: LegacyArgs, data: Reque
     if not subclass_overrides_hook(type(logger), "async_post_call_success_hook"):
         return None
     try:
-        returned: Final = await logger.async_post_call_success_hook(
+        returned: Final[object] = await logger.async_post_call_success_hook(  # pyright: ignore[reportAny]  # the v1 hook returns Any
             data=data,
             user_api_key_dict=args.user_api_key_dict,
             response=response,  # pyright: ignore[reportArgumentType]  # the v1 hook takes whatever the call returned

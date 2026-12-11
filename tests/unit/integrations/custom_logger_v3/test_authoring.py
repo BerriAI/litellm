@@ -64,7 +64,11 @@ def test_manifest_is_built_from_the_class_declarations():
 
 @pytest.mark.parametrize(
     ("hook_name", "policy"),
-    [(Hook.pre_call, FailPolicy.fail_closed), (Hook.post_call, FailPolicy.fail_closed), (Hook.lifecycle_event, FailPolicy.fail_open)],
+    [
+        (Hook.pre_call, FailPolicy.fail_closed),
+        (Hook.post_call, FailPolicy.fail_closed),
+        (Hook.lifecycle_event, FailPolicy.fail_open),
+    ],
     ids=["writer", "validator", "reader"],
 )
 def test_blocking_subscriptions_fail_closed_and_readers_fail_open_by_default(hook_name: Hook, policy: FailPolicy):

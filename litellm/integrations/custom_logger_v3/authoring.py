@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import ClassVar, Final, Generic, TypeVar
+from typing import ClassVar, Final, TypeAlias
 
 from litellm.integrations.custom_logger_v3.capabilities import BoundCapabilities, CapabilityDeclaration
 from litellm.integrations.custom_logger_v3.contract import Activation, FailPolicy, Hook
@@ -14,7 +14,8 @@ from litellm.integrations.custom_logger_v3.manifest import CapabilityDecl, Manif
 from litellm.integrations.custom_logger_v3.outcomes import Ask
 from litellm.integrations.custom_logger_v3.view import View
 
-SelfT = TypeVar("SelfT", bound="CallbackV3")
+AskMethod: TypeAlias = Callable[..., object]
+DecideMethod: TypeAlias = Callable[..., object]
 
 _WORD_BOUNDARY: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
@@ -40,12 +41,12 @@ class HandlerDecl:
 
 
 @dataclass(frozen=True, slots=True)
-class HookHandler(Generic[SelfT]):
+class HookHandler:
     decl: HandlerDecl
-    ask: Callable[[SelfT, View, BoundCapabilities], object]
-    on_decide: Callable[[SelfT, View, BoundCapabilities, Ask], object] | None = None
+    ask: AskMethod
+    on_decide: DecideMethod | None = None
 
-    def decide(self, step: Callable[[SelfT, View, BoundCapabilities, Ask], object]) -> "HookHandler[SelfT]":
+    def decide(self, step: DecideMethod) -> "HookHandler":
         return replace(self, on_decide=step)
 
     @property
@@ -72,7 +73,7 @@ def hook(
     awaited: bool = False,
     fail_policy: FailPolicy | None = None,
     deadline_ms: int | None = None,
-) -> Callable[[Callable[[SelfT, View, BoundCapabilities], object]], HookHandler[SelfT]]:
+) -> Callable[[AskMethod], HookHandler]:
     blocking: Final = bool(writes) or may_abort or awaited
     decl: Final = HandlerDecl(
         hook=Hook(hook),
@@ -91,23 +92,20 @@ async def _awaited(returned: object) -> object:
     return await returned if inspect.isawaitable(returned) else returned
 
 
-def _own_handlers(cls: type) -> Mapping[Hook, HookHandler["CallbackV3"]]:
-    found: Final = tuple(value for value in vars(cls).values() if isinstance(value, HookHandler))
+def _own_handlers(cls: type) -> Mapping[Hook, HookHandler]:
+    attributes: Final[tuple[object, ...]] = tuple(vars(cls).values())
+    found: Final = tuple(value for value in attributes if isinstance(value, HookHandler))
     by_ask: Final = {id(handler.ask): handler for handler in found if handler.on_decide is None}
     decided: Final = {id(handler.ask): handler for handler in found if handler.on_decide is not None}
     return _by_hook(cls, tuple({**by_ask, **decided}.values()))
 
 
-def _declared_handlers(cls: type) -> Mapping[Hook, HookHandler["CallbackV3"]]:
+def _declared_handlers(cls: type) -> Mapping[Hook, HookHandler]:
     layers: Final = tuple(_own_handlers(base) for base in cls.__mro__)
-    return MappingProxyType(
-        {hook: handler for hook in Hook if (handler := _nearest(layers, hook)) is not None}
-    )
+    return MappingProxyType({hook: handler for hook in Hook if (handler := _nearest(layers, hook)) is not None})
 
 
-def _nearest(
-    layers: tuple[Mapping[Hook, HookHandler["CallbackV3"]], ...], hook: Hook
-) -> HookHandler["CallbackV3"] | None:
+def _nearest(layers: tuple[Mapping[Hook, HookHandler], ...], hook: Hook) -> HookHandler | None:
     return next((layer[hook] for layer in layers if hook in layer), None)
 
 
@@ -121,7 +119,7 @@ def _declared_capabilities(cls: type) -> Mapping[str, CapabilityDecl]:
     )
 
 
-def _by_hook(cls: type, handlers: tuple[HookHandler["CallbackV3"], ...]) -> Mapping[Hook, HookHandler["CallbackV3"]]:
+def _by_hook(cls: type, handlers: tuple[HookHandler, ...]) -> Mapping[Hook, HookHandler]:
     hooks: Final = tuple(handler.decl.hook for handler in handlers)
     duplicated: Final = sorted({hook.value for hook in hooks if hooks.count(hook) > 1})
     if duplicated:
@@ -133,7 +131,7 @@ class CallbackV3:
     name: ClassVar[str] = ""
     activation: ClassVar[Activation] = Activation.default_on
     outputs: ClassVar[tuple[OutputDecl, ...]] = ()
-    handlers: ClassVar[Mapping[Hook, HookHandler["CallbackV3"]]] = MappingProxyType({})
+    handlers: ClassVar[Mapping[Hook, HookHandler]] = MappingProxyType({})
     capabilities: ClassVar[Mapping[str, CapabilityDecl]] = MappingProxyType({})
 
     def __init_subclass__(cls) -> None:
@@ -168,7 +166,7 @@ class CallbackV3:
         )
 
 
-def _subscription(handler: HookHandler[CallbackV3]) -> Subscription:
+def _subscription(handler: HookHandler) -> Subscription:
     decl: Final = handler.decl
     return Subscription(
         hook=decl.hook,
@@ -182,13 +180,16 @@ def _subscription(handler: HookHandler[CallbackV3]) -> Subscription:
 
 
 def _ask(
-    step: Callable[[CallbackV3, View, BoundCapabilities], object], owner: CallbackV3, view: View, caps: BoundCapabilities
+    step: AskMethod,
+    owner: CallbackV3,
+    view: View,
+    caps: BoundCapabilities,
 ) -> Awaitable[object]:
     return _awaited(step(owner, view, caps))
 
 
 def _decide(
-    step: Callable[[CallbackV3, View, BoundCapabilities, Ask], object],
+    step: DecideMethod,
     owner: CallbackV3,
     view: View,
     caps: BoundCapabilities,
