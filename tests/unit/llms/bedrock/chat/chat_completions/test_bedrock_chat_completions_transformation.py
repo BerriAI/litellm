@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -299,7 +300,7 @@ EXPLICIT_BREAKPOINT: Final = {"mode": "explicit"}
 PROMPT_CACHE_OPTIONS: Final = {"mode": "explicit", "ttl": "30m"}
 
 
-def _messages_with_a_marked_prefix(breakpoint):
+def _messages_with_a_marked_prefix(breakpoint: object) -> list[dict[str, object]]:
     return [
         {
             "role": "user",
@@ -311,16 +312,31 @@ def _messages_with_a_marked_prefix(breakpoint):
     ]
 
 
-async def _transformed_body(model, messages, litellm_params, is_async, optional_params=None):
+async def _transformed_body(
+    model: str,
+    messages: list[dict[str, object]],
+    litellm_params: Mapping[str, object],
+    is_async: bool,
+    optional_params: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     cfg: Final = AmazonBedrockRuntimeChatCompletionsConfig()
-    request: Final = {
-        "model": model,
-        "messages": messages,
-        "optional_params": dict(optional_params or {}),
-        "litellm_params": litellm_params,
-        "headers": {},
-    }
-    return await cfg.async_transform_request(**request) if is_async else cfg.transform_request(**request)
+    resolved_optional: Final = dict(optional_params or {})
+    resolved_litellm: Final = dict(litellm_params)
+    if is_async:
+        return await cfg.async_transform_request(
+            model=model,
+            messages=messages,
+            optional_params=resolved_optional,
+            litellm_params=resolved_litellm,
+            headers={},
+        )
+    return cfg.transform_request(
+        model=model,
+        messages=messages,
+        optional_params=resolved_optional,
+        litellm_params=resolved_litellm,
+        headers={},
+    )
 
 
 @pytest.mark.parametrize("model", ["global.openai.gpt-6.1-sol", "us.openai.gpt-5.6-sol"])
