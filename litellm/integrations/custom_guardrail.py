@@ -136,6 +136,19 @@ _guardrail_parent_call_errors: Final[contextvars.ContextVar[tuple[tuple[Exceptio
 )
 
 
+def _is_or_was_raised_from(
+    error: BaseException | None, earlier_error: Exception, seen: frozenset[int] = frozenset()
+) -> bool:
+    if error is None or id(error) in seen:
+        return False
+    if error is earlier_error:
+        return True
+    seen_with_error: Final = seen | {id(error)}
+    return _is_or_was_raised_from(error.__cause__, earlier_error, seen_with_error) or _is_or_was_raised_from(
+        error.__context__, earlier_error, seen_with_error
+    )
+
+
 def _parent_call_recorded_this_error_itself(error: Exception) -> bool:
     return any(
         parent_error is error and recorded_by_parent
@@ -151,7 +164,13 @@ def _leaving_the_logging_to_the_child_call() -> Generator[None]:
     except Exception as e:
         raised_after_recording: Final = _guardrail_self_recorded.get()
         _guardrail_self_recorded.reset(self_recorded_token)
-        _guardrail_parent_call_errors.set((*_guardrail_parent_call_errors.get(), (e, raised_after_recording)))
+        seen_in_a_deeper_parent_call: Final = _parent_call_recorded_this_error_itself(e)
+        _guardrail_parent_call_errors.set(
+            (
+                *(entry for entry in _guardrail_parent_call_errors.get() if not _is_or_was_raised_from(e, entry[0])),
+                (e, raised_after_recording or seen_in_a_deeper_parent_call),
+            )
+        )
         raise
     returned_after_recording: Final = _guardrail_self_recorded.get()
     _guardrail_self_recorded.reset(self_recorded_token)
