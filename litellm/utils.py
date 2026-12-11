@@ -362,6 +362,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
@@ -4828,6 +4829,10 @@ def model_cost_registration_key(key: str) -> str:
     return registration_base(key, {}, custom_llm_provider=None).key
 
 
+def _is_prefixed_bedrock_arn_of(key: str, landed_key: str) -> bool:
+    return landed_key.startswith("arn:") and key != landed_key
+
+
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
@@ -4835,7 +4840,9 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     builtin_model_info: Final = _get_builtin_model_info_for_registration(
         model=key, custom_llm_provider=custom_llm_provider
     )
-    if not isinstance(builtin_model_info, ModelInfoLookupMiss):
+    if not isinstance(builtin_model_info, ModelInfoLookupMiss) and not _is_prefixed_bedrock_arn_of(
+        key, builtin_model_info["key"]
+    ):
         return Landing(
             key=builtin_model_info["key"],
             base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
@@ -6805,6 +6812,7 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "text-completion-codestral":
         optional_params = litellm.CodestralTextCompletionConfig().map_openai_params(
@@ -7820,6 +7828,11 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         combined_stripped_model_name = f"{custom_llm_provider}/{stripped_model_name}"
         provider_prefixed_model_name = combined_model_name
 
+    bedrock_arn: Final = (
+        split_model
+        if custom_llm_provider in ("bedrock", "bedrock_converse") and split_model.startswith("arn:")
+        else None
+    )
     if custom_llm_provider in ("bedrock", "bedrock_converse"):
         from litellm.llms.bedrock.common_utils import (
             extract_model_name_from_bedrock_arn,
@@ -7859,7 +7872,7 @@ def get_potential_model_names(model: str, custom_llm_provider: str | None) -> Po
         region_free_combined_model_name=(
             f"bedrock_mantle/{region_free_split_model}"
             if custom_llm_provider == "bedrock_mantle"
-            else combined_model_name
+            else bedrock_arn or combined_model_name
         ),
         stripped_model_name=stripped_model_name,
         combined_stripped_model_name=region_free_combined_stripped_model_name,
@@ -7954,6 +7967,15 @@ def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSp
 
 
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
+# TODO: project supports_sampling_params once a deployment's override of it stops leaking onto the shared model row
+_PUBLIC_MODEL_INFO_KEYS: Final = frozenset(ModelInfo.__required_keys__ | ModelInfo.__optional_keys__) - {
+    "supports_sampling_params",
+    "supported_openai_params",
+}
+
+
+def _is_projected_cost_key(cost_key: str, declared_keys: AbstractSet[str]) -> bool:
+    return cost_key in declared_keys or _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None
 
 
 def _model_not_mapped_message(model: str, custom_llm_provider: str | None) -> str:
@@ -7994,6 +8016,7 @@ def _look_up_model_info(
     *,
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
+    declared_keys: AbstractSet[str] = frozenset(),
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
@@ -8433,6 +8456,7 @@ def _look_up_model_info(
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
                 supports_per_turn_effort=_model_info.get("supports_per_turn_effort", None),
+                supports_logprobs=_model_info.get("supports_logprobs", None),
                 supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),
                 supports_mid_conversation_system=_model_info.get("supports_mid_conversation_system", None),
                 supports_anthropic_thinking_payload=_model_info.get("supports_anthropic_thinking_payload", None),
@@ -8476,7 +8500,7 @@ def _look_up_model_info(
             )
             cost_entries: Final[Mapping[str, object]] = MappingProxyType(_model_info)
             for cost_key, cost_value in cost_entries.items():
-                if cost_key not in returned_model_info and _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None:
+                if cost_key not in returned_model_info and _is_projected_cost_key(cost_key, declared_keys):
                     returned_model_info[cost_key] = cost_value
             return returned_model_info
     except ModelNotMappedError:
@@ -8502,6 +8526,7 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        declared_keys=_PUBLIC_MODEL_INFO_KEYS,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 

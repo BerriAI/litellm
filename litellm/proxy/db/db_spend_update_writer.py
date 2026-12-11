@@ -862,6 +862,12 @@ def _billable_cost(response_cost: float | None, payload: SpendLogsPayload) -> fl
     return billable_cost
 
 
+def _charged_under_its_delivery_id(payload: SpendLogsPayload) -> SpendLogsPayload:
+    if "accounting_delivery_id" not in payload:
+        return payload
+    return {**payload, "request_id": payload["accounting_delivery_id"]}
+
+
 def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
 
@@ -967,13 +973,12 @@ class DBSpendUpdateWriter:
                 llm_router=llm_router,
             )
             billable_cost: Final = _billable_cost(response_cost, payload)
-            if (
+            reuses_creation_row_id: Final = (
                 proxy_settings.get("disable_responses_id_security") is True
                 and payload["call_type"] in {"aget_responses", "acancel_responses"}
                 and payload["status"] == "success"
                 and not billable_cost
-            ):
-                return True
+            )
             payload["spend"] = billable_cost or 0.0
             payload["startTime"] = _iso_timestamp(payload["startTime"])
             payload["endTime"] = _iso_timestamp(payload["endTime"])
@@ -1023,13 +1028,17 @@ class DBSpendUpdateWriter:
                 if columns["accounting_delivery_id"] is not None:
                     payload["accounting_delivery_id"] = columns["accounting_delivery_id"]
                 payload["accounting_payload"] = columns["accounting_payload"]
-            keep_spend_logs: Final = disable_spend_logs is False and not (
-                "status" in payload
-                and payload["status"] == "failure"
-                and proxy_settings.get("disable_error_logs") is True
+            keep_spend_logs: Final = (
+                disable_spend_logs is False
+                and not reuses_creation_row_id
+                and not (
+                    "status" in payload
+                    and payload["status"] == "failure"
+                    and proxy_settings.get("disable_error_logs") is True
+                )
             )
             if not await self._record_spend_log(
-                payload=payload,
+                payload=_charged_under_its_delivery_id(payload) if reuses_creation_row_id else payload,
                 prisma_client=prisma_client,
                 disable_spend_logs=not keep_spend_logs,
                 llm_router=llm_router,

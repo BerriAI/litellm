@@ -2,6 +2,7 @@ import base64
 import copy
 import logging
 import os
+import shlex
 import sys
 from collections.abc import Mapping
 from itertools import chain
@@ -390,7 +391,7 @@ def _no_aws_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
         "sso_account_id = 123456789012\n"
         "sso_role_name = litellm-test\n"
         "[profile litellm-test-failing-credential-process]\n"
-        f"credential_process = {sys.executable} -c \"import sys; sys.exit('credential helper timed out')\"\n"
+        f"credential_process = {shlex.quote(sys.executable)} -c \"import sys; sys.exit('credential helper timed out')\"\n"
     )
     credentials: Final = tmp_path / "aws-credentials"
     credentials.write_text("")

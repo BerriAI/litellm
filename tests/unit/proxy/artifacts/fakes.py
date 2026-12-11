@@ -2,8 +2,10 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
+import json
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Final
@@ -39,13 +41,29 @@ def s3_settings(**overrides: object) -> ArtifactSettings:
     )
 
 
+def ilike(value: object, pattern: str) -> bool:
+    """Postgres ``value ILIKE pattern``: ``_`` and ``%`` stand for other characters unless a backslash precedes them,
+    and NULL matches nothing."""
+    if not isinstance(value, str):
+        return False
+    regex = "".join(
+        re.escape(part[1:]) if part.startswith("\\") else {"_": ".", "%": ".*"}.get(part, re.escape(part))
+        for part in re.split(r"(\\.|_|%)", pattern)
+    )
+    return re.fullmatch(regex, value, re.IGNORECASE | re.DOTALL) is not None
+
+
 def _field_matches(value: object, condition: object) -> bool:
     if not isinstance(condition, Mapping):
         return value == condition
     if "in" in condition:
         return value in condition["in"]
+    if "not" in condition:
+        return value != condition["not"]
+    if "is" in condition:
+        return matches(value, condition["is"])
     if "contains" in condition and condition.get("mode") == "insensitive":
-        return condition["contains"].casefold() in value.casefold()
+        return ilike(value, f"%{condition['contains']}%")
     if "some" in condition:
         return any(matches(item, condition["some"]) for item in value)
     raise AssertionError(f"unsupported filter {condition}")
@@ -99,9 +117,13 @@ class FakeArtifacts:
         if nested is None:
             return list(current)
         kept = [] if "deleteMany" in nested else list(current)
-        pages = kept + [SimpleNamespace(html=page["html"]) for page in nested.get("create", ())]
+        pages = kept + [SimpleNamespace(content=page["content"]) for page in nested.get("create", ())]
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
+
+    def _with_owner(self, row: SimpleNamespace) -> SimpleNamespace:
+        owner = SimpleNamespace(user_id=row.user_id, user_email=self.users.get(row.user_id, {}).get("user_email"))
+        return SimpleNamespace(**vars(row), owner=owner)
 
     def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
         """A relation that was not included comes back as None, as from Prisma."""
@@ -113,7 +135,20 @@ class FakeArtifacts:
             landing, self.before_page_read = self.before_page_read, None
             landing()
             row = self.rows.get(row.artifact_id, row)
-        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None})
+        with_owner = "owner" in (include or {})
+        owner = (
+            SimpleNamespace(user_email=self.users[row.user_id].get("user_email"))
+            if with_owner and row.user_id in self.users
+            else None
+        )
+        return SimpleNamespace(
+            **{
+                **vars(row),
+                "owner": owner,
+                "team": SimpleNamespace(team_alias=row.team_id) if row.team_id and "team" in (include or {}) else None,
+                "pages": row.pages if with_page else None,
+            }
+        )
 
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
@@ -139,19 +174,30 @@ class FakeArtifacts:
         self,
         where: Mapping[str, object] | None = None,
         include: Mapping[str, object] | None = None,
-        order: object = None,
+        order: Sequence[Mapping[str, str]] | None = None,
         take: int | None = None,
         skip: int | None = None,
     ) -> list[SimpleNamespace]:
-        found = [self._read(row, include) for row in self.rows.values() if matches(row, where)][skip or 0 :]
-        return found if take is None else found[:take]
+        found = [row for row in self.rows.values() if matches(self._with_owner(row), where)]
+        for clause in reversed(order or ()):
+            ((field, direction),) = clause.items()
+            found.sort(key=lambda row: getattr(row, field), reverse=direction == "desc")
+        page = found[skip or 0 :]
+        return [self._read(row, include) for row in (page if take is None else page[:take])]
 
     async def count(self, where: Mapping[str, object] | None = None) -> int:
         return len([row for row in self.rows.values() if matches(row, where)])
 
     async def create(self, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> SimpleNamespace:
         fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
-        defaults = {"team_id": None, "visibility": "private", "storage_url": None, "updated_at": UPDATED_AT}
+        defaults = {
+            "team_id": None,
+            "visibility": "private",
+            "format": "html",
+            "storage_url": None,
+            "updated_at": UPDATED_AT,
+            "created_at": UPDATED_AT,
+        }
         related = {"shares": self._shares((), data.get("shares")), "pages": self._pages((), data.get("pages"))}
         row = self._checked(SimpleNamespace(**{**defaults, **fields, **related}))
         self.rows[row.artifact_id] = row
@@ -183,6 +229,71 @@ class FakeUsers:
         return None if user is None else {"user_id": where["user_id"], **user}
 
 
+class FakeTeams:
+    def __init__(self, organizations: dict[str, str | None]) -> None:
+        self.organizations = organizations
+
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[SimpleNamespace]:
+        teams = [SimpleNamespace(team_id=team, organization_id=org) for team, org in self.organizations.items()]
+        return [team for team in teams if matches(team, where)]
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return next(iter(await self.find_many(where)), None)
+
+
+class FakeOrganizations:
+    """The organizations some team is in or some user is a member of."""
+
+    def __init__(self, teams: dict[str, str | None], users: dict[str, dict[str, object]]) -> None:
+        self.teams = teams
+        self.users = users
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        known = {*self.teams.values(), *(org for user in self.users.values() for org in user.get("orgs", ()))}
+        wanted = where["organization_id"]
+        return SimpleNamespace(organization_id=wanted) if wanted in known else None
+
+
+class FakeMemberships:
+    """A user's ``orgs`` are the organizations the user is a member of."""
+
+    def __init__(self, users: dict[str, dict[str, object]]) -> None:
+        self.users = users
+
+    async def find_many(self, where: Mapping[str, object] | None = None) -> list[SimpleNamespace]:
+        memberships = [
+            SimpleNamespace(user_id=user_id, organization_id=org)
+            for user_id, user in self.users.items()
+            for org in user.get("orgs", ())
+        ]
+        return [membership for membership in memberships if matches(membership, where)]
+
+
+class FakeConfig:
+    """The ``LiteLLM_Config`` rows, by name, and a transaction on them. The lock an edit takes first holds off
+    nothing here, since one test is one caller."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, object] = {}
+        self.litellm_config = self
+
+    async def __aenter__(self) -> "FakeConfig":
+        return self
+
+    async def __aexit__(self, *_: object) -> bool:
+        return False
+
+    async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        return []
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        name = where["param_name"]
+        return SimpleNamespace(param_name=name, param_value=json.dumps(self.rows[name])) if name in self.rows else None
+
+    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> None:
+        self.rows[where["param_name"]] = json.loads(data["update"]["param_value"])
+
+
 class FakeUISettings:
     def __init__(self) -> None:
         self.ui_settings: dict[str, object] = {}
@@ -193,7 +304,8 @@ class FakeUISettings:
 
 class FakeTransaction:
     """A transaction on the same tables. Of the raw queries the service sends, the two that lock a row let the
-    other request land first, and the third says which of these users the inviter may invite."""
+    other request land first, two say whose exact email address or user id a name is, or whose it is part of,
+    among those the inviter may invite, and the last says which of these users the inviter may invite."""
 
     def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
         self.litellm_artifacttable = artifacts
@@ -205,6 +317,22 @@ class FakeTransaction:
     async def __aexit__(self, *_: object) -> bool:
         return False
 
+    def _named(self, exactly: bool, name: str, inviter: str | None, asker: str, limit: int) -> list[dict]:
+        def is_named(user_id: str, email: str | None) -> bool:
+            if exactly:
+                return name == user_id or name.lower() == (email or "").lower()
+            return ilike(user_id, name) or ilike(email, name)
+
+        orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
+        named = [
+            {"user_id": user_id, "user_email": user.get("user_email")}
+            for user_id, user in self.users.items()
+            if user_id != asker
+            and is_named(user_id, user.get("user_email"))
+            and (inviter is None or orgs & set(user.get("orgs", ())))
+        ]
+        return sorted(named, key=lambda row: row["user_id"])[:limit]
+
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
@@ -213,6 +341,8 @@ class FakeTransaction:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])
             return [] if row is None else [{"storage_url": row.storage_url, "updated_at": row.updated_at}]
+        if "LIMIT" in query:
+            return self._named("ILIKE" not in query, *parameters)
         user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [
@@ -222,12 +352,21 @@ class FakeTransaction:
         ]
 
 
-def fake_prisma(users: Mapping[str, Mapping[str, object]] | None = None) -> SimpleNamespace:
+def fake_prisma(
+    users: Mapping[str, Mapping[str, object]] | None = None, team_organizations: Mapping[str, str] | None = None
+) -> SimpleNamespace:
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
+    organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
+    config = FakeConfig()
     database = SimpleNamespace(
-        litellm_artifacttable=FakeArtifacts(people, {"team-a", "team-b"}),
+        litellm_artifacttable=FakeArtifacts(people, set(organizations)),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
+        litellm_teamtable=FakeTeams(organizations),
+        litellm_organizationtable=FakeOrganizations(organizations, people),
+        litellm_organizationmembership=FakeMemberships(people),
+        litellm_config=config,
+        tx=lambda: config,
     )
     transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
@@ -242,6 +381,13 @@ def delete_user(prisma: SimpleNamespace, user_id: str) -> None:
         row.shares = [share for share in row.shares if share.user_id != user_id]
 
 
+def published_minutes_apart(prisma: SimpleNamespace, *artifact_ids: str) -> None:
+    """Give the artifacts revisions a minute apart, oldest first, so a listing's order does not depend on how
+    fast the test published them."""
+    for minutes, artifact_id in enumerate(artifact_ids):
+        prisma.db.litellm_artifacttable.rows[artifact_id].updated_at = UPDATED_AT + timedelta(minutes=minutes)
+
+
 def stored_pages(prisma: SimpleNamespace) -> list[str]:
-    """The HTML held in page rows, in the order the artifacts were created."""
-    return [page.html for row in prisma.db.litellm_artifacttable.rows.values() for page in row.pages]
+    """The content held in page rows, in the order the artifacts were created."""
+    return [page.content for row in prisma.db.litellm_artifacttable.rows.values() for page in row.pages]

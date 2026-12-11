@@ -85,6 +85,24 @@ if TYPE_CHECKING:
 # Anthropic-only keys already mapped by the translator; strip on extra_kwargs re-merge.
 ANTHROPIC_ONLY_REQUEST_KEYS: Final[frozenset[str]] = frozenset({"output_config", "safeguards"})
 _REQUEST_KWARGS: Final = TypeAdapter(Mapping[str, object])
+_PREPARED_REQUEST_PARAMS: Final = frozenset(
+    {
+        "max_tokens",
+        "messages",
+        "model",
+        "metadata",
+        "stop_sequences",
+        "stream",
+        "system",
+        "temperature",
+        "thinking",
+        "tool_choice",
+        "tools",
+        "top_k",
+        "top_p",
+        "output_format",
+    }
+)
 
 _AnthropicMessages: TypeAlias = "list[dict[str, object]]"
 _AnthropicSystem: TypeAlias = "str | list[dict[str, object]] | None"
@@ -1013,6 +1031,38 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             completion_kwargs["reasoning_summary"] = chat_reasoning.summary
 
         return completion_kwargs, tool_name_mapping
+
+    @staticmethod
+    def chat_completion_kwargs(
+        litellm_params: Mapping[str, object],
+        tools: Sequence[Mapping[str, object]] | None,
+        request_options: Mapping[str, object],
+        output_format: object,
+    ) -> Mapping[str, object] | None:
+        model: Final = litellm_params.get("model")
+        if not isinstance(model, str):
+            return None
+        thinking: Final = as_str_mapping(request_options.get("thinking"))
+        tool_choice: Final = as_str_mapping(request_options.get("tool_choice"))
+        requested_output_format: Final = as_str_mapping(output_format)
+        output_config: Final = request_options.get("output_config")
+        try:
+            completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+                max_tokens=1,
+                messages=[{"role": "user", "content": "."}],
+                model=model,
+                thinking=None if thinking is None else dict(thinking),
+                tool_choice=None if tool_choice is None else dict(tool_choice),
+                tools=None if tools is None else [dict(tool) for tool in tools],
+                output_format=None if requested_output_format is None else dict(requested_output_format),
+                extra_kwargs={
+                    **{name: value for name, value in litellm_params.items() if name not in _PREPARED_REQUEST_PARAMS},
+                    **({"output_config": output_config} if output_config is not None else {}),
+                },
+            )
+        except (ValueError, litellm.BadRequestError):
+            return None
+        return completion_kwargs
 
     @staticmethod
     async def async_anthropic_messages_handler(
