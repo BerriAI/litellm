@@ -4,7 +4,6 @@ module is imported the first time the name is read, as in `_providers.anthropic_
 A provider whose code is not installed raises `ProviderNotInstalledError` when it is first read."""
 
 import sys
-import threading
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -505,20 +504,14 @@ PROVIDER_INSTANCES: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-_instances_lock: Final = threading.RLock()
-
 
 def _load(name: str) -> object:
     class_name: Final = PROVIDER_INSTANCES.get(name)
     if class_name is not None:
-        with _instances_lock:
-            created: Final[Mapping[str, object]] = MappingProxyType(globals())
-            if name in created:
-                return created[name]
-            provider_class: Final = __getattr__(class_name)
-            assert isinstance(provider_class, type)
-            instance_class: Final[type[object]] = provider_class
-            return _keep(name, instance_class())
+        provider_class: Final = __getattr__(class_name)
+        assert isinstance(provider_class, type)
+        instance_class: Final[type[object]] = provider_class
+        return _keep_first(name, instance_class())
     location: Final = PROVIDER_ATTRIBUTES.get(name)
     if location is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -533,6 +526,11 @@ def _load(name: str) -> object:
 def _keep(name: str, value: object) -> object:
     setattr(sys.modules[__name__], name, value)
     return value
+
+
+def _keep_first(name: str, value: object) -> object:
+    namespace: Final[dict[str, object]] = globals()  # mutable-ok: the namespace this module's names are kept in
+    return namespace.setdefault(name, value)
 
 
 def __getattr__(name: str) -> object:

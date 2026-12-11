@@ -1,13 +1,13 @@
 """The one place that loads logging integrations. `INTEGRATION_ATTRIBUTES` says which module holds each name, and
 the module is imported the first time the name is read, as in `_integrations.LangFuseLogger`."""
 
-import importlib
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._lazy_imports import BoundAttributes
+from litellm._provider_install import import_on_first_use
 
 if TYPE_CHECKING:
     from litellm.integrations.agentops import AgentOps
@@ -115,7 +115,7 @@ def __getattr__(name: str) -> object:
     if location is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_path, attribute = location
-    value: Final[object] = getattr(importlib.import_module(module_path), attribute)
+    value: Final[object] = getattr(import_on_first_use(module_path), attribute)
     setattr(sys.modules[__name__], name, value)
     return value
 
