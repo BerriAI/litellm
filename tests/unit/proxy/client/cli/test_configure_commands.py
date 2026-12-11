@@ -174,6 +174,23 @@ def test_antigravity_gateway_does_not_send_the_inherited_login_to_a_different_ga
     assert run.call_args.kwargs["env"]["AGY_LLM_GATEWAY_API_KEY"] == new_key
 
 
+@pytest.mark.parametrize(
+    ("returncode", "exit_code"), [(2, 2), (-9, 137), (-15, 143)], ids=["exit-2", "killed-by-sigkill", "killed-by-sigterm"]
+)
+def test_antigravity_exits_with_the_code_a_shell_gives_for_how_agy_ended(runner, monkeypatch, returncode, exit_code):
+    gateway = "https://gateway.example.com"
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=returncode)) as run:
+        result = runner.invoke(
+            configure_group,
+            ["antigravity", "--auth", "gateway", "--gateway-url", gateway, "--model", "gemini-team"],
+            obj={"base_url": gateway},
+            input=f"{uuid4().hex}\n",
+        )
+    assert run.call_args.args == (("agy",),)
+    assert result.exit_code == exit_code, result.output
+
+
 def test_antigravity_gateway_refuses_insecure_url_without_launching(runner):
     with patch("subprocess.run") as run:
         result = runner.invoke(
