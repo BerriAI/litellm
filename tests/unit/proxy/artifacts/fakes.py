@@ -2,8 +2,9 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from typing import Final
@@ -39,13 +40,29 @@ def s3_settings(**overrides: object) -> ArtifactSettings:
     )
 
 
+def _ilike(value: object, pattern: str) -> bool:
+    """Postgres ``ILIKE '%pattern%'``: ``_`` and ``%`` stand for other characters unless a backslash precedes them,
+    and NULL matches nothing."""
+    if not isinstance(value, str):
+        return False
+    regex = "".join(
+        re.escape(part[1:]) if part.startswith("\\") else {"_": ".", "%": ".*"}.get(part, re.escape(part))
+        for part in re.split(r"(\\.|_|%)", pattern)
+    )
+    return re.search(regex, value, re.IGNORECASE | re.DOTALL) is not None
+
+
 def _field_matches(value: object, condition: object) -> bool:
     if not isinstance(condition, Mapping):
         return value == condition
     if "in" in condition:
         return value in condition["in"]
+    if "not" in condition:
+        return value != condition["not"]
+    if "is" in condition:
+        return matches(value, condition["is"])
     if "contains" in condition and condition.get("mode") == "insensitive":
-        return condition["contains"].casefold() in value.casefold()
+        return _ilike(value, condition["contains"])
     if "some" in condition:
         return any(matches(item, condition["some"]) for item in value)
     raise AssertionError(f"unsupported filter {condition}")
@@ -103,6 +120,10 @@ class FakeArtifacts:
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
 
+    def _with_owner(self, row: SimpleNamespace) -> SimpleNamespace:
+        owner = SimpleNamespace(user_id=row.user_id, user_email=self.users.get(row.user_id, {}).get("user_email"))
+        return SimpleNamespace(**vars(row), owner=owner)
+
     def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
         """A relation that was not included comes back as None, as from Prisma."""
         if row is None:
@@ -145,12 +166,16 @@ class FakeArtifacts:
         self,
         where: Mapping[str, object] | None = None,
         include: Mapping[str, object] | None = None,
-        order: object = None,
+        order: Sequence[Mapping[str, str]] | None = None,
         take: int | None = None,
         skip: int | None = None,
     ) -> list[SimpleNamespace]:
-        found = [self._read(row, include) for row in self.rows.values() if matches(row, where)][skip or 0 :]
-        return found if take is None else found[:take]
+        found = [row for row in self.rows.values() if matches(self._with_owner(row), where)]
+        for clause in reversed(order or ()):
+            ((field, direction),) = clause.items()
+            found.sort(key=lambda row: getattr(row, field), reverse=direction == "desc")
+        page = found[skip or 0 :]
+        return [self._read(row, include) for row in (page if take is None else page[:take])]
 
     async def count(self, where: Mapping[str, object] | None = None) -> int:
         return len([row for row in self.rows.values() if matches(row, where)])
@@ -246,6 +271,13 @@ def delete_user(prisma: SimpleNamespace, user_id: str) -> None:
     table.rows = {artifact_id: row for artifact_id, row in table.rows.items() if row.user_id != user_id}
     for row in table.rows.values():
         row.shares = [share for share in row.shares if share.user_id != user_id]
+
+
+def published_minutes_apart(prisma: SimpleNamespace, *artifact_ids: str) -> None:
+    """Give the artifacts revisions a minute apart, oldest first, so a listing's order does not depend on how
+    fast the test published them."""
+    for minutes, artifact_id in enumerate(artifact_ids):
+        prisma.db.litellm_artifacttable.rows[artifact_id].updated_at = UPDATED_AT + timedelta(minutes=minutes)
 
 
 def stored_pages(prisma: SimpleNamespace) -> list[str]:
