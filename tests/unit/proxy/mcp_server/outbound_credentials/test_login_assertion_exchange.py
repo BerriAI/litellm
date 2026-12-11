@@ -8,6 +8,7 @@ import pytest
 from pydantic import SecretStr
 
 from litellm.proxy._types import LiteLLM_MCPServerTable
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
     exchange_login_assertion_for_refresh_token,
     login_exchange_servers,
@@ -274,6 +275,11 @@ class _FakeCatalog:
     def __init__(self, config_servers: dict[str, MCPServer]) -> None:
         self.config_mcp_servers = config_servers
         self.built: list[tuple[str, bool]] = []
+        self._manager = MCPServerManager()
+        self._manager.config_mcp_servers = config_servers
+
+    def quarantines_submission(self, row: LiteLLM_MCPServerTable) -> bool:
+        return self._manager.quarantines_submission(row)
 
     async def build_mcp_server_from_table(
         self,
@@ -289,7 +295,9 @@ class _FakeCatalog:
         )
 
 
-def _row(server_id: str, auth_type: MCPAuth, approval_status: str | None = None) -> LiteLLM_MCPServerTable:
+def _row(
+    server_id: str, auth_type: MCPAuth, approval_status: str | None = None, submitted_at: datetime | None = None
+) -> LiteLLM_MCPServerTable:
     return LiteLLM_MCPServerTable(
         server_id=server_id,
         alias=server_id,
@@ -297,6 +305,7 @@ def _row(server_id: str, auth_type: MCPAuth, approval_status: str | None = None)
         transport=MCPTransport.http,
         auth_type=auth_type,
         approval_status=approval_status,
+        submitted_at=submitted_at,
         created_at=_NOW,
         updated_at=_NOW,
     )
@@ -336,6 +345,23 @@ async def test_a_db_row_hides_the_config_server_with_the_same_id_like_the_live_c
     servers = await login_exchange_servers(catalog, [_row("shared", MCPAuth.oauth2_id_jag)])
 
     assert [(server.server_id, server.url) for server in servers] == [("shared", "https://shared.example.com/mcp")]
+
+
+@pytest.mark.asyncio
+async def test_an_approved_submission_on_a_config_id_does_not_take_over_its_login_exchange():
+    """A self-service submission reusing a config server's id is held back from the catalog, so the
+    login exchange keeps minting for the config server's IdP client, not the submission's."""
+    config_server = MCPServer(
+        server_id="shared", name="shared", url="https://cfg.example.com/mcp", transport=MCPTransport.http
+    )
+    catalog = _FakeCatalog({"shared": config_server})
+
+    servers = await login_exchange_servers(
+        catalog, [_row("shared", MCPAuth.oauth2_id_jag, "active", submitted_at=_NOW)]
+    )
+
+    assert servers == (config_server,)
+    assert catalog.built == []
 
 
 @pytest.mark.asyncio

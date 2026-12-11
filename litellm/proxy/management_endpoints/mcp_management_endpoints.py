@@ -395,6 +395,30 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
+    def _reject_config_claimed_server_id(
+        *identifiers: str | None,
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+        error: str | None = None,
+    ) -> None:
+        for identifier in identifiers:
+            if identifier and global_mcp_server_manager.config_server_claiming(identifier) is not None:
+                raise HTTPException(
+                    status_code=status_code,
+                    detail={
+                        "error": error
+                        or f"MCP server id {identifier} is already the id, name or alias of a config.yaml MCP server"
+                    },
+                )
+
+    async def _get_served_mcp_server(
+        prisma_client: "PrismaClient",
+        server_id: str,
+        *,
+        use_writer: bool = False,
+    ) -> LiteLLM_MCPServerTable | None:
+        row: Final = await get_mcp_server(prisma_client, server_id, use_writer=use_writer)
+        return None if row is None or global_mcp_server_manager.quarantines_submission(row) else row
+
     _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields)
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
@@ -1652,6 +1676,8 @@ if MCP_AVAILABLE:
         stamp_omitted_oauth2_flow(payload)
         _validate_mcp_required_fields(payload)
 
+        _reject_config_claimed_server_id(payload.server_id, payload.server_name, payload.alias)
+
         payload.approval_status = MCPApprovalStatus.pending_review
         payload.submitted_by = user_api_key_dict.user_id
         payload.submitted_at = datetime.now(timezone.utc)
@@ -1785,7 +1811,7 @@ if MCP_AVAILABLE:
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         stored: Final = await get_mcp_server(prisma_client, server_id)
         server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id)
-        if stored is None or server is None:
+        if stored is None or server is None or global_mcp_server_manager.quarantines_submission(stored):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found in the database."},
@@ -1820,7 +1846,7 @@ if MCP_AVAILABLE:
             )
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
         stored: Final = await get_mcp_server(prisma_client, server_id)
-        if stored is None:
+        if stored is None or global_mcp_server_manager.quarantines_submission(stored):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"MCP server '{server_id}' not found in the database."},
@@ -1879,6 +1905,17 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "MCP server is already active."},
             )
+        _reject_config_claimed_server_id(
+            server_id,
+            existing.server_name,
+            existing.alias,
+            status_code=status.HTTP_409_CONFLICT,
+            error=(
+                f"MCP server '{server_id}' cannot be approved: this id, name, or alias now belongs to a "
+                "config.yaml server. Reject this submission or ask the submitter to "
+                "resubmit under a different id."
+            ),
+        )
 
         approved: Final = await approve_mcp_server(
             prisma_client,
@@ -1972,7 +2009,7 @@ if MCP_AVAILABLE:
         resolved: Final = await resolve_mcp_server(
             server_id,
             manager=global_mcp_server_manager,
-            db_lookup=lambda sid: get_mcp_server(prisma_client, sid),
+            db_lookup=lambda sid: _get_served_mcp_server(prisma_client, sid),
             id_client_ip=client_ip,
             name_client_ip=client_ip,
             match_name=True,
@@ -3009,11 +3046,13 @@ if MCP_AVAILABLE:
         may reach any server and get a 404 for an unknown id. A non-admin may
         only reach a server in their allowed set and otherwise gets 403 (never
         404, so server ids can't be enumerated), using the same allowed-server
-        resolution the MCP gateway enforces on tool calls.
+        resolution the MCP gateway enforces on tool calls. A submission held back for
+        reusing a config.yaml server's name resolves to that config server, the one
+        the gateway actually serves under this id.
         """
         catalog: Final[TargetCatalog] = MCPServerTargetCatalog(
             manager=global_mcp_server_manager,
-            db_lookup=lambda sid: get_mcp_server(prisma_client, sid, use_writer=use_writer),
+            db_lookup=lambda sid: _get_served_mcp_server(prisma_client, sid, use_writer=use_writer),
         )
         authorized: Final = await catalog.resolve(
             server_id,
