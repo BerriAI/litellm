@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 
@@ -1163,6 +1164,72 @@ def test_chat_carries_copilot_cache_counts_without_adding_to_prompt_tokens(
         input_cost + output_cost,
         (110 - expected_read - 20) * 0.001 + expected_read * 0.0001 + 20 * 0.003 + 5 * 0.002,
     )
+
+
+_CLIENT_HEADER_SETTINGS: Final = (
+    ("GITHUB_COPILOT_INTEGRATION_ID", "copilot-integration-id"),
+    ("GITHUB_COPILOT_EDITOR_VERSION", "editor-version"),
+    ("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", "editor-plugin-version"),
+    ("GITHUB_COPILOT_OPENAI_INTENT", "openai-intent"),
+    ("GITHUB_COPILOT_API_VERSION", "x-github-api-version"),
+    ("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "x-vscode-user-agent-library-version"),
+)
+
+
+def _shared_login_chat_request_headers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+) -> httpx.Headers:
+    _ = _config_signed_in_through(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("GITHUB_COPILOT_API_BASE", "https://copilot.test")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post("https://copilot.test/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4.1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    _ = litellm.completion(model="github_copilot/gpt-4.1", messages=[{"role": "user", "content": "hi"}])
+    return upstream.calls.last.request.headers
+
+
+@pytest.mark.parametrize(
+    ("environment_variable", "header"),
+    (*_CLIENT_HEADER_SETTINGS, ("GITHUB_COPILOT_USER_AGENT", "user-agent")),
+)
+def test_chat_sends_the_client_header_the_operator_configured_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    environment_variable: str,
+    header: str,
+) -> None:
+    monkeypatch.setenv(environment_variable, "configured-client/2.0")
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert sent.get_list(header) == ["configured-client/2.0"], sent
+
+
+@pytest.mark.parametrize(("environment_variable", "header"), _CLIENT_HEADER_SETTINGS)
+def test_chat_leaves_out_a_client_header_the_operator_set_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    environment_variable: str,
+    header: str,
+) -> None:
+    monkeypatch.setenv(environment_variable, "")
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert header not in sent, sent
 
 
 def _config_signed_in_through(
