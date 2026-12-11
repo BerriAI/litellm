@@ -275,7 +275,9 @@ class AzureOpenAIRealtime(AzureChatCompletion):
             verbose_proxy_logger.warning("Azure refused the realtime handshake with HTTP %s", e.response.status_code)
             await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
         except Exception:
-            verbose_proxy_logger.exception("Error in AzureOpenAIRealtime.async_realtime for call_id=%s", call_id)
+            verbose_proxy_logger.exception(
+                "Error in AzureOpenAIRealtime.async_realtime%s", f" for call_id={call_id}" if call_id else ""
+            )
             try:
                 await websocket.send_text(realtime_error_event("Internal server error", error_type="server_error"))
             except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below

@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from litellm.types.realtime import RealtimeQueryParams
+
 
 class _RecordingClientWebSocket:
     scope: dict[str, list[tuple[bytes, bytes]]] = {"headers": []}
@@ -88,8 +90,19 @@ async def test_async_realtime_unexpected_error_sends_error_event_then_internal_c
 
 
 @pytest.mark.asyncio
-async def test_a_sideband_that_cannot_reach_azure_logs_the_call_it_was_joining(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("query_params", "error"),
+    [
+        ({"call_id": "rtc_abc123"}, "Error in AzureOpenAIRealtime.async_realtime for call_id=rtc_abc123"),
+        ({"model": "gpt-realtime"}, "Error in AzureOpenAIRealtime.async_realtime"),
+    ],
+    ids=["sideband-joining-a-call", "session-with-no-call"],
+)
+async def test_a_connect_error_to_azure_logs_the_call_it_was_joining_if_any(
+    query_params: RealtimeQueryParams,
+    error: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm._logging import verbose_proxy_logger
     from litellm.llms.azure.realtime.handler import AzureOpenAIRealtime
@@ -106,11 +119,9 @@ async def test_a_sideband_that_cannot_reach_azure_logs_the_call_it_was_joining(
             api_base="https://example.openai.azure.com",
             api_key="bad-key",
             api_version="2025-08-28",
-            query_params={"call_id": "rtc_abc123"},
+            query_params=query_params,
         )
 
     errors: Final = [record for record in caplog.records if record.levelno >= logging.ERROR]
-    assert [record.getMessage() for record in errors] == [
-        "Error in AzureOpenAIRealtime.async_realtime for call_id=rtc_abc123"
-    ]
+    assert [record.getMessage() for record in errors] == [error]
     assert errors[0].exc_info is not None and "connection reset" in str(errors[0].exc_info[1])

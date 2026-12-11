@@ -21,6 +21,7 @@ SIDEBAND_ATTACH_TIMEOUT_SECONDS: Final = 10.0
 _SIDEBAND_WIND_DOWN_SECONDS: Final = 5.0
 _SIDEBAND_REJOIN_DELAYS_SECONDS: Final = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0)
 _RETRYABLE_REFUSALS: Final = frozenset({408, 429})
+_CALL_ENDED_STATUS: Final = 404
 _SIDEBAND_MAX_REJOINS: Final = 10
 _SIDEBAND_MAX_OWN_REFUSALS: Final = 3
 
@@ -208,6 +209,16 @@ class _GaveUp:
     last_refusal: str
 
 
+@dataclass(frozen=True, slots=True)
+class _TurnedAway:
+    last_refusal: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CallGone:
+    refusal: str
+
+
 async def _rejoined(
     path: str,
     start: SidebandSession,
@@ -215,14 +226,16 @@ async def _rejoined(
     delays: Sequence[float],
     own_refusals_left: int = _SIDEBAND_MAX_OWN_REFUSALS,
     last_refusal: str = "no rejoin was tried",
-) -> _JoinedSession | _GaveUp | None:
+) -> _JoinedSession | _GaveUp | _TurnedAway | _CallGone:
     """Try to rejoin the call after each delay, until one try joins, the provider says the call is gone, or none are left.
 
-    None means the provider said the call is gone. A try the proxy refuses itself never asks the provider whether
-    the call is still running, and a call that ended looks the same as one that dropped. So only
-    `own_refusals_left` such tries are made.
+    A try the proxy refuses itself never asks the provider whether the call is still running, and a call that ended
+    looks the same as one that dropped. So only `own_refusals_left` such tries are made, and running out of them
+    leaves it unknown whether the call ended.
     """
-    if not delays or own_refusals_left <= 0:
+    if own_refusals_left <= 0:
+        return _TurnedAway(last_refusal=last_refusal)
+    if not delays:
         return _GaveUp(last_refusal=last_refusal)
     await asyncio.sleep(delays[0])
     attempt: Final = await _joined_session(
@@ -231,7 +244,7 @@ async def _rejoined(
     if isinstance(attempt, _JoinedSession):
         return attempt
     if attempt.call_gone:
-        return None
+        return _CallGone(refusal=attempt.refusal or "")
     return await _rejoined(
         path,
         start,
@@ -263,7 +276,8 @@ async def _stay_joined(
     """Rejoin the call each time its metering session drops, until the provider says the call is over.
 
     The call runs between the caller and the provider, so a dropped sideband does not end it, and the proxy
-    never ends it either. A provider that refuses the rejoin no longer has the call.
+    never ends it either. A provider that answers a rejoin with 404 no longer has the call, which is how calls end,
+    so only that refusal stops the rejoins without a warning.
 
     A session is told the seconds the sessions before it billed, since a provider that bills by the second
     reports a running total for the whole call.
@@ -280,7 +294,17 @@ async def _stay_joined(
             await _stay_joined(path, call_id, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
         case _GaveUp(last_refusal=last_refusal):
             _warn_gave_up(call_id, path, last_refusal)
-        case None:
+        case _TurnedAway(last_refusal=last_refusal):
+            verbose_proxy_logger.warning(
+                "The proxy's own limits turned away the sideband's rejoins of %s on %s, "
+                "so the call has either ended or is running unmetered: %s",
+                call_id,
+                path,
+                last_refusal,
+            )
+        case _CallGone(refusal=refusal) if refused_handshake_status(refusal) != _CALL_ENDED_STATUS:
+            _warn_gave_up(call_id, path, refusal)
+        case _CallGone():
             return
 
 

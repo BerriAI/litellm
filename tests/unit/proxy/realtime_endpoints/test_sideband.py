@@ -104,6 +104,7 @@ async def test_a_refused_sideband_finishes_releasing_its_holds_before_it_is_stop
 _DROPPED: Final = ('{"type":"session.created"}',)
 _REFUSED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 404"}}',)
 _RATE_LIMITED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 429"}}',)
+_UNAUTHORIZED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 401"}}',)
 _UNREACHABLE: Final = ('{"type":"error","error":{"message":"Cannot connect to host"}}',)
 _NOT_ADMITTED: Final = ('{"type":"error","error":{"message":"Rate limit exceeded","code":"session_not_admitted"}}',)
 _CLOSED_BY_PROVIDER: Final = ('{"type":"session.started"}', '{"type":"session.closed"}')
@@ -266,20 +267,39 @@ async def _background_work_done() -> None:
     assert not pending, "the sideband kept rejoining the call"
 
 
+_STOPPED_REJOINING: Final = (
+    "The proxy's sideband stopped rejoining rtc_abc123 on /v1/realtime, so the call is not metered if it is still running: "
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("sessions", "reason"),
+    ("sessions", "warning"),
     [
-        ((_DROPPED, _NOT_ADMITTED, _NOT_ADMITTED, _UNREACHABLE, _UNREACHABLE, _UNREACHABLE), "Cannot connect to host"),
-        ((_DROPPED, _UNREACHABLE, _NOT_ADMITTED, _NOT_ADMITTED, _NOT_ADMITTED), "Rate limit exceeded"),
+        (
+            (_DROPPED, _NOT_ADMITTED, _NOT_ADMITTED, _UNREACHABLE, _UNREACHABLE, _UNREACHABLE),
+            _STOPPED_REJOINING + "Cannot connect to host",
+        ),
+        (
+            (_DROPPED, _UNREACHABLE, _NOT_ADMITTED, _NOT_ADMITTED, _NOT_ADMITTED),
+            "The proxy's own limits turned away the sideband's rejoins of rtc_abc123 on /v1/realtime, "
+            "so the call has either ended or is running unmetered: Rate limit exceeded",
+        ),
+        ((_DROPPED, _UNREACHABLE, _UNAUTHORIZED), _STOPPED_REJOINING + "Upstream realtime handshake rejected with HTTP 401"),
         ((_DROPPED, _UNREACHABLE, _REFUSED), None),
         ((_DROPPED, _DROPPED, _CLOSED_BY_PROVIDER), None),
     ],
-    ids=["no-rejoin-joined-by-the-last-delay", "the-proxy-refused-three-rejoins", "call-gone", "session-closed"],
+    ids=[
+        "no-rejoin-joined-by-the-last-delay",
+        "the-proxy-refused-three-rejoins",
+        "the-provider-refused-a-rejoin-with-401",
+        "call-ended-at-the-provider",
+        "session-closed",
+    ],
 )
 async def test_a_sideband_that_stops_rejoining_a_call_that_may_still_run_logs_the_call_and_why(
     sessions: tuple[tuple[str, ...], ...],
-    reason: str | None,
+    warning: str | None,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -296,12 +316,7 @@ async def test_a_sideband_that_stops_rejoining_a_call_that_may_still_run_logs_th
 
     assert next(remaining, None) is None
     assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == (
-        []
-        if reason is None
-        else [
-            "The proxy's sideband stopped rejoining rtc_abc123 on /v1/realtime, "
-            f"so the call is not metered if it is still running: {reason}"
-        ]
+        [] if warning is None else [warning]
     )
 
 
