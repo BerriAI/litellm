@@ -1968,7 +1968,7 @@
       },
       "off": {
         "title": "此网关未开启制品",
-        "description": "网关管理员在代理配置的 general_settings 下将 artifacts_enabled 设为 true 即可开启。"
+        "description": "网关管理员可在代理配置的 general_settings 下将 artifacts_enabled 设为 true（或移除 artifacts_enabled: false）以开启。"
       },
       "loadFailed": "无法加载制品"
     },
@@ -2333,6 +2333,7 @@
       "saving": "正在保存…"
     },
     "scanning": {
+      "referenceHint": "要在发布前扫描此技能，请上传 ZIP 文件，或从 GitHub 或 skills.sh 导入副本。",
       "title": "安全扫描",
       "scan": "扫描威胁",
       "running": "正在扫描…",
@@ -6043,7 +6044,7 @@
       "selectedCount_other": "已选择 {{count}} 个页面",
       "notSet": "未设置（所有页面可见）",
       "defaultHint": "默认向内部用户显示所有有权访问的页面。选择指定页面可进一步限制可见范围。",
-      "adminOnlyNote": "这里只列出内部用户有权访问的页面。管理员专用页面无法通过此设置向内部用户开放。",
+      "adminOnlyNote": "这里只列出此设置可以为非管理员用户显示或隐藏的页面。“组织”和“内部用户”页面只会对组织管理员显示。其他管理员专用页面无法通过此设置开放。",
       "configure": "配置页面可见性",
       "save": "保存页面可见性设置",
       "reset": "恢复默认（所有页面）"
