@@ -69,8 +69,10 @@ _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
 _DEFAULT_IMAGE_SIZE: Final = "1024-x-1024"
 
 
-def _dimensions_or_default(size: str) -> str:
-    return size if _IMAGE_SIZE_PATTERN.fullmatch(size) else _DEFAULT_IMAGE_SIZE
+def _first_image_dimensions(*sizes: str | None) -> str:
+    return next(
+        (size for size in sizes if size is not None and _IMAGE_SIZE_PATTERN.fullmatch(size)), _DEFAULT_IMAGE_SIZE
+    )
 
 
 def _requested_image_param(optional_params: Mapping[str, object] | None, key: str) -> str | None:
@@ -316,7 +318,7 @@ class CostCalculatorUtils:
                 quality=resolved_quality,
                 custom_llm_provider=custom_llm_provider,
                 n=resolved_n,
-                size=_dimensions_or_default(resolved_size),
+                size=_first_image_dimensions(size, completion_response.size, _requested_image_size(optional_params)),
                 optional_params=optional_params,
                 model_info=pricing,
             )

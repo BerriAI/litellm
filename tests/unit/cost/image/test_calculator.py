@@ -108,3 +108,19 @@ def test_gpt_image_deployment_unit_price_is_billed_when_the_only_known_size_is_a
     cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
 
     assert cost.total_cost == pytest.approx(expected_cost)
+
+
+def test_gpt_image_deployment_pixel_price_uses_the_returned_size_when_the_requested_size_is_auto() -> None:
+    response: Final = _gpt_image_2_response()
+    response.size = "1254x1254"
+    request: Final = ImageGenerationCostRequest(
+        model="gpt-image-2",
+        custom_llm_provider="openai",
+        completion_response=response,
+        model_info={"input_cost_per_pixel": 1e-7},
+        size="auto",
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(1254 * 1254 * 1e-7)
