@@ -403,9 +403,19 @@ def _with_url_sources_only(call: Mapping[str, object]) -> Mapping[str, object]:
     return {**call, "action": {**action, "sources": tuple(filter(_is_url_source, sources))}}
 
 
+def _with_deprecated_query_filled(call: Mapping[str, object]) -> Mapping[str, object]:
+    action: Final = as_str_mapping(call.get("action"))
+    if action is None or action.get("type") != "search" or isinstance(action.get("query"), str):
+        return call
+    queries: Final = as_object_list(action.get("queries")) or ()
+    return {**call, "action": {**action, "query": next((q for q in queries if isinstance(q, str)), "")}}
+
+
 def _web_search_call(item: object) -> ResponseFunctionWebSearch | None:
     try:
-        return ResponseFunctionWebSearch.model_validate(_with_url_sources_only(_output_item_mapping(item)))
+        return ResponseFunctionWebSearch.model_validate(
+            _with_url_sources_only(_with_deprecated_query_filled(_output_item_mapping(item)))
+        )
     except ValidationError:
         return None
 
@@ -862,7 +872,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         if call is None or not isinstance(call.action, ActionSearch):
             return None
         tool_use_id: Final = f"{ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX}{call.id}"
-        query: Final = call.action.query or next(iter(call.action.queries or ()), "")
+        query: Final = "; ".join(call.action.queries) if call.action.queries else call.action.query
         return (
             AnthropicServerToolUseBlock(id=tool_use_id, input=AnthropicSearchQuery(query=query)).model_dump(),
             _web_search_result_block(call, call.action, tool_use_id),

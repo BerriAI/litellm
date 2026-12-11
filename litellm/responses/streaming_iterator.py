@@ -460,6 +460,7 @@ class BaseResponsesAPIStreamingIterator:
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
+    _relayed_web_search_calls: tuple[ResponseFunctionWebSearch, ...] = ()
 
     def __init__(
         self,
@@ -484,7 +485,6 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
-        self._relayed_web_search_calls: tuple[ResponseFunctionWebSearch, ...] = ()
         self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
         self._generated_reasoning_chars = 0
         self._created_response: ResponsesAPIResponse | None = None

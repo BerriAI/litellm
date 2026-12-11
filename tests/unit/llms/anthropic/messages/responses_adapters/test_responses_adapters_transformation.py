@@ -3482,6 +3482,34 @@ def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
 
 
 @pytest.mark.parametrize(
+    "action",
+    (
+        {
+            "type": "search",
+            "query": "latest Python release",
+            "queries": ["latest Python release", "latest Node.js release", "latest Go release"],
+        },
+        {"type": "search", "queries": ["latest Python release", "latest Node.js release", "latest Go release"]},
+    ),
+    ids=("deprecated-query-beside-queries", "queries-only"),
+)
+def test_a_search_that_ran_several_queries_shows_every_query(action: Mapping[str, object]) -> None:
+    response: Final = _make_mock_response(
+        output=[{**PYTHON_SEARCH_CALL, "action": action}, _make_output_message(["Python 3.15.3 is the latest."])]
+    )
+
+    result: Final[Any] = _ADAPTER.translate_response(response)
+
+    assert result["content"][0] == {
+        "type": "server_tool_use",
+        "id": "srvtoolu_ws_0abc",
+        "name": "web_search",
+        "input": {"query": "latest Python release; latest Node.js release; latest Go release"},
+    }
+    assert result["content"][1]["type"] == "web_search_tool_result"
+
+
+@pytest.mark.parametrize(
     ("call", "replayed_result"),
     (
         (WIKI_MCP_CALL, {"output": "1 Overview"}),

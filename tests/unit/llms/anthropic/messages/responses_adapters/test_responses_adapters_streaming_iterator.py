@@ -39,10 +39,13 @@ from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator impor
     AnthropicResponsesStreamWrapper,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
 from litellm.types.llms.openai import ResponseFailedEvent, ResponsesAPIResponse
+from litellm.types.responses.main import build_web_search_call
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 
 def _process_all(events: list) -> list:
@@ -1541,14 +1544,17 @@ class _SearchesThenHangingProviderStream(httpx.AsyncByteStream):
         await asyncio.Event().wait()
 
 
-def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_partial_response() -> None:
+@pytest.mark.parametrize("model_has_router_fallbacks", [False, True])
+def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_partial_response(
+    model_has_router_fallbacks: bool,
+) -> None:
     searches: Final = tuple(
         {"type": "web_search_call", "id": call_id, "status": "completed", "action": {"type": "search", "query": query}}
         for call_id, query in (("ws_0abc", "latest Python release"), ("ws_0def", "Python 3.15 release date"))
     )
 
     async def _disconnect_after_the_search_blocks() -> tuple[str, ...] | None:
-        upstream: Final = ResponsesAPIStreamingIterator(
+        provider_stream: Final = ResponsesAPIStreamingIterator(
             response=httpx.Response(200, stream=_SearchesThenHangingProviderStream(searches)),
             model="gpt-5.4-nano",
             responses_api_provider_config=OpenAIResponsesAPIConfig(),
@@ -1556,7 +1562,14 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
             request_data={"model": "gpt-5.4-nano", "input": "what is the latest Python release?"},
             custom_llm_provider="openai",
         )
-        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+        relayed: Final = (
+            FallbackResponsesStreamWrapper(
+                async_generator=_relayed(provider_stream), attempt=Mock(), source_iterator=provider_stream
+            )
+            if model_has_router_fallbacks
+            else provider_stream
+        )
+        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=relayed, model="m").async_anthropic_sse_wrapper()
         await _read_until_blocks_close(sse, 2 * len(searches))
         partial: Final = sse.partial_response_on_disconnect()
         await sse.aclose()
@@ -1565,6 +1578,80 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
         return tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch))
 
     assert asyncio.run(_disconnect_after_the_search_blocks()) == ("ws_0abc", "ws_0def")
+
+
+class _ChatCompletionChunks:
+    chunks: tuple[ModelResponseStream, ...] = ()
+
+    def __init__(self, chunks: tuple[ModelResponseStream, ...]) -> None:
+        self._unread: Final = iter(chunks)
+        self.logging_obj: Final = Mock()
+
+    def __aiter__(self) -> "_ChatCompletionChunks":
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        chunk: Final = next(self._unread, None)
+        if chunk is None:
+            raise StopAsyncIteration
+        return chunk
+
+
+def test_a_search_relayed_from_the_chat_completions_bridge_comes_back_as_search_blocks() -> None:
+    call_id: Final = "srvtoolu_01Search"
+    result: Final = {
+        "type": "web_search_tool_result",
+        "tool_use_id": call_id,
+        "content": [{"type": "web_search_result", "url": "https://example.com/one"}],
+    }
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-search",
+        created=1748575031,
+        model="claude-sonnet-5",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                index=0,
+                finish_reason="stop",
+                delta=Delta(
+                    role="assistant",
+                    content="answer",
+                    tool_calls=[
+                        {
+                            "index": 0,
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "web_search", "arguments": '{"query":"one"}'},
+                        }
+                    ],
+                    provider_specific_fields={
+                        "web_search_results": [result],
+                        "web_search_calls": [build_web_search_call(call_id, {"query": "one"}, result)],
+                    },
+                ),
+            )
+        ],
+    )
+    provider_stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-5",
+        litellm_custom_stream_wrapper=_ChatCompletionChunks((chunk,)),
+        request_input="search",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    async def _relayed_events() -> tuple[Mapping[str, object], ...]:
+        sse: Final = AnthropicResponsesStreamWrapper(
+            responses_stream=provider_stream, model="m"
+        ).async_anthropic_sse_wrapper()
+        frames: Final = b"".join([frame async for frame in sse]).decode()
+        return tuple(json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: "))
+
+    events: Final = asyncio.run(_relayed_events())
+    block_types: Final = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]
+
+    assert ("server_tool_use", "web_search_tool_result") in zip(block_types, block_types[1:])
+    assert events[-1]["type"] == "message_stop"
 
 
 # Shape of OpenAI's response.created for a gpt-5-mini web search, observed live 2026-12-10, reports zero searches
