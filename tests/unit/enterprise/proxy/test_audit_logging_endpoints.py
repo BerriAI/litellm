@@ -229,7 +229,7 @@ WARNING_IGNORE_ENTRIES: Final = [
     {"id": "debug_logging", "ignore": None},
     {"id": "env_credential_login", "ignore": {"ignored_by": "admin", "ignored_until": "2026-12-10T00:00:00Z"}},
 ]
-NON_OBJECT_STORED_VALUES: Final = (WARNING_IGNORE_ENTRIES, [], 0.5, False, "5m")
+NON_OBJECT_STORED_VALUES: Final = (WARNING_IGNORE_ENTRIES, [], 0.5, False, "5m", "true", "null", "0", "")
 
 
 @pytest.mark.parametrize("field", ["before_value", "updated_values"])
