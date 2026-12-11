@@ -5352,7 +5352,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     - end_user_id_jwt_field: The field in the JWT token that stores the end-user ID (maps to `LiteLLMEndUserTable`). Turn this off by setting to `None`. Enables end-user cost tracking. Use this for external customers.
     - public_key_ttl: Default - 600s. TTL for caching public JWT keys.
     - public_key_stale_ttl: Default - 3600s. Extra time past `public_key_ttl` that the last-known-good JWKS response
-        stays usable while the identity provider is unreachable. Set to 0 to fail closed instead.
+        stays usable while the identity provider is unreachable, and, unless the last refresh was refused, for requests
+        that arrive while another request is refreshing the expired keys. Set to 0 to fail closed instead.
     - public_allowed_routes: list of allowed routes for authenticated but unknown litellm role jwt tokens.
     - enforce_rbac: If true, enforce RBAC for all routes.
     - custom_validate: A custom function to validates the JWT token.
@@ -5449,8 +5450,9 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
         ge=0,
         description=(
             "Seconds beyond `public_key_ttl` that the last-known-good JWKS response stays usable while the identity "
-            "provider is unreachable. Bounds how long a signing key the provider has since removed can still be "
-            "trusted. Set to 0 to fail closed and reject requests as soon as the cached keys expire."
+            "provider is unreachable, and, unless the last refresh was refused, for requests that arrive while another "
+            "request is refreshing the expired keys. Bounds how long a signing key the provider has since removed can "
+            "still be trusted. Set to 0 to fail closed and reject requests as soon as the cached keys expire."
         ),
     )
     public_allowed_routes: list[str] = ["public_routes"]
