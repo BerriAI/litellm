@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib.util
+import mmap
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -15,6 +17,7 @@ from typing import Final, Protocol
 EXPECTED_PYTHON_TAG: Final = "cp310"
 EXPECTED_ABI_TAG: Final = "abi3"
 EXPECTED_PLATFORM_TAG: Final = "linux_x86_64"
+NATIVE_COPY_BUFFER_SIZE: Final = 1024 * 1024
 
 
 class CommandRunner(Protocol):
@@ -50,6 +53,22 @@ def _wheel_metadata_tags(archive: zipfile.ZipFile, members: tuple[zipfile.ZipInf
         return ()
     lines: Final = archive.read(members[0]).splitlines()
     return tuple(line.removeprefix(b"Tag:").strip().decode("ascii") for line in lines if line.startswith(b"Tag:"))
+
+
+def _duplicated_vocabularies(
+    archive: zipfile.ZipFile, members: tuple[zipfile.ZipInfo, ...], native_path: Path
+) -> tuple[str, ...]:
+    vocabularies: Final = tuple(
+        member
+        for member in members
+        if member.filename.startswith("litellm/litellm_core_utils/tokenizers/")
+        and re.fullmatch(r"[0-9a-f]{40}", PurePosixPath(member.filename).name)
+        and member.file_size > 0
+    )
+    if not vocabularies or native_path.stat().st_size == 0:
+        return ()
+    with native_path.open("rb") as native_file, mmap.mmap(native_file.fileno(), 0, access=mmap.ACCESS_READ) as native:
+        return tuple(member.filename for member in vocabularies if native.find(archive.read(member)) >= 0)
 
 
 def _load_native_module(native_path: Path) -> ModuleType | None:
@@ -148,16 +167,9 @@ def main(
         uncompressed_wheel_size: Final = sum(member.file_size for member in wheel_members)
         native_path: Final = wheel.parent / "native" / Path(native_member.filename).name
         native_path.parent.mkdir(parents=True, exist_ok=True)
-        native_bytes: Final = archive.read(native_member)
-        native_path.write_bytes(native_bytes)
-        duplicated_vocabularies: Final = tuple(
-            member.filename
-            for member in wheel_members
-            if member.filename.startswith("litellm/litellm_core_utils/tokenizers/")
-            and re.fullmatch(r"[0-9a-f]{40}", PurePosixPath(member.filename).name)
-            and member.file_size > 0
-            and archive.read(member) in native_bytes
-        )
+        with archive.open(native_member) as source, native_path.open("wb") as destination:
+            shutil.copyfileobj(source, destination, length=NATIVE_COPY_BUFFER_SIZE)
+        duplicated_vocabularies: Final = _duplicated_vocabularies(archive, wheel_members, native_path)
 
     wheel_metadata_tags_match: Final = (
         len(wheel_metadata_tags) == len(expanded_filename_tags)
