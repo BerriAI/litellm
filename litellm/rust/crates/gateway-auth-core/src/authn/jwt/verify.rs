@@ -497,7 +497,7 @@ async fn cached_with_stale_fallback(
                 .await?;
         }
     }
-    if refused && succeeded {
+    if succeeded && (refused || (stale.is_none() && stale_ttl > 0.0)) {
         host.cache_document(
             &refused_key,
             &Value::Bool(false),
@@ -1661,6 +1661,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("set {discovery_key} 600"),
                 format!("set litellm_stale_{discovery_key} 4200"),
                 format!("set litellm_stale_written_at_{discovery_key} 4200"),
+                format!("set litellm_jwks_refused_{discovery_key} 4200"),
                 format!("get {keys_key}"),
                 format!("get litellm_stale_{keys_key}"),
                 format!("get litellm_stale_written_at_{keys_key}"),
@@ -1669,6 +1670,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("set {keys_key} 600"),
                 format!("set litellm_stale_{keys_key} 4200"),
                 format!("set litellm_stale_written_at_{keys_key} 4200"),
+                format!("set litellm_jwks_refused_{keys_key} 4200"),
             ]
         );
         let cache = host.json_cache.lock().unwrap();
@@ -2010,6 +2012,50 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
 
         assert_eq!(verified.map(|_| ()), Ok(()));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_cold_refresh_that_succeeds_clears_an_earlier_refusal(settings: JwtSettings) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(
+            host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]),
+            &[(format!("litellm_jwks_refused_{keys_key}"), json!(true))],
+        );
+        let token = rs256(Some("k"), json!({}));
+
+        let cold = verify(&host, &token, &settings, AT).await.map(|_| ());
+        {
+            let mut cache = host.json_cache.lock().unwrap();
+            cache.remove(&keys_key);
+            cache.insert(format!("litellm_jwks_refreshing_{keys_key}"), json!(true));
+        }
+        let during_refresh = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        assert_eq!(
+            (cold, during_refresh, fetches(&host)),
+            (Ok(()), Ok(()), vec![format!("fetch {JWKS}")])
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_zero_stale_window_refresh_touches_no_refresh_markers(settings: JwtSettings) {
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                public_key_stale_ttl: 0.0,
+                ..settings.config
+            },
+            ..settings
+        };
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+        assert!(!host.calls().iter().any(|call| {
+            call.contains("litellm_jwks_refreshing_") || call.contains("litellm_jwks_refused_")
+        }));
     }
 
     #[rstest]
