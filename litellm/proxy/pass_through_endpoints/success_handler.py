@@ -1332,7 +1332,7 @@ class PassThroughEndpointLogging:
         return custom_llm_provider == TRANSCRIBE_CUSTOM_LLM_PROVIDER
 
     def is_openrouter_decisions_route(self, url_route: str, custom_llm_provider: str | None) -> bool:
-        return custom_llm_provider == "openrouter" and urlparse(url_route).path.endswith("/alpha/decisions")
+        return custom_llm_provider == "openrouter" and urlparse(url_route).path.endswith(("/alpha/decisions", "/alpha/extractions"))
 
     def is_langfuse_route(self, url_route: str):
         parsed_url: Final = urlparse(url_route)

@@ -355,6 +355,30 @@ def test_success_handler_dispatches_openrouter_to_the_shared_handler():
     assert normalized["kwargs"]["model"] == "openrouter/typesafe/jev-1.13-20260917"
 
 
+def test_success_handler_dispatches_openrouter_extractions_to_the_shared_handler():
+    logging_obj = _logging_obj()
+    cost: Final = 2.5e-5
+    normalized = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=_response(),
+        response_body={
+            "model": "typesafe/jev-1.13-20260917",
+            "usage": {"input_tokens": 282, "output_tokens": 20, "cost": cost},
+        },
+        request_body={"model": "typesafe/jev-1.13"},
+        logging_obj=logging_obj,
+        url_route="https://openrouter.ai/api/alpha/extractions",
+        result="{}",
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+        cache_hit=False,
+        custom_llm_provider="openrouter",
+    )
+
+    assert normalized["kwargs"]["custom_llm_provider"] == "openrouter"
+    assert normalized["kwargs"]["model"] == "openrouter/typesafe/jev-1.13-20260917"
+    assert normalized["kwargs"]["response_cost"] == cost
+
+
 def test_success_handler_skips_typesafe_pricing_for_non_decisions_openrouter_routes():
     logging_obj = _logging_obj()
     normalized = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
