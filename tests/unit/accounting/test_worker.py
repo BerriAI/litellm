@@ -46,7 +46,7 @@ class _Ledger:
         if query.startswith("SELECT 1 AS acquired"):
             return ({"acquired": 1},)
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or self.attempts or args[1] is True:
+            if not self.pending or self.attempts or "attempts > 0" in query:
                 return ()
             return ({"delivery_id": "delivery", "attempts": self.attempts, "accounting_payload": _PAYLOAD},)
         if "SET attempts = attempts + 1" in query:
@@ -124,7 +124,7 @@ class _CustomerLedger:
         if query.startswith("SELECT 1 AS acquired"):
             return ({"acquired": 1},)
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or (self.attempts > 0) is not args[1]:
+            if not self.pending or (self.attempts > 0) is not ("attempts > 0" in query):
                 return ()
             return (
                 {
