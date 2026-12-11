@@ -3648,7 +3648,9 @@ async def test_a_transcription_guardrail_refuses_gemini_audio_it_cannot_screen(m
     await streaming.client_ack_messages()
 
     frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent"]
+    # the explicit response.create hands the floor to the model (a bare turnComplete), then the text item
+    assert [next(iter(frame)) for frame in frames] == ["setup", "clientContent", "clientContent"]
+    assert frames[1] == {"clientContent": {"turnComplete": True}}
     refusals: Final = [
         event["error"]["event_id"]
         for event in _events_sent_to_client(streaming)
@@ -7677,10 +7679,13 @@ async def test_a_turn_still_being_counted_when_the_client_leaves_stays_in_the_se
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("limiter", "reaches_the_provider", "client_errors"),
-    [(_ScriptedTurnLimiter(), True, []), (_over_limit_turn_limiter(), False, ["rate_limit_exceeded"])],
+    [
+        (_ScriptedTurnLimiter(), True, []),
+        (_over_limit_turn_limiter(), False, ["rate_limit_exceeded", "rate_limit_exceeded"]),
+    ],
     ids=["under_the_limit", "over_the_limit"],
 )
-async def test_a_gemini_text_turn_is_checked_before_it_reaches_the_provider_and_a_plain_response_create_is_not(
+async def test_a_gemini_text_turn_and_the_response_create_that_follows_are_checked_before_reaching_the_provider(
     monkeypatch: pytest.MonkeyPatch,
     limiter: _ScriptedTurnLimiter,
     reaches_the_provider: bool,
@@ -7696,7 +7701,8 @@ async def test_a_gemini_text_turn_is_checked_before_it_reaches_the_provider_and_
 
     sent_to_provider: Final = [str(call.args[0]) for call in backend.ws.send.await_args_list]
     assert any("clientContent" in frame for frame in sent_to_provider) is reaches_the_provider
-    assert len(limiter.checks) == 1
+    # a bare response.create can hand Gemini the floor (turnComplete), so it is checked too
+    assert len(limiter.checks) == 2
     sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert [event["error"]["type"] for event in sent if event["type"] == "error"] == client_errors
 

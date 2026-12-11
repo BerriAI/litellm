@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id
+from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id, speech_event
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     OPENAI_TO_GEMINI_TTS_VOICES,
@@ -36,6 +36,8 @@ from litellm.types.llms.gemini import (
     BidiGenerateContentServerContent,
     BidiGenerateContentServerMessage,
     BidiGenerateContentSetup,
+    EndOfSpeechSensitivityEnum,
+    StartOfSpeechSensitivityEnum,
 )
 from litellm.types.llms.openai import (
     OpenAIRealtimeContentPartDone,
@@ -96,6 +98,18 @@ _GEMINI_LIVE_RESPONSE_MODALITIES: Final = frozenset({"TEXT", "AUDIO"})
 _GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES: Final = _GEMINI_LIVE_RESPONSE_MODALITIES | {"VIDEO"}
 
 
+# Gemini accepts only its enum spellings; anything else is dropped, not forwarded
+_START_OF_SPEECH_SENSITIVITIES: Final[Mapping[object, StartOfSpeechSensitivityEnum]] = {
+    "START_SENSITIVITY_UNSPECIFIED": "START_SENSITIVITY_UNSPECIFIED",
+    "START_SENSITIVITY_HIGH": "START_SENSITIVITY_HIGH",
+    "START_SENSITIVITY_LOW": "START_SENSITIVITY_LOW",
+}
+_END_OF_SPEECH_SENSITIVITIES: Final[Mapping[object, EndOfSpeechSensitivityEnum]] = {
+    "END_SENSITIVITY_UNSPECIFIED": "END_SENSITIVITY_UNSPECIFIED",
+    "END_SENSITIVITY_HIGH": "END_SENSITIVITY_HIGH",
+    "END_SENSITIVITY_LOW": "END_SENSITIVITY_LOW",
+}
+
 OPENAI_STOCK_REALTIME_VOICES: Final[frozenset[str]] = frozenset(
     {"alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"}
 )
@@ -150,31 +164,40 @@ def _is_undocumented_live_voice(voice: object) -> bool:
     )
 
 
-def _gemini_live_speech_config(voice: object, drop_undocumented: bool) -> Mapping[str, object] | None:
-    """Build the Gemini Live speechConfig for a client-requested voice.
+def _gemini_live_speech_config(
+    voice: object, drop_undocumented: bool, language_code: str | None = None
+) -> Mapping[str, object] | None:
+    """Build the Gemini Live speechConfig for a client-requested voice and language.
 
     OpenAI stock voice names have no Gemini equivalent, so they are always
     dropped, and so is any name outside Google's documented Live voices when
     ``drop_undocumented`` is set, keeping the model's default voice. Every
     other name is forwarded verbatim.
+    The language reaches speechConfig.languageCode on its own: without it
+    Gemini Live picks the spoken language itself and drifts mid-conversation.
     """
-    if not isinstance(voice, str):
-        return VertexGeminiConfig().map_audio_params({"voice": voice})
-    if voice.lower() in OPENAI_STOCK_REALTIME_VOICES:
+    stock_voice: Final = isinstance(voice, str) and voice.lower() in OPENAI_STOCK_REALTIME_VOICES
+    undocumented_voice: Final = not stock_voice and drop_undocumented and _is_undocumented_live_voice(voice)
+    if stock_voice:
         verbose_logger.warning(
             "Gemini Realtime: voice %s is an OpenAI voice with no Gemini equivalent; "
             "dropping it so the session keeps the model's default voice.",
             voice,
         )
-        return None
-    if drop_undocumented and _is_undocumented_live_voice(voice):
+    if undocumented_voice:
         verbose_logger.warning(
             "Gemini Realtime: voice %s is not a documented Gemini Live voice; "
             "drop_params is set, so it is dropped and the session keeps the model's default voice.",
             voice,
         )
+    voice_params: Final[Mapping[str, object]] = (
+        {} if voice is None or stock_voice or undocumented_voice else {"voice": voice}
+    )
+    language_params: Final[Mapping[str, object]] = {"language_code": language_code} if language_code else {}
+    audio_params: Final[Mapping[str, object]] = {**voice_params, **language_params}
+    if not audio_params:
         return None
-    return VertexGeminiConfig().map_audio_params({"voice": voice})
+    return VertexGeminiConfig().map_audio_params({**audio_params})
 
 
 class _GeminiLiveSetupEnvelope(TypedDict, total=False):
@@ -186,6 +209,7 @@ class _OpenAIRealtimeClientEvent(TypedDict, total=False):
     audio: ReadOnly[Required[str]]
     session: ReadOnly[dict[str, object]]
     item: ReadOnly[dict[str, object]]
+    turn_complete: ReadOnly[bool]
 
 
 def _parse_setup(session_configuration_request: str) -> BidiGenerateContentSetup:
@@ -217,6 +241,22 @@ PCM16_INPUT_AUDIO_BYTES_PER_SECOND: Final = 48000
 def _base64_decoded_byte_count(data: str) -> int:
     padding: Final = 2 if data.endswith("==") else 1 if data.endswith("=") else 0
     return max(len(data) * 3 // 4 - padding, 0)
+
+
+def _output_item_done_events(events: Sequence[OpenAIRealtimeEvents]) -> Sequence[OpenAIRealtimeOutputItemDone]:
+    return [
+        cast(OpenAIRealtimeOutputItemDone, event)  # cast-ok: the type literal discriminates the union
+        for event in events
+        if event["type"] == "response.output_item.done"
+    ]
+
+
+def _output_items_after_last_done(events: Sequence[OpenAIRealtimeEvents]) -> Sequence[OpenAIRealtimeOutputItemDone]:
+    """Items emitted after the last response.done in ``events`` belong to the response still open."""
+    last_done: Final = max(
+        (index for index, event in enumerate(events) if event["type"] == "response.done"), default=-1
+    )
+    return _output_item_done_events(events[last_done + 1 :])
 
 
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
@@ -291,6 +331,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         super().__init__()
         self.drop_params = drop_params
         self._tool_call_id_to_name: OrderedDict[str, str] = OrderedDict()
+        # the last client frame already asked Gemini for a generation
+        self._generation_requested: bool = False
+        # output items produced since the previous response.done (Gemini lists none)
+        self._pending_output_items: tuple[OpenAIRealtimeOutputItemDone, ...] = ()
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
         self._pending_usage_metadata: dict[str, object] | None = None
@@ -444,6 +488,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if self._manual_activity_open or not self._manual_turn_detection_enabled(session_configuration_request):
             return ()
         self._manual_activity_open = True
+        self._generation_requested = False  # a new audio turn: nothing is pending from the last one
         activity_start: Final[BidiGenerateContentRealtimeInput] = {"activityStart": {}}
         return (json.dumps({"realtimeInput": activity_start}),)
 
@@ -453,6 +498,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._manual_activity_open = False
         self._awaiting_response = True
         self._note_user_turn()
+        self._generation_requested = True  # activityEnd makes Gemini answer: swallow the response.create that follows
         activity_end: Final[BidiGenerateContentRealtimeInput] = {"activityEnd": {}}
         return (json.dumps({"realtimeInput": activity_end}),)
 
@@ -460,8 +506,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         match client_event.get("type"):
             case "conversation.item.create":
                 item: Final = as_str_mapping(client_event.get("item"))
-                return item is not None and item.get("type") != "function_call_output"
-            case "response.create" | "input_audio_buffer.commit" | "input_audio_buffer.end":
+                # turn_complete=False only appends the item: the response.create that follows answers it
+                return (
+                    item is not None
+                    and item.get("type") != "function_call_output"
+                    and bool(client_event.get("turn_complete", True))
+                )
+            case "response.create":
+                # Ends a manual activity or sends turnComplete, unless an earlier frame already asked
+                # Gemini to answer. Frames held for a deferred setup or refused by the limit make that
+                # unknowable on arrival, so every response.create is checked: a check only reads the limits.
+                return True
+            case "input_audio_buffer.commit" | "input_audio_buffer.end":
                 return self._manual_activity_open
             case _:
                 return False
@@ -500,6 +556,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             automatic_activity_dection["prefixPaddingMs"] = value["prefix_padding_ms"]
         if "silence_duration_ms" in value and isinstance(value["silence_duration_ms"], int):
             automatic_activity_dection["silenceDurationMs"] = value["silence_duration_ms"]
+        start_sensitivity: Final = _START_OF_SPEECH_SENSITIVITIES.get(value.get("start_of_speech_sensitivity"))
+        if start_sensitivity is not None:
+            automatic_activity_dection["startOfSpeechSensitivity"] = start_sensitivity
+        end_sensitivity: Final = _END_OF_SPEECH_SENSITIVITIES.get(value.get("end_of_speech_sensitivity"))
+        if end_sensitivity is not None:
+            automatic_activity_dection["endOfSpeechSensitivity"] = end_sensitivity
         return automatic_activity_dection
 
     def get_supported_openai_params(self, model: str) -> list[str]:
@@ -512,6 +574,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "input_audio_transcription",
             "turn_detection",
             "voice",
+            "language",
             "avatar",
             "avatar_video_bitrate_bps",
         ]
@@ -547,9 +610,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 realtime_input_config = self._realtime_input_config(cast(object, value))
                 if realtime_input_config is not None:
                     optional_params["realtimeInputConfig"] = realtime_input_config
-            elif key == "voice":
+            elif key == "voice" or (key == "language" and "voice" not in non_default_params):
                 speech_config = _gemini_live_speech_config(
-                    value, self.drop_params and self._rejects_undocumented_voices(model)
+                    value if key == "voice" else None,
+                    self.drop_params and self._rejects_undocumented_voices(model),
+                    non_default_params["language"]
+                    if "language" in non_default_params and isinstance(non_default_params["language"], str)
+                    else None,
                 )
                 if speech_config:
                     optional_params["generationConfig"]["speechConfig"] = speech_config
@@ -664,6 +731,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             output_cfg: Final = audio.get("output")
             if isinstance(output_cfg, dict) and output_cfg.get("voice"):
                 normalized["voice"] = output_cfg["voice"]
+            if isinstance(output_cfg, dict) and "language" in output_cfg and output_cfg["language"]:
+                normalized["language"] = output_cfg["language"]
 
         extracted_turn_detection: Final = GeminiRealtimeConfig._extract_turn_detection(normalized)
         if extracted_turn_detection is not None and not isinstance(normalized.get("turn_detection"), dict):
@@ -966,8 +1035,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         item_type: Final = item.get("type")
 
         if item_type == "function_call_output":
+            self._generation_requested = True
             return self._handle_function_call_output(item)
-        return self._handle_user_text_content(item)
+        turn_complete: Final = bool(json_message["turn_complete"]) if "turn_complete" in json_message else True
+        self._generation_requested = turn_complete
+        return self._handle_user_text_content(item, turn_complete=turn_complete)
 
     def _handle_function_call_output(self, item: dict) -> list[str]:
         """Transform function_call_output to Gemini toolResponse format."""
@@ -1004,8 +1076,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         return [json.dumps(tool_response_message)]
 
-    def _handle_user_text_content(self, item: dict) -> list[str]:
-        """Transform user text content to Gemini clientContent format."""
+    def _handle_user_text_content(self, item: dict, turn_complete: bool = True) -> list[str]:
+        """Transform user text content to Gemini clientContent format.
+
+        turn_complete=False appends the turn without asking for a generation; a later
+        response.create then requests exactly one answer.
+        """
         content_list: Final = item.get("content", [])
         text_parts = [c.get("text", "") for c in content_list if isinstance(c, dict) and c.get("type") == "input_text"]
         text: Final = " ".join(filter(None, text_parts))
@@ -1017,7 +1093,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         client_content_message: Final = {
             "clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": text}]}],
-                "turnComplete": True,
+                "turnComplete": turn_complete,
             }
         }
 
@@ -1045,7 +1121,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             return self._handle_session_update(json_message, model, session_configuration_request)
 
         if msg_type == "response.create":
-            return list(self._end_manual_activity())
+            # a manual-activity turn is answered by ending its activity
+            if ended_activity := self._end_manual_activity():
+                self._generation_requested = False
+                return list(ended_activity)
+            # an item that completed the turn, or a tool response, already asked Gemini
+            # to answer; a bare turnComplete would start a second generation
+            if self._generation_requested:
+                self._generation_requested = False
+                return []
+            return [json.dumps({"clientContent": {"turnComplete": True}})]
 
         if msg_type == "conversation.item.create":
             return self._handle_conversation_item(json_message)
@@ -1518,6 +1603,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if self._in_progress_response_id is not None and not self._held_answer_started:
             self._user_turn_in_thinking_pause = True
 
+    def _take_output_items(self, events: Sequence[OpenAIRealtimeEvents]) -> tuple[OpenAIRealtimeOutputItemDone, ...]:
+        """The open response's items: those of earlier frames plus those emitted since the last response.done."""
+        output_items: Final = (*self._pending_output_items, *_output_items_after_last_done(events))
+        self._pending_output_items = ()
+        return output_items
+
     def _held_response_done_for_new_user_turn(
         self,
         frame: Mapping[str, object],
@@ -1536,7 +1627,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             message=BidiGenerateContentServerMessage(),
             current_response_id=held_response_id,
             current_conversation_id=current_conversation_id,
-            output_items=None,
+            output_items=list(self._take_output_items(())) or None,
             session_configuration_request=session_configuration_request,
         )
 
@@ -1966,6 +2057,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             self._awaiting_response = False
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
+            # the user talked over the model: clients flush their playback on this event,
+            # once per open response (Gemini may repeat the interruption)
+            if (
+                "interrupted" in server_content
+                and current_response_id is not None
+                and current_response_id != self._cancelled_response_id
+            ):
+                returned_message.append(
+                    speech_event("input_audio_buffer.speech_started", current_output_item_id or f"item_{uuid.uuid4()}"),
+                )
+            if "turnComplete" in server_content:
+                self._generation_requested = False
             # Live Avatar video flows continuously, outside any turn: a video-only model
             # turn must not open a response; the spoken turn is opened by its transcript
             _avatar_parts: Final = self._model_turn_parts(
@@ -2243,18 +2346,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         object="realtime.response",
                         status="completed",
                         status_details=None,
-                        output=[
-                            {
-                                "id": te["item_id"],
-                                "object": "realtime.item",
-                                "type": "function_call",
-                                "status": "completed",
-                                "call_id": te["call_id"],
-                                "name": te["name"],
-                                "arguments": te["arguments"],
-                            }
-                            for te in tool_call_events
-                        ],
+                        # a line spoken before the call is part of this response too
+                        output=[output_item["item"] for output_item in self._take_output_items(returned_message)],
                         conversation_id=current_conversation_id,
                         modalities=tool_call_modalities,
                         usage=_tool_usage_dict,
@@ -2314,12 +2407,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     current_output_item_id = None
                     server_content_handled = True
                     continue
+                done_output_items = self._take_output_items(returned_message)
                 transformed_response_done_event = self.transform_response_done_event(
                     message=BidiGenerateContentServerMessage(**json_message),
                     current_response_id=current_response_id,
                     current_conversation_id=current_conversation_id,
                     session_configuration_request=session_configuration_request,
-                    output_items=None,
+                    output_items=list(done_output_items) or None,
                     cancel_reason="turn_detected" if turn_cancelled else None,
                 )
                 self._cancelled_response_id = None
@@ -2390,6 +2484,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             transformed_message=returned_message,
             current_delta_chunks=current_delta_chunks,
         )
+        self._pending_output_items = (*self._pending_output_items, *_output_items_after_last_done(returned_message))
         current_item_chunks = self.update_current_item_chunks(
             transformed_message=returned_message,
             current_item_chunks=current_item_chunks,
