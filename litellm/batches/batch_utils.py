@@ -11,10 +11,12 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, model_valida
 import litellm
 from litellm._logging import verbose_logger
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
+from litellm.cost.chat.providers.anthropic import advisor_iterations, is_priced
 from litellm.cost.shared.utils import parse_prompt_tokens_details
 from litellm.litellm_core_utils import batch_utils as core_batch_utils
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
+from litellm.litellm_core_utils.file_id_codec import get_original_file_id, is_base64_encoded_unified_file_id
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
 from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
@@ -431,13 +433,24 @@ def _output_line_cost(
             usage_info=ocr_usage,
             model_info=model_info,
         )
-    return batch_cost_calculator(
-        usage=usage,
-        model=cost_model,
-        custom_llm_provider=custom_llm_provider,
-        model_info=model_info,
-        vertex_location=vertex_location,
+    line_costs: Final = (
+        batch_cost_calculator(
+            usage=usage,
+            model=cost_model,
+            custom_llm_provider=custom_llm_provider,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        ),
+        *(
+            batch_cost_calculator(usage=advisor_usage, model=advisor, custom_llm_provider=custom_llm_provider)
+            if model_info is None and is_priced(advisor, custom_llm_provider)
+            else batch_cost_calculator(
+                usage=advisor_usage, model=cost_model, custom_llm_provider=custom_llm_provider, model_info=model_info
+            )
+            for advisor, advisor_usage in advisor_iterations(usage)
+        ),
     )
+    return sum(prompt for prompt, _ in line_costs), sum(completion for _, completion in line_costs)
 
 
 def _aggregate_batch_cost_usage_models(
@@ -582,11 +595,6 @@ def _provider_output_file_id(output_file_id: str) -> str:
     Resolve the file id the provider actually knows: unified ids yield their embedded
     llm_output_file_id, model-encoded ids decode to the raw provider id, raw ids pass through.
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-    )
-
     unified_file_id: Final = is_base64_encoded_unified_file_id(output_file_id)
     if not unified_file_id:
         return get_original_file_id(output_file_id)

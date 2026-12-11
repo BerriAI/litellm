@@ -1,4 +1,5 @@
 import { useState } from "react";
+import DraftSkillScan from "./DraftSkillScan";
 import type { UseFormReturn } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
@@ -395,6 +396,7 @@ export default function AddPluginForm({
               <SkillSourceFields form={form} skill={skill} changeMode={changeMode} />
               <SkillMetadataFields form={form} skill={skill} />
               <SkillVersionField form={form} skill={skill} submission={submission} />
+              {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}
             </FieldGroup>
           </fieldset>
           {error && (

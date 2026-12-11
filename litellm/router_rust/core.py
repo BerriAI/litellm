@@ -167,7 +167,7 @@ from litellm.router_rust.routing_stores import (
     service_target_of,
 )
 from litellm.router_rust.steps.access import caller_fields, pinned_deployment_wildcard_grant, selection_refusal
-from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks
+from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, narrowed_for_custom_pick
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
     DECISIONS_MEDIA_CALL_TYPES,
@@ -3473,28 +3473,30 @@ class RustCore(
         if callable(assigned):
             # The async pick assigned through the deprecated attribute answers, as Python's
             # replaced `_core_async_get_available_deployment` does.
-            answer: Final[object] = assigned(
-                model=str(step.get("model")),
-                request_kwargs=request,
-                messages=request.get("messages") if messages is _NO_INPUT else messages,
-                input=request.get("input") if input is _NO_INPUT else input,
-                specific_deployment=request.get("specific_deployment")
-                if specific_deployment is _NO_INPUT
-                else specific_deployment,
-            )
-            chosen: Final[object] = await answer if inspect.isawaitable(answer) else answer
+            with narrowed_for_custom_pick(request, step) as narrowed:
+                answer: Final[object] = assigned(
+                    model=str(step.get("model")),
+                    request_kwargs=narrowed,
+                    messages=request.get("messages") if messages is _NO_INPUT else messages,
+                    input=request.get("input") if input is _NO_INPUT else input,
+                    specific_deployment=request.get("specific_deployment")
+                    if specific_deployment is _NO_INPUT
+                    else specific_deployment,
+                )
+                chosen: Final[object] = await answer if inspect.isawaitable(answer) else answer
             return _custom_pick(chosen, str(step.get("model")), self._handle.deployment)
         custom: Final = None if pass_through else self._custom_strategy
         if custom is not None:
-            picked: Final[object] = await custom.async_get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
-                model=str(step.get("model")),
-                messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
-                input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # the request's input, as given
-                specific_deployment=request.get("specific_deployment")
-                if specific_deployment is _NO_INPUT
-                else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
-                request_kwargs=request,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
-            )
+            with narrowed_for_custom_pick(request, step) as narrowed:
+                picked: Final[object] = await custom.async_get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
+                    model=str(step.get("model")),
+                    messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
+                    input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # the request's input, as given
+                    specific_deployment=request.get("specific_deployment")
+                    if specific_deployment is _NO_INPUT
+                    else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
+                    request_kwargs=narrowed,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
+                )
             return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
         if not isinstance(request, dict):
             return None
@@ -3557,15 +3559,16 @@ class RustCore(
         custom: Final = self._custom_strategy
         if custom is None:
             return None
-        picked: Final[object] = custom.get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
-            model=str(step.get("model")),
-            messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # see _pre_route
-            input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # same
-            specific_deployment=request.get("specific_deployment")
-            if specific_deployment is _NO_INPUT
-            else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
-            request_kwargs=request,  # pyright: ignore[reportArgumentType]  # same
-        )
+        with narrowed_for_custom_pick(request, step) as narrowed:
+            picked: Final[object] = custom.get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
+                model=str(step.get("model")),
+                messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # see _pre_route
+                input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # same
+                specific_deployment=request.get("specific_deployment")
+                if specific_deployment is _NO_INPUT
+                else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
+                request_kwargs=narrowed,  # pyright: ignore[reportArgumentType]  # same
+            )
         return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
 
     # -- select steps ----------------------------------------------------------------------------
