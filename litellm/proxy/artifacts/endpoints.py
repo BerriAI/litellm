@@ -178,7 +178,7 @@ class SharingLimitList(BaseModel):
 
 
 _ONLY_ADMINS: Final = "Only a proxy admin can read or change artifact sharing limits"
-_UNSAVED_STATUS: Final = {limits.NOT_SET: 404, limits.TOO_MANY_LIMITS: 400, limits.SAVED_MEANWHILE: 409}
+_UNSAVED_STATUS: Final = {limits.NOT_SET: 404, limits.TOO_MANY_LIMITS: 400}
 _STORABLE_ID: Final = r"^[^\x00]+$"
 _TargetId: TypeAlias = Annotated[str, Path(max_length=256, pattern=_STORABLE_ID)]
 _OptionalId: TypeAlias = Annotated[str | None, Query(max_length=256, pattern=_STORABLE_ID)]

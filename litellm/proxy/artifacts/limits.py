@@ -39,7 +39,6 @@ MAX_LISTED_LIMITS: Final = 100
 MAX_SHARING_LIMITS: Final = 500
 _MOST_SPECIFIC_FIRST: Final[tuple[LimitLevel, ...]] = ("artifact", "user", "team", "organization", "gateway")
 _SAVED_AS: Final = "artifact_sharing_limits"
-_SAVE_ATTEMPTS: Final = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,45 +110,40 @@ NOT_SET: Final = Unsaved("No sharing limit is set there")
 TOO_MANY_LIMITS: Final = Unsaved(
     f"At most {MAX_SHARING_LIMITS} sharing limits can be set. Remove one that is no longer needed."
 )
-SAVED_MEANWHILE: Final = Unsaved("The sharing limits were changed by someone else at the same moment. Try again.")
 
 
 class _SavedLimits(BaseModel):
-    """The row's value: every limit, the most recently changed first. A save names the ``revision`` it read, so
-    two admins saving at the same moment cannot overwrite each other."""
+    """The row's value: every limit, the most recently changed first."""
 
     model_config = ConfigDict(frozen=True)
 
-    revision: int = 0
     limits: tuple[StoredLimit, ...] = ()
 
 
-async def _saved(repository: ConfigRepository) -> _SavedLimits:
-    row: Final = await repository.get_param(_SAVED_AS)
-    return _SavedLimits() if row is None or row.param_value is None else _SavedLimits.model_validate(row.param_value)
+def _saved(value: object) -> tuple[StoredLimit, ...]:
+    return () if value is None else _SavedLimits.model_validate(value).limits
 
 
 async def stored_limits(prisma_client: "PrismaClient") -> tuple[StoredLimit, ...]:
     """Every limit an admin set, the gateway's included, in one read."""
-    return (await _saved(ConfigRepository(prisma_client, use_writer=True))).limits
+    row: Final = await ConfigRepository(prisma_client, use_writer=True).get_param(_SAVED_AS)
+    return _saved(None if row is None else row.param_value)
 
 
 _Edit: TypeAlias = Callable[[tuple[StoredLimit, ...]], tuple[StoredLimit, ...] | Unsaved]
 
 
 async def _edited(prisma_client: "PrismaClient", edit: _Edit) -> Unsaved | None:
-    """Save the limits as ``edit`` leaves them. A save that another admin's beat reads the row and tries again,
-    so both changes land."""
-    repository: Final = ConfigRepository(prisma_client, use_writer=True)
-    for _ in range(_SAVE_ATTEMPTS):
-        saved = await _saved(repository)
-        after = edit(saved.limits)
+    """Save the limits as ``edit`` leaves them, or say why it left them alone. The row is locked while it is
+    read and written, so two admins saving at the same moment both keep their change."""
+
+    def edited(value: object) -> tuple[object, Unsaved | None]:
+        after: Final = edit(_saved(value))
         if isinstance(after, Unsaved):
-            return after
-        value = _SavedLimits(revision=saved.revision + 1, limits=after).model_dump(mode="json")
-        if await repository.set_param_if_revision(_SAVED_AS, value, saved.revision):
-            return None
-    return SAVED_MEANWHILE
+            return None, after
+        return _SavedLimits(limits=after).model_dump(mode="json"), None
+
+    return await ConfigRepository(prisma_client, use_writer=True).edit_param(_SAVED_AS, edited)
 
 
 def limits_applying(scope: Scope, stored: Sequence[StoredLimit]) -> Iterator[StoredLimit]:

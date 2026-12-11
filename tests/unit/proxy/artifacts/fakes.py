@@ -256,28 +256,28 @@ class FakeMemberships:
 
 
 class FakeConfig:
-    """The ``LiteLLM_Config`` rows, by name. ``before_save`` stands for another admin's save that lands between
-    this one's read and its write: it runs once, when this save reaches the database."""
+    """The ``LiteLLM_Config`` rows, by name, and a transaction on them. The lock an edit takes first holds off
+    nothing here, since one test is one caller."""
 
     def __init__(self) -> None:
         self.rows: dict[str, object] = {}
-        self.before_save: Callable[[], Awaitable[None]] | None = None
+        self.litellm_config = self
+
+    async def __aenter__(self) -> "FakeConfig":
+        return self
+
+    async def __aexit__(self, *_: object) -> bool:
+        return False
+
+    async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        return []
 
     async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
         name = where["param_name"]
         return SimpleNamespace(param_name=name, param_value=json.dumps(self.rows[name])) if name in self.rows else None
 
-    async def save_if_revision(self, query: str, name: str, value: str, revision: int) -> list[dict[str, str]]:
-        """What ``ConfigRepository.set_param_if_revision`` asks of the database: the row is written only while
-        its value still holds the revision the caller read, where a row that is not there yet holds 0."""
-        landing, self.before_save = self.before_save, None
-        if landing is not None:
-            await landing()
-        stored = self.rows.get(name)
-        if (stored.get("revision", 0) if isinstance(stored, dict) else 0) != revision:
-            return []
-        self.rows[name] = json.loads(value)
-        return [{"param_name": name}]
+    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> None:
+        self.rows[where["param_name"]] = json.loads(data["update"]["param_value"])
 
 
 class FakeUISettings:
@@ -352,7 +352,7 @@ def fake_prisma(
         litellm_organizationtable=FakeOrganizations(organizations, people),
         litellm_organizationmembership=FakeMemberships(people),
         litellm_config=config,
-        query_raw=config.save_if_revision,
+        tx=lambda: config,
     )
     transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)

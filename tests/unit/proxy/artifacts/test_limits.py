@@ -204,40 +204,6 @@ async def test_no_more_limits_than_the_cap_are_kept_and_one_already_set_can_stil
 
 
 @pytest.mark.asyncio
-async def test_two_admins_saving_at_the_same_moment_both_keep_their_limit():
-    prisma = fake_prisma()
-    await limits.set_limit(prisma, "gateway", None, "users", "root")
-
-    async def the_other_admin_saves() -> None:
-        await limits.set_limit(prisma, "team", "team-b", "none", "admin-2")
-
-    prisma.db.litellm_config.before_save = the_other_admin_saves
-    saved = await limits.set_limit(prisma, "team", "team-a", "org", "root")
-
-    listed, _ = await limits.list_limits(prisma)
-    assert (saved.target_id, sorted((limit.level, limit.target_id, limit.max_audience) for limit in listed)) == (
-        "team-a",
-        [("gateway", None, "users"), ("team", "team-a", "org"), ("team", "team-b", "none")],
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_save_that_keeps_losing_to_other_saves_gives_up_and_says_so():
-    prisma = fake_prisma()
-    config = prisma.db.litellm_config
-
-    async def another_save_lands_first() -> None:
-        config.before_save = another_save_lands_first
-        revision = config.rows.get("artifact_sharing_limits", {"revision": 0})["revision"]
-        config.rows["artifact_sharing_limits"] = {"revision": revision + 1, "limits": []}
-
-    config.before_save = another_save_lands_first
-    unsaved = await limits.set_limit(prisma, "gateway", None, "users", "root")
-
-    assert (unsaved, await limits.list_limits(prisma)) == (limits.SAVED_MEANWHILE, ((), False))
-
-
-@pytest.mark.asyncio
 async def test_a_limit_outlives_the_user_it_was_set_for_and_can_still_be_removed():
     prisma = fake_prisma()
     await limits.set_limit(prisma, "user", "mate", "none", "root")
