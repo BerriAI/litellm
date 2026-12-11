@@ -383,7 +383,7 @@ def test_success_handler_bills_openrouter_alpha_routes_from_the_reported_cost(ro
     ), route
 
 
-def test_success_handler_skips_typesafe_pricing_for_non_decisions_openrouter_routes():
+def test_success_handler_skips_typesafe_pricing_for_other_openrouter_routes():
     logging_obj = _logging_obj()
     normalized = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
         httpx_response=_response(),
