@@ -40,6 +40,10 @@ pub enum Expected {
     Boolean,
     #[strum(serialize = "a port number")]
     Port,
+    #[strum(
+        serialize = "one host or one socket directory, since the pool connects to a single server"
+    )]
+    OneHost,
 }
 
 /// Why the in-container PgBouncer cannot serve a database URL.

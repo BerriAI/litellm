@@ -110,5 +110,6 @@ async fn resolve_endpoint(
     overlay: &Overlay,
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     url.check_identity()?;
+    url.check_one_host()?;
     endpoint::endpoint(url, overlay, settle(url).await)
 }
