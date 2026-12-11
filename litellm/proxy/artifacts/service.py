@@ -255,7 +255,7 @@ async def _within_limits(
         Scope(user_id, team_id, organizations[(user_id, team_id)], artifact_id)
         for artifact_id, user_id, team_id in pages
     )
-    stored: Final = await limits.stored_limits(prisma_client, scopes)
+    stored: Final = await limits.stored_limits(prisma_client)
     return tuple(
         replace(gateway, limit=limits.limit_of(scope, stored), organization_id=scope.organization_id)
         for scope in scopes
@@ -932,7 +932,7 @@ async def effective_limit(
     of_team: Final = existing.team_id if existing is not None else team_id
     organization_id: Final = (await limits.organizations_of(prisma_client, ((owner_id, of_team),)))[(owner_id, of_team)]
     scope: Final = Scope(owner_id, of_team, organization_id, artifact_id)
-    stored: Final = await limits.stored_limits(prisma_client, (scope,))
+    stored: Final = await limits.stored_limits(prisma_client)
     limit: Final = limits.limit_of(scope, stored)
     return EffectiveLimit(
         max_audience=limit.max_audience,

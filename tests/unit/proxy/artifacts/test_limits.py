@@ -2,7 +2,7 @@ import pytest
 
 from litellm.proxy.artifacts import limits
 from litellm.proxy.artifacts.limits import AUDIENCES, UNLIMITED, Limit, NoSuchTarget, Scope, StoredLimit
-from tests.unit.proxy.artifacts.fakes import fake_prisma
+from tests.unit.proxy.artifacts.fakes import delete_user, fake_prisma
 
 PAGE = Scope(user_id="owner", team_id="team-a", organization_id="org-1", artifact_id="page-1")
 
@@ -106,7 +106,7 @@ async def test_setting_a_limit_twice_changes_it_and_clearing_it_brings_the_inher
     page = Scope(user_id="owner", team_id="team-a", organization_id="org-1")
 
     async def applies() -> Limit:
-        return limits.limit_of(page, await limits.stored_limits(prisma, (page,)))
+        return limits.limit_of(page, await limits.stored_limits(prisma))
 
     unset = await applies()
     await limits.set_limit(prisma, "gateway", None, "users", "root")
@@ -130,7 +130,7 @@ async def test_setting_a_limit_twice_changes_it_and_clearing_it_brings_the_inher
         "everyone",
         "admin-2",
     )
-    assert (cleared, again) == (True, False)
+    assert (cleared, again) == (None, limits.NOT_SET)
     listed, has_more = await limits.list_limits(prisma)
     assert (sorted((limit.level, limit.target_id, limit.max_audience) for limit in listed), has_more) == (
         [("gateway", None, "users"), ("team", "team-b", "none")],
@@ -163,37 +163,91 @@ async def test_the_gateway_has_one_limit_and_clearing_it_leaves_every_exception_
 
     listed, _ = await limits.list_limits(prisma)
     assert (cleared, [(limit.level, limit.target_id, limit.max_audience) for limit in listed]) == (
-        True,
+        None,
         [("user", "owner", "public")],
     )
 
 
 @pytest.mark.asyncio
-async def test_only_the_limits_that_could_apply_to_the_pages_asked_about_are_read():
-    prisma = fake_prisma(team_organizations={"team-a": "org-1"})
-    for level, target_id in (("gateway", None), ("team", "team-a"), ("team", "team-b"), ("user", "mate")):
-        await limits.set_limit(prisma, level, target_id, "users", "root")
-
-    read = await limits.stored_limits(prisma, (Scope(user_id="owner", team_id="team-a"),))
-
-    assert sorted((limit.level, limit.target_id) for limit in read) == [("gateway", None), ("team", "team-a")]
-
-
-@pytest.mark.asyncio
-async def test_listing_limits_pages_through_more_than_one_page_holds(monkeypatch):
+async def test_listing_limits_pages_through_them_the_most_recently_changed_first(monkeypatch):
     monkeypatch.setattr(limits, "MAX_LISTED_LIMITS", 2)
     prisma = fake_prisma()
-    for level, target_id in (("gateway", None), ("team", "team-a"), ("team", "team-b")):
+    for level, target_id in (("gateway", None), ("team", "team-a"), ("team", "team-b"), ("gateway", None)):
         await limits.set_limit(prisma, level, target_id, "users", "root")
 
     first, more = await limits.list_limits(prisma)
     second, last = await limits.list_limits(prisma, offset=2)
-    await limits.clear_limit(prisma, "team", "team-b")
+    await limits.clear_limit(prisma, "team", "team-a")
     exactly_one_page, another = await limits.list_limits(prisma)
 
-    assert ([limit.target_id for limit in first], more) == ([None, "team-a"], True)
-    assert ([limit.target_id for limit in second], last) == (["team-b"], False)
-    assert ([limit.target_id for limit in exactly_one_page], another) == ([None, "team-a"], False)
+    assert ([limit.target_id for limit in first], more) == ([None, "team-b"], True)
+    assert ([limit.target_id for limit in second], last) == (["team-a"], False)
+    assert ([limit.target_id for limit in exactly_one_page], another) == ([None, "team-b"], False)
+
+
+@pytest.mark.asyncio
+async def test_no_more_limits_than_the_cap_are_kept_and_one_already_set_can_still_be_changed(monkeypatch):
+    monkeypatch.setattr(limits, "MAX_SHARING_LIMITS", 2)
+    prisma = fake_prisma()
+    await limits.set_limit(prisma, "gateway", None, "users", "root")
+    await limits.set_limit(prisma, "team", "team-a", "org", "root")
+
+    one_too_many = await limits.set_limit(prisma, "team", "team-b", "org", "root")
+    changed = await limits.set_limit(prisma, "team", "team-a", "none", "root")
+
+    listed, _ = await limits.list_limits(prisma)
+    assert (one_too_many, changed.max_audience) == (limits.TOO_MANY_LIMITS, "none")
+    assert [(limit.level, limit.target_id, limit.max_audience) for limit in listed] == [
+        ("team", "team-a", "none"),
+        ("gateway", None, "users"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_two_admins_saving_at_the_same_moment_both_keep_their_limit():
+    prisma = fake_prisma()
+    await limits.set_limit(prisma, "gateway", None, "users", "root")
+
+    async def the_other_admin_saves() -> None:
+        await limits.set_limit(prisma, "team", "team-b", "none", "admin-2")
+
+    prisma.db.litellm_config.before_save = the_other_admin_saves
+    saved = await limits.set_limit(prisma, "team", "team-a", "org", "root")
+
+    listed, _ = await limits.list_limits(prisma)
+    assert (saved.target_id, sorted((limit.level, limit.target_id, limit.max_audience) for limit in listed)) == (
+        "team-a",
+        [("gateway", None, "users"), ("team", "team-a", "org"), ("team", "team-b", "none")],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_keeps_losing_to_other_saves_gives_up_and_says_so():
+    prisma = fake_prisma()
+    config = prisma.db.litellm_config
+
+    async def another_save_lands_first() -> None:
+        config.before_save = another_save_lands_first
+        revision = config.rows.get("artifact_sharing_limits", {"revision": 0})["revision"]
+        config.rows["artifact_sharing_limits"] = {"revision": revision + 1, "limits": []}
+
+    config.before_save = another_save_lands_first
+    unsaved = await limits.set_limit(prisma, "gateway", None, "users", "root")
+
+    assert (unsaved, await limits.list_limits(prisma)) == (limits.SAVED_MEANWHILE, ((), False))
+
+
+@pytest.mark.asyncio
+async def test_a_limit_outlives_the_user_it_was_set_for_and_can_still_be_removed():
+    prisma = fake_prisma()
+    await limits.set_limit(prisma, "user", "mate", "none", "root")
+    delete_user(prisma, "mate")
+
+    still_listed, _ = await limits.list_limits(prisma)
+    removed = await limits.clear_limit(prisma, "user", "mate")
+
+    assert ([(limit.level, limit.target_id) for limit in still_listed], removed) == ([("user", "mate")], None)
+    assert await limits.list_limits(prisma) == ((), False)
 
 
 @pytest.mark.asyncio

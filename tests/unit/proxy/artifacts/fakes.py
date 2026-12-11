@@ -2,6 +2,7 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -222,6 +223,22 @@ class FakeTeams:
         teams = [SimpleNamespace(team_id=team, organization_id=org) for team, org in self.organizations.items()]
         return [team for team in teams if matches(team, where)]
 
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return next(iter(await self.find_many(where)), None)
+
+
+class FakeOrganizations:
+    """The organizations some team is in or some user is a member of."""
+
+    def __init__(self, teams: dict[str, str | None], users: dict[str, dict[str, object]]) -> None:
+        self.teams = teams
+        self.users = users
+
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        known = {*self.teams.values(), *(org for user in self.users.values() for org in user.get("orgs", ()))}
+        wanted = where["organization_id"]
+        return SimpleNamespace(organization_id=wanted) if wanted in known else None
+
 
 class FakeMemberships:
     """A user's ``orgs`` are the organizations the user is a member of."""
@@ -238,39 +255,29 @@ class FakeMemberships:
         return [membership for membership in memberships if matches(membership, where)]
 
 
-class FakeLimits:
-    """Sharing limits, each for the gateway or for one organization, team, user or artifact that has to exist."""
+class FakeConfig:
+    """The ``LiteLLM_Config`` rows, by name. ``before_save`` stands for another admin's save that lands between
+    this one's read and its write: it runs once, when this save reaches the database."""
 
-    def __init__(self, exists: Callable[[str, str], bool]) -> None:
-        self.rows: list[SimpleNamespace] = []
-        self.exists = exists
+    def __init__(self) -> None:
+        self.rows: dict[str, object] = {}
+        self.before_save: Callable[[], Awaitable[None]] | None = None
 
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        order: object = None,
-        skip: int | None = None,
-        take: int | None = None,
-    ) -> list[SimpleNamespace]:
-        found = [row for row in self.rows if matches(row, where)][skip or 0 :]
-        return found if take is None else found[:take]
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        name = where["param_name"]
+        return SimpleNamespace(param_name=name, param_value=json.dumps(self.rows[name])) if name in self.rows else None
 
-    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
-        current = next((row for row in self.rows if matches(row, where)), None)
-        if current is not None:
-            vars(current).update(data["update"], updated_at=UPDATED_AT)
-            return current
-        empty = {"limit_id": None, "organization_id": None, "team_id": None, "user_id": None, "artifact_id": None}
-        row = SimpleNamespace(**{**empty, **data["create"], "updated_at": UPDATED_AT})
-        if any(value is not None and not self.exists(column, value) for column, value in where.items()):
-            raise ForeignKeyViolationError({"user_facing_error": {"message": "limit target", "meta": {}}})
-        self.rows.append(row)
-        return row
-
-    async def delete_many(self, where: Mapping[str, object] | None = None) -> int:
-        kept = [row for row in self.rows if not matches(row, where)]
-        deleted, self.rows = len(self.rows) - len(kept), kept
-        return deleted
+    async def save_if_revision(self, query: str, name: str, value: str, revision: int) -> list[dict[str, str]]:
+        """What ``ConfigRepository.set_param_if_revision`` asks of the database: the row is written only while
+        its value still holds the revision the caller read, where a row that is not there yet holds 0."""
+        landing, self.before_save = self.before_save, None
+        if landing is not None:
+            await landing()
+        stored = self.rows.get(name)
+        if (stored.get("revision", 0) if isinstance(stored, dict) else 0) != revision:
+            return []
+        self.rows[name] = json.loads(value)
+        return [{"param_name": name}]
 
 
 class FakeUISettings:
@@ -317,41 +324,26 @@ def fake_prisma(
 ) -> SimpleNamespace:
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
-    artifacts = FakeArtifacts(people, set(organizations))
-
-    def exists(column: str, value: str) -> bool:
-        return {
-            "limit_id": True,
-            "organization_id": value in organizations.values()
-            or any(value in user.get("orgs", ()) for user in people.values()),
-            "team_id": value in organizations,
-            "user_id": value in people,
-            "artifact_id": value in artifacts.rows,
-        }[column]
-
+    config = FakeConfig()
     database = SimpleNamespace(
-        litellm_artifacttable=artifacts,
+        litellm_artifacttable=FakeArtifacts(people, set(organizations)),
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
         litellm_teamtable=FakeTeams(organizations),
+        litellm_organizationtable=FakeOrganizations(organizations, people),
         litellm_organizationmembership=FakeMemberships(people),
-        litellm_artifactsharinglimittable=FakeLimits(exists),
+        litellm_config=config,
+        query_raw=config.save_if_revision,
     )
     transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 
 def delete_user(prisma: SimpleNamespace, user_id: str) -> None:
-    """What the database does when a user row is deleted: the user's artifacts, invites and limits go with it."""
+    """What the database does when a user row is deleted: the user's artifacts and invites go with it."""
     del prisma.users[user_id]
     table = prisma.db.litellm_artifacttable
     table.rows = {artifact_id: row for artifact_id, row in table.rows.items() if row.user_id != user_id}
-    limits = prisma.db.litellm_artifactsharinglimittable
-    limits.rows = [
-        row
-        for row in limits.rows
-        if row.user_id != user_id and (row.artifact_id is None or row.artifact_id in table.rows)
-    ]
     for row in table.rows.values():
         row.shares = [share for share in row.shares if share.user_id != user_id]
 

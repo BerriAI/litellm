@@ -1,24 +1,29 @@
 """How widely artifact pages may be shared. A proxy admin sets a limit for the gateway and exceptions for one
 organization, team, user or artifact. The most specific limit that is set applies, so an exception can widen or
-narrow what its scope would inherit. A limit is read from the primary each time it decides something."""
+narrow what its scope would inherit.
+
+The limits are one ``LiteLLM_Config`` row, like other features' saved settings, read from the primary each time
+they decide something. Nothing ties a limit to its target's row, so one set for a team, user or artifact that is
+later deleted stays until an admin removes it."""
 
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
 
 from pydantic import BaseModel, ConfigDict
 
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.config_repository import ConfigRepository
+from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import (
-    ArtifactSharingLimitRepository,
+    ArtifactRepository,
     OrganizationMembershipRepository,
     TeamRepository,
 )
+from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
-
     from litellm.proxy.utils import PrismaClient
 
 Audience: TypeAlias = Literal["none", "users", "team", "org", "everyone", "public"]
@@ -31,13 +36,10 @@ AUDIENCES: Final[tuple[Audience, ...]] = get_args(Audience)
 GATEWAY_LIMIT_ID: Final = "gateway"
 _KNOWN: Final[Mapping[str, Audience]] = {audience: audience for audience in AUDIENCES}
 MAX_LISTED_LIMITS: Final = 100
+MAX_SHARING_LIMITS: Final = 500
 _MOST_SPECIFIC_FIRST: Final[tuple[LimitLevel, ...]] = ("artifact", "user", "team", "organization", "gateway")
-_COLUMN: Final[Mapping[LimitLevel, str]] = {
-    "organization": "organization_id",
-    "team": "team_id",
-    "user": "user_id",
-    "artifact": "artifact_id",
-}
+_SAVED_AS: Final = "artifact_sharing_limits"
+_SAVE_ATTEMPTS: Final = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,59 +100,56 @@ class NoSuchTarget:
     target_id: str
 
 
-def _table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_ArtifactSharingLimitTable"]:
-    return ArtifactSharingLimitRepository(prisma_client, use_writer=True).table
+@dataclass(frozen=True, slots=True)
+class Unsaved:
+    """Why a change to the limits was not saved, in words for the admin who asked for it."""
+
+    reason: str
 
 
-def _level_of(row: "prisma_models.LiteLLM_ArtifactSharingLimitTable") -> tuple[LimitLevel, str | None]:
-    if row.artifact_id is not None:
-        return "artifact", row.artifact_id
-    if row.user_id is not None:
-        return "user", row.user_id
-    if row.team_id is not None:
-        return "team", row.team_id
-    if row.organization_id is not None:
-        return "organization", row.organization_id
-    return "gateway", None
+NOT_SET: Final = Unsaved("No sharing limit is set there")
+TOO_MANY_LIMITS: Final = Unsaved(
+    f"At most {MAX_SHARING_LIMITS} sharing limits can be set. Remove one that is no longer needed."
+)
+SAVED_MEANWHILE: Final = Unsaved("The sharing limits were changed by someone else at the same moment. Try again.")
 
 
-def _as_stored(row: "prisma_models.LiteLLM_ArtifactSharingLimitTable") -> StoredLimit:
-    level, target_id = _level_of(row)
-    return StoredLimit(
-        level=level,
-        target_id=target_id,
-        max_audience=row.max_audience,
-        updated_by=row.updated_by,
-        updated_at=row.updated_at.isoformat() if row.updated_at else None,
-    )
+class _SavedLimits(BaseModel):
+    """The row's value: every limit, the most recently changed first. A save names the ``revision`` it read, so
+    two admins saving at the same moment cannot overwrite each other."""
+
+    model_config = ConfigDict(frozen=True)
+
+    revision: int = 0
+    limits: tuple[StoredLimit, ...] = ()
 
 
-def _where(level: LimitLevel, target_id: str | None) -> Mapping[str, str]:
-    return {"limit_id": GATEWAY_LIMIT_ID} if level == "gateway" or target_id is None else {_COLUMN[level]: target_id}
+async def _saved(repository: ConfigRepository) -> _SavedLimits:
+    row: Final = await repository.get_param(_SAVED_AS)
+    return _SavedLimits() if row is None or row.param_value is None else _SavedLimits.model_validate(row.param_value)
 
 
-def _ids(scopes: Sequence[Scope], level: LimitLevel) -> Sequence[str]:
-    return sorted({target for scope in scopes if (target := scope.target(level)) is not None})
+async def stored_limits(prisma_client: "PrismaClient") -> tuple[StoredLimit, ...]:
+    """Every limit an admin set, the gateway's included, in one read."""
+    return (await _saved(ConfigRepository(prisma_client, use_writer=True))).limits
 
 
-async def stored_limits(prisma_client: "PrismaClient", scopes: Sequence[Scope]) -> tuple[StoredLimit, ...]:
-    """Every limit an admin set that could apply to these scopes, the gateway's included, in one read."""
-    rows: Final = await _table(prisma_client).find_many(
-        where={
-            "OR": [
-                {"limit_id": GATEWAY_LIMIT_ID},
-                # bounded-ok: the artifacts, owners, teams and organizations of one page of artifacts
-                {"artifact_id": {"in": _ids(scopes, "artifact")}},
-                # bounded-ok: the artifacts, owners, teams and organizations of one page of artifacts
-                {"user_id": {"in": _ids(scopes, "user")}},
-                # bounded-ok: the artifacts, owners, teams and organizations of one page of artifacts
-                {"team_id": {"in": _ids(scopes, "team")}},
-                # bounded-ok: the artifacts, owners, teams and organizations of one page of artifacts
-                {"organization_id": {"in": _ids(scopes, "organization")}},
-            ]
-        }
-    )
-    return tuple(_as_stored(row) for row in rows)
+_Edit: TypeAlias = Callable[[tuple[StoredLimit, ...]], tuple[StoredLimit, ...] | Unsaved]
+
+
+async def _edited(prisma_client: "PrismaClient", edit: _Edit) -> Unsaved | None:
+    """Save the limits as ``edit`` leaves them. A save that another admin's beat reads the row and tries again,
+    so both changes land."""
+    repository: Final = ConfigRepository(prisma_client, use_writer=True)
+    for _ in range(_SAVE_ATTEMPTS):
+        saved = await _saved(repository)
+        after = edit(saved.limits)
+        if isinstance(after, Unsaved):
+            return after
+        value = _SavedLimits(revision=saved.revision + 1, limits=after).model_dump(mode="json")
+        if await repository.set_param_if_revision(_SAVED_AS, value, saved.revision):
+            return None
+    return SAVED_MEANWHILE
 
 
 def limits_applying(scope: Scope, stored: Sequence[StoredLimit]) -> Iterator[StoredLimit]:
@@ -212,35 +211,65 @@ async def organization_ids_of(prisma_client: "PrismaClient", user_id: str) -> fr
     return frozenset(membership.organization_id for membership in memberships)
 
 
+async def _exists(prisma_client: "PrismaClient", level: LimitLevel, target_id: str) -> bool:
+    match level:
+        case "organization":
+            organizations: Final = OrganizationRepository(prisma_client).table
+            return await organizations.find_unique(where={"organization_id": target_id}) is not None
+        case "team":
+            teams: Final = TeamRepository(prisma_client, use_writer=True).table
+            return await teams.find_unique(where={"team_id": target_id}) is not None
+        case "user":
+            return await UserRepository(prisma_client, use_writer=True).find_by_id(target_id) is not None
+        case "artifact":
+            artifacts: Final = ArtifactRepository(prisma_client, use_writer=True).table
+            return await artifacts.find_unique(where={"artifact_id": target_id}) is not None
+        case "gateway":
+            return True
+
+
+def _is_for(limit: StoredLimit, level: LimitLevel, target_id: str | None) -> bool:
+    return (limit.level, limit.target_id) == (level, target_id)
+
+
 async def set_limit(
     prisma_client: "PrismaClient",
     level: LimitLevel,
     target_id: str | None,
     max_audience: Audience,
     updated_by: str | None,
-) -> StoredLimit | NoSuchTarget:
-    """Set the gateway's limit, or the exception for one organization, team, user or artifact."""
-    from prisma.errors import ForeignKeyViolationError
+) -> StoredLimit | NoSuchTarget | Unsaved:
+    """Set the gateway's limit, or the exception for one organization, team, user or artifact that exists."""
+    target: Final = None if level == "gateway" else target_id
+    if target is not None and not await _exists(prisma_client, level, target):
+        return NoSuchTarget(level, target)
+    limit: Final = StoredLimit(
+        level=level,
+        target_id=target,
+        max_audience=max_audience,
+        updated_by=updated_by,
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
 
-    target: Final = _where(level, target_id)
-    fields: Final = {"max_audience": max_audience, "updated_by": updated_by}
-    try:
-        row: Final = await _table(prisma_client).upsert(
-            where=target, data={"create": {**target, **fields}, "update": fields}
-        )
-    except ForeignKeyViolationError:
-        return NoSuchTarget(level, target_id or GATEWAY_LIMIT_ID)
-    return _as_stored(row)
+    def with_the_limit(saved: tuple[StoredLimit, ...]) -> tuple[StoredLimit, ...] | Unsaved:
+        others: Final = tuple(other for other in saved if not _is_for(other, level, target))
+        return TOO_MANY_LIMITS if len(others) >= MAX_SHARING_LIMITS else (limit, *others)
+
+    return await _edited(prisma_client, with_the_limit) or limit
 
 
-async def clear_limit(prisma_client: "PrismaClient", level: LimitLevel, target_id: str | None) -> bool:
-    """Remove a limit, so its scope inherits again. False when none was set there."""
-    return await _table(prisma_client).delete_many(where=_where(level, target_id)) > 0
+async def clear_limit(prisma_client: "PrismaClient", level: LimitLevel, target_id: str | None) -> Unsaved | None:
+    """Remove a limit, so its scope inherits again."""
+    target: Final = None if level == "gateway" else target_id
+
+    def without_the_limit(saved: tuple[StoredLimit, ...]) -> tuple[StoredLimit, ...] | Unsaved:
+        others: Final = tuple(other for other in saved if not _is_for(other, level, target))
+        return NOT_SET if len(others) == len(saved) else others
+
+    return await _edited(prisma_client, without_the_limit)
 
 
 async def list_limits(prisma_client: "PrismaClient", *, offset: int = 0) -> tuple[tuple[StoredLimit, ...], bool]:
     """A page of the limits admins set, the most recently changed first, and whether another page follows."""
-    rows: Final = await _table(prisma_client).find_many(
-        order=[{"updated_at": "desc"}, {"limit_id": "asc"}], skip=max(offset, 0), take=MAX_LISTED_LIMITS + 1
-    )
-    return tuple(_as_stored(row) for row in rows[:MAX_LISTED_LIMITS]), len(rows) > MAX_LISTED_LIMITS
+    after: Final = (await stored_limits(prisma_client))[max(offset, 0) :]
+    return after[:MAX_LISTED_LIMITS], len(after) > MAX_LISTED_LIMITS

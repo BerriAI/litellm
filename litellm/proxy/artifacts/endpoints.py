@@ -178,6 +178,7 @@ class SharingLimitList(BaseModel):
 
 
 _ONLY_ADMINS: Final = "Only a proxy admin can read or change artifact sharing limits"
+_UNSAVED_STATUS: Final = {limits.NOT_SET: 404, limits.TOO_MANY_LIMITS: 400, limits.SAVED_MEANWHILE: 409}
 _STORABLE_ID: Final = r"^[^\x00]+$"
 _TargetId: TypeAlias = Annotated[str, Path(max_length=256, pattern=_STORABLE_ID)]
 _OptionalId: TypeAlias = Annotated[str | None, Query(max_length=256, pattern=_STORABLE_ID)]
@@ -200,12 +201,15 @@ async def _set(
     stored: Final = await limits.set_limit(_for_admin(key), level, target_id, data.max_audience, key.user_id)
     if isinstance(stored, limits.NoSuchTarget):
         raise HTTPException(status_code=404, detail=f"No {stored.level} with the id {stored.target_id!r}")
+    if isinstance(stored, limits.Unsaved):
+        raise HTTPException(status_code=_UNSAVED_STATUS[stored], detail=stored.reason)
     return stored
 
 
 async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPIKeyAuth) -> Mapping[str, str]:
-    if not await limits.clear_limit(_for_admin(key), level, target_id):
-        raise HTTPException(status_code=404, detail="No sharing limit is set there")
+    unsaved: Final = await limits.clear_limit(_for_admin(key), level, target_id)
+    if unsaved is not None:
+        raise HTTPException(status_code=_UNSAVED_STATUS[unsaved], detail=unsaved.reason)
     return {"level": level, "target_id": target_id or limits.GATEWAY_LIMIT_ID}
 
 

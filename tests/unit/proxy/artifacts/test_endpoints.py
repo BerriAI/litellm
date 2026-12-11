@@ -10,7 +10,7 @@ from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.endpoints import router
 from litellm.proxy.artifacts.service import Artifact, PublishRequest, Refused, Viewer
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma
+from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma, published_minutes_apart
 
 OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a"}), key_team_id="team-a")
 PAGE = "<script>document.title = document.cookie</script><p>report</p>"
@@ -396,8 +396,9 @@ async def test_a_limit_set_over_the_api_decides_what_the_owner_may_choose_and_wh
 @pytest.mark.asyncio
 async def test_the_list_route_hands_back_the_offset_of_the_next_page(gateway, monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 1)
-    await _publish(gateway.prisma, title="first")
-    await _publish(gateway.prisma, title="second")
+    older = await _publish(gateway.prisma, title="older")
+    newer = await _publish(gateway.prisma, title="newer")
+    published_minutes_apart(gateway.prisma, older.artifact_id, newer.artifact_id)
 
     first = gateway.get("/artifact/list").json()
     second = gateway.get("/artifact/list", params={"offset": first["next_offset"]}).json()
@@ -405,8 +406,8 @@ async def test_the_list_route_hands_back_the_offset_of_the_next_page(gateway, mo
     assert [
         ([a["title"] for a in page["artifacts"]], page["has_more"], page["next_offset"]) for page in (first, second)
     ] == [
-        (["first"], True, 1),
-        (["second"], False, None),
+        (["newer"], True, 1),
+        (["older"], False, None),
     ]
 
 

@@ -1141,6 +1141,7 @@ async def test_listing_leaves_out_a_page_whose_share_the_limit_stopped_and_hands
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
     first, limited, third = [await _publish(prisma, title=title, visibility="everyone") for title in ("a", "b", "c")]
+    published_minutes_apart(prisma, first.artifact_id, limited.artifact_id, third.artifact_id)
     await limits.set_limit(prisma, "artifact", limited.artifact_id, "users", "root")
 
     page_one = await service.list_visible(prisma, OUTSIDER, OPEN)
@@ -1148,10 +1149,10 @@ async def test_listing_leaves_out_a_page_whose_share_the_limit_stopped_and_hands
     for_its_owner = await service.list_visible(prisma, OWNER, OPEN)
 
     assert [([a.title for a in page.artifacts], page.has_more, page.next_offset) for page in (page_one, page_two)] == [
-        (["a"], True, 2),
-        (["c"], False, None),
+        (["c"], True, 2),
+        (["a"], False, None),
     ]
-    assert [(a.title, a.max_audience) for a in for_its_owner.artifacts] == [("a", None), ("b", "users")]
+    assert [(a.title, a.max_audience) for a in for_its_owner.artifacts] == [("c", None), ("b", "users")]
     assert await _page(prisma, OUTSIDER, limited.artifact_id) is None
 
 
