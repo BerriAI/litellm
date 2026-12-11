@@ -15248,6 +15248,24 @@ def test_drop_params_drops_a_pdf_a_deployments_base_model_cannot_read(respx_mock
     assert _sent_messages(respx_mock) == [{"role": "user", "content": _SUMMARIZE_TEXT_PART["text"]}]
 
 
+def test_drop_params_drops_a_pdf_a_litellm_proxy_deployments_base_model_cannot_read(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12365"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model="litellm_proxy/qa-downstream-group",
+        messages=_pdf_messages(),
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        model_info={"base_model": _azure_ai_model_without_pdf_input()},
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock) == [{"role": "user", "content": [_SUMMARIZE_TEXT_PART]}]
+
+
 def _azure_ai_model_with_pdf_input() -> str:
     return next(
         name
