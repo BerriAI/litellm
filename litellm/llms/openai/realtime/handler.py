@@ -194,9 +194,6 @@ class OpenAIRealtime(OpenAIChatCompletion):
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> "RealtimeBackend | ClientConnection":
         return backend
 
-    def _upstream_speaks_beta(self) -> bool:
-        return True
-
     async def async_realtime(
         self,
         model: str,
@@ -229,10 +226,9 @@ class OpenAIRealtime(OpenAIChatCompletion):
             # Get provider-specific SSL configuration
             ssl_config: Final = self._get_ssl_config(url)
 
-            client_wants_beta: Final = realtime_mode != "translation" and client_sent_openai_beta_realtime_header(
+            openai_beta_realtime: Final = realtime_mode != "translation" and client_sent_openai_beta_realtime_header(
                 websocket
             )
-            openai_beta_realtime: Final = client_wants_beta and self._upstream_speaks_beta()
             if not openai_beta_realtime:
                 verbose_logger.debug(
                     "OpenAI Realtime: connecting with GA protocol (no OpenAI-Beta header). "
@@ -271,8 +267,6 @@ class OpenAIRealtime(OpenAIChatCompletion):
                     event_normalizer=self._make_event_normalizer(),
                     usage_meter=self._make_usage_meter(),
                     translation_session=realtime_mode == "translation",
-                    backend_uses_beta_protocol=openai_beta_realtime,
-                    bridges_beta_client_to_ga=client_wants_beta and not openai_beta_realtime,
                     drop_params=drop_params,
                     listens_only=bool((query_params or {}).get("call_id")),
                 )

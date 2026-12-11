@@ -2828,6 +2828,6 @@ class RealTimeStreaming:
             verbose_logger.debug("Could not relay the upstream close to the client: %s", e)
 
 
-def client_sent_openai_beta_realtime_header(websocket: ScopedWebSocket) -> bool:
+def client_sent_openai_beta_realtime_header(websocket: object) -> bool:
     """True when the client WebSocket includes ``OpenAI-Beta: realtime=v1``."""
     return RealTimeStreaming.detect_beta_header(websocket)

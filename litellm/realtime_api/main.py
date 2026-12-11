@@ -56,6 +56,7 @@ from ..litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from ..litellm_core_utils.realtime_errors import realtime_error_event, websocket_close_reason
 from ..litellm_core_utils.realtime_streaming import (
     TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE,
+    client_sent_openai_beta_realtime_header,
     client_websocket_scope,
     translation_guardrails_apply,
 )
@@ -1206,6 +1207,10 @@ async def _arealtime(
             litellm_metadata=session_litellm_metadata,
         )
     elif _custom_llm_provider == "zoom_ai":
+        if client_sent_openai_beta_realtime_header(websocket):
+            raise ValueError(
+                "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header"
+            )
         await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, deployment_params)).async_realtime(
             model=model,
             websocket=websocket,

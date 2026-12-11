@@ -46,9 +46,6 @@ class ZoomAIRealtime(OpenAIRealtime):
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> RealtimeBackend:
         return ZoomAIVoiceAgentBackend(backend, think_provider=self._think_provider, drop_params=drop_params)
 
-    def _upstream_speaks_beta(self) -> bool:
-        return False
-
     async def health_check(self, api_base: str | None, api_key: str | None) -> bool:
         import websockets
 

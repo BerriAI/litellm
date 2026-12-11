@@ -118,28 +118,12 @@ async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deploym
     }
 
 
-@pytest.mark.parametrize(
-    ("beta_session", "zoom_speak"),
-    [({"modalities": ["text"]}, None), ({"modalities": ["audio", "text"], "voice": "jenna"}, {"voice": "jenna"})],
-)
 @pytest.mark.asyncio
-async def test_a_beta_client_gets_its_modalities_and_voice_to_zoom(
-    beta_session: dict[str, object], zoom_speak: dict[str, object] | None
-) -> None:
+async def test_a_beta_client_is_refused_before_a_zoom_session_opens() -> None:
     voice_agent: Final = _FakeVoiceAgent()
-    client_messages: Final = iter(
-        (json.dumps({"type": "session.update", "session": beta_session}), json.dumps({"type": "response.create"}))
-    )
-
-    async def receive_text() -> str:
-        next_message: Final = next(client_messages, None)
-        if next_message is None:
-            await asyncio.Event().wait()
-        return next_message or ""
-
     client: Final = MagicMock(
         scope={"headers": [(b"openai-beta", b"realtime=v1")]},
-        receive_text=receive_text,
+        receive_text=AsyncMock(return_value=json.dumps({"type": "response.create"})),
         send_text=AsyncMock(),
         close=AsyncMock(),
     )
@@ -156,12 +140,10 @@ async def test_a_beta_client_gets_its_modalities_and_voice_to_zoom(
                 }
             ]
         )
-        await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
+        with pytest.raises(ValueError, match="supports only the GA realtime protocol"):
+            await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
 
-    assert voice_agent.received == [
-        {"type": "session.update", "session": {"think": {}, "speak": zoom_speak}},
-        {"type": "response.create"},
-    ]
+    assert voice_agent.handshakes == []
 
 
 @pytest.mark.asyncio
