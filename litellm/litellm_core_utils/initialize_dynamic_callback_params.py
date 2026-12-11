@@ -188,6 +188,8 @@ _request_blocked_callback_params: Final = frozenset(
     }
 )
 
+REQUEST_READABLE_CALLBACK_PARAMS: Final = frozenset(_supported_callback_params) - _request_blocked_callback_params
+
 # Request-blocked params that must still reach ``standard_callback_dynamic_params``
 # when the proxy itself stamped them from admin-configured team/key callback
 # settings (the trusted-vars channel). The OTel per-tenant tracer routing reads

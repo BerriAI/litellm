@@ -175,6 +175,11 @@ async def test_langfuse_route_refuses_a_team_whose_callback_settings_were_ignore
             id="env-reference-gcs-var-keeps-team-keys",
         ),
         pytest.param(
+            {"callback_settings": {"callback_vars": {**_TEAM_KEYS, "posthog_api_url": "os.environ/POSTHOG_URL"}}},
+            "team-public:team-secret",
+            id="env-reference-posthog-var-keeps-team-keys",
+        ),
+        pytest.param(
             {"callback_settings": {"callback_vars": {**_TEAM_KEYS, "turn_off_message_logging": "os.environ/REDACT"}}},
             "team-public:team-secret",
             id="env-reference-redaction-flag-keeps-team-keys",

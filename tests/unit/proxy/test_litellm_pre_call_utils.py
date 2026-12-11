@@ -3416,6 +3416,32 @@ _GUESSED_TEAM_REDACTION_WARNING: Final = (
             id="env-reference-in-gcs-or-datadog-var-keeps-the-team-settings-as-written",
         ),
         pytest.param(
+            {
+                "success_callback": ["langfuse"],
+                "callback_vars": {
+                    "posthog_api_url": "os.environ/POSTHOG_URL",
+                    "weave_project_id": "os.environ/WEAVE_PROJECT",
+                    "wandb_api_key": "os.environ/WANDB_KEY",
+                    "langfuse_span_scope": "os.environ/SPAN_SCOPE",
+                    "arize_otlp_protocol": "os.environ/ARIZE_PROTOCOL",
+                    "litellm_disabled_callbacks": "os.environ/DISABLED",
+                    "langfuse_secret_key": "stored-marker-value",
+                },
+            },
+            ["langfuse"],
+            {
+                "posthog_api_url": "os.environ/POSTHOG_URL",
+                "weave_project_id": "os.environ/WEAVE_PROJECT",
+                "wandb_api_key": "os.environ/WANDB_KEY",
+                "langfuse_span_scope": "os.environ/SPAN_SCOPE",
+                "arize_otlp_protocol": "os.environ/ARIZE_PROTOCOL",
+                "litellm_disabled_callbacks": "os.environ/DISABLED",
+                "langfuse_secret_key": "stored-marker-value",
+            },
+            (),
+            id="env-reference-in-a-var-the-request-path-never-reads-keeps-the-team-settings-as-written",
+        ),
+        pytest.param(
             {"success_callback": ["langfuse"], "callback_vars": ["stored-marker-value"]},
             [],
             {},
@@ -3611,6 +3637,30 @@ def test_refused_request_logs_with_redaction_when_team_logging_settings_fail_to_
     assert should_redact_message_logging({"standard_callback_dynamic_params": dynamic_params}) is True
     assert "langfuse" not in (fields.get("success_callback") or [])
     assert "config-marker-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "team_setting",
+    [
+        pytest.param({"team_id": "team-config", "success_callback": ["langfuse"]}, id="team-settings-load"),
+        pytest.param({"success_callback": ["langfuse"]}, id="team-settings-fail-to-load"),
+    ],
+)
+def test_refused_request_keeps_the_key_disabled_callbacks(team_setting: dict[str, object]) -> None:
+    from litellm.proxy.litellm_pre_call_utils import refused_request_logging_fields
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [team_setting]}}
+
+    fields: Final = refused_request_logging_fields(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="test-key", team_id="team-config", metadata={"litellm_disabled_callbacks": ["langfuse"]}
+        ),
+        proxy_config=proxy_config,
+    )
+
+    assert fields.get("litellm_disabled_callbacks") == ["langfuse"]
 
 
 @pytest.mark.parametrize(

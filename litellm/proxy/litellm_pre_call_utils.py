@@ -75,6 +75,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+    REQUEST_READABLE_CALLBACK_PARAMS,
     TRUSTED_CALLBACK_VARS_FIELD,
     _request_blocked_callback_params,
     is_callback_env_reference,
@@ -1584,7 +1585,7 @@ def _team_redaction_flag(value: object) -> str | None:
 def _team_callback_var(name: str, value: object) -> str | None:
     if name == "turn_off_message_logging":
         return _team_redaction_flag(value)
-    if is_callback_env_reference(value) and name not in _request_blocked_callback_params:
+    if is_callback_env_reference(value) and name in REQUEST_READABLE_CALLBACK_PARAMS:
         return None
     if name in _TEAM_CALLBACK_VAR_NAMES and isinstance(value, (str, bool, int, float)):
         return str(value)
@@ -1825,24 +1826,31 @@ def refused_request_logging_fields(
             _sanitize_for_log(str(user_api_key_dict.team_id)),
             type(e).__name__,
         )
-        return _callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"}))
+        return MappingProxyType(
+            {
+                **_callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})),
+                **_key_disabled_callbacks_fields(user_api_key_dict),
+            }
+        )
 
 
 def key_and_team_logging_fields(user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig) -> Mapping[str, object]:
     callback_settings_obj: Final = get_dynamic_logging_metadata(
         user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
     )
-    disabled_callbacks: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
     return MappingProxyType(
         {
             **(_callback_settings_fields(callback_settings_obj) if callback_settings_obj is not None else {}),
-            **(
-                {"litellm_disabled_callbacks": disabled_callbacks}
-                if disabled_callbacks and isinstance(disabled_callbacks, list)
-                else {}
-            ),
+            **_key_disabled_callbacks_fields(user_api_key_dict),
         }
     )
+
+
+def _key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    disabled_callbacks: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
+    if disabled_callbacks and isinstance(disabled_callbacks, list):
+        return MappingProxyType({"litellm_disabled_callbacks": disabled_callbacks})
+    return MappingProxyType({})
 
 
 _get_dynamic_logging_metadata: Final = get_dynamic_logging_metadata
