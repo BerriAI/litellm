@@ -457,7 +457,7 @@ async def import_skill_archive(
                     archive_error = content
                 continue
             if upstream_status != 404:
-                return content
+                return archive_error or content
             if first_error is None:
                 first_error = content
             continue

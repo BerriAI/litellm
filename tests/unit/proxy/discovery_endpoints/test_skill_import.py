@@ -647,3 +647,34 @@ async def test_import_skill_archive_falls_back_past_oversized_or_invalid_prefix_
         preserved: Final = await import_skill_archive(sources, client)
     assert isinstance(preserved, SkillImportError)
     assert preserved.status == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_probe_error", ("403", "500", "connect_error"))
+async def test_import_skill_archive_preserves_archive_error_over_later_non_404_probe_errors(
+    second_probe_error: str,
+) -> None:
+    sources: Final = parse_skill_sources(
+        "https://gitlab.com/team/repo/-/tree/main/skills/missing",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    main_zip: Final = repository_zip(((f"repo-main/{NESTED}/SKILL.md", MANIFEST),))
+    token: Final = SecretStr("unit-test-" + "preserve-archive-error-token")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "sha=main" in str(request.url) and "sha=main%2F" not in str(request.url):
+            return httpx.Response(200, content=main_zip)
+        if second_probe_error == "403":
+            return httpx.Response(403, text="forbidden")
+        if second_probe_error == "500":
+            return httpx.Response(500, text="server error")
+        raise httpx.ConnectTimeout("timed out")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        result: Final = await import_skill_archive(sources, client, token)
+    assert isinstance(result, SkillImportError)
+    assert result.status == 422
+    assert "Select exactly one skill" in result.message
