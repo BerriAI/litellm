@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, Ty
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
-import orjson
+import meteorjson
 from fastapi import (
     APIRouter,
     Depends,
@@ -3003,8 +3003,8 @@ def _resolved_vertex_live_setup(
 
 def _decoded_frame(frame: str | bytes) -> object:
     try:
-        return _DECODED_JSON.validate_python(orjson.loads(frame))
-    except orjson.JSONDecodeError:
+        return _DECODED_JSON.validate_python(meteorjson.loads(frame))
+    except meteorjson.JSONDecodeError:
         return _DECODED_JSON.validate_python(json.loads(frame if isinstance(frame, str) else frame.decode("utf-8")))
 
 

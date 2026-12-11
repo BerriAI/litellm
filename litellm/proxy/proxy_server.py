@@ -286,7 +286,7 @@ try:
 
     import backoff
     import fastapi
-    import orjson
+    import meteorjson
     import yaml
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.schedulers.base import STATE_STOPPED
@@ -1230,7 +1230,6 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
-    ORJSONResponse,
     RedirectResponse,
     StreamingResponse,
 )
@@ -1238,6 +1237,8 @@ from fastapi.routing import APIRouter
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
+
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 
 # import enterprise folder
 enterprise_router = APIRouter()
@@ -13535,25 +13536,25 @@ async def completion(
 @router.post(
     "/v1/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )
 @router.post(
     "/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )
 @router.post(
     "/engines/{model:path}/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )  # azure compatible endpoint
 @router.post(
     "/openai/deployments/{model:path}/embeddings",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["embeddings"],
 )  # azure compatible endpoint
 async def embeddings(
@@ -13658,13 +13659,13 @@ async def embeddings(
 @router.post(
     "/v1/moderations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
 @router.post(
     "/moderations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
 async def moderations(
@@ -13686,9 +13687,9 @@ async def moderations(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         body: Final = await request.body()
-        data = orjson.loads(body) | data
+        data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -13853,9 +13854,9 @@ async def audio_speech(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict[str, object] = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         body: Final = await request.body()
-        data = orjson.loads(body) | data
+        data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14024,7 +14025,7 @@ async def audio_transcriptions(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data: dict = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         form_data: Final = await get_form_data(request)
         data = {**_form_fields_without_file(form_data), **data}
 
@@ -14672,7 +14673,7 @@ async def get_assistants(
     global proxy_logging_obj
     data: dict = {}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         await request.body()
 
         # Include original request and headers in the data
@@ -14747,9 +14748,9 @@ async def create_assistant(
     global proxy_logging_obj
     data = {}  # ensure data always dict
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         body: Final = await request.body()
-        data = orjson.loads(body)
+        data = meteorjson.loads(body)
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14824,7 +14825,7 @@ async def delete_assistant(
     global proxy_logging_obj
     data: dict = {}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -14900,7 +14901,7 @@ async def create_threads(
     global proxy_logging_obj
     data: dict = {}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         await request.body()
 
         # Include original request and headers in the data
@@ -15049,9 +15050,9 @@ async def add_messages(
     global proxy_logging_obj
     data: dict = {}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         body: Final = await request.body()
-        data = orjson.loads(body)
+        data = meteorjson.loads(body)
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -15200,7 +15201,7 @@ async def run_thread(
     data: dict = {}
     try:
         body: Final = await request.body()
-        data = orjson.loads(body)
+        data = meteorjson.loads(body)
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
             data=data,
@@ -19017,7 +19018,7 @@ def _get_proxy_model_info(model: dict, caller_aliases: CallerAliases = GLOBAL_AL
 
 def _model_info_json_response(data: Sequence[Mapping[str, object]] | Mapping[str, object]) -> Response:
     return Response(
-        content=orjson.dumps({"data": data}, default=jsonable_encoder, option=orjson.OPT_NON_STR_KEYS),
+        content=meteorjson.dumps({"data": data}, default=jsonable_encoder, option=meteorjson.OPT_NON_STR_KEYS),
         media_type="application/json",
     )
 
