@@ -401,6 +401,71 @@ async def test_listing_continues_on_another_replica_and_cursor_is_reusable(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_version", ["2025-11-25", "2026-07-28"])
+async def test_session_bound_cursor_carries_sealed_session_only_for_its_caller(
+    monkeypatch: pytest.MonkeyPatch, protocol_version: str
+) -> None:
+    from litellm.mcp_client.client import ToolListingSession
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "session-bound-catalog-test")
+    session_id: Final = "upstream-session-secret"
+    calls: Final[list[tuple[str, str | None, str | None, str | None]]] = []
+
+    async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        raise AssertionError("session-aware fetch should be used")
+
+    async def session_fetch(server_id: str, cursor: str | None, session: ToolListingSession) -> ListToolsResult:
+        calls.append((server_id, cursor, session.session_id, session.protocol_version))
+        if cursor is None:
+            session.session_id = session_id
+            session.protocol_version = protocol_version
+            return page("first", "upstream-next")
+        assert session.session_id == session_id
+        assert session.protocol_version == protocol_version
+        return page("second")
+
+    first: Final = await catalog.list_tools_page(
+        cursor=None,
+        caller_scope="caller-a",
+        snapshot="registry-generation",
+        server_ids=("server",),
+        fetch=fetch,
+        session_fetch=session_fetch,
+        now=100,
+    )
+    assert first.next_cursor is not None
+    assert session_id not in first.next_cursor
+    assert session_id not in first.model_dump_json()
+    assert calls == [("server", None, None, None)]
+
+    second: Final = await catalog.list_tools_page(
+        cursor=first.next_cursor,
+        caller_scope="caller-a",
+        snapshot="registry-generation",
+        server_ids=("server",),
+        fetch=fetch,
+        session_fetch=session_fetch,
+        now=101,
+    )
+    assert [tool.name for tool in second.tools] == ["second"]
+    assert calls[1] == ("server", "upstream-next", session_id, protocol_version)
+
+    call_count: Final = len(calls)
+    with pytest.raises(MCPError):
+        await catalog.list_tools_page(
+            cursor=first.next_cursor,
+            caller_scope="caller-b",
+            snapshot="registry-generation",
+            server_ids=("server",),
+            fetch=fetch,
+            session_fetch=session_fetch,
+            now=101,
+        )
+    assert len(calls) == call_count
+    assert second.next_cursor is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "changes",
     [
@@ -903,6 +968,7 @@ def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch, kind: CatalogKind
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        listing_session: object = None,
     ) -> tuple[ListToolsResult, ServerListOk]:
         assert server in allowed_mcp_servers
         cursor: Final = params.cursor if params is not None else None
@@ -2013,6 +2079,98 @@ def test_retention_owner_scope_uses_verified_jwt_customer_claim_for_keyless_jwt(
 
 
 @pytest.mark.asyncio
+async def test_first_catalog_page_isolates_single_server_session_limit_and_raises_when_all_hit_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import json
+
+    import httpx2
+
+    from litellm.mcp_client import client as mcp_client_module
+    from litellm.mcp_client.client import MCPToolListingSessionLimitError
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager, operations
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-session-limit-test-key")
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", None)
+    full_tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=0, max_total=0
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: full_tracker)
+
+    def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            return httpx2.Response(204)
+        message: Final = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx2.Response(202)
+        if message["method"] == "initialize":
+            headers: Final = {"mcp-session-id": "sess-a"} if request.url.path == "/a" else {}
+            return httpx2.Response(
+                200,
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {
+                        "protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "upstream", "version": "1"},
+                    },
+                },
+            )
+        assert message["method"] == "tools/list"
+        if request.url.path == "/a":
+            return httpx2.Response(
+                200,
+                headers={"mcp-session-id": "sess-a"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {
+                        "tools": [{"name": "catalog-a-item", "inputSchema": {"type": "object"}}],
+                        "nextCursor": "page-2",
+                    },
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "tools": [{"name": "item", "inputSchema": {"type": "object"}}],
+                },
+            },
+        )
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    servers: Final = (
+        MCPServer(server_id="catalog-a", name="catalog-a", url="https://tools.test/a", transport=MCPTransport.http),
+        MCPServer(server_id="catalog-b", name="catalog-b", url="https://tools.test/b", transport=MCPTransport.http),
+    )
+    for server in servers:
+        manager.registry[server.server_id] = server
+    caller: Final = UserAPIKeyAuth(api_key="catalog-session-limit-key", user_id="catalog-session-limit-user")
+    context: Final = operations.prepare_context(
+        user_api_key_auth=caller,
+        mcp_servers=[server.server_id for server in servers],
+    )
+
+    aggregate: Final = await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(), servers, {})
+    assert [tool.name for tool in aggregate.tools] == ["catalog-b-item"]
+    assert aggregate.outcomes["catalog-a"].tag != "ok"
+
+    with pytest.raises(MCPToolListingSessionLimitError):
+        await catalog.aggregate_gateway_tools(context, PaginatedRequestParams(), [servers[0]], {})
+
+
+@pytest.mark.asyncio
 async def test_redis_listing_session_lease_coordinator_preserves_overlapping_active_hold_and_releases_after_idle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2054,6 +2212,8 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
             elif script == catalog._RELEASE_ACTIVE_LUA:
                 if float(keys_and_args[2]) > 0:
                     self.zsets.setdefault(key, {})[keys_and_args[4]] = float(keys_and_args[3])
+                else:
+                    self.zsets.get(key, {}).pop(keys_and_args[4], None)
                 self.zsets.get(key, {}).pop(keys_and_args[5], None)
                 await self.zremrangebyscore(key, "-inf", cutoff)
             else:
@@ -2105,6 +2265,16 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
     now[0] += 2.1
     assert await coordinator.remaining_hold_seconds(url, sid) == 0.0
 
+    await coordinator.hold_active(url, sid, "page-1", 65.0)
+    await coordinator.release_active(url, sid, "page-1", 600.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(600.0)
+    await coordinator.hold_active(url, sid, "page-final", 65.0)
+    await coordinator.release_active(url, sid, "page-final", 5.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(5.0)
+    await coordinator.hold_active(url, sid, "page-close", 65.0)
+    await coordinator.release_active(url, sid, "page-close", 0.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == 0.0
+
     assert await coordinator.filter_closed(()) == frozenset()
     await coordinator.mark_closed(url, sid, 0.0)
     assert await coordinator.filter_closed(((url, sid), (url, "other-session"))) == frozenset()
@@ -2120,3 +2290,179 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
         catalog._runtime_listing_session_lease_coordinator(),
         catalog._RedisToolListingSessionLeaseCoordinator,
     )
+
+
+@pytest.mark.asyncio
+async def test_partial_continuation_failure_releases_abandoned_upstream_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    monkeypatch.setattr(catalog, "_runtime_listing_session_lease_coordinator", lambda: None)
+    released: list[tuple[str, float]] = []
+
+    async def session_fetch(
+        server_id: str, cursor: str | None, listing_session: catalog.ToolListingSession
+    ) -> ListToolsResult:
+        if cursor is None:
+            listing_session.session_id = f"sid-{server_id}"
+            listing_session.protocol_version = "2025-03-26"
+            return page(f"{server_id}-p1", f"{server_id}-c2")
+        listing_session.set_release_retained(
+            lambda delay, sid=listing_session.session_id or "": released.append((sid, delay))
+        )
+        if server_id == "srv-a":
+            return ListToolsResult(
+                tools=[],
+                meta={
+                    SERVER_OUTCOMES_META_KEY: {
+                        "srv-a": {"tag": "timeout"},
+                    }
+                },
+            )
+        return page(f"{server_id}-p2", None)
+
+    async def unused_fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        return page(server_id, cursor)
+
+    _, first_cursor, _ = await catalog.paginate_catalog(
+        method="tools/list",
+        cursor=None,
+        caller_scope="caller-scope",
+        snapshot="snap-1",
+        server_ids=("srv-a", "srv-b"),
+        fetch=unused_fetch,
+        session_fetch=session_fetch,
+        now=100,
+    )
+    assert first_cursor is not None
+    second_pages, _, _ = await catalog.paginate_catalog(
+        method="tools/list",
+        cursor=first_cursor,
+        caller_scope="caller-scope",
+        snapshot="snap-1",
+        server_ids=("srv-a", "srv-b"),
+        fetch=unused_fetch,
+        session_fetch=session_fetch,
+        now=101,
+    )
+    assert [tool.name for page_result in second_pages for tool in page_result.tools] == ["srv-b-p2"]
+    assert released == [("sid-srv-a", catalog.ToolListingSession().final_page_retry_window_seconds)]
+
+    released.clear()
+    await catalog.paginate_catalog(
+        method="tools/list",
+        cursor=first_cursor,
+        caller_scope="caller-scope",
+        snapshot="snap-1",
+        server_ids=("srv-a", "srv-b"),
+        fetch=unused_fetch,
+        session_fetch=session_fetch,
+        now=100 + int(catalog.ToolListingSession().ttl_seconds) - 2,
+    )
+    assert len(released) == 1 and released[0][0] == "sid-srv-a" and 0.0 <= released[0][1] <= 2.0
+
+    released.clear()
+    _, single_cursor, _ = await catalog.paginate_catalog(
+        method="tools/list",
+        cursor=None,
+        caller_scope="caller-scope",
+        snapshot="snap-1",
+        server_ids=("srv-a",),
+        fetch=unused_fetch,
+        session_fetch=session_fetch,
+        now=100,
+    )
+    assert single_cursor is not None
+    with pytest.raises(MCPError, match="Upstream continuation failed; start a fresh listing"):
+        await catalog.paginate_catalog(
+            method="tools/list",
+            cursor=single_cursor,
+            caller_scope="caller-scope",
+            snapshot="snap-1",
+            server_ids=("srv-a",),
+            fetch=unused_fetch,
+            session_fetch=session_fetch,
+            now=101,
+        )
+    assert released == [("sid-srv-a", catalog.ToolListingSession().final_page_retry_window_seconds)]
+
+    released.clear()
+
+    async def repeated_cursor_fetch(
+        server_id: str, upstream_cursor: str | None, listing_session: catalog.ToolListingSession
+    ) -> ListToolsResult:
+        listing_session.session_id = f"sid-{server_id}"
+        listing_session.set_release_retained(lambda delay, sid=f"sid-{server_id}": released.append((sid, delay)))
+        return ListToolsResult(tools=[], nextCursor="same-cursor")
+
+    _, repeat_cursor, _ = await catalog.paginate_catalog(
+        method="tools/list",
+        cursor=None,
+        caller_scope="caller-scope",
+        snapshot="snap-1",
+        server_ids=("srv-a",),
+        fetch=unused_fetch,
+        session_fetch=repeated_cursor_fetch,
+        now=100,
+    )
+    assert repeat_cursor is not None
+    with pytest.raises(MCPError, match="Upstream repeated a pagination cursor; start a fresh listing"):
+        await catalog.paginate_catalog(
+            method="tools/list",
+            cursor=repeat_cursor,
+            caller_scope="caller-scope",
+            snapshot="snap-1",
+            server_ids=("srv-a",),
+            fetch=unused_fetch,
+            session_fetch=repeated_cursor_fetch,
+            now=101,
+        )
+    assert released == []
+
+    released.clear()
+
+    async def first_page_partial_boom(
+        server_id: str, upstream_cursor: str | None, listing_session: catalog.ToolListingSession
+    ) -> ListToolsResult:
+        if server_id == "srv-b":
+            raise MCPError(code=-32602, message="rate limited")
+        listing_session.session_id = f"sid-{server_id}"
+        listing_session.set_release_retained(lambda delay, sid=f"sid-{server_id}": released.append((sid, delay)))
+        return ListToolsResult(tools=[], nextCursor="p2")
+
+    with pytest.raises(MCPError, match="rate limited"):
+        await catalog.paginate_catalog(
+            method="tools/list",
+            cursor=None,
+            caller_scope="caller-scope",
+            snapshot="snap-1",
+            server_ids=("srv-a", "srv-b"),
+            fetch=unused_fetch,
+            session_fetch=first_page_partial_boom,
+            now=100,
+        )
+    assert released == [("sid-srv-a", 0.0)]
+
+    released.clear()
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.delenv("LITELLM_MASTER_KEY", raising=False)
+
+    async def unsealable_cursor_fetch(
+        server_id: str, upstream_cursor: str | None, listing_session: catalog.ToolListingSession
+    ) -> ListToolsResult:
+        listing_session.session_id = f"sid-{server_id}"
+        listing_session.set_release_retained(lambda delay, sid=f"sid-{server_id}": released.append((sid, delay)))
+        return ListToolsResult(tools=[], nextCursor="next-page")
+
+    with pytest.raises(MCPError):
+        await catalog.paginate_catalog(
+            method="tools/list",
+            cursor=None,
+            caller_scope="caller-scope",
+            snapshot="snap-1",
+            server_ids=("srv-a",),
+            fetch=unused_fetch,
+            session_fetch=unsealable_cursor_fetch,
+            now=100,
+        )
+    assert released == [("sid-srv-a", 0.0)]
