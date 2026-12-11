@@ -789,6 +789,18 @@
       "fixed_labels": true
     },
     {
+      "declared": "litellm_guardrail_actions_total",
+      "documentation": "Total number of guardrail actions taken",
+      "kind": "counter",
+      "labelnames": [
+        "guardrail_name",
+        "action",
+        "team_alias",
+        "hook_type"
+      ],
+      "fixed_labels": true
+    },
+    {
       "declared": "litellm_provider_remaining_budget_metric",
       "documentation": "Remaining budget for provider - used when you set provider budget limits",
       "kind": "gauge",
@@ -1829,6 +1841,7 @@
     "litellm_guardrail_latency_seconds": [],
     "litellm_guardrail_errors_total": [],
     "litellm_guardrail_requests_total": [],
+    "litellm_guardrail_actions_total": [],
     "litellm_zero_cost_requests_total": [
       "requested_model",
       "model",
@@ -2015,6 +2028,7 @@
     ]
   },
   "valid_labels": [
+    "action",
     "api_base",
     "api_key_alias",
     "api_provider",
@@ -2040,6 +2054,7 @@
     "model_id",
     "org_alias",
     "org_id",
+    "pattern_name",
     "priority",
     "project_alias",
     "project_id",

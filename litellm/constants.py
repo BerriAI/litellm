@@ -61,6 +61,8 @@ KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS: Final = get_env_float(
     "KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS", 300.0
 )
 KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS: Final = 2.0
+KUBERNETES_POD_SESSION_TTL_SECONDS: Final = 3600
+KUBERNETES_POD_ATTEMPT_TTL_SECONDS: Final = 3600
 KUBERNETES_POD_ROUTING_KEY: Final = "kubernetes_pod_routing"
 PROXY_STAMPED_AGENT_METADATA_KEYS: Final = (
     "actor_agent_id",
@@ -2018,6 +2020,12 @@ LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS: Final = get_env_int(
     "LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS", 600
 )  # 10 minutes default — caps the deadlock window if a pod crashes mid-rotation
 UI_SESSION_TOKEN_TEAM_ID: Final = "litellm-dashboard"
+UI_THEME_ASSET_REFERENCE_SCHEME: Final = "litellm-ui-asset"
+UI_THEME_ASSET_S3_PREFIX: Final = "ui_theme_assets"
+UI_THEME_ASSET_MAX_SIZE_BYTES: Final = 1024 * 1024
+UI_THEME_ASSET_CACHE_MAX_ITEMS: Final = 8
+UI_THEME_ASSET_CACHE_TTL_SECONDS: Final = 3600
+UI_THEME_ASSET_MISS_CACHE_TTL_SECONDS: Final = 60
 EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
 # Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
 EXACT_CACHE_NO_PARTITION: Final = ""
