@@ -30,7 +30,7 @@ from tests.integration._support.client import (
     string_value,
 )
 from tests.integration._support.database import read_rows
-from tests.integration._support.process import OwnedProxy, group_members, owned_proxy_process
+from tests.integration._support.process import OwnedProxy, OwnedState, group_members, owned_proxy_process
 from tests.integration._support.provider import SharedProvider
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
@@ -313,6 +313,86 @@ def test_cli_login_link_redirects_to_the_idp_when_the_ui_is_disabled(ui_disabled
     with _browser() as browser:
         link: Final = browser.get(_cli_link(proxy, session.login_id))
     _assert_idp_redirect(proxy, idp, link, session.login_id)
+
+
+def test_cli_login_pages_use_the_admin_ui_theme(ui_disabled: OwnedProxy, idp: Idp) -> None:
+    proxy: Final = ui_disabled.gateway
+    theme: Final = {
+        "logo_url": "https://branding.example.com/light.png",
+        "logo_url_dark": "https://branding.example.com/dark.png",
+        "favicon_url": "https://branding.example.com/icon.ico",
+        "cli_platform_name": "Example Platform",
+    }
+    saved: Final = proxy.request("PATCH", "/update/ui_theme_settings", theme)
+    assert saved.status_code == 200, saved.text
+    try:
+        values: Final = object_value(proxy.get("/get/ui_theme_settings")["values"])
+        assert (values["logo_url"], values["logo_url_dark"], values["favicon_url"]) == (
+            theme["logo_url"], theme["logo_url_dark"], theme["favicon_url"]
+        )
+        session: Final = _start_lite_login(proxy)
+        with _browser() as browser:
+            link: Final = browser.get(_cli_link(proxy, session.login_id))
+            authorize: Final = _assert_idp_redirect(proxy, idp, link, session.login_id)
+            verification: Final = _walk_idp(browser, authorize)
+            assert verification.status_code == 200, verification.text
+            assert "Complete CLI Login" in verification.text, verification.text
+            token: Final = COMPLETE_TOKEN_FIELD.search(verification.text)
+            action: Final = COMPLETE_FORM_ACTION.search(verification.text)
+            assert token is not None and action is not None, verification.text
+            success: Final = browser.post(
+                action.group(1), data={"user_code": session.user_code, "browser_complete_token": token.group(1)}
+            )
+            assert success.status_code == 200, success.text
+            assert "CLI Authentication Successful" in success.text, success.text
+        assert tuple(
+            tuple(value for value in theme.values() if value not in page.text) for page in (verification, success)
+        ) == ((), ())
+        assert "You can close this window and return to your terminal" in success.text
+        _ready_key(proxy, session)
+    finally:
+        reset: Final = proxy.request("PATCH", "/update/ui_theme_settings", {})
+        assert reset.status_code == 200, reset.text
+
+
+def test_cli_login_pages_keep_startup_assets_with_a_saved_platform_name(idp: Idp, tmp_path: Path) -> None:
+    startup_assets: Final = {
+        "UI_LOGO_PATH": "https://branding.example.com/startup-light.png",
+        "UI_LOGO_PATH_DARK": "https://branding.example.com/startup-dark.png",
+        "LITELLM_FAVICON_URL": "https://branding.example.com/startup-icon.ico",
+    }
+    with (
+        gateway_from_environment() as rig,
+        owned_proxy_process(
+            rig,
+            tmp_path,
+            {**_sso_environment(idp.wire.url), **startup_assets},
+            remove_environment=("PROXY_BASE_URL",),
+            state=OwnedState.PRIVATE,
+        ) as owned,
+    ):
+        proxy: Final = owned.gateway
+        name: Final = "Name-only Theme"
+        saved: Final = proxy.request("PATCH", "/update/ui_theme_settings", {"cli_platform_name": name})
+        assert saved.status_code == 200, saved.text
+        session: Final = _start_lite_login(proxy)
+        with _browser() as browser:
+            authorize: Final = _assert_idp_redirect(
+                proxy, idp, browser.get(_cli_link(proxy, session.login_id)), session.login_id
+            )
+            verification: Final = _walk_idp(browser, authorize)
+            assert verification.status_code == 200, verification.text
+            token: Final = COMPLETE_TOKEN_FIELD.search(verification.text)
+            action: Final = COMPLETE_FORM_ACTION.search(verification.text)
+            assert token is not None and action is not None, verification.text
+            success: Final = browser.post(
+                action.group(1), data={"user_code": session.user_code, "browser_complete_token": token.group(1)}
+            )
+            assert success.status_code == 200, success.text
+        for page in (verification, success):
+            for value in (name, *startup_assets.values()):
+                assert value in page.text, value
+        _ready_key(proxy, session)
 
 
 def test_lite_login_completes_and_the_key_serves_messages(
