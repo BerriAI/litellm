@@ -769,6 +769,17 @@ class ResponsesAPIRequestUtils:
                         item.get("type"), item.get("id"), item.get("encrypted_content"), model_id
                     )
                 )
+                content: Final = item.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if _is_object_dict(block):
+                            block_encrypted: Final = block.get("encrypted_content")
+                            if isinstance(block_encrypted, str) and block_encrypted:
+                                block["encrypted_content"] = (
+                                    ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+                                        block_encrypted, model_id
+                                    )
+                                )
                 continue
             for key, value in ResponsesAPIRequestUtils._affinity_item_updates(
                 attribute_or_none(item, "type"),
@@ -814,6 +825,18 @@ class ResponsesAPIRequestUtils:
                     if unwrapped != encrypted_content:
                         item["encrypted_content"] = unwrapped
 
+                content = item.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict):
+                            block_encrypted = block.get("encrypted_content")
+                            if block_encrypted and isinstance(block_encrypted, str):
+                                _, block_unwrapped = (
+                                    ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(block_encrypted)
+                                )
+                                if block_unwrapped != block_encrypted:
+                                    block["encrypted_content"] = block_unwrapped
+
         return request_input
 
     _restore_encrypted_content_item_ids_in_input = restore_encrypted_content_item_ids_in_input
@@ -833,13 +856,64 @@ class ResponsesAPIRequestUtils:
             return
         items: Final = cast(list[object], request_input)  # cast-ok: untyped client json
         stripped: Final = tuple(
-            ResponsesAPIRequestUtils.readable_reasoning(reasoning)
-            if (reasoning := ResponsesAPIRequestUtils._encrypted_reasoning_item(item)) is not None
-            and (should_strip is None or should_strip(reasoning))
-            else item
-            for item in items
+            ResponsesAPIRequestUtils._stripped_input_item(item, should_strip) for item in items
         )
         items[:] = (item for item in stripped if item is not None)
+
+    @staticmethod
+    def _stripped_input_item(
+        item: object,
+        should_strip: Callable[[Mapping[str, object]], bool] | None,
+    ) -> object:
+        reasoning: Final = ResponsesAPIRequestUtils._encrypted_reasoning_item(item)
+        if reasoning is not None:
+            if should_strip is None or should_strip(reasoning):
+                return ResponsesAPIRequestUtils.readable_reasoning(reasoning)
+            return item
+        if not isinstance(item, dict) or not ResponsesAPIRequestUtils._carries_encrypted_content(item):
+            return item
+        mapping: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
+        if should_strip is not None and not should_strip(mapping):
+            return item
+        return ResponsesAPIRequestUtils._item_without_encrypted_content(item)
+
+    @staticmethod
+    def _carries_encrypted_content(item: Mapping[str, object]) -> bool:
+        if item.get("encrypted_content"):
+            return True
+        content: Final = item.get("content")
+        return isinstance(content, list) and any(
+            isinstance(block, dict) and bool(block.get("encrypted_content")) for block in content
+        )
+
+    @staticmethod
+    def _item_without_encrypted_content(item: dict[str, object]) -> dict[str, object] | None:
+        """The item with top-level and nested ``encrypted_content`` removed, or ``None`` when
+        nothing readable remains (e.g. a compaction item, or an agent_message whose only
+        content block was encrypted)."""
+        kept: Final[dict[str, object]] = {  # mutable-ok: request item rebuilt without the undecryptable keys
+            key: value for key, value in item.items() if key != "encrypted_content"
+        }
+        content: Final = kept.get("content")
+        if isinstance(content, list):
+            kept_blocks: Final = [
+                {key: value for key, value in block.items() if key != "encrypted_content"}
+                if isinstance(block, dict) and block.get("encrypted_content") and block.get("type") != "encrypted_content"
+                else block
+                for block in content
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") == "encrypted_content"
+                    and block.get("encrypted_content")
+                )
+            ]
+            kept["content"] = kept_blocks
+            if kept_blocks:
+                return kept
+        elif isinstance(content, str) and content.strip():
+            return kept
+        readable_keys: Final = set(kept) - {"type", "id", "role", "status", "content", "author", "recipient"}
+        return kept if readable_keys else None
 
     @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
