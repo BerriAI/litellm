@@ -1414,6 +1414,46 @@ class TestDerivedTraceFields:
         assert attributes["langfuse.trace.output"] == attributes["langfuse.observation.output"]
 
 
+_PRICE_LOOKUP_FAILED: Final = {
+    "error_str": "This model isn't mapped yet. model=openai/unpriced-model",
+    "traceback_str": "",
+}
+
+
+class TestGenAiUsageCost:
+    @pytest.mark.parametrize(
+        ("cost_fields", "expected_cost"),
+        [
+            pytest.param({"response_cost": 0.0012345}, 0.0012345, id="priced"),
+            pytest.param({"response_cost": 0.0}, 0.0, id="free-model"),
+            pytest.param(
+                {"response_cost": 0.0, "response_cost_failure_debug_info": _PRICE_LOOKUP_FAILED},
+                None,
+                id="unpriced",
+            ),
+            pytest.param(
+                {"response_cost": 0.0, "response_cost_failure_debug_info": _PRICE_LOOKUP_FAILED, "cache_hit": True},
+                0.0,
+                id="unpriced-cache-hit",
+            ),
+            pytest.param({"response_cost": "not-a-number"}, None, id="malformed-cost"),
+        ],
+    )
+    def test_gen_ai_usage_cost_is_emitted_only_when_the_price_is_known(
+        self, cost_fields: Mapping[str, object], expected_cost: float | None
+    ) -> None:
+        attributes: Final = _emitted(
+            {
+                **CHAT_KWARGS,
+                "litellm_params": {"metadata": {}},
+                "standard_logging_object": cost_fields,
+            },
+            _chat_response("ok"),
+        )
+
+        assert attributes.get("gen_ai.usage.cost") == expected_cost
+
+
 def _proxy_span(parent: Context | None = None) -> Span:
     return _TRACER.start_span(LITELLM_PROXY_REQUEST_SPAN_NAME, context=parent)
 
