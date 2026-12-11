@@ -37,7 +37,7 @@ from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
-from litellm.responses.utils import auto_reasoning_summary, opt_in_auto_reasoning_summary
+from litellm.responses.utils import auto_reasoning_summary
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic import (
     AllAnthropicMessageValues,
@@ -490,19 +490,15 @@ def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[s
     )
 
 
-def _lifted_deployment_reasoning(pinned_effort: object, model: str, provider: str | None) -> Mapping[str, object]:
-    pinned_params: Final = as_str_mapping(pinned_effort)
-    if pinned_params is not None:
-        return {**pinned_params, "effort": _WEB_SEARCH_EFFORT_FLOOR}
-    summary: Final = opt_in_auto_reasoning_summary(model, provider)
-    lifted: Final = {"effort": _WEB_SEARCH_EFFORT_FLOOR}
-    return lifted if summary is None else {**lifted, "summary": summary}
+def _without_effort(reasoning: object) -> Mapping[str, object] | None:
+    rest: Final = {key: value for key, value in (as_str_mapping(reasoning) or {}).items() if key != "effort"}
+    return rest or None
 
 
-def _warn_lifting_deployment_effort(model: str) -> None:
+def _warn_dropping_deployment_effort(model: str) -> None:
     verbose_logger.warning(
-        "Sending reasoning.effort=low instead of the deployment's minimal for %s, OpenAI refuses minimal "
-        "with web search, because drop_params is set",
+        "Dropping reasoning.effort='minimal' for %s, OpenAI refuses minimal with web search, "
+        "because drop_params is set",
         model,
     )
 
@@ -744,17 +740,16 @@ def _build_responses_kwargs(
     takes_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.takes_deployment_effort(
         anthropic_request, deployment_effort
     )
-    if target_reasoning is not None and not client_effort_dropped:
-        searchable_reasoning: Final = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
-        lifts_deployment_reasoning: Final = takes_deployment_effort and searchable_reasoning != target_reasoning
-        if lifts_deployment_reasoning and drop_params:
-            _warn_lifting_deployment_effort(model)
-        responses_kwargs["reasoning"] = (
-            target_reasoning if lifts_deployment_reasoning and not drop_params else searchable_reasoning
-        )
-    lifts_deployment_effort: Final = (
-        drop_params
-        and target_reasoning is None
+    searchable_reasoning: Final = (
+        None
+        if target_reasoning is None or client_effort_dropped
+        else _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+    )
+    refuses_deployment_reasoning: Final = (
+        takes_deployment_effort and searchable_reasoning is not None and searchable_reasoning != target_reasoning
+    )
+    refuses_deployment_effort: Final = (
+        target_reasoning is None
         and deployment_effort == "minimal"
         and _sends_web_search(responses_kwargs)
         and not model_excludes_effort(
@@ -764,11 +759,18 @@ def _build_responses_kwargs(
             deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
         )
     )
-    if lifts_deployment_effort:
-        _warn_lifting_deployment_effort(model)
-        responses_kwargs["reasoning"] = _lifted_deployment_reasoning(
-            forwarded_kwargs.get("reasoning_effort"), model, provider
-        )
+    drops_deployment_effort: Final = drop_params and (refuses_deployment_reasoning or refuses_deployment_effort)
+    if drops_deployment_effort:
+        _warn_dropping_deployment_effort(model)
+    sent_reasoning: Final = (
+        _without_effort(target_reasoning)
+        if drops_deployment_effort
+        else target_reasoning
+        if refuses_deployment_reasoning
+        else searchable_reasoning
+    )
+    if sent_reasoning is not None:
+        responses_kwargs["reasoning"] = sent_reasoning
 
     if stream:
         responses_kwargs["stream"] = True
@@ -779,7 +781,7 @@ def _build_responses_kwargs(
         | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
         | (
             frozenset({"reasoning_effort"})
-            if client_effort_dropped or withholds_deployment_effort or lifts_deployment_effort
+            if client_effort_dropped or withholds_deployment_effort or drops_deployment_effort
             else frozenset()
         )
     )

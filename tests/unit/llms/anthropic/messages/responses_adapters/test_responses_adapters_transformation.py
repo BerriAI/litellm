@@ -3406,7 +3406,7 @@ PYTHON_PAGE_OPEN: Final = {
                 {
                     "type": "web_search_result",
                     "url": "https://www.python.org/downloads/",
-                    "title": "",
+                    "title": "www.python.org",
                     "page_age": None,
                     "encrypted_content": "",
                 }
@@ -3427,7 +3427,25 @@ PYTHON_PAGE_OPEN: Final = {
                 {
                     "type": "web_search_result",
                     "url": "https://www.python.org/downloads/",
-                    "title": "",
+                    "title": "www.python.org",
+                    "page_age": None,
+                    "encrypted_content": "",
+                }
+            ],
+        ),
+        (
+            {
+                **PYTHON_SEARCH_CALL,
+                "action": {
+                    **cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]),
+                    "sources": [{"type": "url", "url": "https://[python.org/downloads/"}],
+                },
+            },
+            [
+                {
+                    "type": "web_search_result",
+                    "url": "https://[python.org/downloads/",
+                    "title": "https://[python.org/downloads/",
                     "page_age": None,
                     "encrypted_content": "",
                 }
@@ -3439,7 +3457,7 @@ PYTHON_PAGE_OPEN: Final = {
             {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"},
         ),
     ),
-    ids=("no-sources", "sources", "api-and-url-sources", "failed", "cut-off-by-max-uses"),
+    ids=("no-sources", "sources", "api-and-url-sources", "unparseable-url-source", "failed", "cut-off-by-max-uses"),
 )
 def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
     call: Mapping[str, object], result_content: object

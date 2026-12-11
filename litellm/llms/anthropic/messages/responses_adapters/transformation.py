@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast
+from urllib.parse import urlsplit
 
 from openai.types.responses import ResponseFunctionWebSearch
 from openai.types.responses.response_function_web_search import ActionSearch
@@ -409,6 +410,13 @@ def _web_search_call(item: object) -> ResponseFunctionWebSearch | None:
         return None
 
 
+def _source_title(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or url
+    except ValueError:
+        return url
+
+
 def _web_search_result_block(
     call: ResponseFunctionWebSearch, search: ActionSearch, tool_use_id: str
 ) -> dict[str, object]:  # mutable-ok: API payload
@@ -421,7 +429,10 @@ def _web_search_result_block(
             return WebSearchTransformation.build_web_search_tool_result_block(
                 tool_use_id,
                 SearchResponse(
-                    results=[SearchResult(title="", url=source.url, snippet="") for source in search.sources or ()]
+                    results=[
+                        SearchResult(title=_source_title(source.url), url=source.url, snippet="")
+                        for source in search.sources or ()
+                    ]
                 ),
                 with_snippets=False,
             )

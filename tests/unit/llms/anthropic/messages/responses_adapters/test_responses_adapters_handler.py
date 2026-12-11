@@ -31,9 +31,6 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
     _build_responses_kwargs,
 )
 from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
-from litellm.completion_extras.litellm_responses_transformation.transformation import (
-    LiteLLMResponsesTransformationHandler,
-)
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
@@ -533,7 +530,7 @@ def test_build_responses_kwargs_sends_low_instead_of_minimal_when_searching_the_
     [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
 )
 @pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-nano"])
-def test_build_responses_kwargs_lifts_a_deployment_pinned_to_minimal_to_low_when_searching_only_under_drop_params(
+def test_build_responses_kwargs_drops_a_deployment_pinned_to_minimal_when_searching_only_under_drop_params(
     model: str, deployment_effort: str | dict[str, str], drop_params: bool
 ) -> None:
     def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
@@ -551,34 +548,12 @@ def test_build_responses_kwargs_lifts_a_deployment_pinned_to_minimal_to_low_when
 
     searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
     not_searching: Final = build(None)
-    pinned: Final = deployment_effort if isinstance(deployment_effort, dict) else {"effort": deployment_effort}
     sent_as_configured: Final = (None, deployment_effort)
 
     assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (
-        ({**pinned, "effort": "low"}, None) if drop_params else sent_as_configured
+        (None, None) if drop_params else sent_as_configured
     )
     assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == sent_as_configured
-
-
-@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-nano"])
-def test_build_responses_kwargs_lifts_a_pinned_minimal_with_the_reasoning_summary_a_pinned_low_gets(
-    monkeypatch: pytest.MonkeyPatch, model: str
-) -> None:
-    monkeypatch.setenv("LITELLM_REASONING_AUTO_SUMMARY", "true")
-
-    searching: Final = _build_responses_kwargs(
-        max_tokens=1024,
-        messages=MESSAGES,
-        model=f"openai/{model}",
-        tools=[{"type": "web_search_20250305", "name": "web_search"}],
-        extra_kwargs={"custom_llm_provider": "openai", "reasoning_effort": "minimal", "drop_params": True},
-    )
-    pinned_low: Final = LiteLLMResponsesTransformationHandler().map_reasoning_effort(
-        "low", f"openai/{model}", "openai"
-    )
-
-    assert "summary" in pinned_low
-    assert searching.get("reasoning") == pinned_low
 
 
 @pytest.mark.parametrize("model", ["gpt-5.6", "gpt-6.2-sol"])
@@ -751,13 +726,13 @@ def test_build_responses_kwargs_drops_a_client_none_a_reasoning_deployment_never
     "deployment_effort",
     [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
 )
-def test_build_responses_kwargs_lifts_a_pinned_minimal_that_thinking_takes_to_low_when_searching_only_under_drop_params(
+def test_build_responses_kwargs_drops_a_pinned_minimal_that_thinking_takes_when_searching_only_under_drop_params(
     drop_params: bool,
     thinking: dict[str, object],
     messages: list[dict[str, object]],
     deployment_effort: str | dict[str, str],
 ) -> None:
-    def sent_reasoning(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> object:
+    def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
         return _build_responses_kwargs(
             max_tokens=1024,
             messages=messages,
@@ -769,14 +744,17 @@ def test_build_responses_kwargs_lifts_a_pinned_minimal_that_thinking_takes_to_lo
                 "reasoning_effort": deployment_effort,
                 "drop_params": drop_params,
             },
-        ).get("reasoning")
+        )
 
-    without_search: Final = cast(Mapping[str, object], sent_reasoning(None))
+    without_search: Final = cast(Mapping[str, object], build(None).get("reasoning"))
+    searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
+    without_effort: Final = {key: value for key, value in without_search.items() if key != "effort"} or None
 
     assert without_search["effort"] == "minimal"
-    assert sent_reasoning([{"type": "web_search_20250305", "name": "web_search"}]) == (
-        {**without_search, "effort": "low"} if drop_params else without_search
-    )
+    if drop_params:
+        assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (without_effort, None)
+    else:
+        assert searching.get("reasoning") == without_search
 
 
 MEDIUM_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET}

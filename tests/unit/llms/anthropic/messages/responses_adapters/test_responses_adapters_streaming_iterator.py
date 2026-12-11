@@ -2010,7 +2010,7 @@ def test_each_web_search_streams_as_the_search_blocks_claude_code_counts() -> No
                     {
                         "type": "web_search_result",
                         "url": "https://www.python.org/downloads/",
-                        "title": "",
+                        "title": "www.python.org",
                         "page_age": None,
                         "encrypted_content": "",
                     }
