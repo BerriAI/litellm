@@ -45,7 +45,10 @@ class LMStudioChatConfig(OpenAIGPTConfig):
                         optional_params["response_format"] = value
                     non_default_params.pop(param, None)
                 elif value.get("type") == "json_object":
-                    optional_params["response_format"] = value
+                    optional_params["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"schema": {"type": "object"}},
+                    }
                     non_default_params.pop(param, None)
 
         return super().map_openai_params(
