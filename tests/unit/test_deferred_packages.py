@@ -34,6 +34,11 @@ def package_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
         "setting = 'default'\n"
         "from .bound import bound_setting\n"
         "__all__ = ['Light', 'Renamed', 'setting']\n"
+        "for _name in __all__:\n"
+        "    try:\n"
+        "        globals()[_name].__module__ = __name__\n"
+        "    except (TypeError, AttributeError):\n"
+        "        pass\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
@@ -97,6 +102,17 @@ def test_assigning_none_before_the_init_ran_survives_the_init() -> None:
     assert package.Light is importlib.import_module(f"{_PACKAGE}.light").Light
     assert package.bound_setting == "default"
     assert package.setting is None
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_a_reexported_class_reports_the_module_the_init_would_give_it_before_and_after_the_init_runs() -> None:
+    package: Final = importlib.import_module(_PACKAGE)
+
+    before: Final[object] = package.Light.__module__
+    assert _init_runs() == 0
+    _ = package.setting
+
+    assert (before, package.Light.__module__, _init_runs()) == (_PACKAGE, _PACKAGE, 1)
 
 
 @pytest.mark.usefixtures("package_dir")
