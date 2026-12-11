@@ -274,7 +274,7 @@ def _refreshing_provider(secret: _Secret, clock: _Clock, username: str | None = 
     )
 
 
-def test_refreshing_password_provider_picks_up_a_rotated_password_after_the_reuse_window():
+def test_refreshing_password_provider_picks_up_a_rotated_password_after_the_reuse_window() -> None:
     secret, clock = _Secret("before-rotation"), _Clock()
     provider = _refreshing_provider(secret, clock)
 
@@ -298,7 +298,9 @@ def test_refreshing_password_provider_picks_up_a_rotated_password_after_the_reus
     [(RuntimeError("secret manager is down"), None), (None, None), (None, "")],
     ids=["read raises", "no secret", "empty secret"],
 )
-def test_refreshing_password_provider_keeps_the_last_password_until_a_read_works_again(failure, value):
+def test_refreshing_password_provider_keeps_the_last_password_until_a_read_works_again(
+    failure: Exception | None, value: str | None
+) -> None:
     secret, clock = _Secret("last-good"), _Clock()
     provider = _refreshing_provider(secret, clock)
     provider.get_credentials()
@@ -319,7 +321,9 @@ def test_refreshing_password_provider_keeps_the_last_password_until_a_read_works
     )
 
 
-def test_refreshing_password_provider_warns_once_per_outage_and_never_logs_the_password(caplog):
+def test_refreshing_password_provider_warns_once_per_outage_and_never_logs_the_password(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     secret, clock = _Secret("last-good-password"), _Clock()
     provider = _refreshing_provider(secret, clock)
     provider.get_credentials()
@@ -336,14 +340,14 @@ def test_refreshing_password_provider_warns_once_per_outage_and_never_logs_the_p
     assert "last-good-password" not in caplog.text
 
 
-def test_refreshing_password_provider_fails_the_connection_when_no_password_was_ever_read():
+def test_refreshing_password_provider_fails_the_connection_when_no_password_was_ever_read() -> None:
     provider = _refreshing_provider(_Secret(None), _Clock())
 
     with pytest.raises(AuthenticationError, match="CACHE_PASSWORD"):
         provider.get_credentials()
 
 
-def test_refreshing_password_provider_seed_is_used_first_and_never_replaces_a_read_password():
+def test_refreshing_password_provider_seed_is_used_first_and_never_replaces_a_read_password() -> None:
     secret, clock = _Secret("from-secret-manager"), _Clock()
     provider = _refreshing_provider(secret, clock)
 
@@ -361,14 +365,14 @@ def test_refreshing_password_provider_seed_is_used_first_and_never_replaces_a_re
     )
 
 
-def test_refreshing_password_provider_sends_the_username_with_the_password():
+def test_refreshing_password_provider_sends_the_username_with_the_password() -> None:
     provider = _refreshing_provider(_Secret("secret-value"), _Clock(), username="cache-user")
 
     assert provider.get_credentials() == ("cache-user", "secret-value")
     assert asyncio.run(provider.get_credentials_async()) == ("cache-user", "secret-value")
 
 
-def test_refreshing_password_provider_reads_once_for_connections_opened_together():
+def test_refreshing_password_provider_reads_once_for_connections_opened_together() -> None:
     release = threading.Event()
     asked: list[str] = []
 
@@ -389,7 +393,7 @@ def test_refreshing_password_provider_reads_once_for_connections_opened_together
     assert asked == ["CACHE_PASSWORD"]
 
 
-def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_read():
+def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_read() -> None:
     release, reading, read_started = threading.Event(), threading.Event(), threading.Event()
     clock = _Clock()
 
@@ -417,7 +421,7 @@ def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_re
     assert (meanwhile, refreshed, provider.get_credentials()) == (("last-good",), ("rotated",), ("rotated",))
 
 
-def test_refreshing_password_provider_stops_waiting_for_a_slow_read_and_uses_the_last_password():
+def test_refreshing_password_provider_stops_waiting_for_a_slow_read_and_uses_the_last_password() -> None:
     release = threading.Event()
     secret, clock = _Secret("last-good"), _Clock()
 
@@ -439,7 +443,7 @@ def test_refreshing_password_provider_stops_waiting_for_a_slow_read_and_uses_the
     assert (while_the_read_hangs, provider.read_credentials()) == (("last-good",), ("rotated",))
 
 
-def test_refreshing_password_provider_logs_a_secret_manager_outage_once(caplog):
+def test_refreshing_password_provider_logs_a_secret_manager_outage_once(caplog: pytest.LogCaptureFixture) -> None:
     secret, clock = _Secret("last-good"), _Clock()
 
     def read(secret_name: str) -> str | None:
@@ -469,7 +473,7 @@ def test_refreshing_password_provider_logs_a_secret_manager_outage_once(caplog):
     assert (len(client_errors), len(refresh_warnings), len(secret.asked)) == (2, 2, 7)
 
 
-def test_refreshing_password_provider_reads_now_for_a_client_that_asks_on_a_timer():
+def test_refreshing_password_provider_reads_now_for_a_client_that_asks_on_a_timer() -> None:
     secret, clock = _Secret("before-rotation"), _Clock()
     provider = _refreshing_provider(secret, clock)
     provider.get_credentials()

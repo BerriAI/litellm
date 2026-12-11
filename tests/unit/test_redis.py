@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import ssl
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -3435,7 +3436,9 @@ def password_read_every_connection(monkeypatch):
     litellm._redis._refreshing_password_provider.cache_clear()
 
 
-def test_password_refresh_is_off_unless_asked_for(clean_redis_environment, monkeypatch):
+def test_password_refresh_is_off_unless_asked_for(
+    clean_redis_environment: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "fixed-password")
 
     redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD")
@@ -3459,8 +3462,12 @@ def test_password_refresh_is_off_unless_asked_for(clean_redis_environment, monke
     ],
 )
 def test_password_refresh_setting_wins_over_the_environment(
-    clean_redis_environment, monkeypatch, setting, environment, expected
-):
+    clean_redis_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: object,
+    environment: str | None,
+    expected: bool,
+) -> None:
     monkeypatch.setenv("CACHE_REFRESH", "true")
     if environment is None:
         monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
@@ -3471,8 +3478,8 @@ def test_password_refresh_setting_wins_over_the_environment(
 
 
 def test_password_refresh_sends_the_rotated_password_on_the_next_connection(
-    clean_redis_environment, password_read_every_connection, monkeypatch
-):
+    clean_redis_environment: None, password_read_every_connection: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "before-rotation")
     redis_kwargs = _get_redis_client_logic(
         host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
@@ -3488,8 +3495,8 @@ def test_password_refresh_sends_the_rotated_password_on_the_next_connection(
 
 
 def test_password_refresh_from_the_environment_re_reads_redis_password(
-    clean_redis_environment, password_read_every_connection, monkeypatch
-):
+    clean_redis_environment: None, password_read_every_connection: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("REDIS_PASSWORD_REFRESH", "true")
     monkeypatch.setenv("REDIS_PASSWORD", "before-rotation")
     monkeypatch.setenv("REDIS_USERNAME", "cache-user")
@@ -3505,8 +3512,8 @@ def test_password_refresh_from_the_environment_re_reads_redis_password(
 
 
 def test_password_refresh_keeps_main_s_rule_that_a_url_password_wins_over_the_password_setting(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     """On main a url replaces the `password` setting. The refresh re-reads the url's secret, never the setting."""
     with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user"), "CACHE_PASSWORD": "other-password"}):
         redis_kwargs = _get_redis_client_logic(
@@ -3519,8 +3526,8 @@ def test_password_refresh_keeps_main_s_rule_that_a_url_password_wins_over_the_pa
 
 
 def test_password_refresh_re_reads_a_url_held_password_for_a_cluster_too(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     """redis-py's cluster client also takes the password out of a url it is given, so main uses the url's password
     there as well."""
     with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user")}):
@@ -3537,7 +3544,7 @@ def test_password_refresh_re_reads_a_url_held_password_for_a_cluster_too(
     assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
 
 
-def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_redis_environment):
+def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_redis_environment: None) -> None:
     with patch.dict(os.environ, {"CACHE_PASSWORD": "ignored-next-to-a-url"}):
         redis_kwargs = _get_redis_client_logic(
             url="redis://redis-host:6379", password="os.environ/CACHE_PASSWORD", password_refresh=True
@@ -3548,8 +3555,8 @@ def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_red
 
 
 def test_password_refresh_logs_in_as_the_url_user_as_main_does_over_a_username_setting(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     """redis-py lets a url's credentials override the username keyword, so main logs in as the url's user."""
     with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url%20user")}):
         redis_kwargs = _get_redis_client_logic(url="os.environ/CACHE_URL", username="acl-user", password_refresh=True)
@@ -3559,8 +3566,8 @@ def test_password_refresh_logs_in_as_the_url_user_as_main_does_over_a_username_s
 
 
 def test_password_refresh_says_when_it_can_only_re_read_the_process_environment(
-    clean_redis_environment, password_read_every_connection, caplog
-):
+    clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
+) -> None:
     litellm._redis._warn_once.cache_clear()
 
     with (
@@ -3580,8 +3587,8 @@ def test_password_refresh_says_when_it_can_only_re_read_the_process_environment(
 
 
 def test_password_refresh_reads_an_escaped_password_out_of_a_redis_url(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     escaped_url = "redis://cache-user:" + "%40".join(("pass", "word")) + "@redis-host:6379/0"
 
     with patch.dict(os.environ, {"CACHE_REDIS_URL": escaped_url}):
@@ -3592,8 +3599,8 @@ def test_password_refresh_reads_an_escaped_password_out_of_a_redis_url(
 
 
 def test_password_refresh_keeps_a_url_written_in_the_config_fixed_and_says_so(
-    clean_redis_environment, password_read_every_connection, caplog
-):
+    clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
+) -> None:
     litellm._redis._warn_once.cache_clear()
     settings = {"url": _url_with_credentials("url-user"), "password_refresh": True}
 
@@ -3614,8 +3621,8 @@ def test_password_refresh_keeps_a_url_written_in_the_config_fixed_and_says_so(
     ids=["REDIS_URL from the environment", "url given as a reference"],
 )
 def test_password_refresh_re_reads_a_password_that_only_the_url_holds(
-    clean_redis_environment, password_read_every_connection, configured, secret_name
-):
+    clean_redis_environment: None, password_read_every_connection: None, configured: dict[str, str], secret_name: str
+) -> None:
     with patch.dict(os.environ, {secret_name: _url_with_credentials("url-user")}):
         redis_kwargs = _get_redis_client_logic(**configured, password_refresh=True)
         before = redis_kwargs["credential_provider"].get_credentials()
@@ -3628,8 +3635,8 @@ def test_password_refresh_re_reads_a_password_that_only_the_url_holds(
 
 
 def test_password_refresh_keeps_a_password_written_in_the_config_fixed(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     redis_kwargs = _get_redis_client_logic(
         host="redis-host", port=6379, password="written-password", password_refresh=True
     )
@@ -3640,8 +3647,8 @@ def test_password_refresh_keeps_a_password_written_in_the_config_fixed(
 
 
 def test_password_refresh_leaves_a_redis_without_a_password_alone(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password_refresh=True)
 
     assert "credential_provider" not in redis_kwargs
@@ -3649,8 +3656,8 @@ def test_password_refresh_leaves_a_redis_without_a_password_alone(
 
 
 def test_password_refresh_does_not_replace_iam_authentication(
-    clean_redis_environment, password_read_every_connection, monkeypatch
-):
+    clean_redis_environment: None, password_read_every_connection: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
 
     redis_kwargs = _get_redis_client_logic(
@@ -3669,8 +3676,8 @@ def test_password_refresh_does_not_replace_iam_authentication(
 
 
 def test_password_refresh_does_not_replace_a_caller_credential_provider(
-    clean_redis_environment, password_read_every_connection, monkeypatch
-):
+    clean_redis_environment: None, password_read_every_connection: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
     provider = _StubCredentialProvider()
 
@@ -3686,8 +3693,8 @@ def test_password_refresh_does_not_replace_a_caller_credential_provider(
 
 
 def test_password_refresh_shares_one_provider_between_clients_of_the_same_secret(
-    clean_redis_environment, password_read_every_connection, monkeypatch
-):
+    clean_redis_environment: None, password_read_every_connection: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "rotating-password")
     monkeypatch.setenv("OTHER_PASSWORD", "other-password")
     settings = {"host": "redis-host", "port": 6379, "password_refresh": True}
@@ -3725,8 +3732,13 @@ def _built_async_pool(**settings: object) -> CredentialProvider:
     ids=["host and port", "url"],
 )
 def test_password_refresh_reaches_every_client_the_cache_builds(
-    clean_redis_environment, password_read_every_connection, build, target, secret_name, secret_value
-):
+    clean_redis_environment: None,
+    password_read_every_connection: None,
+    build: Callable[..., CredentialProvider],
+    target: dict[str, object],
+    secret_name: str,
+    secret_value: str,
+) -> None:
     with patch.dict(os.environ, {secret_name: secret_value.format("before-rotation")}):
         provider = build(**target, password_refresh=True)
         with patch.dict(os.environ, {secret_name: secret_value.format("after-rotation")}):
@@ -3737,8 +3749,8 @@ def test_password_refresh_reaches_every_client_the_cache_builds(
 
 
 def test_password_refresh_is_armed_for_a_named_secret_that_has_no_value_yet(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     """A secret that is empty at startup must still be re-read later, or the client stays without a password for
     the life of the process."""
     provider = _get_redis_client_logic(
@@ -3752,20 +3764,21 @@ def test_password_refresh_is_armed_for_a_named_secret_that_has_no_value_yet(
 
 
 def test_password_refresh_takes_the_user_from_the_url_query_and_removes_it_from_the_url(
-    clean_redis_environment, password_read_every_connection
-):
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
     """redis-py refuses a url that still names a user beside a credential provider, so the user has to move to
     the provider and leave the url."""
-    url = "redis://redis-host:6379/2?username=cache-user&password=from-the-secret&socket_timeout=3"
+    secret = "-".join(("from", "the", "secret"))
+    url = f"redis://redis-host:6379/2?username=cache-user&password={secret}&socket_timeout=3"
     with patch.dict(os.environ, {"CACHE_URL": url}):
         redis_kwargs = merge_redis_kwargs({"url": "os.environ/CACHE_URL", "password_refresh": True})
         credentials = redis_kwargs["credential_provider"].get_credentials()
 
-    assert credentials == ("cache-user", "from-the-secret")
+    assert credentials == ("cache-user", secret)
     assert redis_kwargs["url"] == "redis://redis-host:6379/2?socket_timeout=3"
 
 
-def test_password_refresh_leaves_a_password_held_in_the_url_query_fixed(clean_redis_environment):
+def test_password_refresh_leaves_a_password_held_in_the_url_query_fixed(clean_redis_environment: None) -> None:
     url = "redis://redis-host:6379?password=" + "-".join(("query", "held", "value"))
 
     redis_kwargs = merge_redis_kwargs({"url": url, "password_refresh": True})
@@ -3774,7 +3787,9 @@ def test_password_refresh_leaves_a_password_held_in_the_url_query_fixed(clean_re
     assert "credential_provider" not in redis_kwargs
 
 
-def test_password_refresh_keeps_the_url_password_when_the_named_secret_has_no_value(clean_redis_environment):
+def test_password_refresh_keeps_the_url_password_when_the_named_secret_has_no_value(
+    clean_redis_environment: None,
+) -> None:
     url = "redis://cache-user:" + "-".join(("url", "held", "value")) + "@redis-host:6379"
 
     redis_kwargs = merge_redis_kwargs(
@@ -3785,7 +3800,9 @@ def test_password_refresh_keeps_the_url_password_when_the_named_secret_has_no_va
     assert "credential_provider" not in redis_kwargs
 
 
-def test_a_username_next_to_a_callers_credential_provider_is_not_handed_to_the_redis_stores(clean_redis_environment):
+def test_a_username_next_to_a_callers_credential_provider_is_not_handed_to_the_redis_stores(
+    clean_redis_environment: None,
+) -> None:
     """redis-py drops a username given beside a credential provider. The native stores read these merged settings,
     and they would otherwise send that username to the Sentinel monitors."""
     provider = _StubCredentialProvider()
@@ -3803,7 +3820,7 @@ def test_a_username_next_to_a_callers_credential_provider_is_not_handed_to_the_r
     assert "username" not in redis_kwargs
 
 
-def test_password_refresh_leaves_a_redis_without_any_password_unauthenticated(clean_redis_environment):
+def test_password_refresh_leaves_a_redis_without_any_password_unauthenticated(clean_redis_environment: None) -> None:
     redis_kwargs = _get_redis_client_logic(host="redis-host", port=6379, password_refresh=True)
 
     assert "credential_provider" not in redis_kwargs
@@ -3838,8 +3855,11 @@ def rotating_secret_manager(monkeypatch):
 
 
 def test_password_refresh_reads_the_secret_manager_and_not_the_startup_environment(
-    clean_redis_environment, password_read_every_connection, rotating_secret_manager, monkeypatch
-):
+    clean_redis_environment: None,
+    password_read_every_connection: None,
+    rotating_secret_manager: _RotatingSecretManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "injected-at-task-start")
     provider = _get_redis_client_logic(
         host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
@@ -3852,8 +3872,8 @@ def test_password_refresh_reads_the_secret_manager_and_not_the_startup_environme
 
 
 def test_password_refresh_does_not_read_the_secret_again_for_the_first_connection(
-    clean_redis_environment, rotating_secret_manager
-):
+    clean_redis_environment: None, rotating_secret_manager: _RotatingSecretManager
+) -> None:
     litellm._redis._refreshing_password_provider.cache_clear()
     provider = _get_redis_client_logic(
         host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
@@ -3868,8 +3888,11 @@ def test_password_refresh_does_not_read_the_secret_again_for_the_first_connectio
 
 
 def test_password_refresh_keeps_the_rotated_password_while_the_secret_manager_is_down(
-    clean_redis_environment, password_read_every_connection, rotating_secret_manager, monkeypatch
-):
+    clean_redis_environment: None,
+    password_read_every_connection: None,
+    rotating_secret_manager: _RotatingSecretManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "injected-at-task-start")
     provider = _get_redis_client_logic(
         host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
@@ -3888,8 +3911,8 @@ def test_password_refresh_keeps_the_rotated_password_while_the_secret_manager_is
     ids=["refresh on", "refresh off"],
 )
 def test_resolving_a_redis_config_keeps_only_a_refreshed_password_as_a_reference(
-    clean_redis_environment, monkeypatch, password_refresh, expected_password
-):
+    clean_redis_environment: None, monkeypatch: pytest.MonkeyPatch, password_refresh: object, expected_password: str
+) -> None:
     monkeypatch.setenv("CACHE_PASSWORD", "resolved-password")
     monkeypatch.setenv("CACHE_HOST", "cache.example.com")
     params = {"host": "os.environ/CACHE_HOST", "port": 6379, "password": "os.environ/CACHE_PASSWORD"}
@@ -3915,7 +3938,9 @@ class _RecordingSecretManager(CustomSecretManager):
         return self.sync_read_secret(secret_name)
 
 
-def test_an_unset_password_refresh_switch_is_not_looked_up_in_the_secret_manager(clean_redis_environment, monkeypatch):
+def test_an_unset_password_refresh_switch_is_not_looked_up_in_the_secret_manager(
+    clean_redis_environment: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The switch is checked on every proxy config load, so a secret manager read here would be one call per load."""
     manager = _RecordingSecretManager()
     monkeypatch.setattr(litellm, "secret_manager_client", manager)
@@ -3947,8 +3972,8 @@ class _CachingSecretManager(CustomSecretManager):
 
 
 def test_password_refresh_reads_past_a_secret_manager_clients_own_cache(
-    clean_redis_environment, password_read_every_connection, monkeypatch
-):
+    clean_redis_environment: None, password_read_every_connection: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     manager = _CachingSecretManager("before-rotation")
     monkeypatch.setattr(litellm, "secret_manager_client", manager)
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
@@ -3963,7 +3988,7 @@ def test_password_refresh_reads_past_a_secret_manager_clients_own_cache(
     assert (before, provider.get_credentials()) == (("before-rotation",), ("after-rotation",))
 
 
-def test_password_refresh_falls_back_to_its_default_window_for_a_negative_one(clean_redis_environment):
+def test_password_refresh_falls_back_to_its_default_window_for_a_negative_one(clean_redis_environment: None) -> None:
     litellm._redis._refreshing_password_provider.cache_clear()
     with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH_SECONDS": "-5", "CACHE_PASSWORD": "secret-value"}):
         provider = _get_redis_client_logic(
@@ -3975,8 +4000,8 @@ def test_password_refresh_falls_back_to_its_default_window_for_a_negative_one(cl
 
 
 def test_password_refresh_says_the_sentinel_monitor_password_stays_fixed(
-    clean_redis_environment, password_read_every_connection, caplog
-):
+    clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
+) -> None:
     litellm._redis._warn_once.cache_clear()
     settings = {
         "sentinel_nodes": [["sentinel-a", 26379]],
@@ -3996,8 +4021,8 @@ def test_password_refresh_says_the_sentinel_monitor_password_stays_fixed(
 
 
 def test_password_refresh_does_not_mention_sentinel_for_a_client_that_does_not_use_it(
-    clean_redis_environment, password_read_every_connection, caplog
-):
+    clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
+) -> None:
     litellm._redis._warn_once.cache_clear()
 
     with (
@@ -4011,7 +4036,9 @@ def test_password_refresh_does_not_mention_sentinel_for_a_client_that_does_not_u
     assert "sentinel_password" not in caplog.text
 
 
-def test_password_refresh_takes_its_window_from_the_environment_when_the_client_is_built(clean_redis_environment):
+def test_password_refresh_takes_its_window_from_the_environment_when_the_client_is_built(
+    clean_redis_environment: None,
+) -> None:
     litellm._redis._refreshing_password_provider.cache_clear()
     with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH_SECONDS": "7", "CACHE_PASSWORD": "secret-value"}):
         provider = _get_redis_client_logic(
@@ -4022,7 +4049,7 @@ def test_password_refresh_takes_its_window_from_the_environment_when_the_client_
     assert provider.refresh_seconds == 7.0
 
 
-def test_sentinel_monitors_keep_the_username_a_refreshed_password_moved_into_its_provider():
+def test_sentinel_monitors_keep_the_username_a_refreshed_password_moved_into_its_provider() -> None:
     provider = RefreshingPasswordCredentialProvider(
         secret_name="CACHE_PASSWORD", read=lambda _name: "secret-value", refresh_seconds=30.0, username="acl-user"
     )

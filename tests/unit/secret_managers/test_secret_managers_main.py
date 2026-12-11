@@ -543,7 +543,7 @@ class _FailingSecretManager(CustomSecretManager):
         raise RuntimeError("secret manager is down")
 
 
-def test_read_secret_from_manager_raises_where_get_secret_falls_back_to_the_environment(monkeypatch):
+def test_read_secret_from_manager_raises_where_get_secret_falls_back_to_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "secret_manager_client", _FailingSecretManager())
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))

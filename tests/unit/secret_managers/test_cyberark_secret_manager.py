@@ -482,7 +482,7 @@ async def test_cyberark_rotate_secret_with_new_alias(cyberark_env):
             assert old_read == old_value
 
 
-def test_a_forgotten_secret_is_read_from_cyberark_again(cyberark_env):
+def test_a_forgotten_secret_is_read_from_cyberark_again(cyberark_env: None) -> None:
     sync_client = MagicMock()
     sync_client.client.post.return_value = create_mock_response(status_code=200, text="mock-token")
     sync_client.client.get.side_effect = [

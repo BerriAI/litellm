@@ -9,7 +9,7 @@ use litellm_env::Lookup;
 use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
 use litellm_python_compat::{
-    flags::{lower_is_true, str_to_bool_or_truthy},
+    flags::{coerces_to_true, lower_is_true, redis_str_to_bool, str_to_bool_or_truthy},
     number::seconds,
 };
 use litellm_redis_client::{RedisClient, RedisEvents};
@@ -207,16 +207,18 @@ pub(crate) fn response_caching(config: &Config, redis: &RedisClients) -> Option<
     })
 }
 
-fn is_true(text: &str) -> bool {
-    matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-}
-
-/// Python's `_coerces_to_true` over a `password_refresh` string, after `get_secret` resolves an `os.environ/`
-/// reference the way `password_refresh_enabled` does.
-fn text_asks(text: &str, environment: &dyn Lookup) -> bool {
-    match text.strip_prefix("os.environ/") {
-        Some(name) => environment.get(name).is_some_and(|value| is_true(&value)),
-        None => is_true(text),
+/// `password_refresh_enabled` in `litellm/_redis.py` for one `password_refresh` value: an `os.environ/` reference is
+/// read first, then `_coerces_to_true` decides.
+fn setting_asks(value: Option<litellm_python_compat::Value>, environment: &dyn Lookup) -> bool {
+    match value {
+        Some(litellm_python_compat::Value::Str(text)) => match text.strip_prefix("os.environ/") {
+            Some(name) => environment
+                .get(name)
+                .is_some_and(|value| redis_str_to_bool(&value)),
+            None => redis_str_to_bool(&text),
+        },
+        Some(other) => coerces_to_true(&other),
+        None => false,
     }
 }
 
@@ -224,37 +226,29 @@ fn text_asks(text: &str, environment: &dyn Lookup) -> bool {
 /// rotated Redis password and the gateway's own Redis clients do not support.
 fn asks_for_password_refresh(config: &Config, environment: &dyn Lookup) -> bool {
     let block_asks = |settings: Option<&RedisSettings>| {
-        settings
-            .and_then(|settings| settings.fields().get("password_refresh"))
-            .is_some_and(|value| match value {
-                litellm_config::Value::Bool(on) => *on,
-                litellm_config::Value::String(text) => text_asks(text, environment),
-                litellm_config::Value::Number(number) => {
-                    number.as_f64().is_some_and(|number| number != 0.0)
-                }
-                _ => false,
-            })
+        setting_asks(
+            settings
+                .and_then(|settings| settings.fields().get("password_refresh"))
+                .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
+            environment,
+        )
     };
-    let router_asks = config
-        .router_settings
-        .redis
-        .cache_kwargs
-        .as_ref()
-        .and_then(|kwargs| kwargs.get("password_refresh"))
-        .is_some_and(|value| match value {
-            serde_json::Value::Bool(on) => *on,
-            serde_json::Value::String(text) => text_asks(text, environment),
-            serde_json::Value::Number(number) => {
-                number.as_f64().is_some_and(|number| number != 0.0)
-            }
-            _ => false,
-        });
+    let router_asks = setting_asks(
+        config
+            .router_settings
+            .redis
+            .cache_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("password_refresh"))
+            .and_then(|value| litellm_python_compat::Value::deserialize(value).ok()),
+        environment,
+    );
     block_asks(redis_cache_params(config))
         || block_asks(config.general_settings.coordination_redis.as_ref())
         || router_asks
         || environment
             .get("REDIS_PASSWORD_REFRESH")
-            .is_some_and(|text| is_true(&text))
+            .is_some_and(|text| redis_str_to_bool(&text))
 }
 
 fn redis_cache_params(config: &Config) -> Option<&RedisSettings> {

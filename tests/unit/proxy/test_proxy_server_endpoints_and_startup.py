@@ -13982,7 +13982,9 @@ def _run_init_coordination_redis(config, env=None):
         ),
     ],
 )
-def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the_client(environment, expected):
+def test_environment_built_coordination_redis_leaves_a_refreshed_password_to_the_client(
+    environment: dict[str, str], expected: dict[str, str]
+) -> None:
     """With REDIS_PASSWORD_REFRESH on, the Redis client re-reads REDIS_PASSWORD, or REDIS_URL when the url holds the
     password, by name. Handing it the value read here would make that password a fixed one."""
     with (
@@ -14022,7 +14024,7 @@ def test_init_coordination_redis_resolves_os_environ_references():
     assert usage_cache.init_kwargs["host"] == "resolved-host"
 
 
-def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference():
+def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference() -> None:
     """With password_refresh on, the Redis client re-reads the password by name, so the block must hand it the
     reference and the setting instead of the value read at startup."""
     usage_cache, _, _ = _run_init_coordination_redis(
@@ -14054,8 +14056,8 @@ def test_init_coordination_redis_keeps_a_refreshed_password_as_a_reference():
     ],
 )
 def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redis_cache(
-    monkeypatch, cache_type, expected_password
-):
+    monkeypatch: pytest.MonkeyPatch, cache_type: str, expected_password: str
+) -> None:
     """Only the Redis cache re-reads its password by name. The semantic cache is handed the value, so its
     password must still be resolved at startup."""
     monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
@@ -14116,8 +14118,11 @@ def _redis_blocks_config(cache_params: dict[str, object], coordination_redis: di
     ],
 )
 def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
-    monkeypatch, cache_params, coordination_redis, expected
-):
+    monkeypatch: pytest.MonkeyPatch,
+    cache_params: dict[str, object],
+    coordination_redis: dict[str, object],
+    expected: tuple[str, str],
+) -> None:
     """Config load resolves every `os.environ/` value. A Redis block with password refresh on must come out with
     its password still a reference, or the Redis client has no name to re-read after a rotation."""
     monkeypatch.setenv("CACHE_REDIS_PASSWORD", "read-at-startup")
@@ -14145,7 +14150,9 @@ def test_config_load_keeps_only_a_refreshed_redis_password_as_its_reference(
         pytest.param({"password_refresh": False}, "read-at-startup", id="the block setting still wins"),
     ],
 )
-def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_variables(block_setting, expected):
+def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_variables(
+    block_setting: dict[str, object], expected: str
+) -> None:
     """`environment_variables` reaches the process environment only after config load has resolved the Redis
     passwords, so the switch has to be read from the config itself at that point."""
     block = {"password": "os.environ/CACHE_REDIS_PASSWORD", **block_setting}
@@ -14175,8 +14182,8 @@ def test_config_load_honors_a_refresh_switch_set_in_the_config_environment_varia
     ],
 )
 def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
-    router_settings, environment_variables, expected
-):
+    router_settings: dict[str, object], environment_variables: dict[str, str], expected: str
+) -> None:
     raw_router = {
         "redis_host": "router-redis",
         "redis_port": 6379,
@@ -14198,7 +14205,9 @@ def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
         pytest.param({"password": "os.environ/OTHER"}, id="password setting too"),
     ],
 )
-def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password(password):
+def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password(
+    password: dict[str, str],
+) -> None:
     block = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True, **password}
     raw = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
     resolved = _redis_blocks_config(
@@ -14214,7 +14223,9 @@ def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_
     assert config["general_settings"]["coordination_redis"] == {"url": "resolved-url", "password": "resolved"}
 
 
-def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(caplog):
+def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     proxy_server_module._warn_password_refresh_unsupported.cache_clear()
     block = {"type": "redis-semantic", "password": "os.environ/CACHE_REDIS_PASSWORD", "password_refresh": True}
     raw = _redis_blocks_config(block, {})
@@ -14229,7 +14240,7 @@ def test_config_load_says_once_that_a_semantic_cache_password_is_not_refreshed(c
     ]
 
 
-def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved():
+def test_config_load_leaves_a_config_with_non_string_keys_as_it_resolved() -> None:
     """YAML reads a bare `on` or `1` key as a bool or an int. Such a config has no Redis block to refresh by
     name, and it must load the way it did before the refresh existed."""
     resolved = {"litellm_settings": {True: "kept", "cache_params": {"password": "read-at-startup"}}, 1: "kept"}
