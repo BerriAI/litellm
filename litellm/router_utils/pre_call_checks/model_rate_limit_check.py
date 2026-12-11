@@ -10,6 +10,8 @@ When enabled via router_settings.optional_pre_call_checks: ["enforce_model_rate_
 When a deployment sets both itpm/otpm and tpm/rpm, both are enforced. A warning
 is logged the first time such a deployment is seen.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextlib
@@ -24,11 +26,8 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.gemini.empty_image_response import (
-    billed_deployment_tokens,
-    is_answer_without_an_image,
-    tokens_of_image_answers_billed_on_failure,
-)
+if TYPE_CHECKING:
+    from litellm.llms.gemini.empty_image_response import billed_deployment_tokens, is_answer_without_an_image, tokens_of_image_answers_billed_on_failure
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, CounterIncrement, RouterUsage, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     async_io_token_pre_call_check,
@@ -517,13 +516,13 @@ class ModelRateLimitingCheck(CustomLogger):
     def _count_success_tokens(
         self, kwargs: Mapping[str, object], response_obj: object, model_id: str, model: str, tokens: int
     ) -> None:
-        own_tokens: Final = max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+        own_tokens: Final = max(0, tokens - _lazy_providers.tokens_of_image_answers_billed_on_failure(kwargs))
         self._count_tokens(kwargs, model_id, model, own_tokens, deployment_tpm_tokens(kwargs, response_obj, own_tokens))
 
     async def _async_count_success_tokens(
         self, kwargs: Mapping[str, object], response_obj: object, model_id: str, model: str, tokens: int
     ) -> None:
-        own_tokens: Final = max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+        own_tokens: Final = max(0, tokens - _lazy_providers.tokens_of_image_answers_billed_on_failure(kwargs))
         await self._async_count_tokens(
             kwargs, model_id, model, own_tokens, deployment_tpm_tokens(kwargs, response_obj, own_tokens)
         )
@@ -542,7 +541,7 @@ class ModelRateLimitingCheck(CustomLogger):
     ) -> None:
         # Never fail the primary logging pipeline over an io-token refund or usage error.
         with contextlib.suppress(Exception):
-            billed: Final = billed_deployment_tokens(kwargs)
+            billed: Final = _lazy_providers.billed_deployment_tokens(kwargs)
             if billed is None:
                 await async_io_token_refund_failure(self.usage, kwargs)
                 return
@@ -578,15 +577,19 @@ class ModelRateLimitingCheck(CustomLogger):
             verbose_router_logger.debug("Error in ModelRateLimitingCheck.log_success_event: %s", e)
 
     def logs_failed_attempt(self, exception: BaseException) -> bool:
-        return is_answer_without_an_image(exception)
+        return _lazy_providers.is_answer_without_an_image(exception)
 
     def log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         with contextlib.suppress(Exception):
-            billed: Final = billed_deployment_tokens(kwargs)
+            billed: Final = _lazy_providers.billed_deployment_tokens(kwargs)
             if billed is None:
                 io_token_refund_failure(self.usage, kwargs)
                 return
             io_token_reconcile_success(self.usage, kwargs, None)
             self._count_tokens(kwargs, billed.deployment_id, billed.deployment_name, billed.tokens)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

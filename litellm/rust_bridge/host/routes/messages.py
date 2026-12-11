@@ -1,4 +1,6 @@
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextlib
@@ -67,67 +69,41 @@ from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_h
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
-from litellm.llms.anthropic.common_utils import (
-    AnthropicError,
-    AnthropicModelInfo,
-    anthropic_pass_through_api_base,
-    drop_clear_thinking_edits_for_dropped_thinking,
-    strip_provider_specific_fields_from_anthropic_messages,
-)
-from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
-from litellm.llms.anthropic.messages.deferred_tools import (
-    native_messages_deferred_tools_refusal,
-    refusal_unless_dropped,
-    unknown_deferred_tools_refusal,
-)
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import AnthropicError, AnthropicModelInfo, anthropic_pass_through_api_base, drop_clear_thinking_edits_for_dropped_thinking, strip_provider_specific_fields_from_anthropic_messages
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.deferred_tools import native_messages_deferred_tools_refusal, refusal_unless_dropped, unknown_deferred_tools_refusal
 from litellm.llms.anthropic.messages.native import handler
 from litellm.llms.anthropic.messages.native import utils as native_utils
-from litellm.llms.anthropic.messages.native.handler import (
-    _bridge_target as _bridged,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _sets_own_entra_credential as _own_entra_credential,  # pyright: ignore[reportPrivateUsage]  # the handler's own credential check
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _with_deployment_output_effort as _deployment_output_effort,  # pyright: ignore[reportPrivateUsage]  # the handler's own effort rounding
-)
-from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
-from litellm.llms.anthropic.messages.native.utils import (
-    cleaned_native_messages,
-    continues_message_thread,
-    diagnostics_refusal,
-    message_thread_not_found_body,
-    message_thread_unsupported_body,
-    normalize_native_messages,
-    prepare_native_messages,
-)
-from litellm.llms.anthropic.messages.safeguards import (
-    SafeguardsEvaluator,
-    StreamedSafeguardResults,
-    native_route_classifies,
-    with_safeguard_results,
-)
-from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
-from litellm.llms.anthropic.wif import get_anthropic_wif_token
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.handler import _bridge_target as _bridged
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.handler import _BridgeTarget
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.handler import _native_messages_config as native_messages_config
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.handler import _resolve_requested_provider as _requested_provider
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.handler import _sets_own_entra_credential as _own_entra_credential
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.handler import _with_deployment_output_effort as _deployment_output_effort
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.utils import cleaned_native_messages, continues_message_thread, diagnostics_refusal, message_thread_not_found_body, message_thread_unsupported_body, normalize_native_messages, prepare_native_messages
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.safeguards import SafeguardsEvaluator, StreamedSafeguardResults, native_route_classifies, with_safeguard_results
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.bedrock.common_utils import (
-    bedrock_price_region,
-    bedrock_runtime_endpoint,
-    ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
-    normalize_custom_field_on_tools,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
-    normalize_tool_input_schema_types_for_bedrock_invoke,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
-)
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.common_utils import bedrock_price_region, bedrock_runtime_endpoint, ensure_bedrock_anthropic_messages_tool_names, normalize_custom_field_on_tools, normalize_tool_input_schema_types_for_bedrock_invoke
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
@@ -235,7 +211,7 @@ def _without_unthought_edits(
     if "thinking" not in dropped or request.get("thinking") is None:
         return params
     kept: Final = {**params}
-    drop_clear_thinking_edits_for_dropped_thinking(
+    _lazy_providers.drop_clear_thinking_edits_for_dropped_thinking(
         kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
     )
     return kept
@@ -264,10 +240,10 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
 
 def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
     """The provider and Messages config of a call, as Python's handler resolves them."""
-    model, provider, _, _ = _requested_provider(
+    model, provider, _, _ = _lazy_providers._requested_provider(
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
-    return str(provider), native_messages_config(
+    return str(provider), _lazy_providers.native_messages_config(
         model, provider, request.get("model_info"), optional_str(request.get("api_base"))
     )
 
@@ -298,7 +274,7 @@ def _refuse_unsupported_diagnostics(request: Mapping[str, object], asynchronous:
     provider: Final = _diagnostics_provider(request)
     if provider is None:
         return
-    refusal: Final = diagnostics_refusal(provider, str(request["model"]), request.get("drop_params"))
+    refusal: Final = _lazy_providers.diagnostics_refusal(provider, str(request["model"]), request.get("drop_params"))
     if refusal is None:
         return
     _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
@@ -310,18 +286,18 @@ def _dropped_thread(request: Mapping[str, object]) -> tuple[str, ...]:
 
 
 def _thread_refusal(thread: object, provider: str, drop_params: object) -> AnthropicError | None:
-    if continues_message_thread(thread):
-        return AnthropicError(
+    if _lazy_providers.continues_message_thread(thread):
+        return _lazy_providers.AnthropicError(
             status_code=404,
-            message=message_thread_not_found_body(
+            message=_lazy_providers.message_thread_not_found_body(
                 f"message threads are not supported for provider {provider}, "
                 "so this thread cannot be continued. Send the full conversation to start over"
             ),
         )
     if not drops_unsupported_params(drop_params):
-        return AnthropicError(
+        return _lazy_providers.AnthropicError(
             status_code=400,
-            message=message_thread_unsupported_body(
+            message=_lazy_providers.message_thread_unsupported_body(
                 f"message threads are not supported for provider {provider}. "
                 "Send the request without thread, or set drop_params to serve it without a server-side thread"
             ),
@@ -353,21 +329,21 @@ def _refuse_unusable_deferred_tools(request: Mapping[str, object], asynchronous:
         return
     drop_params: Final = drops_unsupported_params(request.get("drop_params"))
     provider, config = _messages_config(request)
-    refusal: Final = refusal_unless_dropped(
-        unknown_deferred_tools_refusal(model_info)
-        or (None if config is None else native_messages_deferred_tools_refusal(model_info, provider)),
+    refusal: Final = _lazy_providers.refusal_unless_dropped(
+        _lazy_providers.unknown_deferred_tools_refusal(model_info)
+        or (None if config is None else _lazy_providers.native_messages_deferred_tools_refusal(model_info, provider)),
         drop_params,
     )
     if refusal is None:
         return
     _flag_messages_call(request.get("litellm_logging_obj"), asynchronous)
-    _raise_provider_refusal(AnthropicError(status_code=400, message=refusal), request, provider)
+    _raise_provider_refusal(_lazy_providers.AnthropicError(status_code=400, message=refusal), request, provider)
 
 
 def _raise_provider_refusal(refusal: AnthropicError, request: Mapping[str, object], provider: str) -> NoReturn:
     try:
         raise refusal
-    except AnthropicError as provider_error:
+    except _lazy_providers.AnthropicError as provider_error:
         _exception_type(
             model=str(request["model"]),
             custom_llm_provider=provider,
@@ -389,9 +365,9 @@ def _shape_bedrock_tools(tools: object, model: str) -> None:
     AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the transform's own in-place step
         anthropic_messages_request=body, model=model
     )
-    normalize_custom_field_on_tools(body)
-    normalize_tool_input_schema_types_for_bedrock_invoke(body)
-    ensure_bedrock_anthropic_messages_tool_names(body)
+    _lazy_providers.normalize_custom_field_on_tools(body)
+    _lazy_providers.normalize_tool_input_schema_types_for_bedrock_invoke(body)
+    _lazy_providers.ensure_bedrock_anthropic_messages_tool_names(body)
 
 
 def body_params(
@@ -423,7 +399,7 @@ def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, 
         )
     except litellm.BadRequestError:
         return params
-    return _deployment_output_effort(
+    return _lazy_providers._deployment_output_effort(
         params,
         model=model,
         custom_llm_provider=provider,
@@ -487,7 +463,7 @@ def _prompt_cached(request: Mapping[str, object], asynchronous: bool, hooked: bo
             api_base=api_base,
             presanitized=True,
         )
-    entry_messages, entry_system = prepare_native_messages(
+    entry_messages, entry_system = _lazy_providers.prepare_native_messages(
         messages, system, entry_kwargs, model=model, custom_llm_provider=provider, tools=tools, api_base=api_base
     )
     return _handler_prepared(
@@ -514,7 +490,7 @@ def _handler_prepared(
     presanitized: bool,
 ) -> _Prepared:
     handler_kwargs: Final = {name: value for name, value in call.items() if name not in _HANDLER_PARAMS}
-    prepared_messages, prepared_system = prepare_native_messages(
+    prepared_messages, prepared_system = _lazy_providers.prepare_native_messages(
         messages,
         system,
         handler_kwargs,
@@ -567,7 +543,7 @@ async def pre_request_hooks(request: Mapping[str, object]) -> Mapping[str, objec
     provider: Final = optional_str(request.get("custom_llm_provider"))
     tools: Final = cast(_JsonBlocks | None, request.get("tools"))  # cast-ok: handed on unchecked, as the handler does
     kwargs: Final = {name: value for name, value in request.items() if name not in _ENTRY_PARAMS}
-    messages, system = prepare_native_messages(
+    messages, system = _lazy_providers.prepare_native_messages(
         cast(_JsonBlocks, request["messages"]),  # cast-ok: handed on unchecked, as the handler does
         cast(str | _JsonBlocks | None, request.get("system")),  # cast-ok: handed on unchecked, as the handler does
         kwargs,
@@ -612,7 +588,7 @@ def _intercepted_provider(request: Mapping[str, object]) -> str | None:
 
 
 def has_interceptors() -> bool:
-    return bool(get_messages_interceptors())
+    return bool(_lazy_providers.get_messages_interceptors())
 
 
 def short_circuits() -> bool:
@@ -628,7 +604,7 @@ def short_circuits() -> bool:
 def interceptor(request: Mapping[str, object]) -> MessagesInterceptor | None:
     tools: Final = cast(_JsonBlocks | None, request.get("tools"))  # cast-ok: handed on unchecked, as the handler does
     provider: Final = _intercepted_provider(request)
-    return next((owner for owner in get_messages_interceptors() if owner.can_handle(tools, provider)), None)
+    return next((owner for owner in _lazy_providers.get_messages_interceptors() if owner.can_handle(tools, provider)), None)
 
 
 def _entry_messages(
@@ -642,7 +618,7 @@ def _entry_messages(
     )
     if hooked:
         return messages, system
-    return prepare_native_messages(
+    return _lazy_providers.prepare_native_messages(
         messages,
         system,
         kwargs,
@@ -932,10 +908,10 @@ class _ProviderCall:
 
 def _provider_call(request: Mapping[str, object]) -> _ProviderCall | None:
     """The config, model and params Python's handler hands its provider config for the call."""
-    model, provider, _, _ = _requested_provider(
+    model, provider, _, _ = _lazy_providers._requested_provider(
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
-    config: Final = native_messages_config(
+    config: Final = _lazy_providers.native_messages_config(
         model, provider, request.get("model_info"), optional_str(request.get("api_base"))
     )
     if config is None:
@@ -1062,7 +1038,7 @@ def _sent_base(
     if isinstance(api_base, str) and (api_base or request_provider != "azure_ai"):
         return api_base
     if request_provider == "anthropic":
-        return anthropic_pass_through_api_base()
+        return _lazy_providers.anthropic_pass_through_api_base()
     if request_provider == "azure_ai":
         return dict(secrets_read).get("AZURE_API_BASE")
     return None
@@ -1219,14 +1195,14 @@ def _config_error(
     request_provider: str,
 ) -> Exception:
     api_base: Final = request.get("api_base")
-    config: Final = native_messages_config(
+    config: Final = _lazy_providers.native_messages_config(
         str(request["model"]).removeprefix(f"{request_provider}/"),
         request_provider,
         request.get("model_info"),
         api_base if isinstance(api_base, str) else None,
     )
     if config is None:
-        return AnthropicError(status_code=status, message=text, headers=httpx.Headers(headers))
+        return _lazy_providers.AnthropicError(status_code=status, message=text, headers=httpx.Headers(headers))
     return cast(_ERROR_CLASS, config.get_error_class)(  # cast-ok: the config's untyped headers parameter
         error_message=text, status_code=status, headers=dict(headers)
     )
@@ -1473,7 +1449,7 @@ def failure_provider(request: Mapping[str, object]) -> str:
 
 def filters_beta_headers(model: str, custom_llm_provider: str | None, api_base: str | None) -> bool:
     """Whether the call's provider config filters the caller's `anthropic-beta` before Python's client encodes it."""
-    config: Final = native_messages_config(
+    config: Final = _lazy_providers.native_messages_config(
         model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider, None, api_base
     )
     return config is not None and config.should_filter_anthropic_beta_headers()
@@ -1509,7 +1485,7 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
 def _python_messages_url(api_base: str | None) -> str:
     """`AnthropicMessagesConfig.get_complete_url`, untrimmed, whose `urlsplit` raises a bare
     ValueError for a base it cannot split (``Invalid IPv6 URL``)."""
-    return ensure_api_route(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
+    return ensure_api_route(_lazy_providers.AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
 
 
 def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> None:
@@ -1546,7 +1522,7 @@ def settings(
     aiohttp: Final = http_transport.uses_aiohttp_transport()
     configured: Final = MessagesSettings(
         drop_params=_drop_params(kwargs),
-        reasoning_auto_summary=is_reasoning_auto_summary_enabled(),
+        reasoning_auto_summary=_lazy_providers.is_reasoning_auto_summary_enabled(),
         additional_drop_params=handler.additional_drop_paths(kwargs),
         request_timeout=get_configured_request_timeout(),
         drops_unsupported_params=drops_unsupported_params(kwargs.get("drop_params")),
@@ -1587,13 +1563,13 @@ class _Completed:
 
 
 def sync_respond(request: Mapping[str, object]) -> _Completed | None:
-    _ = cleaned_native_messages(
+    _ = _lazy_providers.cleaned_native_messages(
         optional_sequence(request.get("messages")) or (),
         request.get("drop_params"),
         model=str(request["model"]),
         custom_llm_provider=optional_str(request.get("custom_llm_provider")),
     )
-    reject_non_string_system_text(
+    _lazy_providers.reject_non_string_system_text(
         request.get("system"),
         request.get("drop_params"),
         str(request["model"]),
@@ -1618,7 +1594,7 @@ def _handler_params(request: Mapping[str, object]) -> GenericLiteLLMParams:
 
 
 def _requested_model(request: Mapping[str, object]) -> str:
-    model, _, _, _ = _requested_provider(
+    model, _, _, _ = _lazy_providers._requested_provider(
         str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
     return model
@@ -1627,7 +1603,7 @@ def _requested_model(request: Mapping[str, object]) -> str:
 def _model_without_latest_alias(request: Mapping[str, object], model: str, custom_llm_provider: str | None) -> str:
     if not is_model_latest_alias(model, custom_llm_provider):
         return model
-    resolved, provider, _, _ = _requested_provider(model, custom_llm_provider, _handler_params(request))
+    resolved, provider, _, _ = _lazy_providers._requested_provider(model, custom_llm_provider, _handler_params(request))
     prefix, separator, _ = model.partition("/")
     return f"{prefix}/{resolved}" if separator and prefix == provider else resolved
 
@@ -1664,7 +1640,7 @@ def _affinity_extra_headers(
     request: Mapping[str, object], model: str, explicit_provider: str | None
 ) -> Mapping[str, object] | None:
     api_base: Final = optional_str(request.get("api_base"))
-    anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
+    anthropic_header: Final = get_provider_affinity_header(_lazy_providers.AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
     if anthropic_header is None and other_header is None:
         return None
@@ -1716,8 +1692,8 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     if _resolved_provider(request) != "bedrock":
         return None
     api_base: Final = optional_str(request.get("api_base"))
-    return bedrock_price_region(
-        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    return _lazy_providers.bedrock_price_region(
+        "invoke", _requested_model(request), api_base or _lazy_providers.bedrock_runtime_endpoint(request), request
     )
 
 
@@ -1775,7 +1751,7 @@ def gateway(
     entry_messages, entry_system = (
         (messages, system)
         if hooked
-        else prepare_native_messages(
+        else _lazy_providers.prepare_native_messages(
             messages, system, entry_kwargs, model=model, custom_llm_provider=provider, tools=tools, api_base=api_base
         )
     )
@@ -1803,7 +1779,7 @@ def _gateway(
     kwargs: Final = {name: value for name, value in call.items() if name not in _HANDLER_PARAMS}
     api_key: Final = optional_str(call.get("api_key"))
     api_base: Final = optional_str(call.get("api_base"))
-    prepared_messages, prepared_system = prepare_native_messages(
+    prepared_messages, prepared_system = _lazy_providers.prepare_native_messages(
         messages,
         system,
         kwargs,
@@ -1819,7 +1795,7 @@ def _gateway(
     litellm_params: Final = GenericLiteLLMParams(
         **kwargs, api_key=api_key, api_base=api_base, custom_llm_provider=provider
     )
-    resolved_model, resolved_provider, dynamic_api_key, dynamic_api_base = _requested_provider(
+    resolved_model, resolved_provider, dynamic_api_key, dynamic_api_base = _lazy_providers._requested_provider(
         model, provider, litellm_params
     )
     if isinstance(logging_obj, LiteLLMLoggingObj):
@@ -1830,11 +1806,11 @@ def _gateway(
         logging_obj.model_call_details.setdefault("litellm_params", {})[CallTypes.aanthropic_messages.value] = is_async
         if kwargs.get("_websearch_interception_converted_stream", False):
             logging_obj.model_call_details["websearch_interception_converted_stream"] = True
-    bridge: Final = _bridged(
-        _BridgeTarget(model=model, api_key=api_key, api_base=api_base),
-        _BridgeTarget(
+    bridge: Final = _lazy_providers._bridged(
+        _lazy_providers._BridgeTarget(model=model, api_key=api_key, api_base=api_base),
+        _lazy_providers._BridgeTarget(
             model=resolved_model,
-            api_key=None if _own_entra_credential(litellm_params) else dynamic_api_key,
+            api_key=None if _lazy_providers._own_entra_credential(litellm_params) else dynamic_api_key,
             api_base=dynamic_api_base,
         ),
         resolved_provider,
@@ -2017,7 +1993,7 @@ _ENTRA_SCOPE: Final = "https://cognitiveservices.azure.com/.default"
 
 def workload_identity_token(params: Mapping[str, object], api_base: str | None) -> str | None:
     litellm_params: Final = GenericLiteLLMParams(**params)
-    return get_anthropic_wif_token(dict(litellm_params), api_base, "")
+    return _lazy_providers.get_anthropic_wif_token(dict(litellm_params), api_base, "")
 
 
 def client_credentials_token(params: Mapping[str, object], api_base: str | None, model: str) -> str | None:
@@ -2185,7 +2161,7 @@ async def transport_send(
 
 def map_transport_failure(error: Exception, request: Mapping[str, object], request_provider: str) -> Exception:
     api_base: Final = request.get("api_base")
-    config: Final = native_messages_config(
+    config: Final = _lazy_providers.native_messages_config(
         str(request["model"]).removeprefix(f"{request_provider}/"),
         request_provider,
         request.get("model_info"),
@@ -2279,7 +2255,7 @@ def _agentic_call(
 ) -> _AgenticCall:
     logger: Final = _logger(request)
     api_base: Final = optional_str(request.get("api_base"))
-    config: Final = native_messages_config(model, custom_llm_provider, request.get("model_info"), api_base)
+    config: Final = _lazy_providers.native_messages_config(model, custom_llm_provider, request.get("model_info"), api_base)
     if logger is None or config is None:
         raise ValueError("an agentic Messages call needs its logger and provider config")
     kwargs: Final = {
@@ -2289,7 +2265,7 @@ def _agentic_call(
     return _AgenticCall(
         model=model,
         messages=cast(  # cast-ok: the handler hands its prepared messages to the hooks as dicts
-            list[dict[str, object]], strip_provider_specific_fields_from_anthropic_messages(messages)
+            list[dict[str, object]], _lazy_providers.strip_provider_specific_fields_from_anthropic_messages(messages)
         ),
         config=config,
         params=_agentic_params(sent, requested, request),
@@ -2404,7 +2380,7 @@ class MessagesSafeguards:
         model, provider = _handler_model(self._request)
         if not await handler.proxy_classifies_tool_uses(model, provider, self._request):
             return None
-        messages: Final = normalize_native_messages(optional_sequence(self._request.get("messages")) or ())
+        messages: Final = _lazy_providers.normalize_native_messages(optional_sequence(self._request.get("messages")) or ())
         return await asyncio.to_thread(
             handler._native_safeguards_evaluator,  # pyright: ignore[reportPrivateUsage]  # the handler's own evaluator build
             self._request,
@@ -2416,7 +2392,7 @@ class MessagesSafeguards:
         if evaluator is None:
             return None
         unstamped: Final = response(value)
-        stamped: Final = await with_safeguard_results(unstamped, evaluator)
+        stamped: Final = await _lazy_providers.with_safeguard_results(unstamped, evaluator)
         if stamped is unstamped:
             return None
         self._results = stamped.get("safeguard_results")
@@ -2429,7 +2405,7 @@ class MessagesSafeguards:
         evaluator: Final = await self._evaluator()
         if evaluator is None:
             return False
-        self._frames = _StampedFrames(StreamedSafeguardResults(evaluator))
+        self._frames = _StampedFrames(_lazy_providers.StreamedSafeguardResults(evaluator))
         return True
 
     async def frames(self, chunk: bytes) -> Sequence[bytes]:
@@ -2487,6 +2463,10 @@ def _handler_model(request: Mapping[str, object]) -> tuple[str, str | None]:
 
 
 def safeguards(request: Mapping[str, object]) -> MessagesSafeguards | None:
-    if "safeguards" not in request or not native_route_classifies(str(request["model"]), request["safeguards"]):
+    if "safeguards" not in request or not _lazy_providers.native_route_classifies(str(request["model"]), request["safeguards"]):
         return None
     return MessagesSafeguards(request)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

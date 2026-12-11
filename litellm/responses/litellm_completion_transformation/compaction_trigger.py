@@ -3,6 +3,8 @@ A Responses ``compaction_trigger`` asks for exactly one ``compaction`` output it
 no such item, so the bridge asks the model for a summary in the same call and returns it as the summary-only
 compaction item it already replays on later turns.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 from collections.abc import Mapping
 from typing import Final
@@ -11,11 +13,9 @@ from openai.types.responses.easy_input_message_param import EasyInputMessagePara
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.llms.anthropic.messages.context_management.constants import (
-    COMPACT_DEFAULT_INSTRUCTIONS,
-    COMPACT_NO_TOOL_CALLS_SUFFIX,
-    text_in_summary_tags,
-)
+from litellm.llms.anthropic.messages.context_management.constants import COMPACT_DEFAULT_INSTRUCTIONS, COMPACT_NO_TOOL_CALLS_SUFFIX
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.context_management.constants import text_in_summary_tags
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIOptionalRequestParams
 from litellm.types.utils import Choices, Message, ModelResponse, ModelResponseStream
 
@@ -57,7 +57,7 @@ def summary_from_reply(text: str | None) -> str | None:
     """The text inside the reply's ``<summary>`` block, or the whole reply when the model left the tags out"""
     if not text:
         return None
-    tagged: Final = text_in_summary_tags(text)
+    tagged: Final = _lazy_providers.text_in_summary_tags(text)
     summary: Final = (text if tagged is None else tagged).strip()
     return summary or None
 
@@ -149,3 +149,7 @@ class CompactionSummaryStream:
 
     def reply(self, response: ModelResponse) -> ModelResponse:
         return _compaction_reply(response, self._text, self._llm_provider)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

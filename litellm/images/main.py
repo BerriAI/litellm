@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import asyncio
 import contextvars
 import importlib
@@ -35,7 +37,8 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_request_utils import flatten_form_field_values
 from litellm.litellm_core_utils.mock_functions import mock_image_generation
-from litellm.llms.azure.common_utils import AZURE_V1_API_VERSION, is_azure_openai_v1_base
+if TYPE_CHECKING:
+    from litellm.llms.azure.common_utils import AZURE_V1_API_VERSION, is_azure_openai_v1_base
 from litellm.llms.base_llm import BaseImageEditConfig, BaseImageGenerationConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, handler_for_httpx_client
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -46,10 +49,14 @@ llm_http_handler: BaseLLMHTTPHandler = BaseLLMHTTPHandler()
 from openai.types.audio.transcription_create_params import FileTypes
 
 # BFL handlers
-from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
-from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
-from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
-from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+if TYPE_CHECKING:
+    from litellm.llms.black_forest_labs.image_edit.handler import bfl_image_edit
+if TYPE_CHECKING:
+    from litellm.llms.black_forest_labs.image_generation.handler import bfl_image_generation
+if TYPE_CHECKING:
+    from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
+if TYPE_CHECKING:
+    from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
 from litellm.main import (
     azure_chat_completions,
     base_llm_aiohttp_handler,
@@ -449,7 +456,7 @@ def image_generation(
             api_version = (
                 api_version
                 or litellm.api_version
-                or (AZURE_V1_API_VERSION if is_azure_openai_v1_base(api_base) else get_secret_str("AZURE_API_VERSION"))
+                or (_lazy_providers.AZURE_V1_API_VERSION if _lazy_providers.is_azure_openai_v1_base(api_base) else get_secret_str("AZURE_API_VERSION"))
             )
 
             api_key = (
@@ -582,7 +589,7 @@ def image_generation(
             # Route to BFL-specific handler (polling required)
             if model is None:
                 raise Exception("Model needs to be set for black_forest_labs")
-            return bfl_image_generation.image_generation(
+            return _lazy_providers.bfl_image_generation.image_generation(
                 model=model,
                 prompt=prompt,
                 model_response=model_response,
@@ -645,7 +652,7 @@ def image_generation(
             or custom_llm_provider in litellm.openai_compatible_providers
         ):
             if (
-                missing_key_error := missing_json_provider_key_error(
+                missing_key_error := _lazy_providers.missing_json_provider_key_error(
                     custom_llm_provider,
                     model,
                     api_key or dynamic_api_key,
@@ -655,7 +662,7 @@ def image_generation(
             ) is not None:
                 raise missing_key_error
             if extra_headers is not None and chatgpt_params is None:
-                optional_params["extra_headers"] = with_canonical_authorization(
+                optional_params["extra_headers"] = _lazy_providers.with_canonical_authorization(
                     custom_llm_provider, require_attributes(extra_headers, dict[str, object], "items")
                 )
             # Forward OpenAI organization if present (set by proxy pre-call utils)
@@ -684,7 +691,7 @@ def image_generation(
                         )
                     )
                     if chatgpt_params is not None
-                    else with_canonical_authorization(custom_llm_provider, headers)
+                    else _lazy_providers.with_canonical_authorization(custom_llm_provider, headers)
                 ),
                 litellm_params=litellm_params_dict,
             )
@@ -875,7 +882,7 @@ def image_variation(
         if api_base is None:
             raise ValueError("API base is required for OpenAI image variations")
         if api_key is None and (
-            resolve_openai_workload_identity_config(api_key=api_key, api_base=api_base, litellm_params=litellm_params)
+            _lazy_providers.resolve_openai_workload_identity_config(api_key=api_key, api_base=api_base, litellm_params=litellm_params)
             is None
         ):
             raise ValueError("API key is required for OpenAI image variations")
@@ -1228,7 +1235,7 @@ def image_edit(
             if model is None:
                 raise Exception("Model needs to be set for black_forest_labs")
             image_edit_request_params.update(non_default_params)
-            return bfl_image_edit.image_edit(
+            return _lazy_providers.bfl_image_edit.image_edit(
                 model=model,
                 image=images,
                 prompt=prompt,

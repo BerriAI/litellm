@@ -5,6 +5,8 @@ and each team's share converts to a normalized-tokens-per-minute ceiling through
 model's Azure sizing row, so the proxy enforces the split instead of an operator hand
 converting PTUs to ``model_tpm_limit``.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,12 +15,9 @@ from typing import Final, Generic, TypeAlias, TypeVar
 
 from litellm.litellm_core_utils.ptu_pricing import parsed_ptu_shares, ptu_terms
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, team_may_use_deployment
-from litellm.llms.azure.ptu_capacity import (
-    PTUCapacity,
-    deployment_ptu_capacity,
-    is_azure_deployment,
-    is_str_keyed_mapping,
-)
+from litellm.llms.azure.ptu_capacity import PTUCapacity
+if TYPE_CHECKING:
+    from litellm.llms.azure.ptu_capacity import deployment_ptu_capacity, is_azure_deployment, is_str_keyed_mapping
 
 _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 WildcardRoute: TypeAlias = Callable[[str], Sequence[Mapping[str, object]]]
@@ -49,7 +48,7 @@ def _deployment_shares(deployment: Mapping[str, object]) -> Mapping[str, int] | 
     split whose terms are missing still serves only the teams it names rather than everyone.
     """
     model_info: Final = deployment.get("model_info")
-    if not is_str_keyed_mapping(model_info):
+    if not _lazy_providers.is_str_keyed_mapping(model_info):
         return None
     return parsed_ptu_shares(model_info.get("ptu_shares"))
 
@@ -128,7 +127,7 @@ def team_ptu_ceiling(
         for deployment in model_group_deployments(deployments, model_group)
         if (shares := _deployment_shares(deployment)) is not None
         and team_id in shares
-        and (capacity := deployment_ptu_capacity(deployment)) is not None
+        and (capacity := _lazy_providers.deployment_ptu_capacity(deployment)) is not None
     )
     if not priced:
         return None
@@ -149,7 +148,7 @@ def model_group_deployments(deployments: Sequence[_DeploymentT], model_group: st
         for deployment in deployments
         if deployment.get("model_name") == model_group
         or (
-            is_str_keyed_mapping(model_info := deployment.get("model_info"))
+            _lazy_providers.is_str_keyed_mapping(model_info := deployment.get("model_info"))
             and model_info.get("team_public_model_name") == model_group
         )
     )
@@ -157,17 +156,17 @@ def model_group_deployments(deployments: Sequence[_DeploymentT], model_group: st
 
 def _deployment_id(deployment: Mapping[str, object]) -> object:
     model_info: Final = deployment.get("model_info")
-    return model_info.get("id") if is_str_keyed_mapping(model_info) else None
+    return model_info.get("id") if _lazy_providers.is_str_keyed_mapping(model_info) else None
 
 
 def _provider_model(deployment: Mapping[str, object]) -> object:
     litellm_params: Final = deployment.get("litellm_params")
-    return litellm_params.get("model") if is_str_keyed_mapping(litellm_params) else None
+    return litellm_params.get("model") if _lazy_providers.is_str_keyed_mapping(litellm_params) else None
 
 
 def _deployment_model_group(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = deployment.get("model_info")
-    public_name: Final = model_info.get("team_public_model_name") if is_str_keyed_mapping(model_info) else None
+    public_name: Final = model_info.get("team_public_model_name") if _lazy_providers.is_str_keyed_mapping(model_info) else None
     if isinstance(public_name, str):
         return public_name
     model_name: Final = deployment.get("model_name")
@@ -221,7 +220,7 @@ def _model_group_of(
 
 def _deployment_owner(deployment: Mapping[str, object]) -> object:
     model_info: Final = deployment.get("model_info")
-    return model_info.get("team_id") if is_str_keyed_mapping(model_info) else None
+    return model_info.get("team_id") if _lazy_providers.is_str_keyed_mapping(model_info) else None
 
 
 def team_servable_deployments(deployments: Sequence[_DeploymentT], team_id: str) -> tuple[_DeploymentT, ...]:
@@ -240,10 +239,10 @@ def model_group_ptu_capacity(deployments: Sequence[Mapping[str, object]], day: d
         (
             capacity
             for deployment in deployments
-            if is_str_keyed_mapping(model_info := deployment.get("model_info"))
+            if _lazy_providers.is_str_keyed_mapping(model_info := deployment.get("model_info"))
             and (terms := ptu_terms(model_info)) is not None
             and terms.is_active_on(day)
-            and (capacity := deployment_ptu_capacity(deployment)) is not None
+            and (capacity := _lazy_providers.deployment_ptu_capacity(deployment)) is not None
         ),
         None,
     )
@@ -257,9 +256,9 @@ def ptu_capacity_warning(model_name: str, deployment: Mapping[str, object]) -> s
     provider only ever used the flat-cost rollup, which needs no sizing.
     """
     model_info: Final = deployment.get("model_info")
-    if not is_str_keyed_mapping(model_info) or ptu_terms(model_info) is None:
+    if not _lazy_providers.is_str_keyed_mapping(model_info) or ptu_terms(model_info) is None:
         return None
-    if deployment_ptu_capacity(deployment) is not None:
+    if _lazy_providers.deployment_ptu_capacity(deployment) is not None:
         return None
     has_shares: Final = model_info.get("ptu_shares") is not None
     if has_shares:
@@ -267,9 +266,13 @@ def ptu_capacity_warning(model_name: str, deployment: Mapping[str, object]) -> s
             f"PTU deployment '{model_name}' has no Azure sizing row for its model, so its PTU shares set no "
             "team ceiling and its usage reports no PTU hours; set model_info.base_model to the Azure model name"
         )
-    if is_azure_deployment(deployment):
+    if _lazy_providers.is_azure_deployment(deployment):
         return (
             f"PTU deployment '{model_name}' has no Azure sizing row for its model, so its usage reports no "
             "PTU hours; set model_info.base_model to the Azure model name"
         )
     return None
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

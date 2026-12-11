@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import asyncio
 import json
 import re
@@ -27,7 +29,8 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extr
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
-from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
+if TYPE_CHECKING:
+    from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.databricks import DatabricksTool
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
@@ -1080,7 +1083,7 @@ def convert_to_model_response_object(
                 if k not in _MODEL_RESPONSE_FIELDS:
                     setattr(model_response_object, k, v)
 
-            ollama_ids: Final = OllamaResponseIdNormalizer()
+            ollama_ids: Final = _lazy_providers.OllamaResponseIdNormalizer()
             ollama_ids.observe(model_response_object)
             return ollama_ids.apply(model_response_object)
         elif response_type == "embedding" and (
@@ -1243,3 +1246,7 @@ def convert_to_model_response_object(
         # (a rate limit) would otherwise decide how this one is classified.
         own_traceback: Final = "".join(traceback.format_exception(type(e), e, e.__traceback__, chain=False))
         raise Exception(f"Invalid response object {own_traceback}\n\nreceived_args={received_args}")
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

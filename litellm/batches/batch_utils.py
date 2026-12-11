@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,12 +21,10 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json
 from litellm.litellm_core_utils.file_id_codec import get_original_file_id, is_base64_encoded_unified_file_id
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
-from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
-from litellm.llms.vertex_ai.batches.transformation import (
-    is_native_vertex_batch_output_row,
-    native_vertex_batch_row_model,
-    native_vertex_batch_row_stats,
-)
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.batches.transformation import is_native_vertex_batch_output_row, native_vertex_batch_row_model, native_vertex_batch_row_stats
 from litellm.types.llms.openai import Batch, BatchInputFormat
 from litellm.types.utils import ModelInfo, Usage
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
@@ -97,7 +97,7 @@ def _uses_native_vertex_output(
         return False
     if model_name and litellm.disable_vertex_batch_output_transformation:
         return True
-    return first_row is not None and is_native_vertex_batch_output_row(first_row)
+    return first_row is not None and _lazy_providers.is_native_vertex_batch_output_row(first_row)
 
 
 async def calculate_batch_cost_and_usage(
@@ -534,8 +534,8 @@ def calculate_vertex_ai_batch_cost_and_usage(
 
     observations: Final = tuple(
         (
-            native_vertex_batch_row_model(row, model_name),
-            native_vertex_batch_row_stats(
+            _lazy_providers.native_vertex_batch_row_model(row, model_name),
+            _lazy_providers.native_vertex_batch_row_stats(
                 row,
                 model_name,
                 model_info=model_info,
@@ -916,7 +916,7 @@ def _get_batch_job_usage_from_response_body(
         from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
         titan_usage: Final = (
-            titan_embedding_usage_from_batch_output(response_body) if custom_llm_provider == "bedrock" else None
+            _lazy_providers.titan_embedding_usage_from_batch_output(response_body) if custom_llm_provider == "bedrock" else None
         )
         if titan_usage is not None:
             return titan_usage
@@ -1008,3 +1008,7 @@ def _batch_response_was_successful(
         if custom_llm_provider == "anthropic"
         else response.get("status_code") == 200
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

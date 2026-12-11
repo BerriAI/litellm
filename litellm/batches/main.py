@@ -9,6 +9,8 @@ https://platform.openai.com/docs/api-reference/batch
 - list_batch()
 
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextvars
@@ -26,14 +28,19 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import logging_obj_of, optional_str
 from litellm.litellm_core_utils.core_helpers import callable_of, float_of, require_attributes, str_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
-from litellm.llms.azure.batches.handler import AzureBatchesAPI
-from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
+if TYPE_CHECKING:
+    from litellm.llms.azure.batches.handler import AzureBatchesAPI
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.llms.openai.openai import OpenAIBatchesAPI
+if TYPE_CHECKING:
+    from litellm.llms.openai.openai import OpenAIBatchesAPI
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
-from litellm.llms.xai.batches.handler import XAIBatchesHandler
+if TYPE_CHECKING:
+    from litellm.llms.xai.batches.handler import XAIBatchesHandler
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     CancelBatchRequest,
@@ -60,11 +67,7 @@ from litellm.utils import (
 )
 
 ####### ENVIRONMENT VARIABLES ###################
-openai_batches_instance: Final = OpenAIBatchesAPI()
-azure_batches_instance: Final = AzureBatchesAPI()
 vertex_ai_batches_instance: Final = VertexAIBatchPrediction(gcs_bucket_name="")
-anthropic_batches_instance: Final = AnthropicBatchesHandler()
-xai_batches_instance: Final = XAIBatchesHandler()
 _EXTRA_BODY: Final = TypeAdapter(object)
 base_llm_http_handler = BaseLLMHTTPHandler()
 #################################################
@@ -279,7 +282,7 @@ def create_batch(
             )
             return response
         if custom_llm_provider == LlmProviders.XAI.value:
-            return xai_batches_instance.create_batch(
+            return _lazy_providers.xai_batches_instance.create_batch(
                 _is_async=_is_async,
                 create_batch_data=_create_batch_request,
                 api_base=optional_params.api_base,
@@ -310,7 +313,7 @@ def create_batch(
                 or os.getenv("OPENAI_API_KEY")
             )
 
-            response = openai_batches_instance.create_batch(
+            response = _lazy_providers.openai_batches_instance.create_batch(
                 api_base=api_base,
                 api_key=api_key,
                 organization=organization,
@@ -338,7 +341,7 @@ def create_batch(
             else:
                 get_secret_str("AZURE_AD_TOKEN")
 
-            response = azure_batches_instance.create_batch(
+            response = _lazy_providers.azure_batches_instance.create_batch(
                 _is_async=_is_async,
                 api_base=api_base,
                 api_key=api_key,
@@ -443,7 +446,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
     logging_obj: LiteLLMLoggingObj | None = None,
 ):
     if custom_llm_provider == LlmProviders.XAI.value:
-        return xai_batches_instance.retrieve_batch(
+        return _lazy_providers.xai_batches_instance.retrieve_batch(
             _is_async=_is_async,
             batch_id=batch_id,
             api_base=optional_params.api_base,
@@ -474,7 +477,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
             or os.getenv("OPENAI_API_KEY")
         )
 
-        response = openai_batches_instance.retrieve_batch(
+        response = _lazy_providers.openai_batches_instance.retrieve_batch(
             _is_async=_is_async,
             retrieve_batch_data=_retrieve_batch_request,
             api_base=api_base,
@@ -502,7 +505,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
         else:
             get_secret_str("AZURE_AD_TOKEN")
 
-        response = azure_batches_instance.retrieve_batch(
+        response = _lazy_providers.azure_batches_instance.retrieve_batch(
             _is_async=_is_async,
             api_base=api_base,
             api_key=api_key,
@@ -543,7 +546,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
         api_key = optional_params.api_key or litellm.api_key or litellm.azure_key or get_secret_str("ANTHROPIC_API_KEY")
 
         batch_params: Final = dict(litellm_params)
-        response = anthropic_batches_instance.retrieve_batch(
+        response = _lazy_providers.anthropic_batches_instance.retrieve_batch(
             _is_async=_is_async,
             batch_id=batch_id,
             api_base=api_base,
@@ -643,7 +646,7 @@ def retrieve_batch(
                 )
                 async_kwargs: Final = {key: value for key, value in kwargs.items() if key not in dropped_keys}
 
-                return BedrockBatchesHandler.handle_async_invoke_status(
+                return _lazy_providers.BedrockBatchesHandler.handle_async_invoke_status(
                     batch_id=batch_id,
                     aws_region_name=str_param(kwargs, "aws_region_name") or "us-east-1",
                     logging_obj=litellm_logging_obj,
@@ -653,7 +656,7 @@ def retrieve_batch(
                 mij_kwargs: Final = kwargs.copy()
                 mij_kwargs.pop("aws_region_name", None)
 
-                return BedrockBatchesHandler.handle_model_invocation_job_status(
+                return _lazy_providers.BedrockBatchesHandler.handle_model_invocation_job_status(
                     batch_id=batch_id,
                     aws_region_name=str_param(kwargs, "aws_region_name"),
                     logging_obj=litellm_logging_obj,
@@ -801,7 +804,7 @@ def list_batches(
 
         _is_async: Final = kwargs.pop("alist_batches", False) is True
         if custom_llm_provider == LlmProviders.XAI.value:
-            return xai_batches_instance.list_batches(
+            return _lazy_providers.xai_batches_instance.list_batches(
                 _is_async=_is_async,
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
@@ -825,7 +828,7 @@ def list_batches(
                 or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
             )
 
-            response = openai_batches_instance.list_batches(
+            response = _lazy_providers.openai_batches_instance.list_batches(
                 _is_async=_is_async,
                 after=after,
                 limit=limit,
@@ -854,7 +857,7 @@ def list_batches(
             else:
                 get_secret_str("AZURE_AD_TOKEN")
 
-            response = azure_batches_instance.list_batches(
+            response = _lazy_providers.azure_batches_instance.list_batches(
                 _is_async=_is_async,
                 api_base=api_base,
                 api_key=api_key,
@@ -1004,7 +1007,7 @@ def cancel_batch(
 
         _is_async: Final = kwargs.pop("acancel_batch", False) is True
         if custom_llm_provider == LlmProviders.XAI.value:
-            return xai_batches_instance.cancel_batch(
+            return _lazy_providers.xai_batches_instance.cancel_batch(
                 _is_async=_is_async,
                 batch_id=batch_id,
                 api_base=optional_params.api_base,
@@ -1025,7 +1028,7 @@ def cancel_batch(
             )
             api_key = optional_params.api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
 
-            response = openai_batches_instance.cancel_batch(
+            response = _lazy_providers.openai_batches_instance.cancel_batch(
                 _is_async=_is_async,
                 cancel_batch_data=_cancel_batch_request,
                 api_base=api_base,
@@ -1053,7 +1056,7 @@ def cancel_batch(
             else:
                 get_secret_str("AZURE_AD_TOKEN")
 
-            response = azure_batches_instance.cancel_batch(
+            response = _lazy_providers.azure_batches_instance.cancel_batch(
                 _is_async=_is_async,
                 api_base=api_base,
                 api_key=api_key,
@@ -1085,7 +1088,7 @@ def cancel_batch(
             )
         elif custom_llm_provider == "bedrock":
             response = require_attributes(
-                callable_of(BedrockBatchesHandler.cancel_batch)(batch_id=batch_id, **kwargs),
+                callable_of(_lazy_providers.BedrockBatchesHandler.cancel_batch)(batch_id=batch_id, **kwargs),
                 LiteLLMBatch,
                 "id",
             )
@@ -1215,3 +1218,7 @@ def _handle_async_invoke_status(
     with concurrent.futures.ThreadPoolExecutor() as executor:
         future: Final = executor.submit(run_in_thread)
         return future.result()
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 # +-----------------------------------------------+
 # |                                               |
 # |           Give Feedback / Get Help            |
@@ -33,10 +35,8 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
-from litellm.llms.vertex_ai.common_utils import (
-    redact_vertex_ai_metadata_from_litellm_params,
-    redact_vertex_ai_metadata_from_logged_object,
-)
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.common_utils import redact_vertex_ai_metadata_from_litellm_params, redact_vertex_ai_metadata_from_logged_object
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
@@ -785,7 +785,7 @@ def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[st
 
 def _redact_prompt_derived_fields(response: object) -> None:
     _drop_prompt_derived_fields(response)
-    redact_vertex_ai_metadata_from_logged_object(response)
+    _lazy_providers.redact_vertex_ai_metadata_from_logged_object(response)
 
 
 def _redact_responses_api_output(output_items: Iterable[object]) -> None:
@@ -984,7 +984,7 @@ def _redact_standard_logging_object(
             standard_logging_object["response"] = _redacted_responses_api_response(
                 response, redact_instructions=redact_shared_fields
             )
-            redact_vertex_ai_metadata_from_logged_object(standard_logging_object["response"])
+            _lazy_providers.redact_vertex_ai_metadata_from_logged_object(standard_logging_object["response"])
         elif isinstance(response, dict) and "choices" in response:
             # ModelResponse dict format - redact content in choices
             if isinstance(response.get("choices"), list):
@@ -1130,7 +1130,7 @@ def perform_redaction(
         model_call_details["standard_logging_object"] = _redact_standard_logging_object(
             standard_logging_object, redact_shared_fields=redact_streaming_responses
         )
-    redact_vertex_ai_metadata_from_litellm_params(model_call_details)
+    _lazy_providers.redact_vertex_ai_metadata_from_litellm_params(model_call_details)
 
     # Redact streaming response
     if redact_streaming_responses and model_call_details.get("stream", False) is True:
@@ -1300,3 +1300,7 @@ def redact_user_api_key_info(metadata: dict) -> dict[str, object]:
             new_metadata[k] = v
 
     return new_metadata
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

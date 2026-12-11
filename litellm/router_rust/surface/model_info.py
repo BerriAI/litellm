@@ -20,6 +20,8 @@ first (the alias map is the registry's live Python objects), the cache of discov
 configured ``max_input_tokens`` read (a value echoed from the loaded cost map is skipped), and the
 response headers.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import builtins
 import dataclasses
@@ -54,7 +56,8 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_supported_reasoning_efforts,
 )
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.redis.stores.router_usage import RouterUsage, UsageCounter
 from litellm.router_python_host import python_host
 from litellm.router_utils.model_group_pricing import deployment_pricing
@@ -438,7 +441,7 @@ class HostModelInfo:
                         if team_may_use_deployment(_configured_model_info(deployment).get("team_id"), group.team_id)  # pyright: ignore[reportArgumentType]  # the configured team id
                         else []
                     ),
-                    "supports_fast_mode": AnthropicModelInfo.supports_fast_mode(litellm_model, llm_provider),
+                    "supports_fast_mode": _lazy_providers.AnthropicModelInfo.supports_fast_mode(litellm_model, llm_provider),
                     "reasoning_efforts": None if efforts is None else list(efforts),
                 }
             case "group_seed":
@@ -1001,3 +1004,7 @@ class HostModelInfo:
             remaining_usage: Final = await self._core_get_remaining_model_group_usage(model_group)
             apply_remaining_usage_headers(additional_headers, remaining_usage)
         return response
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

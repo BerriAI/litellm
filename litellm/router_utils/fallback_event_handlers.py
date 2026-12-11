@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -14,7 +16,8 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.openai.common_utils import create_may_already_exist
+if TYPE_CHECKING:
+    from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.router import (
     FallbackSkipReason,
@@ -321,7 +324,7 @@ NON_IDEMPOTENT_CREATE_FUNCTION_NAMES: Final = frozenset({"_acreate_file", "_acre
 
 
 def is_create_that_may_already_exist(function_name: str, error: BaseException) -> bool:
-    return function_name in NON_IDEMPOTENT_CREATE_FUNCTION_NAMES and create_may_already_exist(error)
+    return function_name in NON_IDEMPOTENT_CREATE_FUNCTION_NAMES and _lazy_providers.create_may_already_exist(error)
 
 
 def log_create_not_resent(model_group: str | None) -> None:
@@ -488,3 +491,7 @@ def check_non_standard_fallback_format(fallbacks: Sequence[object] | None) -> bo
 
 
 _check_non_standard_fallback_format = check_non_standard_fallback_format
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

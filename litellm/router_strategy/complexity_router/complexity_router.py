@@ -15,6 +15,8 @@ Inspired by ClawRouter: https://github.com/BlockRunAI/ClawRouter
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import hashlib
@@ -82,7 +84,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     request_contains_image_content,
 )
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
-from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
@@ -2636,7 +2639,7 @@ class ComplexityRouter(CustomLogger):
         return (
             None
             if any(
-                is_claude_code_user_agent(user_agent)
+                _lazy_providers.is_claude_code_user_agent(user_agent)
                 for metadata in (self._iter_metadata_dicts(request_kwargs) if request_kwargs is not None else ())
                 if isinstance(user_agent := metadata.get("user_agent"), str)
             )
@@ -5188,3 +5191,7 @@ class ComplexityRouter(CustomLogger):
             litellm_params=tier_litellm_params,
             routing_decision=_with_classifier_forecast(routing_decision, outcome),
         )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

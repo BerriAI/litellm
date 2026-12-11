@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
@@ -226,7 +228,8 @@ from litellm.litellm_core_utils.tool_fields import (
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.containers.main import ContainerObject
@@ -2506,7 +2509,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
         return {
-            name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
+            name: REDACTED_HEADER_VALUE if _lazy_providers.is_vertex_labels_header(name) else value for name, value in masked.items()
         }
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}):
@@ -9958,3 +9961,7 @@ def create_dummy_standard_logging_payload() -> StandardLoggingPayload:
         model_parameters={"stream": True},
         hidden_params=hidden_params,
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

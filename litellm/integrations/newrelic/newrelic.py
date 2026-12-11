@@ -41,6 +41,8 @@ Usage - Proxy Server (config.yaml):
     # Ensure New Relic agent is initialized (use newrelic-admin or initialize manually)
     # newrelic-admin run-program python your_app.py
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import json
 import os
@@ -56,7 +58,8 @@ from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, has_attributes, require_attributes
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
-from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
 from litellm.types.integrations.newrelic import NewRelicInitParams
 from litellm.types.utils import Message, ModelResponse, StandardLoggingPayload
@@ -507,7 +510,7 @@ class NewRelicLogger(CustomLogger):
         content: Final = message.get("content")
 
         # Handle tool calls
-        if tool_calls := tool_calls_with_server_tool_calls(message):
+        if tool_calls := _lazy_providers.tool_calls_with_server_tool_calls(message):
             try:
                 return json.dumps([tool_call.model_dump() for tool_call in tool_calls])
             except Exception:
@@ -938,3 +941,7 @@ class NewRelicLogger(CustomLogger):
         except Exception as e:
             verbose_logger.warning("Error in New Relic async_log_failure_event: %s", e)
             self.handle_callback_failure("newrelic")
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

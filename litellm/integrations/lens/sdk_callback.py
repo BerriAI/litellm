@@ -1,4 +1,6 @@
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import inspect
@@ -33,7 +35,8 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of, string_field
-from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import LLMResponseTypes, StandardLoggingPayloadErrorInformation
 
@@ -58,7 +61,7 @@ _IDENTITY: Final = MappingProxyType(
 
 def _is_claude_session_title(kwargs: Mapping[str, object]) -> bool:
     request: Final = as_str_mapping(message_field(kwargs.get("litellm_params"), "proxy_server_request")) or {}
-    if not is_claude_code_user_agent(get_nested_value(request, "headers.user-agent", "") or ""):
+    if not _lazy_providers.is_claude_code_user_agent(get_nested_value(request, "headers.user-agent", "") or ""):
         return False
     properties: Final = as_str_mapping(get_nested_value(request, "body.output_config.format.schema.properties", {}))
     if properties is None or len(properties) != 1 or "title" not in properties:
@@ -404,3 +407,7 @@ class LensLogger(OpenTelemetry):
                 self._queue_owner_export(policy, export, user_api_key_dict.parent_otel_span)
             else:
                 await export()
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

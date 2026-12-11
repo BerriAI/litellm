@@ -8,6 +8,8 @@ Supported for both `v1/chat/completions` (via the prompt-management hook) and
 `v1/messages` (via `apply_to_anthropic_messages_request`).
 
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import bisect
 import copy
@@ -38,11 +40,8 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
     without_prompt_cache_breakpoints,
 )
-from litellm.llms.anthropic.common_utils import (
-    is_claude_code_one_shot_subagent_request,
-    supports_anthropic_cache_control,
-    tool_call_is_rebuilt_as_server_tool_use,
-)
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import is_claude_code_one_shot_subagent_request, supports_anthropic_cache_control, tool_call_is_rebuilt_as_server_tool_use
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
@@ -611,7 +610,7 @@ def _server_tool_call_ids_without_a_kept_result(message: object) -> Iterator[str
         tool_call_id
         for tool_call in tool_calls
         if (tool_call_id := _server_tool_call_id(tool_call)) is not None
-        and not tool_call_is_rebuilt_as_server_tool_use(tool_call_id, provider_specific_fields)
+        and not _lazy_providers.tool_call_is_rebuilt_as_server_tool_use(tool_call_id, provider_specific_fields)
     )
 
 
@@ -1607,7 +1606,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         if litellm.enable_anthropic_prompt_caching is not True and enable_prompt_caching is not True:
             return []
 
-        if not supports_anthropic_cache_control(model, custom_llm_provider, model_info):
+        if not _lazy_providers.supports_anthropic_cache_control(model, custom_llm_provider, model_info):
             return []
 
         if AnthropicCacheControlHook._request_has_cache_control(
@@ -1615,7 +1614,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         ):
             return []
 
-        if is_claude_code_one_shot_subagent_request(
+        if _lazy_providers.is_claude_code_one_shot_subagent_request(
             messages, system, tools, AnthropicCacheControlHook._request_user_agent(request_kwargs)
         ):
             return []
@@ -2014,3 +2013,7 @@ def messages_within_reserved_cache_control_cap(
             MAX_CACHE_CONTROL_BLOCKS,
         )
     return kept
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

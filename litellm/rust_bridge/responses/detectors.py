@@ -1,6 +1,8 @@
 """Detectors for Python-only Responses behavior."""
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 from collections.abc import Mapping, Sequence
 from itertools import accumulate, chain, repeat, takewhile
@@ -9,7 +11,8 @@ from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # tool lists stay
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.llms.opencode.common_utils import is_opencode_api_base
+if TYPE_CHECKING:
+    from litellm.llms.opencode.common_utils import is_opencode_api_base
 from litellm.rust_bridge.detectors import api_base, call_callbacks, overridden, present
 from litellm.rust_bridge.public_call import NativeCall, optional_mapping, optional_sequence, optional_str
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
@@ -27,7 +30,7 @@ def client_headers(request: NativeCall) -> bool:
 
 def provider_affinity(request: NativeCall) -> bool:
     """Python validates and fills the affinity header from the session ID."""
-    return present(request, "provider_affinity_header") or is_opencode_api_base(api_base(request))
+    return present(request, "provider_affinity_header") or _lazy_providers.is_opencode_api_base(api_base(request))
 
 
 def text_format(request: NativeCall) -> bool:
@@ -223,3 +226,7 @@ def encoded_item_ids(request: NativeCall) -> bool:
 def deployment_hook(request: NativeCall) -> bool:
     """The sync Responses handler runs deployment hooks that native currently skips."""
     return overridden("async_pre_call_deployment_hook", call_callbacks(request))
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

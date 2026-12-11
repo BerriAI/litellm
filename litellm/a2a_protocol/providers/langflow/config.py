@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from collections.abc import AsyncIterator
 
 from litellm.a2a_protocol.litellm_completion_bridge.handler import (
@@ -5,7 +7,8 @@ from litellm.a2a_protocol.litellm_completion_bridge.handler import (
     A2ACompletionBridgeHandler,
 )
 from litellm.a2a_protocol.providers.base import BaseA2AProviderConfig
-from litellm.llms.langflow.a2a import merge_a2a_session_into_litellm_params
+if TYPE_CHECKING:
+    from litellm.llms.langflow.a2a import merge_a2a_session_into_litellm_params
 
 
 class LangFlowA2AConfig(BaseA2AProviderConfig):
@@ -24,7 +27,7 @@ class LangFlowA2AConfig(BaseA2AProviderConfig):
             raise ValueError(
                 "litellm_params is required for LangFlowA2AConfig (must contain custom_llm_provider and model)"
             )
-        litellm_params = merge_a2a_session_into_litellm_params(
+        litellm_params = _lazy_providers.merge_a2a_session_into_litellm_params(
             litellm_params, params, litellm_params.get(A2A_USER_API_KEY_HASH_PARAM)
         )
         return await A2ACompletionBridgeHandler.handle_non_streaming(
@@ -47,7 +50,7 @@ class LangFlowA2AConfig(BaseA2AProviderConfig):
             raise ValueError(
                 "litellm_params is required for LangFlowA2AConfig (must contain custom_llm_provider and model)"
             )
-        litellm_params = merge_a2a_session_into_litellm_params(
+        litellm_params = _lazy_providers.merge_a2a_session_into_litellm_params(
             litellm_params, params, litellm_params.get(A2A_USER_API_KEY_HASH_PARAM)
         )
         async for chunk in A2ACompletionBridgeHandler.handle_streaming(
@@ -58,3 +61,7 @@ class LangFlowA2AConfig(BaseA2AProviderConfig):
             _skip_a2a_provider_routing=True,
         ):
             yield chunk
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

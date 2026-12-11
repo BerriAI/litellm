@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 #### What this does ####
 #    On success, logs events to Helicone
 import os
@@ -12,7 +14,8 @@ from litellm.integrations.helicone_mock_client import (
     create_mock_helicone_client,
     should_use_helicone_mock,
 )
-from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall
 
 
@@ -76,7 +79,7 @@ class HeliconeLogger:
         message = choice["message"]
 
         content = []
-        if tool_calls := tool_calls_with_server_tool_calls(message):
+        if tool_calls := _lazy_providers.tool_calls_with_server_tool_calls(message):
             content = [_tool_use_block(tool_call) for tool_call in tool_calls]
         elif "content" in message and message["content"]:
             content = [{"type": "text", "text": message["content"]}]
@@ -221,3 +224,7 @@ class HeliconeLogger:
                 print_verbose(f"Helicone Logging - Error {response.text}")
         except Exception:
             print_verbose(f"Helicone Logging Error - {traceback.format_exc()}")
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

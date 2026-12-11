@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import asyncio
 import contextvars
 import json
@@ -74,11 +76,14 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_deployment_reasoning_effort,
 )
-from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
+if TYPE_CHECKING:
+    from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.llms.openai.common_utils import get_openai_credentials
-from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
+if TYPE_CHECKING:
+    from litellm.llms.openai.common_utils import get_openai_credentials
+if TYPE_CHECKING:
+    from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
 from litellm.responses.bridge_check import is_openai_compatible_backend
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     with_compaction_items_as_summaries,
@@ -130,7 +135,8 @@ else:
     ResponseText = str  # Fallback for ResponseText import
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
-from litellm.llms.openai.data_residency import infer_openai_data_residency
+if TYPE_CHECKING:
+    from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
     params_the_prompt_hook_changed,
@@ -711,7 +717,7 @@ def follows_a_bridged_model_router_turn(
 ) -> bool:
     return (
         custom_llm_provider == "azure_ai"
-        and is_foundry_v1_model_router(model, api_base)
+        and _lazy_providers.is_foundry_v1_model_router(model, api_base)
         and answered_by_the_chat_bridge(previous_response_id)
     )
 
@@ -899,7 +905,7 @@ def _resolve_responses_api_provider_config(
     )
     if provider_config is not None or not _deployment_passes_through_responses(model_info):
         return provider_config
-    return OpenAILikeResponsesConfig()
+    return _lazy_providers.OpenAILikeResponsesConfig()
 
 
 def _with_reasoning_the_backend_accepts(
@@ -1917,7 +1923,7 @@ def responses(
         local_vars["extra_headers"] = provider_headers
 
         affinity_api_base: Final = (
-            get_openai_credentials(api_base=litellm_params.api_base).api_base
+            _lazy_providers.get_openai_credentials(api_base=litellm_params.api_base).api_base
             if custom_llm_provider == "openai"
             else litellm_params.api_base
         )
@@ -2154,7 +2160,7 @@ def responses(
                 "aresponses": _is_async,
                 "litellm_call_id": litellm_call_id,
                 "model_info": kwargs.get("model_info"),
-                "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                "data_residency": _lazy_providers.infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
                 "metadata": (kwargs["litellm_metadata"] if "litellm_metadata" in kwargs else kwargs.get("metadata")),
                 "provider_affinity_header": litellm_params.provider_affinity_header,
             },
@@ -3146,7 +3152,7 @@ def compact_responses(
                 **responses_api_request_params,
                 "custom_llm_provider": custom_llm_provider,
                 "litellm_call_id": litellm_call_id,
-                "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                "data_residency": _lazy_providers.infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
             },
             custom_llm_provider=custom_llm_provider,
         )
@@ -3308,7 +3314,7 @@ async def _aresponses_websocket(
     )
     resolved_model: Final = strip_responses_routing_prefix(provider_model)
 
-    litellm_params_dict["data_residency"] = infer_openai_data_residency(
+    litellm_params_dict["data_residency"] = _lazy_providers.infer_openai_data_residency(
         _custom_llm_provider,
         dynamic_api_base or litellm_params.api_base or litellm.api_base,
     )
@@ -3376,3 +3382,7 @@ async def _aresponses_websocket(
         on_unfinished_turn=responses_ws_on_unfinished_turn,
         **remaining_kwargs,
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

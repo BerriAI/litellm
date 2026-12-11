@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import os
 import threading
 from collections import OrderedDict
@@ -48,7 +50,8 @@ from litellm.litellm_core_utils.service_tier_utils import (
     get_requested_service_tier,
     get_served_service_tier,
 )
-from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params, tool_calls_with_server_tool_calls
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params, tool_calls_with_server_tool_calls
 from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.integrations.otel_span_attributes import SpanAttributes
 from litellm.types.services import ServiceLoggerPayload
@@ -2937,7 +2940,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
                     for choice in choice_views:
                         if choice.get("finish_reason"):
-                            tool_calls = tool_calls_with_server_tool_calls(choice.get("message"))
+                            tool_calls = _lazy_providers.tool_calls_with_server_tool_calls(choice.get("message"))
                             if tool_calls:
                                 kv_pairs = OpenTelemetry._tool_calls_kv_pair(tool_calls)
                                 for key, value in kv_pairs.items():
@@ -3058,7 +3061,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             transformed_msg = {"role": role, "parts": parts}
             if json_contains(msg, "id"):
                 transformed_msg["id"] = subscript(msg, "id")
-            if server_tool_calls := anthropic_server_tool_call_params(msg):
+            if server_tool_calls := _lazy_providers.anthropic_server_tool_call_params(msg):
                 transformed_msg["tool_calls"] = [*server_tool_calls, *spread(msg_fields.get("tool_calls") or ())]
             elif json_contains(msg, "tool_calls"):
                 transformed_msg["tool_calls"] = subscript(msg, "tool_calls")
@@ -3891,3 +3894,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             key=PREPROCESSING_DURATION_MS_ATTRIBUTE,
             value=duration_ms,
         )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

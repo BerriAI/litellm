@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import base64
 import copy
 import os
@@ -45,7 +47,8 @@ from litellm.llms.base_llm.responses.transformation import (
     ReasoningFieldValues,
     ReasoningSummaryLevel,
 )
-from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+if TYPE_CHECKING:
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import (
     AllMessageValues,
     InputTokensDetails,
@@ -1702,12 +1705,12 @@ def _hyphen_runs_longest_first(name: str) -> Iterator[str]:
 
 def _openai_catalog_family(name: str) -> str | None:
     runs: Final = _hyphen_runs_longest_first(name)
-    return next((run for run in runs if OpenAIGPTConfig.is_openai_catalog_model(run)), None)
+    return next((run for run in runs if _lazy_providers.OpenAIGPTConfig.is_openai_catalog_model(run)), None)
 
 
 def _openai_catalog_name(name: str) -> str | None:
     last_segment: Final = name.rsplit("/", 1)[-1]
-    return last_segment if OpenAIGPTConfig.is_openai_catalog_model(last_segment) else None
+    return last_segment if _lazy_providers.OpenAIGPTConfig.is_openai_catalog_model(last_segment) else None
 
 
 def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models: bool) -> str | None:
@@ -1924,3 +1927,7 @@ def chat_reasoning_effort(
         return checked
     effort: Final = None if checked is None else checked.get("effort")
     return effort if isinstance(effort, str) else None
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

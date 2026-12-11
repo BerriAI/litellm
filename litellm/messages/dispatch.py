@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from types import MappingProxyType
@@ -5,9 +7,12 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding sele
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
-from litellm.llms.anthropic.messages.native import handler as main
-from litellm.llms.anthropic.messages.native.utils import provider_messages_config
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native import handler as main
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.utils import provider_messages_config
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
@@ -40,14 +45,14 @@ PythonAmessages: TypeAlias = Callable[..., Awaitable[MessagesResult]]
 def _python_messages() -> PythonMessages:
     return cast(  # cast-ok: forward the original call shape through the legacy handler
         PythonMessages,
-        main.anthropic_messages_handler,  # noqa: TID251  # dispatch boundary owns this Python fallback
+        _lazy_providers.main.anthropic_messages_handler,  # noqa: TID251  # dispatch boundary owns this Python fallback
     )
 
 
 def _python_amessages() -> PythonAmessages:
     return cast(  # cast-ok: forward the original call shape through the Python @client decorator
         PythonAmessages,
-        main.anthropic_messages,  # noqa: TID251  # dispatch boundary owns this Python fallback
+        _lazy_providers.main.anthropic_messages,  # noqa: TID251  # dispatch boundary owns this Python fallback
     )
 
 
@@ -108,17 +113,17 @@ def _route_target(
     compacting: bool,
     stop_sequences: Sequence[str] | None = None,
 ) -> Target:
-    if provider_messages_config(model, provider, api_base) is not None:
+    if _lazy_providers.provider_messages_config(model, provider, api_base) is not None:
         return Target.MESSAGES
-    if main._deployment_passes_through_anthropic_messages(model_info):  # pyright: ignore[reportPrivateUsage]  # the handler's own passthrough opt-in
+    if _lazy_providers.main._deployment_passes_through_anthropic_messages(model_info):  # pyright: ignore[reportPrivateUsage]  # the handler's own passthrough opt-in
         return Target.MESSAGES_PASSTHROUGH
-    if not compacting and main._should_route_to_responses_api(  # pyright: ignore[reportPrivateUsage]  # the handler's own translation choice
+    if not compacting and _lazy_providers.main._should_route_to_responses_api(  # pyright: ignore[reportPrivateUsage]  # the handler's own translation choice
         provider,
         requested_model,
         model,
         model_info,
         stop_sequences=stop_sequences,
-        native_deferred_tools=usable_deferred_tools_mode(model_info, provider) == "native",
+        native_deferred_tools=_lazy_providers.usable_deferred_tools_mode(model_info, provider) == "native",
     ):
         return Target.RESPONSES
     return Target.CHAT_COMPLETIONS
@@ -287,3 +292,7 @@ anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__
 anthropic_messages_handler.__wrapped__ = _PYTHON_MESSAGES  # pyright: ignore[reportFunctionMemberAccess]  # inspect.signature follows __wrapped__ to the legacy signature
 anthropic_messages.__doc__ = _PYTHON_AMESSAGES.__doc__
 anthropic_messages.__wrapped__ = _PYTHON_AMESSAGES  # pyright: ignore[reportFunctionMemberAccess]  # inspect.signature follows __wrapped__ to the legacy signature
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

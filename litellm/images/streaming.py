@@ -1,4 +1,6 @@
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import datetime
@@ -22,7 +24,8 @@ from typing_extensions import TypedDict
 
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
-from litellm.llms.openai.common_utils import OpenAIError
+if TYPE_CHECKING:
+    from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.utils import ImageObject, ImageResponse
 
 _STREAM_FLAG: Final = TypeAdapter(bool)
@@ -113,7 +116,7 @@ def _event_from_sse_data(line: str) -> BaseModel | None:
     payload: Final = _EVENT_PAYLOAD.validate_python(json.loads(data))
     error: Final = payload.get("error")
     if error is not None or payload.get("type") == "error":
-        raise OpenAIError(status_code=500, message=json.dumps(payload if error is None else error))
+        raise _lazy_providers.OpenAIError(status_code=500, message=json.dumps(payload if error is None else error))
     event_type: Final = payload.get("type")
     known_event: Final = _KNOWN_EVENTS.get(event_type) if isinstance(event_type, str) else None
     if known_event is None:
@@ -177,7 +180,7 @@ def _now() -> datetime.datetime:
 
 
 def _ended_before_completion() -> OpenAIError:
-    return OpenAIError(status_code=502, message="The image stream ended before its completed event")
+    return _lazy_providers.OpenAIError(status_code=502, message="The image stream ended before its completed event")
 
 
 class ImageStream:
@@ -381,3 +384,7 @@ def openai_image_generation_async_stream(
         logging_obj=logging_obj,
         map_exception=map_exception,
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

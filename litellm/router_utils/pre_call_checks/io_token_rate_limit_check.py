@@ -10,6 +10,8 @@ Used by ModelRateLimitingCheck when a deployment sets itpm/otpm.
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextlib
@@ -44,7 +46,8 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_RESERVED_KEY,
 )
 from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
-from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+if TYPE_CHECKING:
+    from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
 from litellm.utils import get_utc_datetime
@@ -164,7 +167,7 @@ def without_io_token_limits(deployment: Mapping[str, object]) -> Mapping[str, ob
 
 
 def _without_io_token_limit_keys(section: object) -> object:
-    if not is_str_keyed_mapping(section):
+    if not _lazy_providers.is_str_keyed_mapping(section):
         return section
     return {key: value for key, value in section.items() if key not in _IO_TOKEN_LIMIT_KEYS}
 
@@ -183,8 +186,8 @@ def _get_counters(deployment: dict, current_minute: str) -> tuple[UsageCounter, 
 
 
 def _served_model(deployment: object) -> str:
-    params: Final = deployment.get("litellm_params") if is_str_keyed_mapping(deployment) else None
-    served: Final = params.get("model") if is_str_keyed_mapping(params) else None
+    params: Final = deployment.get("litellm_params") if _lazy_providers.is_str_keyed_mapping(deployment) else None
+    served: Final = params.get("model") if _lazy_providers.is_str_keyed_mapping(params) else None
     return served if isinstance(served, str) else ""
 
 
@@ -252,7 +255,7 @@ def _deployment_output_cap(request_kwargs: Mapping[str, object] | None, deployme
     params: Final = deployment.get("litellm_params")
     return (
         _explicit_max_tokens(params, _sent_deployment_cap_keys(request_kwargs))
-        if is_str_keyed_mapping(params)
+        if _lazy_providers.is_str_keyed_mapping(params)
         else None
     )
 
@@ -293,7 +296,7 @@ TPM_COUNTS_CACHED_TOKENS_KEY: Final = "tpm_counts_cached_tokens"
 
 
 def _usage_field(container: object, name: str) -> object:
-    if is_str_keyed_mapping(container):
+    if _lazy_providers.is_str_keyed_mapping(container):
         return container.get(name)
     return getattr(container, name, None)
 
@@ -1104,3 +1107,7 @@ def build_io_token_rate_limit_headers(
         headers["x-ratelimit-remaining-output-tokens"] = max(0, otpm_limit - usage)
         headers["x-ratelimit-reset-output-tokens"] = reset
     return headers
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

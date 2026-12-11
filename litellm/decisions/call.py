@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -43,11 +45,8 @@ from litellm.llms.base_llm.decisions.transformation import (
     without_raw_prompt_cache_breakpoints,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.llms.openai.decisions.transformation import (
-    ir_to_openai_response,
-    openai_input_to_ir,
-    openai_request_to_ir,
-)
+if TYPE_CHECKING:
+    from litellm.llms.openai.decisions.transformation import ir_to_openai_response, openai_input_to_ir, openai_request_to_ir
 from litellm.types.decisions import (
     DecisionQuestion,
     DecisionsAsset,
@@ -350,7 +349,7 @@ def _ir_request(
                 systemone_request_to_ir(request), safety_identifier=safety_identifier, drop_params=drop_params
             )
         case OpenAIDecisionRequestBody():
-            return replace(openai_request_to_ir(request), drop_params=drop_params)
+            return replace(_lazy_providers.openai_request_to_ir(request), drop_params=drop_params)
         case _:
             assert_never(request)
 
@@ -457,7 +456,7 @@ def deployment_refuses_media(
 
 def routed_decision_input(request_input: object) -> DecisionsIRState | DecisionsIRMessages | None:
     try:
-        return openai_input_to_ir(
+        return _lazy_providers.openai_input_to_ir(
             _OPENAI_INPUT_ADAPTER.validate_python(without_raw_prompt_cache_breakpoints(request_input))
         )
     except ValidationError:
@@ -1109,7 +1108,7 @@ def _formatted_response(
         case DecisionsRequestBody():
             return ir_to_systemone_response(caller_response, caller_request)
         case OpenAIDecisionRequestBody():
-            return ir_to_openai_response(
+            return _lazy_providers.ir_to_openai_response(
                 caller_response, caller_request, call.requested_model, call.provider_config.openai_evidence_fields
             )
         case _:
@@ -1203,3 +1202,7 @@ def reject_images_next_to_input(*, model: str, kwargs: Mapping[str, object]) -> 
         model=model,
         llm_provider="",
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

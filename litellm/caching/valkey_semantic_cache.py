@@ -13,6 +13,8 @@ the prompt embedding) and running KNN queries for retrieval. Prompt extraction,
 embedding generation, and cached-response parsing are reused from
 RedisSemanticCache since those are backend agnostic.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import hashlib
@@ -31,7 +33,8 @@ from redis.commands.search.query import Query
 from litellm._logging import print_verbose
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import float_of, set_item
-from litellm.llms.valkey.common_utils import build_valkey_url, pack_vector
+if TYPE_CHECKING:
+    from litellm.llms.valkey.common_utils import build_valkey_url, pack_vector
 from litellm.types.semantic_cache import semantic_similarity_override
 
 from ._embedding_router import resolve_embedding_timeout
@@ -115,7 +118,7 @@ class ValkeySemanticCache(RedisSemanticCache):
                 "(or VALKEY_HOST/VALKEY_PORT), or pass redis_url."
             )
 
-        return build_valkey_url(host=resolved_host, port=resolved_port, password=resolved_password, ssl=ssl)
+        return _lazy_providers.build_valkey_url(host=resolved_host, port=resolved_port, password=resolved_password, ssl=ssl)
 
     @classmethod
     def _scope_tag(cls, key: str) -> str:
@@ -127,7 +130,7 @@ class ValkeySemanticCache(RedisSemanticCache):
 
     @staticmethod
     def _embedding_to_bytes(embedding: Sequence[float]) -> bytes:
-        return pack_vector(embedding)
+        return _lazy_providers.pack_vector(embedding)
 
     def _index_schema(self, dim: int) -> tuple[TagField, VectorField]:
         return (
@@ -344,3 +347,7 @@ class ValkeySemanticCache(RedisSemanticCache):
 
     async def _index_info(self) -> Mapping[str, object]:
         return await self.async_client.ft(self.index_name).info()
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

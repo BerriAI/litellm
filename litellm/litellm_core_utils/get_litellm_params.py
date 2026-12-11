@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import reprlib
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -8,7 +10,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import CONTROL_OPTIONS_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
-from litellm.llms.openai.data_residency import infer_openai_data_residency
+if TYPE_CHECKING:
+    from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
 from litellm.types.router import CustomPricingLiteLLMParams
 from litellm.types.utils import provider_oauth_litellm_params
@@ -260,7 +263,7 @@ def get_litellm_params(
     if litellm_trace_id is None:
         litellm_trace_id = _meta.get("trace_id") or _meta.get("session_id")
 
-    data_residency: Final[str | None] = infer_openai_data_residency(custom_llm_provider, api_base)
+    data_residency: Final[str | None] = _lazy_providers.infer_openai_data_residency(custom_llm_provider, api_base)
 
     # Build base dict with explicit parameters (always included)
     litellm_params: Final = {
@@ -321,3 +324,7 @@ def get_litellm_params(
                 litellm_params[key] = kwargs[key]
 
     return litellm_params
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

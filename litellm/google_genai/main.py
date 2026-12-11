@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import asyncio
 import base64
 import contextvars
@@ -32,12 +34,10 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_llm import CustomLLM
-from litellm.llms.vertex_ai.gemini.transformation import (
-    snake_to_camel,
-    tool_config_keeping_tool_choice,
-    without_streamed_args_flag,
-)
-from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.gemini.transformation import snake_to_camel, tool_config_keeping_tool_choice, without_streamed_args_flag
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CallTypes, LlmProviders
@@ -275,7 +275,7 @@ class GenerateContentHelper:
         if litellm_logging_obj is None:
             raise ValueError("litellm_logging_obj is required, but got None")
 
-        vertex_location: Final = VertexBase.explicit_vertex_ai_location(dict(litellm_params))
+        vertex_location: Final = _lazy_providers.VertexBase.explicit_vertex_ai_location(dict(litellm_params))
         litellm_logging_obj.update_from_kwargs(
             kwargs=kwargs,
             model=model,
@@ -316,7 +316,7 @@ def _merge_native_request_fields(
         return None
     caller_fields: Final = extra_body or {}
     merged: Final = {**native_request_fields, **caller_fields}
-    tool_config: Final = tool_config_keeping_tool_choice(
+    tool_config: Final = _lazy_providers.tool_config_keeping_tool_choice(
         native_request_fields.get("toolConfig"), caller_fields.get("toolConfig")
     )
     return merged if tool_config is None else {**merged, "toolConfig": tool_config}
@@ -328,7 +328,7 @@ def _unary_extra_body(
     merged: Final = _merge_native_request_fields(setup_result.native_request_fields, extra_body)
     if merged is None or not drops_unsupported_params(setup_result.litellm_params.drop_params):
         return merged
-    return without_streamed_args_flag(merged)
+    return _lazy_providers.without_streamed_args_flag(merged)
 
 
 def _custom_adapter_logging_obj(setup_result: GenerateContentSetupResult) -> LiteLLMLoggingObj | None:
@@ -382,7 +382,7 @@ def _gemini_wire_value(value: object, camel_case_keys: bool, depth: int = 0) -> 
             return value
         case Mapping():
             return {
-                (snake_to_camel(key) if camel_case_keys else key): _gemini_wire_value(
+                (_lazy_providers.snake_to_camel(key) if camel_case_keys else key): _gemini_wire_value(
                     item, camel_case_keys and key not in _CALLER_DATA_FIELDS, depth + 1
                 )
                 for key, item in _STR_KEYED_MAPPING.validate_python(value).items()
@@ -1082,3 +1082,7 @@ def generate_content_stream(
             completion_kwargs=local_vars,
             extra_kwargs=kwargs,
         )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -18,7 +20,8 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_structure
-from litellm.llms.sagemaker.common_utils import deployment_inference_component
+if TYPE_CHECKING:
+    from litellm.llms.sagemaker.common_utils import deployment_inference_component
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.router import (
     CredentialLiteLLMParams,
@@ -613,7 +616,7 @@ def deployment_model_id_pin(deployment_litellm_params: Mapping[str, object]) -> 
     own_model_id: Final = deployment_litellm_params.get("model_id")
     if own_model_id is not None:
         return own_model_id
-    return deployment_inference_component(deployment_litellm_params)
+    return _lazy_providers.deployment_inference_component(deployment_litellm_params)
 
 
 def is_model_capability_field(name: str) -> bool:
@@ -696,3 +699,7 @@ def _owner_team(deployment: Mapping[str, object]) -> object:
     """The team a deployment belongs to (``model_info.team_id``), or None."""
     model_info: Final = as_str_mapping(deployment.get("model_info"))
     return model_info.get("team_id") if model_info is not None else None
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

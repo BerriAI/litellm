@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import asyncio
 import collections.abc
 import contextvars
@@ -76,8 +78,10 @@ from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, dro
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
-from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
+if TYPE_CHECKING:
+    from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
+if TYPE_CHECKING:
+    from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
@@ -711,7 +715,7 @@ class CustomStreamWrapper:
         self._response_headers = _response_headers
         self._response_cost_pending = False
         self.response_id: str | None = None
-        self._ollama_response_ids = OllamaResponseIdNormalizer()
+        self._ollama_response_ids = _lazy_providers.OllamaResponseIdNormalizer()
         self.received_model_id: str | None = None
         self.logging_loop = None
         self.rules = Rules()
@@ -1199,7 +1203,7 @@ class CustomStreamWrapper:
                 else None
             )
             normalized_usage: Final = (
-                chat_usage_with_copilot_cache(payload, copilot_usage) if payload is not None else None
+                _lazy_providers.chat_usage_with_copilot_cache(payload, copilot_usage) if payload is not None else None
             )
 
             return {
@@ -3726,3 +3730,7 @@ def convert_generic_chunk_to_model_response_stream(
         setattr(model_response_stream, "usage", chunk["usage"])
 
     return model_response_stream
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

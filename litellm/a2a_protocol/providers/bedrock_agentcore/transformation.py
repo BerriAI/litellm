@@ -4,6 +4,8 @@ Transformation layer for Bedrock AgentCore A2A provider.
 Constructs JSON-RPC envelopes, derives AgentCore URLs from model ARNs,
 and signs requests via AmazonAgentCoreConfig (SigV4 or JWT).
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import hashlib
 import json
@@ -20,8 +22,10 @@ from litellm.a2a_protocol.utils import (
     scope_session_to_principal,
 )
 from litellm.exceptions import BadRequestError
-from litellm.llms.bedrock.base_aws_llm import bedrock_bearer_token
-from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.base_aws_llm import bedrock_bearer_token
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 
 RUNTIME_SESSION_ID_MIN_LENGTH: Final = 33
@@ -193,7 +197,7 @@ class BedrockAgentCoreA2ATransformation:
             configured_api_key if configured_api_key is None or isinstance(configured_api_key, str) else ""
         )
 
-        agentcore_config: Final = AmazonAgentCoreConfig()
+        agentcore_config: Final = _lazy_providers.AmazonAgentCoreConfig()
 
         # Derive URL from ARN
         url: Final = agentcore_config.get_complete_url(
@@ -235,7 +239,7 @@ class BedrockAgentCoreA2ATransformation:
 
         if isinstance(litellm_params, CallerTokenParams):
             approved_model: Final = agentcore_model == f"agentcore/{litellm_params.runtime_arn}"
-            sigv4: Final = configured_api_key in (None, "") and not bedrock_bearer_token(signing_api_key)
+            sigv4: Final = configured_api_key in (None, "") and not _lazy_providers.bedrock_bearer_token(signing_api_key)
             if not approved_model or optional_params.get("aws_bedrock_runtime_endpoint") or not sigv4:
                 raise BadRequestError(
                     message="AgentCore caller-token forwarding requires the approved AWS runtime and SigV4",
@@ -296,3 +300,7 @@ class BedrockAgentCoreA2ATransformation:
                     if log_invalid_data:
                         verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
                     continue
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

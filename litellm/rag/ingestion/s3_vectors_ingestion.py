@@ -14,6 +14,8 @@ This implementation:
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import hashlib
 import uuid
@@ -39,18 +41,15 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-from litellm.llms.bedrock.web_identity_session_policy import (
-    S3_VECTORS_INGESTION_SESSION_POLICY,
-    WebIdentitySessionPolicy,
-)
+from litellm.llms.bedrock.web_identity_session_policy import S3_VECTORS_INGESTION_SESSION_POLICY
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.web_identity_session_policy import WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.llms.s3_vectors.vector_stores.transformation import (
-    s3_vectors_ingest_embedding_options,
-    s3_vectors_ingest_target,
-)
+if TYPE_CHECKING:
+    from litellm.llms.s3_vectors.vector_stores.transformation import s3_vectors_ingest_embedding_options, s3_vectors_ingest_target
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion, RAGIngestBadRequestError
 
 if TYPE_CHECKING:
@@ -126,8 +125,8 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         BaseRAGIngestion.__init__(self, ingest_options=ingest_options, router=router)
         BaseAWSLLM.__init__(self)
 
-        self.vector_bucket_name, self.index_name = s3_vectors_ingest_target(self.vector_store_config)
-        self.embedding_config = s3_vectors_ingest_embedding_options(self.vector_store_config, self.embedding_config)
+        self.vector_bucket_name, self.index_name = _lazy_providers.s3_vectors_ingest_target(self.vector_store_config)
+        self.embedding_config = _lazy_providers.s3_vectors_ingest_embedding_options(self.vector_store_config, self.embedding_config)
         self.distance_metric: str = self.vector_store_config.get("distance_metric", S3_VECTORS_DEFAULT_DISTANCE_METRIC)
         self.non_filterable_metadata_keys: Sequence[str] = self.vector_store_config.get(
             "non_filterable_metadata_keys",
@@ -589,3 +588,7 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         except Exception as e:
             verbose_logger.exception("Error querying vectors: %s", e)
             return None
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

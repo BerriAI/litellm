@@ -1,9 +1,12 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from typing import Final, Literal
 
 import litellm
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
-from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
+if TYPE_CHECKING:
+    from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 from litellm.types.utils import LlmProviders, LlmProvidersSet
 
 
@@ -112,7 +115,7 @@ def get_supported_openai_params(
     elif custom_llm_provider == "groq":
         return litellm.GroqChatConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "bedrock_mantle":
-        return bedrock_mantle_chat_config(model).get_supported_openai_params(model=model)
+        return _lazy_providers.bedrock_mantle_chat_config(model).get_supported_openai_params(model=model)
     elif custom_llm_provider == "hosted_vllm":
         return litellm.HostedVLLMChatConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "vllm":
@@ -316,3 +319,7 @@ def get_supported_openai_params(
             return None
 
     return None
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -1,6 +1,8 @@
 """In-process tool-calling loop handler."""
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import copy
@@ -20,13 +22,8 @@ from litellm.harness.errors import CapabilityUnsupported
 from litellm.harness.handlers.base import BaseHarnessHandler
 from litellm.harness.types import Approval, Event, Reasoning, Text, ToolCall, ToolResult
 from litellm.llms.base_llm.harness.transformation import HarnessTurnError
-from litellm.llms.tool_loop.harness.transformation import (
-    TOOL_LOOP_MAX_MODEL_CALLS,
-    FunctionTool,
-    ToolLoopHarnessConfig,
-    completion_kwargs,
-    function_tool,
-)
+if TYPE_CHECKING:
+    from litellm.llms.tool_loop.harness.transformation import TOOL_LOOP_MAX_MODEL_CALLS, FunctionTool, ToolLoopHarnessConfig, completion_kwargs, function_tool
 from litellm.types.completion import ChatCompletionMessageParam
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
@@ -194,12 +191,12 @@ class ToolLoopHandler(BaseHarnessHandler):
 
     async def start(self, ctx: SessionContext) -> None:
         self._config.validate_environment(ctx)
-        tools: Final = tuple(function_tool(fn) for fn in ctx.tools)
+        tools: Final = tuple(_lazy_providers.function_tool(fn) for fn in ctx.tools)
         if len({tool.name for tool in tools}) != len(tools):
             raise ValueError("Harness.TOOL_LOOP tool names must be unique")
         self._tools = MappingProxyType({tool.name: tool for tool in tools})
         self._tool_specs = tuple(tool.spec for tool in tools)
-        self._completion_kwargs = MappingProxyType(completion_kwargs(ctx))
+        self._completion_kwargs = MappingProxyType(_lazy_providers.completion_kwargs(ctx))
         if not self._messages and ctx.instructions:
             self._messages = ({"role": "system", "content": ctx.instructions},)
 
@@ -223,7 +220,7 @@ class ToolLoopHandler(BaseHarnessHandler):
         ctx.output_json = None  # rebind-ok: SessionContext is the runtime's per-turn result sink
         user_message: Final[ChatCompletionMessageParam] = {"role": "user", "content": prompt}
         self._messages = (*self._messages, user_message)
-        for _ in range(TOOL_LOOP_MAX_MODEL_CALLS):
+        for _ in range(_lazy_providers.TOOL_LOOP_MAX_MODEL_CALLS):
             messages: list[ChatCompletionMessageParam] = copy.deepcopy(  # mutable-ok: acompletion takes list messages
                 list(self._messages)
             )
@@ -301,4 +298,8 @@ class ToolLoopHandler(BaseHarnessHandler):
                     "content": outcome.output,
                 }
                 self._messages = (*self._messages, tool_message)
-        raise HarnessTurnError(f"Harness.TOOL_LOOP exceeded {TOOL_LOOP_MAX_MODEL_CALLS} model calls in one turn")
+        raise HarnessTurnError(f"Harness.TOOL_LOOP exceeded {_lazy_providers.TOOL_LOOP_MAX_MODEL_CALLS} model calls in one turn")
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

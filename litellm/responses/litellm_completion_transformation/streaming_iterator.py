@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -19,12 +21,10 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
-from litellm.llms.anthropic.common_utils import (
-    anthropic_server_call_fields,
-    anthropic_server_tool_calls,
-    is_signed_or_visible_thinking_block,
-)
-from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, anthropic_server_tool_calls, is_signed_or_visible_thinking_block
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
@@ -177,8 +177,8 @@ def _delta_fields_carry_output(delta: ChatCompletionDelta) -> bool:
         delta.function_call,
         getattr(delta, "images", None),
         getattr(delta, "audio", None),
-        openai_chat_refusal_text(delta),
-        anthropic_server_call_fields(delta),
+        _lazy_providers.openai_chat_refusal_text(delta),
+        _lazy_providers.anthropic_server_call_fields(delta),
     )
     return any(fields)
 
@@ -191,7 +191,7 @@ def _chunk_carries_output(chunk: ModelResponseStream) -> bool:
     delta: Final = _first_delta(chunk)
     return delta is not None and (
         _delta_fields_carry_output(delta)
-        or any(is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
+        or any(_lazy_providers.is_signed_or_visible_thinking_block(block) for block in attribute_items(delta, "thinking_blocks"))
     )
 
 
@@ -387,7 +387,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _queue_streamed_tool_search_calls(self, chunk: ModelResponseStream) -> None:
         if not chunk.choices:
             return
-        for call in anthropic_server_tool_calls(chunk.choices[0].delta):
+        for call in _lazy_providers.anthropic_server_tool_calls(chunk.choices[0].delta):
             if (execution := self._tool_search_execution(call.id, call.function.name or "")) is None:
                 continue
             if call.id not in self._tool_output_index_by_call_id:
@@ -631,7 +631,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
         try:
             message: Final = litellm_complete_object.choices[0].message
-            server_tool_calls: Final = anthropic_server_tool_calls(message)
+            server_tool_calls: Final = _lazy_providers.anthropic_server_tool_calls(message)
             tool_calls: Final = (*server_tool_calls, *_tool_call_objects(getattr(message, "tool_calls", None)))
         except Exception:
             return
@@ -745,7 +745,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _claimed_tool_call_ids(self, chunk: ModelResponseStream) -> frozenset[str]:
         delta: Final = _first_delta(chunk)
         delta_tool_calls: Final = (
-            (*anthropic_server_tool_calls(delta), *_tool_call_objects(getattr(delta, "tool_calls", None)))
+            (*_lazy_providers.anthropic_server_tool_calls(delta), *_tool_call_objects(getattr(delta, "tool_calls", None)))
             if delta is not None
             else ()
         )
@@ -1193,7 +1193,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if self.sent_content_part_added_event
             else ()
         )
-        refusal: Final = openai_chat_refusal_text(message)
+        refusal: Final = _lazy_providers.openai_chat_refusal_text(message)
         refusal_parts: Final = ({"type": "refusal", "refusal": refusal},) if refusal is not None else ()
         return OutputItemDoneEvent(
             type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
@@ -1254,7 +1254,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self, litellm_complete_object: ModelResponse
     ) -> BaseLiteLLMOpenAIResponseObject | None:
         message: Final = litellm_complete_object.choices[0].message
-        refusal: Final = openai_chat_refusal_text(message)
+        refusal: Final = _lazy_providers.openai_chat_refusal_text(message)
         if self.sent_message_item_added_event is False:
             final_content: Final = message.content or ""
             if not final_content and refusal is None:
@@ -1385,12 +1385,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return
 
         # Tool-first
-        if (hasattr(delta, "tool_calls") and delta.tool_calls) or anthropic_server_call_fields(delta):
+        if (hasattr(delta, "tool_calls") and delta.tool_calls) or _lazy_providers.anthropic_server_call_fields(delta):
             # Tool calls already handled via _queue_tool_call_delta_events
             # DO NOT create message item
             return
 
-        if openai_chat_refusal_text(delta) is not None and not delta.content:
+        if _lazy_providers.openai_chat_refusal_text(delta) is not None and not delta.content:
             self._queue_message_item_added_event()
             return
         self._queue_message_item_added_events()
@@ -1844,3 +1844,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         else:
             return None
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

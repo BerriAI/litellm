@@ -4,6 +4,8 @@ Compression Interception Handler
 CustomLogger that compresses inbound Anthropic Messages requests and fulfills
 litellm_content_retrieve tool calls server-side via the typed agentic loop plan.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import itertools
 import time
@@ -20,7 +22,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import int_of
-from litellm.llms.anthropic.messages.utils import object_mapping
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.utils import object_mapping
 from litellm.types.integrations.compression_interception import (
     CompressionInterceptionConfig,
     CompressionSavingsMetadata,
@@ -50,7 +53,7 @@ class _AgenticLoopLoggingObj(Protocol):
 
 
 def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mapping[str, str], ...]:
-    message: Final = object_mapping(response)
+    message: Final = _lazy_providers.object_mapping(response)
     if message is None:
         return ()
     try:
@@ -462,3 +465,7 @@ class CompressionInterceptionLogger(CustomLogger):
             return merged
         merged.extend(compressed_tools)
         return merged
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

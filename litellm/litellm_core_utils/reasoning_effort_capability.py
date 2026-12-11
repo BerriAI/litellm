@@ -23,6 +23,8 @@ is not a strength scale and does not reconcile with bedrock's output_config ceil
 llms/bedrock/common_utils.py, which ranks max below xhigh while the thinking-budget constants rank
 it above.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -40,7 +42,8 @@ from litellm.litellm_core_utils.reasoning_effort_strength import (
     nearest_declared_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_silently
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo, validated_object_mapping
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo, validated_object_mapping
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.utils import catalog_with_runtime_registrations
@@ -151,7 +154,7 @@ def with_adaptive_thinking_as_effort(
     params: Mapping[str, object], *, model: str, custom_llm_provider: str, drop_params: bool
 ) -> Mapping[str, object]:
     translated: Final = dict(params)
-    AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
+    _lazy_providers.AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
         model=model, optional_params=translated, custom_llm_provider=custom_llm_provider, drop_params=drop_params
     )
     return translated
@@ -198,7 +201,7 @@ def adaptive_thinking_beside_effort(
     )
     if "output_config" not in translated:
         return None
-    return thinking if effort is not None else validated_object_mapping(translated.get("thinking"))
+    return thinking if effort is not None else _lazy_providers.validated_object_mapping(translated.get("thinking"))
 
 
 def adaptive_thinking_without_effort(
@@ -207,7 +210,7 @@ def adaptive_thinking_without_effort(
     translated: Final = with_adaptive_thinking_as_effort(
         {"thinking": thinking}, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
     )
-    adaptive: Final = validated_object_mapping(translated.get("thinking")) if "output_config" in translated else None
+    adaptive: Final = _lazy_providers.validated_object_mapping(translated.get("thinking")) if "output_config" in translated else None
     return thinking if adaptive is None else adaptive
 
 
@@ -609,3 +612,7 @@ def intersect_supported_reasoning_efforts(
         return tuple(resolved)
     keep: Final = frozenset(current) & frozenset(resolved)
     return tuple(effort for effort in REASONING_EFFORT_ADVERTISEMENT_ORDER if effort in keep)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

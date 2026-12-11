@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from typing import Final, TypeAlias
@@ -6,7 +8,8 @@ import anyio
 from pydantic import ConfigDict, Field
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.llms.a2a.common_utils import unwrap_a2a_v1_envelope
+if TYPE_CHECKING:
+    from litellm.llms.a2a.common_utils import unwrap_a2a_v1_envelope
 
 from .models import ChatDraft, ChatEvent, ChatRecord, Message, Record, StoredTurn, TextPart, TurnRequest, TurnStatus
 from .stores import ChatNotFound, ChatStore, TurnConflict, create_conversation, persist_turn, reserve_turn
@@ -53,7 +56,7 @@ class _Update(_Content):
 
 def _parse_update(payload: object) -> tuple[tuple[str, ...], _Update]:
     mapping: Final = as_str_mapping(payload)
-    envelope, body = unwrap_a2a_v1_envelope(mapping) if mapping is not None else ((), payload)
+    envelope, body = _lazy_providers.unwrap_a2a_v1_envelope(mapping) if mapping is not None else ((), payload)
     return envelope, _Update.model_validate(body)
 
 
@@ -170,3 +173,7 @@ class A2AChat:
         yield ChatEvent(type="text-end", id=assistant_id)
         yield ChatEvent(type="finish-step")
         yield ChatEvent(type="finish", finish_reason="stop")
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

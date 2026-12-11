@@ -8,6 +8,8 @@ Based on: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-refer
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import json
 from collections.abc import Mapping
@@ -20,7 +22,8 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion, RAGIngestBadRequestError
 
@@ -187,7 +190,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
             self.project_id = project_id
 
         # Construct URL using vertex base URL helper
-        base_url: Final = get_vertex_base_url(self.location)
+        base_url: Final = _lazy_providers.get_vertex_base_url(self.location)
         url: Final = f"{base_url}/v1beta1/projects/{self.project_id}/locations/{self.location}/ragCorpora"
 
         vector_db_config: Final = self.vector_store_config.get("vector_db_config")
@@ -271,7 +274,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
         """
         import asyncio
 
-        base_url: Final = get_vertex_base_url(self.location)
+        base_url: Final = _lazy_providers.get_vertex_base_url(self.location)
         # Operation name is like: projects/{project}/locations/{location}/operations/{operation_id}
         # We need to construct the full URL
         url: Final = f"{base_url}/v1beta1/{operation_name}"
@@ -342,7 +345,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
         )
 
         # Construct upload URL using vertex base URL helper
-        base_url: Final = get_vertex_base_url(self.location)
+        base_url: Final = _lazy_providers.get_vertex_base_url(self.location)
         url: Final = f"{base_url}/upload/v1beta1/{rag_corpus_id}/ragFiles:upload"
 
         # Build metadata for the file with snake_case keys (as per upload API docs)
@@ -439,7 +442,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
         )
 
         # Construct import URL using vertex base URL helper
-        base_url: Final = get_vertex_base_url(self.location)
+        base_url: Final = _lazy_providers.get_vertex_base_url(self.location)
         url: Final = f"{base_url}/v1beta1/{rag_corpus_id}/ragFiles:import"
 
         # Add chunking configuration if provided
@@ -494,3 +497,7 @@ class VertexAIRAGIngestion(BaseRAGIngestion, VertexBase):
 
         verbose_logger.debug("Import operation started: %s", operation_name)
         return operation_name
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -4,6 +4,8 @@ Handler for Bedrock AgentCore A2A-native agents.
 Sends JSON-RPC envelopes directly to AgentCore endpoints, bypassing the
 completion bridge that would otherwise strip the envelope.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import json
 from collections.abc import AsyncIterator, Mapping
@@ -19,7 +21,8 @@ from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import (
 )
 from litellm.exceptions import Timeout
 from litellm.litellm_core_utils.core_helpers import json_contains, subscript
-from litellm.llms.bedrock.base_aws_llm import run_aws_signing
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_async_httpx_client
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -89,7 +92,7 @@ class BedrockAgentCoreA2AHandler:
         Returns:
             A2A JSON-RPC response dict from the AgentCore agent
         """
-        url, headers, body = await run_aws_signing(
+        url, headers, body = await _lazy_providers.run_aws_signing(
             BedrockAgentCoreA2ATransformation.get_url_and_signed_request,
             request_id=request_id,
             params=params,
@@ -132,7 +135,7 @@ class BedrockAgentCoreA2AHandler:
         Yields:
             A2A streaming response events from the AgentCore agent
         """
-        url, headers, body = await run_aws_signing(
+        url, headers, body = await _lazy_providers.run_aws_signing(
             BedrockAgentCoreA2ATransformation.get_url_and_signed_request,
             request_id=request_id,
             params=params,
@@ -174,3 +177,7 @@ class BedrockAgentCoreA2AHandler:
             if credentialed:
                 await response.aclose()
         raise RuntimeError("AgentCore response stream failed")
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

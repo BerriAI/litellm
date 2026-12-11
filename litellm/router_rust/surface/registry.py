@@ -39,6 +39,8 @@ The attribute and method names follow the router core's (``_core_model_list``,
 ``_core_get_model_list`` ...), so ``litellm.router_api.RouterRegistry`` reads this object as its
 router and every ``registry()`` query dispatches the way it does on the Python core.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import copy
 import dataclasses
@@ -108,9 +110,12 @@ from litellm.litellm_core_utils.routing_common_utils import (
     without_model_capability_flags,
 )
 from litellm.litellm_core_utils.routing_groups import apply_routing_group_priority
-from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
-from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.common_utils import is_bedrock_application_inference_profile_arn
+if TYPE_CHECKING:
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+if TYPE_CHECKING:
+    from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.bridge_check import keep_registered_mode
@@ -509,7 +514,7 @@ def warn_on_unpriced_bedrock_application_profile(deployment: Deployment) -> str 
         (
             candidate
             for candidate in (model, extra_params.get("model_id"))
-            if isinstance(candidate, str) and is_bedrock_application_inference_profile_arn(candidate)
+            if isinstance(candidate, str) and _lazy_providers.is_bedrock_application_inference_profile_arn(candidate)
         ),
         None,
     )
@@ -985,7 +990,7 @@ class HostRegistry(HostModelInfo):
         # The tpm/rpm store usage reads come from; RustCore sets it to the one its Rust core writes.
         self._core_usage_store: RouterUsage = RouterUsageStore(connect(None).router_usage())
         self._discovered_model_info_cache: InMemoryCache = InMemoryCache(
-            max_size_in_memory=1, default_ttl=2 * MODEL_INFO_REFRESH_SECONDS
+            max_size_in_memory=1, default_ttl=2 * _lazy_providers.MODEL_INFO_REFRESH_SECONDS
         )
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
@@ -1022,7 +1027,7 @@ class HostRegistry(HostModelInfo):
         if model_list is None:
             return
         self._discovered_model_info_cache = InMemoryCache(
-            max_size_in_memory=max(len(model_list), 1), default_ttl=2 * MODEL_INFO_REFRESH_SECONDS
+            max_size_in_memory=max(len(model_list), 1), default_ttl=2 * _lazy_providers.MODEL_INFO_REFRESH_SECONDS
         )
         self.set_model_list(model_list)
         for entry in model_list:
@@ -1549,7 +1554,7 @@ class HostRegistry(HostModelInfo):
         )
         if (
             custom_llm_provider not in dynamic.provider_list
-            and not JSONProviderRegistry.exists(custom_llm_provider)
+            and not _lazy_providers.JSONProviderRegistry.exists(custom_llm_provider)
             and not is_registered_custom_provider(custom_llm_provider)
         ):
             raise Exception(f"Unsupported provider - {custom_llm_provider}")  # noqa: TRY002  # the core raises a plain Exception
@@ -2801,3 +2806,7 @@ def served_default_deployment(value: object) -> tuple[Mapping[str, object] | Non
         "litellm_params": dict(as_str_mapping(entry.get("litellm_params")) or {}),
         "model_info": model_info,
     }, False
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

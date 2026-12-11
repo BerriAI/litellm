@@ -5,6 +5,8 @@ CustomLogger that intercepts WebSearch tool calls for models that don't
 natively support web search (e.g., Bedrock/Claude) and executes them
 server-side using litellm router's search tools.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import math
@@ -62,7 +64,8 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
-from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.responses.bridge_check import (
     bridge_reasoning_effort,
@@ -748,7 +751,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
 
         chat_messages: Final = cast(list[AllMessageValues], messages)
-        if non_string_user_text_error(chat_messages) is not None:
+        if _lazy_providers.non_string_user_text_error(chat_messages) is not None:
             return None
         last_user_message: Final = get_last_user_message(chat_messages) or ""
         query: Final = last_user_message.removeprefix(_CLAUDE_CODE_WEB_SEARCH_PROMPT_PREFIX).strip()
@@ -2461,3 +2464,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
         # Use classmethod to initialize from config
         return WebSearchInterceptionLogger.from_config_yaml(websearch_params)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

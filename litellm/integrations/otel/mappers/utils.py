@@ -4,6 +4,8 @@ Small, mapper-agnostic utilities — JSON serialization, message extraction, and
 extractor-table application — pulled out of the individual mapper modules so
 they live in one place.
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -13,7 +15,8 @@ from typing import Final
 from litellm.integrations.otel.mappers.base import AttributeMap, AttrValue
 from litellm.integrations.otel.model.payloads import LLMCallSpanData, ToolDefinition
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
-from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +147,7 @@ def output_messages(data: LLMCallSpanData) -> list[object]:
 
 def message_tool_calls(message: object) -> tuple[MessageToolCall, ...]:
     tool_call_values: Final = (
-        *anthropic_server_tool_call_params(message),
+        *_lazy_providers.anthropic_server_tool_call_params(message),
         *parts_of(message_field(message, "tool_calls")),
     )
     if not isinstance(message, dict):
@@ -188,3 +191,7 @@ def _stringify_tool_arguments(value: object) -> str:
         return json.dumps(value, default=str)
     except (TypeError, ValueError):
         return repr(value)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -8,6 +8,8 @@ Approval events and counts usage. Translation lives in
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import importlib
@@ -25,25 +27,8 @@ from litellm.harness.handlers.cli_handler import copy_skills
 from litellm.harness.options import DeepAgentsOptions
 from litellm.harness.types import Approval, Event
 from litellm.litellm_core_utils.core_helpers import callable_of, require_attributes, subscript, unpackable_mapping
-from litellm.llms.deepagents.harness.transformation import (
-    EXECUTE_TOOLS,
-    INSTALL_HINT,
-    SKILLS_DIR,
-    WRITE_TOOLS,
-    TurnState,
-    approval_requests,
-    blocked_tools,
-    chat_model_kwargs,
-    decision,
-    final_ai_text,
-    interrupt_config,
-    interrupts_in,
-    normalized_tool_name,
-    recursion_limit,
-    stream_events,
-    structured_json,
-    update_events,
-)
+if TYPE_CHECKING:
+    from litellm.llms.deepagents.harness.transformation import EXECUTE_TOOLS, INSTALL_HINT, SKILLS_DIR, WRITE_TOOLS, TurnState, approval_requests, blocked_tools, chat_model_kwargs, decision, final_ai_text, interrupt_config, interrupts_in, normalized_tool_name, recursion_limit, stream_events, structured_json, update_events
 
 if TYPE_CHECKING:
     from langchain_core.callbacks import BaseCallbackHandler
@@ -109,7 +94,7 @@ def load_deps() -> DeepAgentsDeps:
         messages = importlib.import_module("langchain_core.messages")
         from litellm.llms.deepagents.harness import sandbox_backend as backend
     except ImportError as e:
-        raise HarnessInstallFailed(f"{INSTALL_HINT} ({e})") from e
+        raise HarnessInstallFailed(f"{_lazy_providers.INSTALL_HINT} ({e})") from e
     return DeepAgentsDeps(
         create_deep_agent=deepagents.create_deep_agent,
         chat_litellm=_chat_litellm(chat),
@@ -155,7 +140,7 @@ def shared_checkpointer(deps: DeepAgentsDeps) -> object:
 
 def build_chat_model(ctx: SessionContext, deps: DeepAgentsDeps) -> object:
     """The LangChain chat model for this session. Tests monkeypatch this."""
-    kwargs: Final = chat_model_kwargs(ctx)
+    kwargs: Final = _lazy_providers.chat_model_kwargs(ctx)
     return callable_of(deps.chat_litellm)(**kwargs)
 
 
@@ -171,12 +156,12 @@ class DeepAgentsHandler(BaseHarnessHandler):
         self.config.validate_environment(ctx)
         deps = load_deps()
         self._deps = deps
-        blocked = blocked_tools(ctx.permissions, ctx.disable_tools)
+        blocked = _lazy_providers.blocked_tools(ctx.permissions, ctx.disable_tools)
         backend = deps.backend.SandboxBackend(
             ctx.sandbox,
             loop=asyncio.get_running_loop(),
-            writable=WRITE_TOOLS.isdisjoint(blocked),
-            allow_execute=EXECUTE_TOOLS.isdisjoint(blocked),
+            writable=_lazy_providers.WRITE_TOOLS.isdisjoint(blocked),
+            allow_execute=_lazy_providers.EXECUTE_TOOLS.isdisjoint(blocked),
         )
         self._agent = deps.create_deep_agent(
             model=build_chat_model(ctx, deps),
@@ -186,7 +171,7 @@ class DeepAgentsHandler(BaseHarnessHandler):
             subagents=self._subagents(ctx, deps, blocked),
             skills=await self._install_skills(ctx),
             backend=backend,
-            interrupt_on=interrupt_config(ctx.permissions, blocked),
+            interrupt_on=_lazy_providers.interrupt_config(ctx.permissions, blocked),
             response_format=ctx.output,
             checkpointer=shared_checkpointer(deps),
         )
@@ -218,7 +203,7 @@ class DeepAgentsHandler(BaseHarnessHandler):
         user_message = {"role": "user", "content": prompt}  # mutable-ok: LangGraph input message dict
         payload: object = {"messages": [user_message]}
         while True:
-            state = TurnState()
+            state = _lazy_providers.TurnState()
             async for event in self._stream_pass(agent, payload, run_config, state):
                 yield event
             if not state.interrupts:
@@ -226,13 +211,13 @@ class DeepAgentsHandler(BaseHarnessHandler):
             resume: dict[str, object] = {}  # mutable-ok: Command(resume=) payload, filled per answered approval
             for interrupt in state.interrupts:
                 decisions: list[dict[str, str]] = []  # mutable-ok: HITL decisions collected across awaited approvals
-                for request in approval_requests(getattr(interrupt, "value", None)):
+                for request in _lazy_providers.approval_requests(getattr(interrupt, "value", None)):
                     approval = Approval(
-                        tool=normalized_tool_name(str(request.get("name") or "")),
+                        tool=_lazy_providers.normalized_tool_name(str(request.get("name") or "")),
                         input=dict(request.get("args") or ()),  # mutable-ok: Approval.input is a public dict field
                     )
                     yield approval
-                    decisions.append(decision(*await approval.wait()))
+                    decisions.append(_lazy_providers.decision(*await approval.wait()))
                 resume[interrupt.id] = {"decisions": decisions}  # mutable-ok: LangGraph HITL resume payload
             payload = callable_of(deps.command_cls)(resume=resume)
         await self._finish_turn(ctx, agent, run_config)
@@ -256,19 +241,19 @@ class DeepAgentsHandler(BaseHarnessHandler):
             if mode == "messages":
                 message, meta = chunk
                 if isinstance(meta, Mapping) and meta.get("langgraph_node") == _MODEL_NODE:
-                    for event in stream_events(message):
+                    for event in _lazy_providers.stream_events(message):
                         yield event
             elif mode == "updates":
-                state.interrupts = (*state.interrupts, *interrupts_in(chunk))
-                for event in update_events(chunk, self._skip_tools):
+                state.interrupts = (*state.interrupts, *_lazy_providers.interrupts_in(chunk))
+                for event in _lazy_providers.update_events(chunk, self._skip_tools):
                     yield event
 
     async def _finish_turn(self, ctx: SessionContext, agent: CompiledStateGraph, run_config: RunnableConfig) -> None:
         snapshot = await agent.aget_state(run_config)
         values = snapshot.values or MappingProxyType({})
-        ctx.final_text = final_ai_text(values.get("messages") or ())
+        ctx.final_text = _lazy_providers.final_ai_text(values.get("messages") or ())
         if ctx.output is not None:
-            ctx.output_json = structured_json(values.get("structured_response"))
+            ctx.output_json = _lazy_providers.structured_json(values.get("structured_response"))
 
     def _require_agent(self) -> tuple[CompiledStateGraph, DeepAgentsDeps]:
         if self._agent is None or self._deps is None:
@@ -278,7 +263,7 @@ class DeepAgentsHandler(BaseHarnessHandler):
     def _run_config(self, ctx: SessionContext, usage_callback: BaseCallbackHandler | None) -> RunnableConfig:
         run_config: RunnableConfig = {
             "configurable": {"thread_id": self._thread_id or ctx.session_id},
-            "recursion_limit": recursion_limit(ctx),
+            "recursion_limit": _lazy_providers.recursion_limit(ctx),
         }
         if usage_callback is not None:
             run_config["callbacks"] = [usage_callback]  # mutable-ok: LangChain RunnableConfig.callbacks is a list
@@ -310,5 +295,9 @@ class DeepAgentsHandler(BaseHarnessHandler):
     async def _install_skills(ctx: SessionContext) -> list[str] | None:  # mutable-ok: deepagents skills= takes a list
         if not ctx.skills:
             return None
-        await copy_skills(ctx.sandbox, ctx.skills, f"{ctx.sandbox.workdir}/{SKILLS_DIR}")
-        return [f"/{SKILLS_DIR}/"]  # mutable-ok: deepagents create_deep_agent(skills=) takes a list
+        await copy_skills(ctx.sandbox, ctx.skills, f"{ctx.sandbox.workdir}/{_lazy_providers.SKILLS_DIR}")
+        return [f"/{_lazy_providers.SKILLS_DIR}/"]  # mutable-ok: deepagents create_deep_agent(skills=) takes a list
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

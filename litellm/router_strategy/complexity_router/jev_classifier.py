@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,9 +22,12 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG, is_ai_decide_model
-from litellm.llms.laya.common_utils import laya_response_model
-from litellm.llms.pass_through.typesafe_logging_handler import TypeSafePassthroughLoggingHandler
+if TYPE_CHECKING:
+    from litellm.llms.databricks.decisions.transformation import DATABRICKS_DECISIONS_CONFIG, is_ai_decide_model
+if TYPE_CHECKING:
+    from litellm.llms.laya.common_utils import laya_response_model
+if TYPE_CHECKING:
+    from litellm.llms.pass_through.typesafe_logging_handler import TypeSafePassthroughLoggingHandler
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_strategy.complexity_router.config import DEFAULT_JEV_INSTRUCTIONS as _DEFAULT_JEV_INSTRUCTIONS
 from litellm.types.decisions import DecisionsResponse
@@ -325,19 +330,19 @@ class HttpJevClassifierClient:
         return TypeAdapter(JevSystemOneResponse).validate_python(normalized_body)
 
     def _excluded_fields(self, model: str) -> Mapping[str, bool] | None:
-        return _WITHOUT_MODEL if self._provider == "databricks" and is_ai_decide_model(model) else None
+        return _WITHOUT_MODEL if self._provider == "databricks" and _lazy_providers.is_ai_decide_model(model) else None
 
     def _request_url(self, model: str) -> str:
         if self._provider == "databricks":
-            return DATABRICKS_DECISIONS_CONFIG.get_complete_url(self._api_base, model)
+            return _lazy_providers.DATABRICKS_DECISIONS_CONFIG.get_complete_url(self._api_base, model)
         return f"{self._api_base}/v1/systemone"
 
     def _normalized_body(self, body: Mapping[str, object], requested_model: str) -> Mapping[str, object]:
         match self._provider:
             case "laya":
-                return MappingProxyType({**body, "model": laya_response_model(body, requested_model)})
+                return MappingProxyType({**body, "model": _lazy_providers.laya_response_model(body, requested_model)})
             case "databricks":
-                return DATABRICKS_DECISIONS_CONFIG.classifier_response(body, requested_model)
+                return _lazy_providers.DATABRICKS_DECISIONS_CONFIG.classifier_response(body, requested_model)
             case "typesafe" | "bespoke":
                 return body
 
@@ -388,7 +393,7 @@ class HttpJevClassifierClient:
             optional_params={},
             litellm_params=params,
         )
-        normalized: Final = TypeSafePassthroughLoggingHandler.typesafe_passthrough_handler(
+        normalized: Final = _lazy_providers.TypeSafePassthroughLoggingHandler.typesafe_passthrough_handler(
             httpx_response=response,
             response_body=body,
             logging_obj=logging_obj,
@@ -462,3 +467,7 @@ def jev_classifier_cost(
     except ValidationError:
         return None
     return usage.input_tokens * pricing.input_cost_per_token + usage.output_tokens * pricing.output_cost_per_token
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

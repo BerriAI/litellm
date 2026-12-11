@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 #### What this does ####
 #    Class for sending Slack Alerts #
 import asyncio
@@ -52,7 +54,8 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+if TYPE_CHECKING:
+    from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.table_repositories import InvitationLinkRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -1913,7 +1916,7 @@ Model Info:
         _model_info: Final = _litellm_params.get("model_info", {}) or {}
         model_id: Final = _model_info.get("id", "")
         try:
-            if "daily_reports" in self.alert_types and not is_answer_without_an_image(kwargs.get("exception")):
+            if "daily_reports" in self.alert_types and not _lazy_providers.is_answer_without_an_image(kwargs.get("exception")):
                 try:
                     await self.async_update_daily_reports(
                         DeploymentMetrics(
@@ -2300,3 +2303,7 @@ Model Info:
             if status is not None and (status == "success" or status == "fail"):
                 return True
         return False
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

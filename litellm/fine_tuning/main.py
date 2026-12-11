@@ -7,6 +7,8 @@ https://platform.openai.com/docs/api-reference/fine-tuning
 - fine_tuning.jobs.list()
 - client.fine_tuning.jobs.list_events()
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextvars
@@ -24,9 +26,12 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
-from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
-from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
+if TYPE_CHECKING:
+    from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
+if TYPE_CHECKING:
+    from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import FineTuningJobCreate, Hyperparameters
 from litellm.types.router import *
@@ -34,9 +39,6 @@ from litellm.types.utils import CallTypes, LiteLLMFineTuningJob
 from litellm.utils import client, load_credentials_from_list, supports_httpx_timeout
 
 ####### ENVIRONMENT VARIABLES ###################
-openai_fine_tuning_apis_instance: Final = OpenAIFineTuningAPI()
-azure_fine_tuning_apis_instance: Final = AzureOpenAIFineTuningAPI()
-vertex_fine_tuning_apis_instance: Final = VertexFineTuningAPI()
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _CALLER_TIMEOUT_AND_RETRIES: Final = frozenset({"timeout", "max_retries"})
 #################################################
@@ -241,7 +243,7 @@ def create_fine_tuning_job(
                 seed,
             ).model_dump(exclude_none=True)
 
-            response = openai_fine_tuning_apis_instance.create_fine_tuning_job(
+            response = _lazy_providers.openai_fine_tuning_apis_instance.create_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=optional_params.api_version,
@@ -292,7 +294,7 @@ def create_fine_tuning_job(
             if azure_extra_body:
                 create_fine_tuning_job_data_dict["extra_body"] = azure_extra_body
 
-            response = azure_fine_tuning_apis_instance.create_fine_tuning_job(
+            response = _lazy_providers.azure_fine_tuning_apis_instance.create_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=api_version,
@@ -318,7 +320,7 @@ def create_fine_tuning_job(
                 optional_params.vertex_location or litellm.vertex_location or get_secret_str("VERTEXAI_LOCATION")
             )
             vertex_credentials: Final = optional_params.vertex_credentials or get_secret_str("VERTEXAI_CREDENTIALS")
-            response = vertex_fine_tuning_apis_instance.create_fine_tuning_job(
+            response = _lazy_providers.vertex_fine_tuning_apis_instance.create_fine_tuning_job(
                 _is_async=_is_async,
                 create_fine_tuning_job_data=_build_fine_tuning_job_data(
                     provider_model,
@@ -450,7 +452,7 @@ def cancel_fine_tuning_job(
                 or os.getenv("OPENAI_API_KEY")
             )
 
-            response = openai_fine_tuning_apis_instance.cancel_fine_tuning_job(
+            response = _lazy_providers.openai_fine_tuning_apis_instance.cancel_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=optional_params.api_version,
@@ -480,7 +482,7 @@ def cancel_fine_tuning_job(
             if stored_extra_body is not None:
                 require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
 
-            response = azure_fine_tuning_apis_instance.cancel_fine_tuning_job(
+            response = _lazy_providers.azure_fine_tuning_apis_instance.cancel_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=api_version,
@@ -607,7 +609,7 @@ def list_fine_tuning_jobs(
                 or os.getenv("OPENAI_API_KEY")
             )
 
-            response = openai_fine_tuning_apis_instance.list_fine_tuning_jobs(
+            response = _lazy_providers.openai_fine_tuning_apis_instance.list_fine_tuning_jobs(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=optional_params.api_version,
@@ -638,7 +640,7 @@ def list_fine_tuning_jobs(
             if stored_extra_body is not None:
                 require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
 
-            response = azure_fine_tuning_apis_instance.list_fine_tuning_jobs(
+            response = _lazy_providers.azure_fine_tuning_apis_instance.list_fine_tuning_jobs(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=api_version,
@@ -749,7 +751,7 @@ def retrieve_fine_tuning_job(
             )
             api_key = optional_params.api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
 
-            response = openai_fine_tuning_apis_instance.retrieve_fine_tuning_job(
+            response = _lazy_providers.openai_fine_tuning_apis_instance.retrieve_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=optional_params.api_version,
@@ -779,7 +781,7 @@ def retrieve_fine_tuning_job(
             if stored_extra_body is not None:
                 require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
 
-            response = azure_fine_tuning_apis_instance.retrieve_fine_tuning_job(
+            response = _lazy_providers.azure_fine_tuning_apis_instance.retrieve_fine_tuning_job(
                 api_base=api_base,
                 api_key=api_key,
                 api_version=api_version,
@@ -807,3 +809,7 @@ def retrieve_fine_tuning_job(
         return response
     except Exception as e:
         raise e
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol
@@ -22,7 +24,8 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall, StandardLoggingPayload
 
 if TYPE_CHECKING:
@@ -754,7 +757,7 @@ def _get_tool_calls(message: object) -> Sequence[object] | None:
     """Return the message's tool calls, Claude's server tool calls first, or
     ``None`` when there are none. Works for dicts and Pydantic message objects.
     """
-    tool_calls: Final = tool_calls_with_server_tool_calls(message)
+    tool_calls: Final = _lazy_providers.tool_calls_with_server_tool_calls(message)
     return list(tool_calls) if tool_calls else None
 
 
@@ -1259,3 +1262,7 @@ def _set_mcp_tool_output(span: "Span", coerced_response_obj: object) -> None:
 
     safe_set_attribute(span, SpanAttributes.OUTPUT_VALUE, safe_dumps(payload))
     safe_set_attribute(span, SpanAttributes.OUTPUT_MIME_TYPE, OpenInferenceMimeTypeValues.JSON.value)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

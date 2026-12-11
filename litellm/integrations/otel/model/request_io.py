@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
@@ -6,7 +8,8 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.integrations.otel.mappers.utils import json_or_none
-from litellm.llms.anthropic.messages.stream_assembly import assemble_anthropic_sse_stream, is_raw_sse_stream
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.messages.stream_assembly import assemble_anthropic_sse_stream, is_raw_sse_stream
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponseCompletedEvent, ResponseIncompleteEvent, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, ModelResponseStream
@@ -70,8 +73,8 @@ def _anthropic_message_output(message: object) -> str | None:
 def stream_output(chunks: Sequence[object], data: Mapping[str, object]) -> str | None:
     if not chunks:
         return None
-    if is_raw_sse_stream(chunks):
-        return response_output(assemble_anthropic_sse_stream(chunks))
+    if _lazy_providers.is_raw_sse_stream(chunks):
+        return response_output(_lazy_providers.assemble_anthropic_sse_stream(chunks))
     if all(isinstance(chunk, ModelResponseStream) for chunk in chunks):
         return response_output(_assembled_chat_stream(chunks, data))
     return response_output(_completed_response(chunks))
@@ -96,3 +99,7 @@ def _completed_response(chunks: Sequence[object]) -> ResponsesAPIResponse | None
         ),
         None,
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

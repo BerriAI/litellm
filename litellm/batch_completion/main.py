@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from concurrent.futures import Future as _Future
@@ -16,7 +18,8 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
 from litellm.utils import get_optional_params
 
-from ..llms.vllm.completion import handler as vllm_handler
+if TYPE_CHECKING:
+    from ..llms.vllm.completion import handler as vllm_handler
 
 
 def batch_completion(
@@ -100,7 +103,7 @@ def batch_completion(
             model=model,
             custom_llm_provider=custom_llm_provider,
         )
-        results = vllm_handler.batch_completions(
+        results = _lazy_providers.vllm_handler.batch_completions(
             model=model,
             messages=batch_messages,
             custom_prompt_dict=litellm.custom_prompt_dict,
@@ -316,3 +319,7 @@ def batch_completion_models_all_responses(
                 continue
 
     return responses
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

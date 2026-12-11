@@ -1,4 +1,6 @@
 """Writes usage.cost into streamed usage events, for the proxy and for SDK streams alike."""
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import json
 from collections.abc import Mapping
@@ -11,7 +13,8 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -144,7 +147,7 @@ def stream_usage_for_event(obj: Mapping[str, object], usage: Mapping[str, object
     # Anthropic reports input_tokens excluding cache tokens, so reuse the non-streaming
     # transformation to total the prompt and keep the 5m/1h cache creation split
     if obj.get("type") == "message_delta":
-        return AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None)
+        return _lazy_providers.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None)
     if obj.get("object") == "chat.completion.chunk":
         return openai_stream_usage(usage)
     return None
@@ -232,3 +235,7 @@ def inject_cost_into_usage_dict(
     if cost_val is None:
         return None
     return {**obj, "usage": {**usage, "cost": cost_val}}
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

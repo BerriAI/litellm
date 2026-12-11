@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 import asyncio
 import contextvars
 from collections.abc import Awaitable, Coroutine
@@ -10,10 +12,13 @@ from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_o
 from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
-from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.llms.together_ai.rerank.handler import TogetherAIRerank
-from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
+if TYPE_CHECKING:
+    from litellm.llms.together_ai.rerank.handler import TogetherAIRerank
+if TYPE_CHECKING:
+    from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.rerank import RerankResponse
@@ -28,8 +33,6 @@ _PROVIDERS_RESOLVING_THEIR_OWN_RERANK_BASE: Final = (
 
 ####### ENVIRONMENT VARIABLES ###################
 # Initialize any necessary instances or variables here
-together_rerank: Final = TogetherAIRerank()
-bedrock_rerank: Final = BedrockRerankHandler()
 base_llm_http_handler = BaseLLMHTTPHandler()
 #################################################
 
@@ -321,7 +324,7 @@ def rerank(
 
             api_base = dynamic_api_base or optional_params.api_base or litellm.api_base or "https://api.together.ai/v1"
 
-            response = together_rerank.rerank(
+            response = _lazy_providers.together_rerank.rerank(
                 model=model,
                 query=query,
                 documents=documents,
@@ -394,7 +397,7 @@ def rerank(
             if extra_headers_from_kwargs:
                 merged_headers = {**merged_headers, **unpackable_mapping(extra_headers_from_kwargs)}
 
-            response = bedrock_rerank.rerank(
+            response = _lazy_providers.bedrock_rerank.rerank(
                 model=model,
                 query=query,
                 documents=documents,
@@ -515,7 +518,7 @@ def rerank(
                 litellm_params=rerank_litellm_params,
             )
         elif _custom_llm_provider == litellm.LlmProviders.WATSONX:
-            credentials: Final = IBMWatsonXMixin.get_watsonx_credentials(
+            credentials: Final = _lazy_providers.IBMWatsonXMixin.get_watsonx_credentials(
                 optional_params=dict(optional_params),
                 api_key=dynamic_api_key,
                 api_base=dynamic_api_base,
@@ -589,3 +592,7 @@ def rerank(
             custom_llm_provider=_custom_llm_provider or custom_llm_provider,
             original_exception=e,
         )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

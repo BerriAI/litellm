@@ -1,4 +1,6 @@
 """Per-line records of a finished batch for the loggers listed in batch_line_item_callbacks."""
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import hashlib
@@ -14,7 +16,8 @@ from litellm._logging import verbose_logger
 from litellm.batches.batch_utils import batch_cost_and_usage, iter_batch_input_lines, parse_batch_output_line
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import init_custom_logger_compatible_class, is_valid_sha256_hash
-from litellm.llms.vertex_ai.files.transformation import vertex_batch_row_custom_id
+if TYPE_CHECKING:
+    from litellm.llms.vertex_ai.files.transformation import vertex_batch_row_custom_id
 from litellm.types.utils import (
     ModelInfo,
     StandardBatchLineItem,
@@ -72,7 +75,7 @@ def _creator_key_hash(attribution: Mapping[str, object]) -> str | None:
 def _line_key(entry: Mapping[str, object]) -> str | None:
     """A line's custom_id. Bedrock calls it recordId, and native Vertex rows carry it in the row key or request labels."""
     key: Final = entry.get("custom_id", entry.get("recordId"))
-    return key if isinstance(key, str) else vertex_batch_row_custom_id(entry)
+    return key if isinstance(key, str) else _lazy_providers.vertex_batch_row_custom_id(entry)
 
 
 def batch_line_item_parts(
@@ -258,3 +261,7 @@ def _logger_turned_off_message_logging(logger: object) -> bool:
         getattr(logger, "turn_off_message_logging", False) is True
         or getattr(logger, "message_logging", True) is not True
     )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -4,6 +4,8 @@ Main File for Files API implementation
 https://platform.openai.com/docs/api-reference/files
 
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextvars
@@ -42,15 +44,23 @@ from litellm.litellm_core_utils.call_kwargs import logging_obj_of
 from litellm.litellm_core_utils.core_helpers import float_of, require_attributes
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.azure.common_utils import get_azure_credentials
-from litellm.llms.azure.files.handler import AzureOpenAIFilesAPI
-from litellm.llms.bedrock.files.handler import BedrockFilesHandler
+if TYPE_CHECKING:
+    from litellm.llms.azure.common_utils import get_azure_credentials
+if TYPE_CHECKING:
+    from litellm.llms.azure.files.handler import AzureOpenAIFilesAPI
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.files.handler import BedrockFilesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.llms.openai.common_utils import get_openai_credentials
-from litellm.llms.openai.openai import FileDeleted, FileObject, OpenAIFilesAPI
-from litellm.llms.xai.batches.handler import XAIBatchesHandler
-from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
+if TYPE_CHECKING:
+    from litellm.llms.openai.common_utils import get_openai_credentials
+from litellm.llms.openai.openai import FileDeleted, FileObject
+if TYPE_CHECKING:
+    from litellm.llms.openai.openai import OpenAIFilesAPI
+if TYPE_CHECKING:
+    from litellm.llms.xai.batches.handler import XAIBatchesHandler
+if TYPE_CHECKING:
+    from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
 from litellm.types.llms.openai import (
     CreateFileRequest,
     FileContentRequest,
@@ -115,10 +125,6 @@ def _file_content_logging_obj(kwargs: dict[str, object], _is_async: bool) -> Lit
     )
 
 
-openai_files_instance: Final = OpenAIFilesAPI()
-azure_files_instance: Final = AzureOpenAIFilesAPI()
-bedrock_files_instance: Final = BedrockFilesHandler()
-xai_batch_results_instance: Final = XAIBatchesHandler()
 _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 #################################################
 
@@ -260,12 +266,12 @@ def create_file(
                 timeout=timeout,
             )
         elif custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            openai_creds: Final = get_openai_credentials(
+            openai_creds: Final = _lazy_providers.get_openai_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
             )
-            response = openai_files_instance.create_file(
+            response = _lazy_providers.openai_files_instance.create_file(
                 _is_async=_is_async,
                 api_base=openai_creds.api_base,
                 api_key=openai_creds.api_key,
@@ -276,12 +282,12 @@ def create_file(
                 litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider == "azure":
-            azure_creds: Final = get_azure_credentials(
+            azure_creds: Final = _lazy_providers.get_azure_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
             )
-            response = azure_files_instance.create_file(
+            response = _lazy_providers.azure_files_instance.create_file(
                 _is_async=_is_async,
                 api_base=azure_creds.api_base,
                 api_key=azure_creds.api_key,
@@ -390,8 +396,8 @@ def file_retrieve(
         _is_async: Final = kwargs.pop("is_async", False) is True
         litellm_params_dict: Final = _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs))
 
-        if custom_llm_provider == LlmProviders.XAI.value and is_xai_batch_results_id(file_id):
-            response = xai_batch_results_instance.batch_results_file(  # rebind-ok: shares the result slot with the provider branches below
+        if custom_llm_provider == LlmProviders.XAI.value and _lazy_providers.is_xai_batch_results_id(file_id):
+            response = _lazy_providers.xai_batch_results_instance.batch_results_file(  # rebind-ok: shares the result slot with the provider branches below
                 _is_async=_is_async,
                 batch_id=file_id,
                 api_base=optional_params.api_base,
@@ -399,12 +405,12 @@ def file_retrieve(
                 timeout=timeout,
             )
         elif custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            openai_creds: Final = get_openai_credentials(
+            openai_creds: Final = _lazy_providers.get_openai_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
             )
-            response = openai_files_instance.retrieve_file(
+            response = _lazy_providers.openai_files_instance.retrieve_file(
                 file_id=file_id,
                 _is_async=_is_async,
                 api_base=openai_creds.api_base,
@@ -415,12 +421,12 @@ def file_retrieve(
                 litellm_params=optional_params.model_dump(exclude_none=True),
             )
         elif custom_llm_provider == "azure":
-            azure_creds: Final = get_azure_credentials(
+            azure_creds: Final = _lazy_providers.get_azure_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
             )
-            response = azure_files_instance.retrieve_file(
+            response = _lazy_providers.azure_files_instance.retrieve_file(
                 _is_async=_is_async,
                 api_base=azure_creds.api_base,
                 api_key=azure_creds.api_key,
@@ -575,12 +581,12 @@ def file_delete(
             timeout = 600.0
         _is_async: Final = kwargs.pop("is_async", False) is True
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            openai_creds: Final = get_openai_credentials(
+            openai_creds: Final = _lazy_providers.get_openai_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
             )
-            response = openai_files_instance.delete_file(
+            response = _lazy_providers.openai_files_instance.delete_file(
                 file_id=file_id,
                 _is_async=_is_async,
                 api_base=openai_creds.api_base,
@@ -591,12 +597,12 @@ def file_delete(
                 litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider == "azure":
-            azure_creds: Final = get_azure_credentials(
+            azure_creds: Final = _lazy_providers.get_azure_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
             )
-            response = azure_files_instance.delete_file(
+            response = _lazy_providers.azure_files_instance.delete_file(
                 _is_async=_is_async,
                 api_base=azure_creds.api_base,
                 api_key=azure_creds.api_key,
@@ -780,12 +786,12 @@ def file_list(
             )
             return response
         elif custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            openai_creds: Final = get_openai_credentials(
+            openai_creds: Final = _lazy_providers.get_openai_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
             )
-            response = openai_files_instance.list_files(
+            response = _lazy_providers.openai_files_instance.list_files(
                 purpose=purpose,
                 _is_async=_is_async,
                 api_base=openai_creds.api_base,
@@ -796,12 +802,12 @@ def file_list(
                 litellm_params=optional_params.model_dump(exclude_none=True),
             )
         elif custom_llm_provider == "azure":
-            azure_creds: Final = get_azure_credentials(
+            azure_creds: Final = _lazy_providers.get_azure_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
             )
-            response = azure_files_instance.list_files(
+            response = _lazy_providers.azure_files_instance.list_files(
                 _is_async=_is_async,
                 api_base=azure_creds.api_base,
                 api_key=azure_creds.api_key,
@@ -948,8 +954,8 @@ def file_content(
                 client=_sdk_client_of(client),
             )
 
-        if custom_llm_provider == LlmProviders.XAI.value and is_xai_batch_results_id(file_id):
-            return xai_batch_results_instance.batch_results_content(
+        if custom_llm_provider == LlmProviders.XAI.value and _lazy_providers.is_xai_batch_results_id(file_id):
+            return _lazy_providers.xai_batch_results_instance.batch_results_content(
                 _is_async=_is_async,
                 batch_id=file_id,
                 api_base=optional_params.api_base,
@@ -976,12 +982,12 @@ def file_content(
             return response
 
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            openai_creds: Final = get_openai_credentials(
+            openai_creds: Final = _lazy_providers.get_openai_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 organization=optional_params.organization,
             )
-            response = openai_files_instance.file_content(
+            response = _lazy_providers.openai_files_instance.file_content(
                 _is_async=_is_async,
                 file_content_request=_file_content_request,
                 api_base=openai_creds.api_base,
@@ -992,12 +998,12 @@ def file_content(
                 litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider == "azure":
-            azure_creds: Final = get_azure_credentials(
+            azure_creds: Final = _lazy_providers.get_azure_credentials(
                 api_base=optional_params.api_base,
                 api_key=optional_params.api_key,
                 api_version=optional_params.api_version,
             )
-            response = azure_files_instance.file_content(
+            response = _lazy_providers.azure_files_instance.file_content(
                 _is_async=_is_async,
                 api_base=azure_creds.api_base,
                 api_key=azure_creds.api_key,
@@ -1009,7 +1015,7 @@ def file_content(
                 litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider == "bedrock":
-            response = bedrock_files_instance.file_content(
+            response = _lazy_providers.bedrock_files_instance.file_content(
                 _is_async=_is_async,
                 file_content_request=_file_content_request,
                 api_base=optional_params.api_base,
@@ -1075,12 +1081,12 @@ def file_content_streaming(
         FileContentStreamingResult(stream_iterator=iter(()), headers={})
     )
     if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-        openai_creds: Final = get_openai_credentials(
+        openai_creds: Final = _lazy_providers.get_openai_credentials(
             api_base=optional_params.api_base,
             api_key=optional_params.api_key,
             organization=optional_params.organization,
         )
-        response = openai_files_instance.file_content_streaming(
+        response = _lazy_providers.openai_files_instance.file_content_streaming(
             _is_async=_is_async,
             file_content_request=file_content_request,
             api_base=openai_creds.api_base,
@@ -1139,3 +1145,7 @@ def file_content_streaming(
         return _await_and_wrap()
 
     return _wrap_streaming_result(response)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

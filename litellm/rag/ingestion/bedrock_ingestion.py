@@ -10,6 +10,8 @@ Supports two modes:
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import json
@@ -19,10 +21,9 @@ from typing import TYPE_CHECKING, ClassVar, Final
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_aws_arn_prefix
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-from litellm.llms.bedrock.web_identity_session_policy import (
-    BEDROCK_KNOWLEDGE_BASE_INGESTION_SESSION_POLICY,
-    WebIdentitySessionPolicy,
-)
+from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_KNOWLEDGE_BASE_INGESTION_SESSION_POLICY
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.web_identity_session_policy import WebIdentitySessionPolicy
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion, RAGIngestBadRequestError
 
 if TYPE_CHECKING:
@@ -730,3 +731,7 @@ class BedrockRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
                     break
 
         return str(self.knowledge_base_id) if self.knowledge_base_id else None, s3_key
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

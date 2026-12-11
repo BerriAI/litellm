@@ -6,6 +6,8 @@ WXO uses a REST API (not A2A/JSON-RPC) with an async-poll execution model:
   GET  /v1/orchestrate/runs/{id}  → poll until terminal state
   POST /v1/orchestrate/runs/stream → native SSE streaming
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
@@ -15,7 +17,8 @@ from uuid import uuid4
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
-from litellm.llms.openai.common_utils import decoded_json_object
+if TYPE_CHECKING:
+    from litellm.llms.openai.common_utils import decoded_json_object
 
 
 def _a2a_text_part(part: object) -> Sequence[object]:
@@ -59,7 +62,7 @@ class WatsonxOrchestrateTransformation:
 
         A2A format: params.message.parts[*] where part.kind == "text"
         """
-        message: Final = decoded_json_object(params.get("message", {}))
+        message: Final = _lazy_providers.decoded_json_object(params.get("message", {}))
         parts: Final[Iterable[object]] = iter_items(message.get("parts", []))
         texts: Final = list(chain.from_iterable(map(_a2a_text_part, parts)))
         return _join_with_spaces(texts) or ""
@@ -235,3 +238,7 @@ class WatsonxOrchestrateTransformation:
         }
 
         verbose_logger.debug("WXO: Fake streaming completed for request_id=%s", request_id)
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

@@ -2,6 +2,8 @@
 #### What this does ####
 #    On success, log events to Prometheus
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import math
@@ -73,10 +75,14 @@ from litellm.litellm_core_utils.service_tier_utils import (
     get_service_tier_from_standard_logging_payload,
     normalize_requested_service_tier,
 )
-from litellm.llms.azure.common_utils import caused_by_entra_rejection
-from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
-from litellm.llms.github_copilot.per_user_auth import is_github_copilot_per_user_request
-from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+if TYPE_CHECKING:
+    from litellm.llms.azure.common_utils import caused_by_entra_rejection
+if TYPE_CHECKING:
+    from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+if TYPE_CHECKING:
+    from litellm.llms.github_copilot.per_user_auth import is_github_copilot_per_user_request
+if TYPE_CHECKING:
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamTable
@@ -367,7 +373,7 @@ _GOOGLE_PASS_THROUGH_PROVIDERS: Final = frozenset(
 
 def _is_llm_provider(name: str) -> bool:
     routable: Final = (
-        name in litellm.provider_list or JSONProviderRegistry.exists(name) or is_registered_custom_provider(name)
+        name in litellm.provider_list or _lazy_providers.JSONProviderRegistry.exists(name) or is_registered_custom_provider(name)
     )
     return routable and name not in prompt_management_callback_names(
         litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router shares these prompt-management names
@@ -646,7 +652,7 @@ def _used_a_caller_credential(logged_call: Mapping[str, object]) -> bool:
         or _sent_a_provider_credential_or_endpoint(_logged_fields(proxy_server_request.get("body")))
         or bool(litellm_params.get("token_exchange_endpoint"))
         or logged_metadata.get("used_client_oauth_token") is True
-        or is_github_copilot_per_user_request(litellm_params)
+        or _lazy_providers.is_github_copilot_per_user_request(litellm_params)
     )
 
 
@@ -660,7 +666,7 @@ def _is_deployment_failure(exception: openai.APIError, logged_call: Mapping[str,
         or (
             logged_call.get("api_call_start_time") is None
             and not isinstance(exception, DeploymentCredentialAuthenticationError)
-            and not caused_by_entra_rejection(exception)
+            and not _lazy_providers.caused_by_entra_rejection(exception)
         )
         or _used_a_caller_credential(logged_call)
     )
@@ -3166,7 +3172,7 @@ class PrometheusLogger(CustomLogger):
             )
 
     def logs_failed_attempt(self, exception: BaseException) -> bool:
-        return is_answer_without_an_image(exception)
+        return _lazy_providers.is_answer_without_an_image(exception)
 
     async def async_log_failed_attempt(
         self,
@@ -3841,7 +3847,7 @@ class PrometheusLogger(CustomLogger):
                 )
                 label_model_group = _bounded_requested_model_label(model_group, router_originated=True)
 
-            refused_prompt: Final = isinstance(exception, Exception) and is_answer_without_an_image(exception)
+            refused_prompt: Final = isinstance(exception, Exception) and _lazy_providers.is_answer_without_an_image(exception)
             enum_values: Final = UserAPIKeyLabelValues(
                 litellm_model_name=label_litellm_model_name,
                 model_id=label_model_id,
@@ -5930,3 +5936,7 @@ def get_custom_labels_from_tags(tags: Sequence[str]) -> dict[str, str]:
         result[label_name] = "false"
 
     return result
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

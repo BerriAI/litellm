@@ -1,4 +1,6 @@
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import gc as _gc
 import threading as _threading
@@ -1496,28 +1498,30 @@ from .utils import client
 
 
 from .llms.custom_llm import CustomLLM
-from .llms.anthropic.common_utils import AnthropicModelInfo
-from .llms.ai21.chat.transformation import AI21ChatConfig, AI21ChatConfig as AI21Config
-from .llms.deprecated_providers.palm import (
-    PalmConfig,
-)  # here to prevent breaking changes
-from .llms.deprecated_providers.aleph_alpha import AlephAlphaConfig
-from .llms.gemini.common_utils import GeminiModelInfo
+if TYPE_CHECKING:
+    from .llms.anthropic.common_utils import AnthropicModelInfo
+if TYPE_CHECKING:
+    from .llms.ai21.chat.transformation import AI21ChatConfig, AI21ChatConfig as AI21Config
+if TYPE_CHECKING:
+    from .llms.deprecated_providers.palm import PalmConfig
+if TYPE_CHECKING:
+    from .llms.deprecated_providers.aleph_alpha import AlephAlphaConfig
+if TYPE_CHECKING:
+    from .llms.gemini.common_utils import GeminiModelInfo
 
 
-from .llms.vertex_ai.vertex_embeddings.transformation import (
-    VertexAITextEmbeddingConfig,
-)
-
-vertexAITextEmbeddingConfig = VertexAITextEmbeddingConfig()
+if TYPE_CHECKING:
+    from .llms.vertex_ai.vertex_embeddings.transformation import VertexAITextEmbeddingConfig
 
 
-from .llms.bedrock.embed.amazon_titan_v2_transformation import (
-    AmazonTitanV2Config,
-)
-from .llms.topaz.common_utils import TopazModelInfo
 
-from .llms.xai.common_utils import XAIModelInfo
+if TYPE_CHECKING:
+    from .llms.bedrock.embed.amazon_titan_v2_transformation import AmazonTitanV2Config
+if TYPE_CHECKING:
+    from .llms.topaz.common_utils import TopazModelInfo
+
+if TYPE_CHECKING:
+    from .llms.xai.common_utils import XAIModelInfo
 
 # PublicAI now uses JSON-based configuration (see litellm/llms/openai_like/providers.json)
 
@@ -2627,7 +2631,12 @@ def __getattr__(name: str) -> Any:
 
     from ._lazy_imports import resolve_lazy_attribute
 
-    return resolve_lazy_attribute(__name__, name)
+    try:
+        return resolve_lazy_attribute(__name__, name)
+    except AttributeError:
+        from ._providers import providers
+
+        return getattr(providers, name)
 
 
 # LITELLM_DISABLE_LAZY_LOADING resolves every lazy attribute of `litellm` and `litellm.utils` at `import litellm`, so

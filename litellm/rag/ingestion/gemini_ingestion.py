@@ -6,6 +6,8 @@ so this implementation skips the embedding step and directly uploads files.
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 from typing import TYPE_CHECKING, Final, cast
 
@@ -20,7 +22,8 @@ from litellm.llms.custom_httpx.http_handler import (
     header_value,
     httpxSpecialProvider,
 )
-from litellm.llms.gemini.common_utils import GeminiModelInfo
+if TYPE_CHECKING:
+    from litellm.llms.gemini.common_utils import GeminiModelInfo
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.utils import aresolve_api_key_secret_reference
@@ -70,7 +73,7 @@ class GeminiRAGIngestion(BaseRAGIngestion):
         router: Router | None = None,
     ):
         super().__init__(ingest_options=ingest_options, router=router)
-        self.model_info = GeminiModelInfo()
+        self.model_info = _lazy_providers.GeminiModelInfo()
 
     async def embed(
         self,
@@ -125,9 +128,9 @@ class GeminiRAGIngestion(BaseRAGIngestion):
                 "gemini",
                 {"api_base": configured_api_base},
             )
-            or GeminiModelInfo.get_api_key()
+            or _lazy_providers.GeminiModelInfo.get_api_key()
         )
-        api_base: Final = configured_api_base or GeminiModelInfo.get_api_base()
+        api_base: Final = configured_api_base or _lazy_providers.GeminiModelInfo.get_api_base()
 
         if not api_key:
             raise ValueError("GEMINI_API_KEY or GOOGLE_API_KEY is required for Gemini File Search")
@@ -374,3 +377,7 @@ class GeminiRAGIngestion(BaseRAGIngestion):
             verbose_logger.warning("Could not parse upload response: %s", e)
             # Return a placeholder if we can't get the ID
             return "uploaded"
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

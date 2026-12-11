@@ -3,6 +3,8 @@ Check if prompt caching is valid for a given deployment
 
 Route to previously cached model id, if valid
 """
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import secrets
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -25,7 +27,8 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
 from litellm.litellm_core_utils.token_counter import offload_token_count
-from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported, bedrock_capability_model
+if TYPE_CHECKING:
+    from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported, bedrock_capability_model
 from litellm.responses.litellm_completion_transformation.transformation import (
     RESPONSES_TOOL_TYPES_WITHOUT_CHAT_FORM,
     RESPONSES_WEB_SEARCH_TOOL_TYPES,
@@ -234,10 +237,10 @@ def _honors_one_hour_cache_ttl(
 ) -> bool:
     if standard_logging_object["custom_llm_provider"] == "bedrock":
         deployment_model: Final = standard_logging_object["model"]
-        capability_model: Final = bedrock_capability_model(
+        capability_model: Final = _lazy_providers.bedrock_capability_model(
             deployment_model, get_base_model_from_metadata({"litellm_params": litellm_params})
         )
-        return bedrock_cache_point_ttl_supported(capability_model, deployment_model)
+        return _lazy_providers.bedrock_cache_point_ttl_supported(capability_model, deployment_model)
     model_map_value: Final = standard_logging_object["model_map_information"]["model_map_value"]
     return model_map_value is not None and (model_map_value.get("cache_creation_input_token_cost_above_1hr") or 0) > 0
 
@@ -507,3 +510,7 @@ class PromptCachingDeploymentCheck(CustomLogger):
             if _honors_one_hour_cache_ttl(standard_logging_object, litellm_params)
             else PROMPT_CACHE_PIN_TTL_SECONDS,
         )
+
+
+def __getattr__(name: str) -> object:
+    return getattr(_lazy_providers, name)

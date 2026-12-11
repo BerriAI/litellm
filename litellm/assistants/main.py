@@ -1,6 +1,8 @@
 # What is this?
 ## Main file for assistants API logic
 from __future__ import annotations
+from typing import TYPE_CHECKING
+from litellm._providers import providers as _lazy_providers
 
 import asyncio
 import contextvars
@@ -24,8 +26,10 @@ from litellm.utils import (
     supports_httpx_timeout,
 )
 
-from ..llms.azure.assistants import AzureAssistantsAPI
-from ..llms.openai.openai import OpenAIAssistantsAPI
+if TYPE_CHECKING:
+    from ..llms.azure.assistants import AzureAssistantsAPI
+if TYPE_CHECKING:
+    from ..llms.openai.openai import OpenAIAssistantsAPI
 from ..types.llms.openai import *
 from ..types.router import *
 from .utils import get_optional_params_add_message
@@ -46,8 +50,6 @@ if TYPE_CHECKING:
     )
 
 ####### ENVIRONMENT VARIABLES ###################
-openai_assistants_api: Final = OpenAIAssistantsAPI()
-azure_assistants_api: Final = AzureAssistantsAPI()
 _EXTRA_BODY: Final = TypeAdapter(object)
 
 
@@ -155,7 +157,7 @@ def get_assistants(
             or os.getenv("OPENAI_API_KEY")
         )
 
-        response = openai_assistants_api.get_assistants(
+        response = _lazy_providers.openai_assistants_api.get_assistants(
             api_base=api_base,
             api_key=api_key,
             timeout=timeout,
@@ -185,7 +187,7 @@ def get_assistants(
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
-        response = azure_assistants_api.get_assistants(
+        response = _lazy_providers.azure_assistants_api.get_assistants(
             api_base=api_base,
             api_key=api_key,
             api_version=api_version,
@@ -339,7 +341,7 @@ def create_assistants(
             or os.getenv("OPENAI_API_KEY")
         )
 
-        response = openai_assistants_api.create_assistants(
+        response = _lazy_providers.openai_assistants_api.create_assistants(
             api_base=api_base,
             api_key=api_key,
             timeout=timeout,
@@ -373,7 +375,7 @@ def create_assistants(
         if isinstance(client, OpenAI):
             client = None  # only pass client if it's AzureOpenAI
 
-        response = azure_assistants_api.create_assistants(
+        response = _lazy_providers.azure_assistants_api.create_assistants(
             api_base=api_base,
             api_key=api_key,
             azure_ad_token=azure_ad_token,
@@ -489,7 +491,7 @@ def delete_assistant(
         # set API KEY
         api_key = optional_params.api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
 
-        response = openai_assistants_api.delete_assistant(
+        response = _lazy_providers.openai_assistants_api.delete_assistant(
             api_base=api_base,
             api_key=api_key,
             timeout=timeout,
@@ -523,7 +525,7 @@ def delete_assistant(
         if isinstance(client, OpenAI):
             client = None  # only pass client if it's AzureOpenAI
 
-        response = azure_assistants_api.delete_assistant(
+        response = _lazy_providers.azure_assistants_api.delete_assistant(
             assistant_id=assistant_id,
             api_base=api_base,
             api_key=api_key,
@@ -664,7 +666,7 @@ def create_thread(
             or litellm.openai_key
             or os.getenv("OPENAI_API_KEY")
         )
-        response = openai_assistants_api.create_thread(
+        response = _lazy_providers.openai_assistants_api.create_thread(
             messages=messages,
             metadata=metadata,
             api_base=api_base,
@@ -699,7 +701,7 @@ def create_thread(
         if isinstance(client, OpenAI):
             client = None  # only pass client if it's AzureOpenAI
 
-        response = azure_assistants_api.create_thread(
+        response = _lazy_providers.azure_assistants_api.create_thread(
             messages=messages,
             metadata=metadata,
             api_base=api_base,
@@ -812,7 +814,7 @@ def get_thread(
             or os.getenv("OPENAI_API_KEY")
         )
 
-        response = openai_assistants_api.get_thread(
+        response = _lazy_providers.openai_assistants_api.get_thread(
             thread_id=thread_id,
             api_base=api_base,
             api_key=api_key,
@@ -846,7 +848,7 @@ def get_thread(
         if isinstance(client, OpenAI):
             client = None  # only pass client if it's AzureOpenAI
 
-        response = azure_assistants_api.get_thread(
+        response = _lazy_providers.azure_assistants_api.get_thread(
             thread_id=thread_id,
             api_base=api_base,
             api_key=api_key,
@@ -989,7 +991,7 @@ def add_message(
             or litellm.openai_key
             or os.getenv("OPENAI_API_KEY")
         )
-        response = openai_assistants_api.add_message(
+        response = _lazy_providers.openai_assistants_api.add_message(
             thread_id=thread_id,
             message_data=message_data,
             api_base=api_base,
@@ -1021,7 +1023,7 @@ def add_message(
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
-        response = azure_assistants_api.add_message(
+        response = _lazy_providers.azure_assistants_api.add_message(
             thread_id=thread_id,
             message_data=message_data,
             api_base=api_base,
@@ -1142,7 +1144,7 @@ def get_messages(
             or litellm.openai_key
             or os.getenv("OPENAI_API_KEY")
         )
-        response = openai_assistants_api.get_messages(
+        response = _lazy_providers.openai_assistants_api.get_messages(
             thread_id=thread_id,
             api_base=api_base,
             api_key=api_key,
@@ -1173,7 +1175,7 @@ def get_messages(
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
-        response = azure_assistants_api.get_messages(
+        response = _lazy_providers.azure_assistants_api.get_messages(
             thread_id=thread_id,
             api_base=api_base,
             api_key=api_key,
@@ -1333,7 +1335,7 @@ def run_thread(
             or os.getenv("OPENAI_API_KEY")
         )
 
-        response = openai_assistants_api.run_thread(
+        response = _lazy_providers.openai_assistants_api.run_thread(
             thread_id=thread_id,
             assistant_id=assistant_id,
             additional_instructions=additional_instructions,
@@ -1372,7 +1374,7 @@ def run_thread(
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
-        response = azure_assistants_api.run_thread(
+        response = _lazy_providers.azure_assistants_api.run_thread(
             thread_id=thread_id,
             assistant_id=assistant_id,
             additional_instructions=additional_instructions,
