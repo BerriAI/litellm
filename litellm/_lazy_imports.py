@@ -203,6 +203,13 @@ def lazy_names(module_name: str) -> frozenset[str]:
 _ABSENT_SUBMODULES: Final[set[str]] = set()  # mutable-ok: remembers the submodule names that do not exist
 
 
+def _is_importable(full_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(full_name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 class PackageWithLazySubmodules(ModuleType):
     """A package whose submodules are importable as attributes without an `import` statement, as they were when
     `import litellm` imported them all. A subpackage bound to it gets the same behavior."""
@@ -211,7 +218,7 @@ class PackageWithLazySubmodules(ModuleType):
         full_name: Final = f"{self.__name__}.{name}"
         if name.startswith("__") or full_name in _ABSENT_SUBMODULES:
             raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
-        if importlib.util.find_spec(full_name) is None:
+        if not _is_importable(full_name):
             _ABSENT_SUBMODULES.add(full_name)
             raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
         return import_provider_module(full_name)
