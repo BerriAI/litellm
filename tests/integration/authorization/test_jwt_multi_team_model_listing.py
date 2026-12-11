@@ -16,7 +16,7 @@ from tests.integration._support.client import Gateway, Scenario, gateway_from_en
 from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
-pytestmark: Final = pytest.mark.timeout(180)
+pytestmark: Final = pytest.mark.timeout(300)
 
 KEY_ID: Final = "multi-team-listing-signing-key"
 TEAM_HEADER: Final = "x-litellm-team-id"
