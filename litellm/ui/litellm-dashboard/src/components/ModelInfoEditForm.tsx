@@ -411,6 +411,12 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
               t("modelInfoEditForm.fields.streamTimeout.placeholder"),
               localModelData.litellm_params?.stream_timeout,
             )}
+            {numberField(
+              "keepalive_timeout",
+              t("modelInfoEditForm.fields.keepaliveTimeout.label"),
+              t("modelInfoEditForm.fields.keepaliveTimeout.placeholder"),
+              localModelData.litellm_params?.keepalive_timeout,
+            )}
 
             <div>
               <FieldLabel>{t("modelInfoEditForm.fields.modelAccessGroups.label")}</FieldLabel>

@@ -1,4 +1,5 @@
 import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import ArtifactPage from "./page";
@@ -17,7 +18,12 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(link.search),
 }));
 vi.mock("@/contexts/AuthContext", () => ({
-  useAuth: () => ({ authLoading: session.loading, token: session.signedIn ? "session-token" : null }),
+  useAuth: () => ({
+    authLoading: session.loading,
+    token: session.signedIn ? "session-token" : null,
+    userID: session.signedIn ? "alice" : null,
+    userRole: session.signedIn ? "Internal User" : "",
+  }),
 }));
 vi.mock("@/app/(dashboard)/hooks/redirectToLogin", () => ({ redirectToLogin: redirectToLoginMock }));
 vi.mock("@/utils/cookieUtils", () => ({ clearTokenCookies: clearTokenCookiesMock, getCookie: () => null }));
@@ -28,20 +34,29 @@ const ARTIFACT = {
   title: "Q4 report",
   visibility: "team",
   owner_user_id: "alice",
+  owner_user_email: "alice@example.com",
   team_id: "team-a",
   shared_with: [],
-  updated_at: null,
+  updated_at: "2026-12-01T00:00:00+00:00",
   can_edit: false,
+  allow_public_links: false,
+  allow_sharing_with_everyone: false,
   html: PAGE,
 };
 
 let answers: Record<string, { status: number; body: unknown }> = {};
 const asked: string[] = [];
+const patched: { path: string; body: unknown }[] = [];
 
 const respond = async (request: Request): Promise<Response> => {
   const url = new URL(request.url);
   asked.push(`${url.pathname}${url.search}`);
-  const answer = answers[url.pathname] ?? { status: 404, body: { detail: "Artifact not found" } };
+  if (request.method === "PATCH") {
+    const body = JSON.parse(await request.text());
+    patched.push({ path: url.pathname, body });
+  }
+  const answer = answers[`${request.method} ${url.pathname}`] ??
+    answers[url.pathname] ?? { status: 404, body: { detail: "Artifact not found" } };
   return new Response(JSON.stringify(answer.body), {
     status: answer.status,
     headers: { "content-type": "application/json" },
@@ -53,6 +68,7 @@ describe("Artifact viewer page", () => {
     testQueryClient.clear();
     vi.clearAllMocks();
     asked.length = 0;
+    patched.length = 0;
     answers = {};
     session.signedIn = true;
     session.loading = false;
@@ -60,7 +76,7 @@ describe("Artifact viewer page", () => {
     vi.stubGlobal("fetch", vi.fn(respond));
   });
 
-  it("shows a signed-in viewer the page inside a sandboxed frame, under a notice naming who published it", async () => {
+  it("shows a signed-in viewer the page inside a sandboxed frame, under a notice naming the owner's email", async () => {
     answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
 
     renderWithProviders(<ArtifactPage />);
@@ -68,9 +84,63 @@ describe("Artifact viewer page", () => {
     const frame = await screen.findByTitle("Artifact: Q4 report");
     expect(frame).toHaveAttribute("sandbox", "allow-scripts");
     expect(frame).toHaveAttribute("srcdoc", artifactFrameDocument(PAGE));
-    expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice");
+    expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice@example.com");
+    expect(screen.queryByRole("button", { name: "Share" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
     expect(asked).toEqual(["/artifact/art-1"]);
+  });
+
+  it("falls back to the owner's user id in the notice when the owner has no email", async () => {
+    answers["/artifact/art-1"] = { status: 200, body: { ...ARTIFACT, owner_user_email: null } };
+
+    renderWithProviders(<ArtifactPage />);
+
+    expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice");
+  });
+
+  it("lets an editor open the Share dialog from the banner and save updated sharing settings", async () => {
+    const user = userEvent.setup();
+    const editable = {
+      ...ARTIFACT,
+      can_edit: true,
+      allow_public_links: true,
+      allow_sharing_with_everyone: true,
+    };
+    answers["GET /artifact/art-1"] = { status: 200, body: editable };
+    answers["GET /user/filter/ui"] = {
+      status: 200,
+      body: [{ user_id: "bob", user_email: "bob@example.com" }],
+    };
+    answers["PATCH /artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...editable,
+        visibility: "everyone",
+        updated_at: "2026-12-01T00:01:00+00:00",
+      },
+    };
+
+    renderWithProviders(<ArtifactPage />);
+
+    await user.click(await screen.findByRole("button", { name: "Share" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Share Q4 report");
+
+    await user.click(screen.getByRole("combobox", { name: "Visibility" }));
+    await user.click(await screen.findByRole("option", { name: "Everyone on this gateway" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(patched).toEqual([
+      {
+        path: "/artifact/art-1",
+        body: {
+          visibility: "everyone",
+          share_with: [],
+          expected_updated_at: "2026-12-01T00:00:00+00:00",
+        },
+      },
+    ]);
   });
 
   it("stops showing a page once the gateway refuses it on a later fetch", async () => {

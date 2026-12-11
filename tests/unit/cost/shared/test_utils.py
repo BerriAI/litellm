@@ -2,12 +2,14 @@ import asyncio
 import math
 import uuid
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
 
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -125,9 +127,7 @@ def test_completion_cost_uses_priority_image_input_and_cache_read_rates(
     cost: Final = litellm.completion_cost(
         completion_response=response, model=model, custom_llm_provider="vertex_ai", service_tier=service_tier
     )
-    assert cost == pytest.approx(
-        40 * 5e-07 + 10 * 5e-08 + 20 * image_input_rate + 30 * cached_image_rate + 4 * 3e-06
-    )
+    assert cost == pytest.approx(40 * 5e-07 + 10 * 5e-08 + 20 * image_input_rate + 30 * cached_image_rate + 4 * 3e-06)
 
 
 @pytest.mark.parametrize(
@@ -628,3 +628,77 @@ def test_vertex_gemini_pro_bills_cache_writes_above_200k_at_the_above_200k_input
     assert input_rate_above_200k is not None and output_rate_above_200k is not None
     assert above > below
     assert math.isclose(above, 210_000 * input_rate_above_200k + 100 * output_rate_above_200k)
+
+
+def _flat_row(input_rate: float, output_rate: float) -> dict[str, object]:
+    return {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "input_cost_per_token": input_rate,
+        "output_cost_per_token": output_rate,
+    }
+
+
+def _flat_usage() -> Usage:
+    return Usage(
+        prompt_tokens=PROMPT_TOKENS, completion_tokens=COMPLETION_TOKENS, total_tokens=PROMPT_TOKENS + COMPLETION_TOKENS
+    )
+
+
+def test_completion_cost_follows_a_model_re_registered_with_new_prices(local_model_cost_map: None) -> None:
+    response: Final = ModelResponse(model="re-registered-test-model", usage=_flat_usage())
+
+    def cost_after_registering(input_rate: float, output_rate: float) -> float:
+        litellm.register_model({"re-registered-test-model": _flat_row(input_rate, output_rate)})
+        return litellm.completion_cost(
+            completion_response=response, model="re-registered-test-model", custom_llm_provider="openai"
+        )
+
+    first: Final = cost_after_registering(1e-06, 2e-06)
+    second: Final = cost_after_registering(3e-06, 5e-06)
+
+    assert first == pytest.approx(PROMPT_TOKENS * 1e-06 + COMPLETION_TOKENS * 2e-06)
+    assert second == pytest.approx(PROMPT_TOKENS * 3e-06 + COMPLETION_TOKENS * 5e-06)
+
+
+def test_generic_cost_per_token_prices_each_model_info_row_by_its_own_rates(local_model_cost_map: None) -> None:
+    from litellm.cost.shared.utils import generic_cost_per_token
+
+    def costs(row: dict[str, object]) -> tuple[float, float]:
+        return generic_cost_per_token(
+            model="gpt-4o-mini", usage=_flat_usage(), custom_llm_provider="openai", model_info=row
+        )
+
+    cheap: Final = costs(_flat_row(1e-06, 2e-06))
+    dear: Final = costs(_flat_row(3e-06, 5e-06))
+
+    assert cheap == pytest.approx((PROMPT_TOKENS * 1e-06, COMPLETION_TOKENS * 2e-06))
+    assert dear == pytest.approx((PROMPT_TOKENS * 3e-06, COMPLETION_TOKENS * 5e-06))
+
+
+def test_generic_cost_per_token_bills_a_scheduled_price_switch_on_the_same_row(local_model_cost_map: None) -> None:
+    from litellm.cost.shared.utils import generic_cost_per_token
+
+    litellm.register_model(
+        {
+            "scheduled-row-test-model": {
+                **_flat_row(1e-06, 2e-06),
+                "scheduled_pricing": [{"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 3e-06}],
+            }
+        }
+    )
+    switch: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    def prompt_cost_at(moment: datetime) -> float:
+        with time_machine.travel(moment, tick=False):
+            row: Final = litellm.model_cost["scheduled-row-test-model"]
+            return generic_cost_per_token(
+                model="scheduled-row-test-model",
+                usage=_flat_usage(),
+                custom_llm_provider="openai",
+                model_info=row,
+                current_time=moment,
+            )[0]
+
+    assert prompt_cost_at(switch - timedelta(hours=1)) == pytest.approx(PROMPT_TOKENS * 1e-06)
+    assert prompt_cost_at(switch) == pytest.approx(PROMPT_TOKENS * 3e-06)
