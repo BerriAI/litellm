@@ -270,3 +270,35 @@ def test_module_reading_a_lazy_name_while_a_lazy_import_waits_for_that_module_do
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "True", result.stderr
+
+
+_FORK_WHILE_ANOTHER_THREAD_LOADS_A_LAZY_NAME: Final = (
+    "import os, pathlib, signal, sys, tempfile, threading\n"
+    "import litellm\n"
+    "from litellm._provider_install import import_on_first_use\n"
+    "folder = pathlib.Path(tempfile.mkdtemp())\n"
+    "(folder / 'still_loading.py').write_text('import sys\\nsys.in_body.set()\\nsys.forked.wait(60)\\n')\n"
+    "sys.path.insert(0, str(folder))\n"
+    "sys.in_body = threading.Event()\n"
+    "sys.forked = threading.Event()\n"
+    "threading.Thread(target=import_on_first_use, args=('still_loading',), daemon=True).start()\n"
+    "assert sys.in_body.wait(60)\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    signal.alarm(60)\n"
+    "    os._exit(0 if callable(litellm.completion_cost) else 1)\n"
+    "_, status = os.waitpid(pid, 0)\n"
+    "sys.forked.set()\n"
+    "print(status == 0)\n"
+)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_process_forked_while_another_thread_loads_a_lazy_name_can_load_lazy_names():
+    result: Final = run_child_interpreter(
+        _FORK_WHILE_ANOTHER_THREAD_LOADS_A_LAZY_NAME,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "True", result.stderr

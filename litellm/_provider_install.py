@@ -2,6 +2,7 @@
 
 import importlib
 import importlib.util
+import os
 import sys
 import threading
 import traceback
@@ -37,7 +38,28 @@ def _is_installed(provider: str) -> bool:
         return False
 
 
-_first_use_lock: Final = threading.RLock()
+class _FirstUseLock:
+    __slots__ = ("_lock",)
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> None:
+        _ = self._lock.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
+
+    def drop_owner_lost_in_fork(self) -> None:
+        if self._lock.acquire(blocking=False):
+            self._lock.release()
+        else:
+            self._lock = threading.RLock()
+
+
+_first_use_lock: Final = _FirstUseLock()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_first_use_lock.drop_owner_lost_in_fork)
 
 
 def _is_initializing(spec: object) -> bool:
