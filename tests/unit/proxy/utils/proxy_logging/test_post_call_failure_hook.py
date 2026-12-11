@@ -1510,3 +1510,36 @@ async def test_a_fallback_refusal_the_client_gets_is_logged_on_the_fallback_depl
         seen["standard_logging_object"]["model_group"],
         seen["metadata"]["model_info"]["id"],
     ) == (*logged_deployment, logged_deployment[0])
+
+
+@pytest.mark.asyncio
+async def test_failed_requests_without_a_call_id_each_get_their_own_spend_log_row(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    spend_writer: Final = MagicMock()
+    spend_writer.update_database = AsyncMock(return_value=False)
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)])
+    proxy_logging.alert_types = []
+    failure: Final = litellm.NotFoundError(message="No thread found", model="", llm_provider="openai")
+
+    for _ in range(2):
+        await proxy_logging.post_call_failure_hook(
+            request_data={},
+            original_exception=failure,
+            user_api_key_dict=make_user_api_key_auth(request_route="/v1/threads/thread_does_not_exist"),
+            route="/v1/threads/thread_does_not_exist",
+        )
+
+    now: Final = datetime.now()
+    request_ids: Final = [
+        get_logging_payload(kwargs=call.kwargs["kwargs"], response_obj=failure, start_time=now, end_time=now)[
+            "request_id"
+        ]
+        for call in spend_writer.update_database.call_args_list
+    ]
+    assert len(request_ids) == 2
+    assert len(set(request_ids)) == 2
+    assert "None" not in request_ids

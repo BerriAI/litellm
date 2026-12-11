@@ -59,6 +59,7 @@ import httpx
 from typing_extensions import Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
+from litellm._uuid import uuid
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     DEFAULT_MODEL_CREATED_AT_TIME,
@@ -4938,8 +4939,11 @@ class ProxyLogging:
         if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
 
+        if not request_data.get("litellm_call_id"):
+            request_data["litellm_call_id"] = str(uuid.uuid4())  # rebind-ok: failure logs and spend rows key on it
+
         ### ALERTING ###
-        await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
+        await self.update_request_status(litellm_call_id=request_data["litellm_call_id"], status="fail")
         if AlertType.llm_exceptions in self.alert_types and not _is_client_error_exception(original_exception):
             """
             Just alert on LLM API exceptions. Do not alert on user errors
@@ -5123,7 +5127,6 @@ class ProxyLogging:
             user_api_key_dict=user_api_key_dict
         )
         if litellm_logging_obj is None:
-            from litellm._uuid import uuid
             from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
             from litellm.proxy.proxy_server import proxy_config
 
