@@ -10,7 +10,7 @@ from packaging.version import Version
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.cost.shared.utils import get_service_tier_cost_key
+from litellm.cost.shared.rate_keys import get_service_tier_cost_key
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.bedrock.common_utils import bedrock_model_name_without_provider
 from litellm.proxy.common_utils.codex_model_catalog import (
