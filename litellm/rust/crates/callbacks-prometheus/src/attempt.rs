@@ -144,7 +144,7 @@ pub(crate) fn moment(stamp: Option<&Stamp>) -> Option<Moment> {
 }
 
 fn read<F: TypedField>(input: &HookInput) -> Result<Option<F::Value>, CallbackError> {
-    match input.fields.raw(F::FIELD)? {
+    match input.fields.raw(F::FIELD)?.as_deref() {
         None | Some(Value::Null) => Ok(None),
         Some(value) => F::Value::deserialize(value)
             .map(Some)
@@ -178,7 +178,7 @@ impl AttemptFacts {
             model: input
                 .fields
                 .raw(litellm_callbacks::Field::Model)?
-                .cloned()
+                .map(std::borrow::Cow::into_owned)
                 .unwrap_or_else(|| Value::from("")),
             identity: read::<typed::LoggedKeyIdentity>(input)?,
             usage: read::<typed::Usage>(input)?
