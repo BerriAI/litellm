@@ -4292,6 +4292,7 @@ async fn a_call_pinned_to_a_deployment_of_a_mixed_azure_group_picks_it(#[case] p
     assert_eq!(healthy, vec![pinned]);
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_call_pinned_to_a_paused_deployment_keeps_the_health_check_safety_net() {
     let config: RouterConfig = serde_json::from_value(json!({
