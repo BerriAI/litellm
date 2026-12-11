@@ -54,6 +54,54 @@ async def _publish(key: UserAPIKeyAuth = OWNER_KEY, **arguments: object) -> dict
 
 
 @pytest.mark.asyncio
+async def test_published_markdown_opens_at_the_same_shared_link_as_its_html_predecessor(prisma):
+    first = await _publish(share_with=["guest"])
+    updated = await _call_gateway_tool(
+        "litellm_publish_artifact",
+        {
+            "artifact_id": first["artifact_id"],
+            "title": "Costs < estimates",
+            "markdown": "    preserved indent\n\n# Costs\n\n| Tier | Cost |\n| --- | ---: |\n| A | 2 |\n\n<aside>literal</aside>",
+        },
+        OWNER_KEY,
+    )
+    assert not updated.is_error and json.loads(_text(updated))["url"] == first["url"]
+    page = await service.opened(prisma, service.ArtifactSettings(), service.Viewer("guest"), first["artifact_id"])
+    assert page is not None
+    assert "<title>Costs &lt; estimates</title>" in page.html
+    assert "<pre><code>preserved indent\n</code></pre>" in page.html
+    assert "<h1>Costs</h1>" in page.html and "<table>" in page.html
+    assert "&lt;aside&gt;literal&lt;/aside&gt;" in page.html
+    assert await service.opened(prisma, service.ArtifactSettings(), service.Viewer("out"), first["artifact_id"]) is None
+
+    await _publish(artifact_id=first["artifact_id"], html="<p>Revised</p>")
+    assert stored_pages(prisma) == ["<p>Revised</p>"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [{}, {"html": "one", "markdown": "two"}, {"markdown": "  "}, {"markdown": "a\x00b"}],
+)
+async def test_invalid_document_leaves_the_previous_version_available(prisma, content):
+    first = await _publish()
+    result = await _call_gateway_tool(
+        "litellm_publish_artifact", {"title": "Report", "artifact_id": first["artifact_id"], **content}, OWNER_KEY
+    )
+    assert result.is_error and stored_pages(prisma) == ["<p>v1</p>"]
+
+
+@pytest.mark.asyncio
+async def test_a_markdown_page_that_exceeds_the_storage_limit_after_rendering_is_refused(prisma, monkeypatch):
+    monkeypatch.setattr(service, "MAX_ARTIFACT_BYTES", 8192)
+    result = await _call_gateway_tool(
+        "litellm_publish_artifact", {"title": "Report", "markdown": "&" * 2000}, OWNER_KEY
+    )
+    assert result.is_error and "rendered page" in _text(result)
+    assert stored_pages(prisma) == []
+
+
+@pytest.mark.asyncio
 async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(prisma, monkeypatch):
     definitions = await artifact_tool_definitions(OWNER_KEY)
     assert all("litellm_tool_target" in tool.input_schema["required"] for tool in definitions)
@@ -387,20 +435,23 @@ async def test_a_tool_call_that_raises_closes_its_log_entry_as_a_failure(prisma,
 
 
 @pytest.mark.asyncio
-async def test_the_log_entry_keeps_the_size_of_the_page_and_the_guardrail_still_scans_all_of_it(prisma, monkeypatch):
-    page = "<p>" + "x" * 5000 + "</p>"
+@pytest.mark.parametrize("field", ["html", "markdown"])
+async def test_the_log_entry_keeps_the_size_of_the_page_and_the_guardrail_still_scans_all_of_it(
+    prisma, monkeypatch, field
+):
+    page = "x" * 5000
     seen = []
 
     async def recording_hook(user_api_key_dict, data, call_type):
         logged = data["litellm_logging_obj"].model_call_details["mcp_tool_call_metadata"]["arguments"]
-        seen.append((data["mcp_arguments"]["html"] == page, logged))
+        seen.append((data["mcp_arguments"][field] == page, logged))
         return data
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", recording_hook)
 
-    await _publish(html=page)
+    result = await _call_gateway_tool("litellm_publish_artifact", {"title": "Report", field: page}, OWNER_KEY)
 
-    assert seen == [(True, {"html": f"<{len(page)} characters>", "title": "Report"})]
+    assert not result.is_error and seen == [(True, {field: f"<{len(page)} characters>", "title": "Report"})]
 
 
 @pytest.mark.asyncio

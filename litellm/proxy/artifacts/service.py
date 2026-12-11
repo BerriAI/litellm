@@ -4,6 +4,7 @@ Three rules keep this small. A key is its user, as everywhere else on the gatewa
 can do what that user can. The database removes an artifact with its owner and an invite with its invited user,
 through foreign keys. A page kept in S3 or Azure Blob that could not be deleted is logged and left behind."""
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -98,20 +99,44 @@ NOT_FOUND: Final = Refused(ARTIFACT_NOT_FOUND)
 class PublishRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
-    html: str = Field(min_length=1, max_length=MAX_ARTIFACT_BYTES)
+    html: str | None = Field(default=None, min_length=1, max_length=MAX_ARTIFACT_BYTES)
+    markdown: (
+        Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=MAX_ARTIFACT_BYTES)] | None
+    ) = None
     title: str = Field(min_length=1, max_length=200)
     artifact_id: str | None = None
     visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
-    @field_validator("html")
+    @model_validator(mode="after")
+    def _one_document(self) -> "PublishRequest":
+        if (self.html is None) == (self.markdown is None):
+            raise ValueError("pass exactly one of html or markdown")
+        return self
+
+    @field_validator("html", "markdown")
     @classmethod
-    def _storable(cls, html: str) -> str:
-        if "\x00" in html:
+    def _storable(cls, content: str | None) -> str | None:
+        if content is None:
+            return None
+        if not content.strip():
+            raise ValueError("the page is blank")
+        if "\x00" in content:
             raise ValueError("the page contains a NUL character")
-        if len(html.encode()) > MAX_ARTIFACT_BYTES:
+        if len(content.encode()) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"the page is larger than {MAX_ARTIFACT_BYTES} bytes")
-        return html
+        return content
+
+    async def page_html(self) -> str | Refused:
+        if self.html is not None:
+            return self.html
+        assert self.markdown is not None
+        from litellm.proxy.artifacts.markdown import render_markdown
+
+        page: Final = await asyncio.to_thread(render_markdown, self.markdown, self.title)
+        if len(page.encode()) > MAX_ARTIFACT_BYTES:
+            return Refused(f"The rendered page is larger than {MAX_ARTIFACT_BYTES} bytes.")
+        return page
 
 
 class ArtifactSharingUpdate(BaseModel):
@@ -720,7 +745,10 @@ async def prepare_publish(
     )
 
     async def save() -> Artifact | Refused:
-        stored: Final = await _stored(settings, artifact_id, request.html, replacing=existing is not None)
+        page: Final = await request.page_html()
+        if isinstance(page, Refused):
+            return page
+        stored: Final = await _stored(settings, artifact_id, page, replacing=existing is not None)
         if isinstance(stored, Refused):
             return stored
         fields: Final = {
