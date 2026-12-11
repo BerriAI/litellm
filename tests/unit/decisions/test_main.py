@@ -2353,11 +2353,18 @@ def test_safety_identifier_is_refused_before_http_when_the_provider_cannot_take_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ("call", "global"))
+@pytest.mark.parametrize(
+    ("global_drop", "drop_settings"),
+    [
+        pytest.param(False, {"drop_params": True}, id="call"),
+        pytest.param(True, {}, id="global"),
+        pytest.param(False, {"additional_drop_params": ["safety_identifier"]}, id="explicit"),
+    ],
+)
 async def test_safety_identifier_is_dropped_from_the_wire_under_drop_params(
-    scope: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    global_drop: bool, drop_settings: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "drop_params", scope == "global")
+    monkeypatch.setattr(litellm, "drop_params", global_drop)
     route: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
 
     response: Final = await litellm.adecisions(
@@ -2366,7 +2373,7 @@ async def test_safety_identifier_is_dropped_from_the_wire_under_drop_params(
         questions=_PREDICATE_QUESTIONS,
         safety_identifier=_SAFETY_IDENTIFIER,
         api_key="caller-key",
-        **({"drop_params": True} if scope == "call" else {}),
+        **drop_settings,
     )
 
     assert route.called

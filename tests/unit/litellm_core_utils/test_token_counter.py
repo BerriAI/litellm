@@ -1594,6 +1594,17 @@ def test_token_counter_counts_deepseek_v3_and_v4_with_the_packaged_deepseek_toke
     assert litellm.token_counter(model=model, text=_CODE_SAMPLE) == expected
 
 
+@pytest.mark.parametrize("rust", ["0", "1"])
+def test_token_counter_counts_replacement_characters_with_the_deepseek_tokenizer(
+    monkeypatch: pytest.MonkeyPatch, rust: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", rust)
+    text: Final = "a\ud83d\ude42b\ud800"
+    expected: Final = _deepseek_token_count("a\U0001f642b\ufffd")
+
+    assert litellm.token_counter(model="deepseek/deepseek-v4-flash", text=text) == expected
+
+
 @pytest.mark.parametrize(
     "model",
     ["deepinfra/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", "fireworks_ai/accounts/fireworks/models/deepseek-v2p5"],

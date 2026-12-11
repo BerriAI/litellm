@@ -414,6 +414,13 @@ async def _process_decisions(
 
     api_name: Final[_ApiName] = "Extraction" if route_type == "aextraction" else "Decisions"
     data: Final = await _request_data(request, form_body, user_api_key_dict, api_name)
+    if route_type == "adecisions" and "state" in data:
+        raise await _invalid_request(
+            raw_data=data,
+            error="requests with 'state' go through /v1/systemone",
+            user_api_key_dict=user_api_key_dict,
+            api_name=api_name,
+        )
     try:
         body_adapter.validate_python(_fields_checked_before_routing(data, route_type))
     except ValidationError as error:
