@@ -5353,7 +5353,7 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     - public_key_ttl: Default - 600s. TTL for caching public JWT keys.
     - public_key_stale_ttl: Default - 3600s. Extra time past `public_key_ttl` that the last-known-good JWKS response
         stays usable while the identity provider is unreachable, and for requests that arrive while another request
-        is refreshing the expired keys. Set to 0 to fail closed instead.
+        is refreshing the expired keys unless the last refresh was refused. Set to 0 to fail closed instead.
     - public_allowed_routes: list of allowed routes for authenticated but unknown litellm role jwt tokens.
     - enforce_rbac: If true, enforce RBAC for all routes.
     - custom_validate: A custom function to validates the JWT token.
@@ -5451,8 +5451,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
         description=(
             "Seconds beyond `public_key_ttl` that the last-known-good JWKS response stays usable while the identity "
             "provider is unreachable, and for requests that arrive while another request is refreshing the expired "
-            "keys. Bounds how long a signing key the provider has since removed can still be trusted. Set to 0 to "
-            "fail closed and reject requests as soon as the cached keys expire."
+            "keys unless the last refresh was refused. Bounds how long a signing key the provider has since removed "
+            "can still be trusted. Set to 0 to fail closed and reject requests as soon as the cached keys expire."
         ),
     )
     public_allowed_routes: list[str] = ["public_routes"]
