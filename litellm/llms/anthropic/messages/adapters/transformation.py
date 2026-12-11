@@ -1447,9 +1447,6 @@ class LiteLLMAnthropicMessagesAdapter:
         output_config: Final = anthropic_message_request.get("output_config")
         output_effort: Final = output_config.get("effort") if isinstance(output_config, dict) else None
         thinking: Final = anthropic_message_request.get("thinking")
-        is_bedrock_target: Final = model.startswith(("bedrock/", "converse/", "invoke/")) or self.is_bedrock_arn_model(
-            model
-        )
         is_claude_target: Final = self._is_claude_target(model, custom_llm_provider)
 
         if thinking and is_claude_target:
