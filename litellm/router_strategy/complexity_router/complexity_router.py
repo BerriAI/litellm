@@ -4243,20 +4243,29 @@ class ComplexityRouter(CustomLogger):
     async def _build_semantic_routelayer(self) -> None:
         await asyncio.to_thread(self._get_or_create_semantic_routelayer)
 
+    async def _wait_for_semantic_routelayer_build(self) -> None:
+        running: Final = self._semantic_routelayer_build
+        if running is not None and not running.done() and running.get_loop() is asyncio.get_running_loop():
+            _ = await asyncio.wait({running})
+            return
+        own: Final = asyncio.create_task(self._build_semantic_routelayer())
+        own.add_done_callback(_mark_build_failure_retrieved)
+        self._semantic_routelayer_build = own
+        await asyncio.shield(own)
+
     async def _ensure_semantic_routelayer(self) -> SemanticRouter:
         """Return the cached route layer, building it once if needed.
 
         The build embeds the static route utterances via the encoder's synchronous path,
-        so it runs in a worker thread to avoid blocking the event loop. Cold-start callers
-        share one shielded build task, because a cancelled caller (e.g. `cancel_on_disconnect`)
-        can't stop the worker thread, and the next request must wait for that build instead
-        of starting a duplicate. A failed build is retried by the next request only.
+        so it runs in a worker thread to avoid blocking the event loop. A cancelled caller
+        (e.g. `cancel_on_disconnect`) can't stop the worker thread, so the build is a shielded
+        task that later callers wait for instead of starting a duplicate. A caller that waited
+        on a build that failed runs its own, so only the caller that started a failed build
+        falls back. A build task is bound to its event loop, so a caller on another loop
+        builds for itself.
         """
         while self._semantic_routelayer is None:
-            if self._semantic_routelayer_build is None or self._semantic_routelayer_build.done():
-                self._semantic_routelayer_build = asyncio.create_task(self._build_semantic_routelayer())
-                self._semantic_routelayer_build.add_done_callback(_mark_build_failure_retrieved)
-            await asyncio.shield(self._semantic_routelayer_build)
+            await self._wait_for_semantic_routelayer_build()
         return self._semantic_routelayer
 
     async def _semantic_tier_override(
