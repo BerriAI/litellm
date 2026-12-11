@@ -64,6 +64,64 @@ REASONING_CLOSE_TAG: Final = "</reasoning>"
 POSITIONAL_TOOL_CALL_ID: Final = re.compile(r"call_\d+")
 
 _PARAMS_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+_BEDROCK_CATALOG_PROVIDERS: Final = frozenset({"bedrock", "bedrock_converse"})
+
+
+def _openai_breakpoint_flag(entry: Mapping[str, object]) -> bool | None:
+    flags: Final = (
+        entry.get("supports_openai_prompt_cache_breakpoint"),
+        entry.get("supports_prompt_cache_breakpoint"),
+    )
+    if any(flag is False for flag in flags):
+        return False
+    return next((flag for flag in flags if isinstance(flag, bool)), None)
+
+
+def _bedrock_catalog_breakpoint_flag(key: str) -> bool | None:
+    raw: Final[object] = litellm.model_cost.get(key)
+    if not isinstance(raw, Mapping):
+        return None
+    entry: Final = _PARAMS_DICT_ADAPTER.validate_python(raw)
+    if entry.get("litellm_provider") not in _BEDROCK_CATALOG_PROVIDERS:
+        return None
+    return _openai_breakpoint_flag(entry)
+
+
+def _bedrock_catalog_keys(name: str) -> tuple[str, str]:
+    bare: Final = name.removeprefix("bedrock/")
+    return (f"bedrock/{bare}", bare)
+
+
+def _bedrock_catalog_breakpoint_flag_for_model(name: str) -> bool | None:
+    return next(
+        (flag for key in _bedrock_catalog_keys(name) if (flag := _bedrock_catalog_breakpoint_flag(key)) is not None),
+        None,
+    )
+
+
+def _bedrock_deployment_prompt_cache_breakpoint_support(model: str, litellm_params: Mapping[str, object]) -> bool:
+    raw_model_info: Final = litellm_params.get("model_info")
+    model_info: Final = (
+        _PARAMS_DICT_ADAPTER.validate_python(raw_model_info) if isinstance(raw_model_info, Mapping) else None
+    )
+    if model_info is not None:
+        declared: Final = _openai_breakpoint_flag(model_info)
+        if declared is not None:
+            return declared
+    base_candidates: Final = (
+        litellm_params.get("base_model"),
+        None if model_info is None else model_info.get("base_model"),
+        model,
+    )
+    model_names: Final = tuple(dict.fromkeys(name for name in base_candidates if isinstance(name, str) and name))
+    return next(
+        (flag for name in model_names if (flag := _bedrock_catalog_breakpoint_flag_for_model(name)) is not None),
+        False,
+    )
+
+
 _PARAMS_LIST_ADAPTER: Final = TypeAdapter(list[str])
 
 CHAT_COMPLETIONS_REFUSED_PARAMS_BY_FAMILY: Final = MappingProxyType(
@@ -542,6 +600,10 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                 ),
             )
         )
+
+    def _keeps_content_part_prompt_cache_breakpoints(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        """Keep native content-part breakpoints when the deployment or catalog declares support."""
+        return _bedrock_deployment_prompt_cache_breakpoint_support(model, litellm_params)
 
     def _inference_params(
         self, optional_params: Mapping[str, object]
