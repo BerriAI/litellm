@@ -24,6 +24,8 @@ from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+
 pytestmark: Final = pytest.mark.shares_worker_state
 
 _CLIENT_ID: Final = "scripted-cli-client"
@@ -32,6 +34,7 @@ _AUTHORIZATION_CODE: Final = "scripted-auth-code"
 _IDP_ACCESS_TOKEN: Final = "scripted-idp-access-token"
 _USER_ID: Final = "gateway-sso-user"
 _USER_EMAIL: Final = "gateway-sso-user@example.com"
+_TOKEN_SALT: Final = uuid.uuid4().hex
 _BACKEND: Final = "claude-sonnet-4-6"
 _API_KEY: Final = "synthetic-anthropic-key"
 _EXPECTED_BETA: Final = ",".join(
@@ -122,7 +125,11 @@ def _identity_provider(request: Request) -> Reply:
 
     if request.method == "GET" and parsed_target.path == "/userinfo":
         assert request.headers["authorization"] == f"Bearer {_IDP_ACCESS_TOKEN}", request.headers
-        return Reply(body=json.dumps({"sub": _USER_ID, "email": _USER_EMAIL, "email_verified": True}).encode())
+        return Reply(
+            body=json.dumps(
+                {"sub": _USER_ID, "email": _USER_EMAIL, "email_verified": True, "role": "internal_user"}
+            ).encode()
+        )
 
     raise AssertionError(f"unexpected scripted IdP request: {request.method} {request.target}")
 
@@ -168,8 +175,10 @@ def _enabled_gateway(
             "GENERIC_USERINFO_ENDPOINT": f"{identity_provider.url}/userinfo",
             "GENERIC_USER_ID_ATTRIBUTE": "sub",
             "GENERIC_USER_EMAIL_ATTRIBUTE": "email",
+            "GENERIC_USER_ROLE_ATTRIBUTE": "role",
             "GENERIC_CLIENT_USE_PKCE": "true",
             "GENERIC_INCLUDE_CLIENT_ID": "false",
+            "LITELLM_SALT_KEY": _TOKEN_SALT,
         }
         with owned_proxy_process(
             base_gateway,
@@ -739,7 +748,7 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
                     user_id=user_id,
                     user_email=None if case == "member-by-sso-id" else _USER_EMAIL,
                     sso_user_id=_USER_ID if case == "member-by-sso-id" else None,
-                    user_role="internal_user",
+                    user_role="proxy_admin" if case in {"existing-member", "nonmember"} else "internal_user",
                 )
                 == user_id
             )
@@ -756,7 +765,10 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
         if new_user:
             scenario.cleanups.callback(delete_provisioned_user)
         before: Final = user_teams()
-        identity_query: Final = 'SELECT sso_user_id, user_email FROM "LiteLLM_UserTable" WHERE user_id = %s'
+        identity_query: Final = (
+            "SELECT sso_user_id, user_email, user_role, xmin::text AS row_version "
+            'FROM "LiteLLM_UserTable" WHERE user_id = %s'
+        )
         identity_before: Final = gateway.rows(identity_query, (user_id,))
 
         start: Final = gateway.client.post("/claude_code_gateway/oauth/device_authorization")
@@ -803,6 +815,10 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
             return
 
         assert callback.status_code == 200, callback.text
+        if case == "existing-member":
+            assert gateway.rows('SELECT user_role FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) == [
+                {"user_role": "internal_user"}
+            ]
         assert user_teams() == [{"teams": list(dict.fromkeys([*initial_teams, default_team]))}]
         assert gateway.rows(
             'SELECT user_id, team_id FROM "LiteLLM_TeamMembership" WHERE user_id = %s AND team_id = %s',
@@ -844,6 +860,11 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
         assert token.status_code == 200, token.text
         access: Final = _AccessToken.model_validate_json(token.content)
         assert (access.user_id, access.team_id) == (user_id, default_team)
+        if case == "existing-member":
+            with pytest.MonkeyPatch.context() as env:
+                env.setenv("LITELLM_SALT_KEY", _TOKEN_SALT)
+                claims: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(access.access_token)
+            assert claims is not None and claims.user_role == "internal_user"
         refresh: Final = gateway.client.post(
             "/claude_code_gateway/oauth/token",
             data={"grant_type": "refresh_token", "refresh_token": access.refresh_token},

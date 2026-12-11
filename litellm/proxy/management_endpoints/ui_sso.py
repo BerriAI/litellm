@@ -28,7 +28,6 @@ from typing import (
     Optional,
     Protocol,
     TypeAlias,
-    Union,
     cast,
     overload,
     runtime_checkable,
@@ -2273,7 +2272,7 @@ def _get_sso_user_alias(result: _SsoUserNames | Mapping[str, object] | None) -> 
 
 
 def _build_sso_user_update_data(
-    result: Union["CustomOpenID", OpenID, Mapping[str, object]] | None,
+    result: CustomOpenID | _SsoUserNames | Mapping[str, object] | None,
     user_email: str | None,
     user_id: str | None,
     existing_user_alias: str | None = None,
@@ -2308,6 +2307,35 @@ def _build_sso_user_update_data(
             verbose_proxy_logger.info("Updating user %s role from SSO: %s", user_id, sso_role_str)
 
     return update_data
+
+
+async def _sync_admitted_cli_sso_user(
+    prisma_client: PrismaClient,
+    result: CustomOpenID | _SsoUserNames | Mapping[str, object],
+    user_info: LiteLLM_UserTable | NewUserResponse,
+    user_id: str,
+    user_email: str | None,
+    team_id: str,
+) -> LiteLLM_UserTable:
+    stored_email: Final = user_info.user_email
+    email_taken: Final = await _sso_email_taken(prisma_client, user_email, user_id, stored_email)
+    update_data: Final = _build_sso_user_update_data(
+        result=result,
+        user_email=stored_email if email_taken else user_email,
+        user_id=user_id,
+        existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
+    )
+    try:
+        updated_user: Final = await UserRepository(prisma_client, use_writer=True).update(
+            user_id, update_data, id_field="user_id"
+        )
+    except Exception as error:
+        if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(error):
+            raise HTTPException(status_code=503, detail="User information is temporarily unavailable") from error
+        raise
+    if updated_user is None:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
+    return updated_user
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
@@ -2822,6 +2850,18 @@ async def _complete_cli_sso_callback_session(
         if default_team_id is not None and require_existing_membership
         else None
     )
+    session_user: Final = (
+        await _sync_admitted_cli_sso_user(
+            prisma_client,
+            cast(_SsoUserNames | Mapping[str, object], result),  # cast-ok: OpenID is untyped in the lint environment
+            user_info,
+            resolved_user_id,
+            user_email,
+            default_team_id,
+        )
+        if default_team_id is not None and existing_team is not None
+        else user_info
+    )
 
     retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
     await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
@@ -2858,8 +2898,8 @@ async def _complete_cli_sso_callback_session(
         key=key,
         flow=flow,
         user_id=resolved_user_id,
-        user_role=user_info.user_role,
-        models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(user_info.models),
+        user_role=session_user.user_role,
+        models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(session_user.models),
         user_email=user_email,
         team_details=team_details,
         attribution_metadata=attribution_metadata,
