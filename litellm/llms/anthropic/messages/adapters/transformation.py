@@ -1758,8 +1758,12 @@ class LiteLLMAnthropicMessagesAdapter:
         tool_name_mapping: dict[str, str] | None = None,
     ) -> list[dict[str, object]]:
         new_content: Final[list[dict[str, object]]] = []
-        for choice, compaction_blocks in (
-            (choice, _compaction_blocks(_optional_attr(choice.message, "provider_specific_fields")))
+        for choice, compaction_blocks, refusal_text in (
+            (
+                choice,
+                _compaction_blocks(_optional_attr(choice.message, "provider_specific_fields")),
+                refusal_reply_text(choice.message),
+            )
             for choice in choices
         ):
             new_content.extend(dict(_COMPACTION_BLOCK.validate_python(block)) for block in compaction_blocks)
@@ -1798,13 +1802,13 @@ class LiteLLMAnthropicMessagesAdapter:
 
             new_content.extend(dict(block) for block in _server_tool_blocks(choice.message))
             # Handle text content
-            if choice.message.content is not None and (choice.message.content != "" or not compaction_blocks):
+            if choice.message.content is not None and (
+                choice.message.content != "" or not (compaction_blocks or refusal_text)
+            ):
                 new_content.append(
                     AnthropicResponseContentBlockText(type="text", text=choice.message.content).model_dump()
                 )
-            if (
-                refusal_text := refusal_reply_text(choice.message)
-            ) is not None and refusal_text != choice.message.content:
+            if refusal_text is not None and refusal_text != choice.message.content:
                 new_content.append(AnthropicResponseContentBlockText(type="text", text=refusal_text).model_dump())
             # Handle tool calls (in parallel to text content)
             if choice.message.tool_calls is not None and len(choice.message.tool_calls) > 0:
