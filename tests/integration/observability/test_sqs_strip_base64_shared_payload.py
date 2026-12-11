@@ -7,6 +7,7 @@ import json
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Final
 from urllib.parse import parse_qs
 
@@ -181,11 +182,10 @@ def test_sqs_strip_leaves_the_other_callbacks_attachments(rig: Rig, outcome: str
 
     def held_after_sqs_ran() -> list[dict[str, object]]:
         assert rig.send(f"sqs-strip-accepted-{uuid.uuid4().hex}") == 200
+        later: Final = [relay for relay in rig.relays() if marker not in json.dumps(relay["current"])]
         return [
             payload
-            for relay in rig.relays()
-            if marker not in json.dumps(relay["current"])
-            for payload in relay["held"]
+            for payload in chain.from_iterable(relay["held"] for relay in later)
             if marker in json.dumps(payload)
         ]
 
