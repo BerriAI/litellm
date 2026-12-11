@@ -104,7 +104,7 @@ def _with_tokens(text: str, tokens: Iterator[str]) -> str:
 
 
 def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(token.strip(string.punctuation).casefold() for token in tokens)
+    return tuple((token.strip(string.punctuation) or token).casefold() for token in tokens)
 
 
 def _punctuation_around(token: str) -> tuple[str, str]:
@@ -158,9 +158,9 @@ def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...
     return _with_tokens(copy, iter(carried))
 
 
-def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...]) -> bool:
+def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned: tuple[str, ...]) -> bool:
     kept: Final = sum(original == change for original, change in zip(_normalized(originals), _normalized(changes)))
-    return 2 * kept >= len(originals)
+    return 2 * kept >= min(len(originals), len(returned))
 
 
 def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
@@ -169,9 +169,10 @@ def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...])
     if len(returned_texts) >= len(sent_texts):
         return _aligned_texts(sent_texts, returned_texts)
     originals: Final = tuple(sent_texts[0].split())
-    changes: Final = _aligned_texts(originals, tuple(returned_texts[0].split()))
+    returned: Final = tuple(returned_texts[0].split())
+    changes: Final = _aligned_texts(originals, returned)
     unreturned: Final = sent_texts[len(returned_texts) :]
-    if not _mostly_kept(originals, changes):
+    if not _mostly_kept(originals, changes, returned):
         return (*returned_texts, *("" for _ in unreturned))
     return (*returned_texts, *(_carried_text(copy, originals, changes) for copy in unreturned))
 

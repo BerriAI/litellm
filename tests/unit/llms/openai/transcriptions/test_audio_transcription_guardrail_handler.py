@@ -632,6 +632,60 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spoken", "name", "mask", "masked_segment", "masked_words"),
+        [
+            (["Call", "Dana", "Smith"], "Dana Smith", "[PERSON]", " Call [PERSON].", ["Call", "[PERSON]", ""]),
+            (["Hi", "Dana"], "Dana", "[PERSON NAME]", " Hi [PERSON NAME].", ["Hi", "[PERSON NAME]"]),
+        ],
+    )
+    async def test_a_short_transcript_mostly_masked_by_a_one_text_guardrail_keeps_its_segments_and_words(
+        self, spoken, name, mask, masked_segment, masked_words
+    ):
+        class FirstTextOnlyMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][0].replace(name, mask)]}
+
+        sentence = " ".join(spoken) + "."
+        response = TranscriptionResponse(
+            text=sentence,
+            segments=[{"id": 0, "start": 0.0, "end": 1.2, "text": f" {sentence}"}],
+            words=[{"word": word, "start": index * 0.4, "end": index * 0.4 + 0.4} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlyMask(guardrail_name="first_text_short")
+        )
+
+        assert [segment["text"] for segment in result.segments] == [masked_segment]
+        assert [word["word"] for word in result.words] == masked_words
+
+    @pytest.mark.asyncio
+    async def test_a_masked_punctuation_only_token_is_masked_in_every_copy_when_the_guardrail_returns_one_text(self):
+        class FirstTextOnlySecretMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][0].replace("@#$%", "****")]}
+
+        spoken = ["My", "password", "is", "@#$%", "today"]
+        response = TranscriptionResponse(
+            text="My password is @#$% today.",
+            segments=[{"id": 0, "start": 0.0, "end": 1.5, "text": " My password is @#$% today."}],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextOnlySecretMask(guardrail_name="first_text_secret")
+        )
+
+        assert "@#$%" not in result.model_dump_json()
+        assert [segment["text"] for segment in result.segments] == [" My password is **** today."]
+        assert [word["word"] for word in result.words] == ["My", "password", "is", "****", "today"]
+
+    @pytest.mark.asyncio
     async def test_a_one_text_reply_replacing_the_transcript_leaves_no_part_of_it_in_segments_or_words(self):
         refusal = "Sorry, I can't help with that. The model response has a violation score of 0.91."
 
