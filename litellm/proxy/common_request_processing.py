@@ -1000,7 +1000,7 @@ async def _dispatch_disconnect_billing_event(logging_obj: LiteLLMLoggingObj, par
     try:
         await logging_obj.dispatch_success_handlers(
             partial_response,
-            cache_hit=False,
+            cache_hit=_is_cache_hit(logging_obj),
             start_time=None,
             end_time=None,
             prefer_async_handlers=True,
