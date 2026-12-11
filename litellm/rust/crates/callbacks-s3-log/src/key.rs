@@ -235,6 +235,23 @@ pub fn object_url(settings: &Settings, region: &str, key: &str) -> String {
     }
 }
 
+pub struct Location {
+    pub region: String,
+    pub url: String,
+}
+
+pub fn locate(
+    settings: &Settings,
+    environment_region: Option<String>,
+    key: &str,
+) -> Result<Location, String> {
+    let region = settings.signing_region(|| Ok(environment_region))?;
+    Ok(Location {
+        url: object_url(settings, &region, key),
+        region,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -322,6 +339,26 @@ mod tests {
         assert_eq!(
             object_url(&settings, region, "2025-01-01/key.json"),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::environment(Some("eu-central-1"), "eu-central-1")]
+    #[case::default(None, "us-west-2")]
+    fn without_an_endpoint_objects_live_on_the_host_of_the_region_they_sign_for(
+        #[case] environment: Option<&str>,
+        #[case] region: &str,
+    ) {
+        let params = serde_json::json!({"s3_bucket_name": "audit-bucket"});
+        let settings = Settings::from_params(
+            params.as_object().unwrap(),
+            &crate::settings::Constants::default(),
+        );
+        let location = locate(&settings, environment.map(str::to_owned), "k.json").unwrap();
+        assert_eq!(location.region, region);
+        assert_eq!(
+            location.url,
+            format!("https://audit-bucket.s3.{region}.amazonaws.com/k.json")
         );
     }
 

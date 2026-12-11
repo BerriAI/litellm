@@ -15,7 +15,7 @@ use litellm_s3::signed::{Reply, SendError, SignedRequest, send};
 use reqwest::Method;
 
 use crate::{
-    key::{hex_sha256, object_url},
+    key::{Location, hex_sha256, locate},
     limiter::Limiter,
     settings::{Environment, Settings},
 };
@@ -245,9 +245,8 @@ impl Uploader {
             .await;
     }
 
-    fn region(&self) -> Result<String, String> {
-        self.settings
-            .signing_region(|| Ok(self.environment_region.clone()))
+    fn locate(&self, key: &str) -> Result<Location, String> {
+        locate(&self.settings, self.environment_region.clone(), key)
     }
 
     async fn attempt(
@@ -307,14 +306,13 @@ impl Uploader {
         limiter: &Limiter,
         in_flush: bool,
     ) -> Outcome {
-        let region = match self.region() {
-            Ok(region) => region,
+        let Location { region, url } = match self.locate(&object.key) {
+            Ok(location) => location,
             Err(error) => {
                 tracing::error!("Error uploading to s3: {error}");
                 return Outcome::Retry;
             }
         };
-        let url = object_url(&self.settings, &region, &object.key);
         let headers = self.headers(object, body);
         let mut attempt_number = 0;
         let last = loop {
@@ -390,8 +388,8 @@ impl Uploader {
                 return None;
             }
         };
-        let region = match self.region() {
-            Ok(region) => region,
+        let Location { region, url } = match self.locate(key) {
+            Ok(location) => location,
             Err(error) => {
                 tracing::error!("Error downloading from S3: {error}");
                 return None;
@@ -402,7 +400,7 @@ impl Uploader {
             &self.download_client,
             SignedRequest {
                 method: Method::GET,
-                url: &object_url(&self.settings, &region, key),
+                url: &url,
                 headers: &headers,
                 body: Bytes::new(),
                 region: &region,

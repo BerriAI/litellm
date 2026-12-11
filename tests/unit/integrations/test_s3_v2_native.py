@@ -1336,16 +1336,36 @@ async def test_both_loggers_name_the_object_from_the_same_start_time(
 
 
 @pytest.mark.asyncio
-async def test_cold_storage_reads_without_a_region_send_nothing_like_python(
-    golden: Golden, bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("environment", "region"),
+    [
+        pytest.param({"AWS_REGION_NAME": "eu-central-1"}, "eu-central-1", id="region-name"),
+        pytest.param({"AWS_REGION_NAME": "eu-central-1", "AWS_REGION": "ap-south-1"}, "ap-south-1", id="region-wins"),
+        pytest.param({}, "us-west-2", id="default"),
+        pytest.param({"AWS_REGION": "Bad_Region"}, None, id="invalid"),
+    ],
+)
+async def test_without_a_region_param_cold_storage_reads_sign_with_the_upload_region(
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    environment: Mapping[str, str],
+    region: str | None,
 ) -> None:
-    logger = await _logger(monkeypatch, bucket, {"s3_region_name": None})
+    for name in ("AWS_REGION_NAME", "AWS_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    logger: Final = await _logger(monkeypatch, bucket, {"s3_region_name": None})
     bucket.objects["/logs/k.json"] = b'{"stored": 1}'
-    python_object: Final = golden.expected("object")
-    rust_object: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key("k.json")
-    assert rust_object is python_object is None
-    assert golden.expected("received") == []
-    assert bucket.received == []
+    stored: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key("k.json")
+    if region is None:
+        assert stored is None
+        assert bucket.received == []
+        return
+    assert stored == {"stored": 1}
+    assert [(r.method, r.path) for r in bucket.received] == [("GET", "/logs/k.json")]
+    get: Final = bucket.received[0]
+    assert get.headers["authorization"] == _botocore_authorization(get, bucket.port, region=region)
 
 
 @pytest.mark.asyncio
