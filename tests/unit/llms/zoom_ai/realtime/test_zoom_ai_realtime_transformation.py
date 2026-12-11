@@ -4,8 +4,9 @@ from types import TracebackType
 from typing import Final
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
+from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.zoom_ai.realtime.transformation import (
     ZoomAIThinkProvider,
     ZoomAIVoiceAgentBackend,
@@ -83,7 +84,7 @@ async def test_a_ga_session_update_reaches_zoom_as_listen_think_and_speak() -> N
                     "input": {
                         "format": {"type": "audio/pcm", "rate": 24000},
                         "transcription": {"model": "gpt-4o-transcribe", "language": "en"},
-                        "turn_detection": {"type": "semantic_vad", "eagerness": "low", "interrupt_response": False},
+                        "turn_detection": {"type": "server_vad", "threshold": 0.7, "interrupt_response": False},
                     },
                     "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "ava"},
                 },
@@ -153,6 +154,82 @@ async def test_turning_server_vad_off_stops_zoom_answering_and_interrupting_on_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "param"),
+    (
+        ({"audio": {"input": {"turn_detection": {"type": "semantic_vad"}}}}, "audio.input.turn_detection.type"),
+        ({"audio": {"output": {"speed": 1.5}}}, "audio.output.speed"),
+        ({"truncation": "disabled"}, "truncation"),
+        ({"prompt": {"id": "pmpt_1"}}, "prompt"),
+    ),
+)
+async def test_a_setting_zoom_cannot_honor_is_refused_and_leaves_the_session_as_it_was(
+    setting: Mapping[str, object], param: str
+) -> None:
+    zoom: Final = _FakeZoomSocket()
+    backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match=rf"session\.{param}\. Set drop_params"):
+        await _send_all(backend, {"type": "session.update", "session": {"output_modalities": ["text"], **setting}})
+    await _send_all(backend, {"type": "response.create"})
+
+    assert zoom.sent_events() == [
+        {
+            "type": "session.update",
+            "session": {
+                "think": {
+                    "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
+                },
+                "speak": {},
+            },
+        },
+        {"type": "response.create"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_default_values_of_settings_zoom_cannot_honor_pass() -> None:
+    zoom: Final = _FakeZoomSocket()
+
+    await _send_all(
+        ZoomAIVoiceAgentBackend(zoom),
+        {
+            "type": "session.update",
+            "session": {
+                "truncation": "auto",
+                "audio": {"input": {"turn_detection": {"type": "server_vad"}}, "output": {"speed": 1}},
+            },
+        },
+    )
+
+    assert zoom.sent_events() == [{"type": "session.update", "session": {"think": {}, "speak": {}}}]
+
+
+@pytest.mark.asyncio
+async def test_drop_params_runs_zoom_server_vad_in_place_of_a_turn_detection_it_cannot_run() -> None:
+    zoom: Final = _FakeZoomSocket()
+
+    await _send_all(
+        ZoomAIVoiceAgentBackend(zoom, drop_params=True),
+        {
+            "type": "session.update",
+            "session": {
+                "audio": {
+                    "input": {"turn_detection": {"type": "semantic_vad", "eagerness": "low", "create_response": False}}
+                }
+            },
+        },
+    )
+
+    assert zoom.sent_events() == [
+        {
+            "type": "session.update",
+            "session": {"listen": {"turn_detection": {"create_response": False}}, "think": {}, "speak": {}},
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_client_that_skips_session_update_still_opens_a_zoom_session_first() -> None:
     zoom: Final = _FakeZoomSocket()
     item: Final = {
@@ -170,26 +247,25 @@ async def test_a_client_that_skips_session_update_still_opens_a_zoom_session_fir
 
 
 @pytest.mark.asyncio
-async def test_the_byol_key_goes_only_in_the_first_session_update() -> None:
-    zoom: Final = _FakeZoomSocket()
-
-    await _send_all(
-        ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL),
-        {"type": "input_audio_buffer.append", "audio": "AAAA"},
-        {"type": "session.update", "session": {"instructions": "Be brief."}},
+async def test_the_byol_key_goes_in_every_session_update_until_zoom_accepts_it() -> None:
+    zoom: Final = _FakeZoomSocket(
+        json.dumps({"type": "error", "error": {"message": "unsupported voice 'marin'"}}),
+        json.dumps({"type": "session.updated", "session": {"id": "sess_1"}}),
     )
+    backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
+    byol_think: Final = {
+        "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
+    }
+
+    await _send_all(backend, {"type": "session.update", "session": {"audio": {"output": {"voice": "marin"}}}})
+    await backend.recv()
+    await _send_all(backend, {"type": "session.update", "session": {"audio": {"output": {"voice": "ava"}}}})
+    await backend.recv()
+    await _send_all(backend, {"type": "session.update", "session": {"instructions": "Be brief."}})
 
     assert zoom.sent_events() == [
-        {
-            "type": "session.update",
-            "session": {
-                "think": {
-                    "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
-                },
-                "speak": {},
-            },
-        },
-        {"type": "input_audio_buffer.append", "audio": "AAAA"},
+        {"type": "session.update", "session": {"think": byol_think, "speak": {"voice": "marin"}}},
+        {"type": "session.update", "session": {"think": byol_think, "speak": {"voice": "ava"}}},
         {"type": "session.update", "session": {"think": {"instructions": "Be brief."}, "speak": {}}},
     ]
 
@@ -309,19 +385,20 @@ def test_byol_params_on_the_standard_voice_agent_are_refused_so_billing_matches_
 
 
 def test_a_byol_deployment_without_its_llm_is_refused_naming_the_missing_params() -> None:
-    with pytest.raises(ValidationError) as rejection:
+    with pytest.raises(ValueError, match=r"voice-agent-byol needs a valid byol_provider, byol_model, byol_api_key\.") as rejection:
         zoom_ai_think_provider("voice-agent-byol", {"model": "zoom_ai/voice-agent-byol", "api_key": "<ZOOM_KEY>"})
 
-    assert [error["loc"] for error in rejection.value.errors()] == [("byol_provider",), ("byol_model",), ("byol_api_key",)]
+    assert "pydantic" not in str(rejection.value)
 
 
 def test_a_rejected_byol_config_never_echoes_the_key() -> None:
-    with pytest.raises(ValidationError) as rejection:
+    with pytest.raises(ValueError, match="needs a valid byol_provider, byol_model") as rejection:
         zoom_ai_think_provider(
-            "voice-agent-byol", {"byol_provider": "gemini", "byol_model": "gemini-3", "byol_api_key": "<BYOL_KEY>"}
+            "voice-agent-byol", {"api_key": "<ZOOM_KEY>", "byol_provider": "gemini", "byol_api_key": "<BYOL_KEY>"}
         )
 
     assert "<BYOL_KEY>" not in str(rejection.value)
+    assert "<ZOOM_KEY>" not in str(rejection.value)
     assert "<BYOL_KEY>" not in repr(zoom_ai_think_provider(
         "voice-agent-byol", {"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"}
     ))

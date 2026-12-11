@@ -6,12 +6,15 @@ https://developers.zoom.us/docs/ai-services/voice-agent/live-mode/
 
 import json
 from collections.abc import Iterable, Mapping
+from functools import reduce
 from types import MappingProxyType, TracebackType
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, without
+from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
 
 ZOOM_AI_VOICE_AGENT_SUBPROTOCOL: Final = "voice-agent.zoom.v2"
@@ -27,6 +30,21 @@ _GA_TO_ZOOM_THINK_FIELDS: Final = MappingProxyType(
     }
 )
 _TURN_DETECTION_SWITCHES: Final = ("create_response", "interrupt_response")
+_SETTINGS_ZOOM_CANNOT_HONOR: Final = (
+    (("audio", "input", "turn_detection", "type"), (None, "server_vad")),
+    (("audio", "output", "speed"), (None, 1.0)),
+    (("truncation",), (None, "auto")),
+    (("prompt",), (None,)),
+)
+_SETTINGS_ZOOM_CHOOSES_ITSELF: Final = (
+    ("audio", "input", "noise_reduction"),
+    ("audio", "input", "transcription", "model"),
+    ("audio", "input", "transcription", "prompt"),
+    *(
+        ("audio", "input", "turn_detection", knob)
+        for knob in ("threshold", "prefix_padding_ms", "silence_duration_ms", "idle_timeout_ms", "eagerness")
+    ),
+)
 _GA_PCM: Final = "audio/pcm"
 _ZOOM_PCM: Final = "pcm16"
 
@@ -56,7 +74,14 @@ _BYOL_PARAMS: Final = ("byol_provider", "byol_model", "byol_api_key")
 def zoom_ai_think_provider(model: str, litellm_params: Mapping[str, object]) -> ZoomAIThinkProvider | None:
     """The deployment's own LLM on voice-agent-byol, or None to let voice-agent run its built-in one"""
     if model == ZOOM_AI_VOICE_AGENT_BYOL_MODEL:
-        return ZoomAIThinkProvider.model_validate(litellm_params)
+        try:
+            return ZoomAIThinkProvider.model_validate(litellm_params)
+        except ValidationError as invalid:
+            params: Final = ", ".join(".".join(map(str, error["loc"])) for error in invalid.errors())
+            raise ValueError(
+                f"zoom_ai/{ZOOM_AI_VOICE_AGENT_BYOL_MODEL} needs a valid {params}."
+                " byol_provider takes openai or anthropic"
+            ) from None
     if any(litellm_params.get(param) is not None for param in _BYOL_PARAMS):
         raise ValueError(
             f"{', '.join(_BYOL_PARAMS)} need model zoom_ai/{ZOOM_AI_VOICE_AGENT_BYOL_MODEL},"
@@ -79,6 +104,20 @@ def _audio_format(
     if audio_format is None or audio_format.get("type") != from_type:
         return audio_format
     return MappingProxyType({**audio_format, "type": to_type})
+
+
+def _setting(session: Mapping[str, object], path: tuple[str, ...]) -> object:
+    return reduce(lambda node, key: (as_str_mapping(node) or {}).get(key), path, session)
+
+
+def _refuse_settings_zoom_cannot_honor(session: Mapping[str, object]) -> None:
+    refused: Final = next(
+        (path for path, honored in _SETTINGS_ZOOM_CANNOT_HONOR if _setting(session, path) not in honored), None
+    )
+    if refused is not None:
+        raise RealtimeTranscriptionProtocolError(
+            f"Zoom AI Voice Agent cannot honor session.{'.'.join(refused)}. Set drop_params to drop it instead"
+        )
 
 
 def _zoom_turn_detection(audio_input: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -210,6 +249,7 @@ class ZoomAIVoiceAgentBackend:
         self._drop_params: Final = drop_params
         self._model: Final = ZOOM_AI_VOICE_AGENT_MODEL if think_provider is None else ZOOM_AI_VOICE_AGENT_BYOL_MODEL
         self._session_started = False
+        self._think_provider_accepted = False
         self._text_only = False
 
     async def __aenter__(self) -> "ZoomAIVoiceAgentBackend":
@@ -241,16 +281,25 @@ class ZoomAIVoiceAgentBackend:
 
     async def _send_session_update(self, event: Mapping[str, object]) -> None:
         session: Final = as_str_mapping(event.get("session")) or {}
-        if "output_modalities" in session:
-            self._text_only = session["output_modalities"] == ["text"]
-        think_provider: Final = (
-            None if self._session_started or self._think_provider is None else self._think_provider.session_field()
+        if not self._drop_params:
+            _refuse_settings_zoom_cannot_honor(session)
+        ignored: Final = tuple(".".join(path) for path in _SETTINGS_ZOOM_CHOOSES_ITSELF if _setting(session, path))
+        if ignored:
+            verbose_logger.warning("Zoom AI Voice Agent: ignoring settings Zoom chooses itself %s", ignored)
+        text_only: Final = (
+            session["output_modalities"] == ["text"] if "output_modalities" in session else self._text_only
         )
-        self._session_started = True
+        think_provider: Final = (
+            None
+            if self._think_provider_accepted or self._think_provider is None
+            else self._think_provider.session_field()
+        )
         zoom_event: Final = {
             **event,
-            "session": zoom_session(session, text_only=self._text_only, think_provider=think_provider),
+            "session": zoom_session(session, text_only=text_only, think_provider=think_provider),
         }
+        self._text_only = text_only
+        self._session_started = True
         await self._backend.send(_json(zoom_event))
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
@@ -259,4 +308,6 @@ class ZoomAIVoiceAgentBackend:
         if event is None:
             return message
         ga_event: Final = ga_server_event(event, self._model)
+        if ga_event.get("type") == "session.updated":
+            self._think_provider_accepted = True
         return message if ga_event is event else _json(ga_event)

@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.constants import REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES, ZOOM_AI_VOICE_AGENT_URL
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.realtime import RealtimeQueryParams
@@ -11,6 +12,8 @@ from litellm.types.realtime import RealtimeQueryParams
 from ...openai.realtime.handler import OpenAIRealtime
 from ..common_utils import zoom_ai_tracking_id
 from .transformation import ZOOM_AI_VOICE_AGENT_SUBPROTOCOL, ZoomAIThinkProvider, ZoomAIVoiceAgentBackend
+
+_TEXT_ONLY_SESSION_UPDATE: Final = '{"type": "session.update", "session": {"output_modalities": ["text"]}}'
 
 if TYPE_CHECKING:
     from websockets.asyncio.client import ClientConnection
@@ -43,6 +46,9 @@ class ZoomAIRealtime(OpenAIRealtime):
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> RealtimeBackend:
         return ZoomAIVoiceAgentBackend(backend, think_provider=self._think_provider, drop_params=drop_params)
 
+    def _upstream_speaks_beta(self) -> bool:
+        return False
+
     async def health_check(self, api_base: str | None, api_key: str | None) -> bool:
         import websockets
 
@@ -53,5 +59,19 @@ class ZoomAIRealtime(OpenAIRealtime):
             max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
             ssl=self._get_ssl_config(url),
             subprotocols=self._subprotocols(),
-        ):
-            return True
+        ) as zoom:
+            if self._think_provider is None:
+                return True
+            return await _zoom_accepts_think_provider(self._wrap_backend(zoom, drop_params=False))
+
+
+async def _zoom_accepts_think_provider(zoom: RealtimeBackend) -> bool:
+    await zoom.send(_TEXT_ONLY_SESSION_UPDATE)
+    while True:
+        match as_str_mapping(loads_json_object(await zoom.recv())) or {}:
+            case {"type": "session.updated"}:
+                return True
+            case {"type": "error", "error": {"message": str(message)}}:
+                raise ValueError(f"Zoom refused the deployment's byol_* LLM: {message}")
+            case _:
+                continue
