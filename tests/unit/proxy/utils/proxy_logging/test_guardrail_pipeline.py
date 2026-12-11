@@ -4436,6 +4436,41 @@ async def test_pre_call_action_counter_agrees_with_the_recorded_verdict(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sanitized_text", "on_flagged_action", "expected_action"),
+    [("replacement", "block", "masked"), (None, "block", "blocked"), (None, "monitor", "flagged")],
+)
+async def test_cisco_pre_call_counts_the_action_taken_on_a_redaction_verdict(
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    sanitized_text: str | None,
+    on_flagged_action: str,
+    expected_action: str,
+) -> None:
+    from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils import (
+        _make_guardrail,
+        _patch_inspection_post,
+        _redact_response,
+    )
+
+    guardrail: Final = _make_guardrail(name="cisco-example", on_flagged_action=on_flagged_action)
+    monkeypatch.setattr(litellm, "callbacks", [_fresh_prometheus_logger(), guardrail])
+    data: Final = {"model": "example", "messages": [{"role": "user", "content": "original"}], "metadata": {}}
+    verdict: Final = _redact_response(sanitized_text=sanitized_text, rules=({"entity_types": ["Example"]},))
+    with _patch_inspection_post(guardrail, AsyncMock(return_value=verdict)):
+        with pytest.raises(HTTPException) if expected_action == "blocked" else nullcontext():
+            await proxy_logging.pre_call_hook(user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="completion")
+
+    assert data["messages"] == [{"role": "user", "content": sanitized_text or "original"}]
+    assert (
+        _guardrail_action_sample(
+            guardrail_name="cisco-example", action=expected_action, team_alias="", hook_type="pre_call"
+        )
+        == 1.0
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_prometheus", [False, True])
 async def test_logging_guardrail_skips_content_comparisons_when_the_action_counter_is_disabled(
     monkeypatch: pytest.MonkeyPatch, with_prometheus: bool

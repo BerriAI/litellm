@@ -4476,8 +4476,6 @@ class ProxyLogging:
     @staticmethod
     def _recorded_guardrail_action(entry: Mapping[str, object]) -> str | None:
         status: Final = entry.get("guardrail_status")
-        if status == "guardrail_intervened":
-            return "blocked"
         if status == "guardrail_flagged":
             return "flagged"
         if status in ("guardrail_failed_to_respond", "failure"):
@@ -4498,6 +4496,8 @@ class ProxyLogging:
                 return "passed"
             case _:
                 pass
+        if status == "guardrail_intervened":
+            return "blocked"
         if response == "allow":
             return "passed"
         if response == "mask" or any(ProxyLogging._masked_entity_names(entry)):
