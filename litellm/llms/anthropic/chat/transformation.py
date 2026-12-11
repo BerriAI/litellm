@@ -1024,18 +1024,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return tool_call
 
     @staticmethod
-    def _is_opus_4_6_model(model: str) -> bool:
-        """Check if the model is specifically Claude Opus 4.6."""
-        model_lower: Final = model.lower()
-        return any(v in model_lower for v in ("opus-4-6", "opus_4_6", "opus-4.6", "opus_4.6"))
-
-    @staticmethod
-    def _is_opus_4_7_model(model: str) -> bool:
-        """Check if the model is specifically Claude Opus 4.7."""
-        model_lower: Final = model.lower()
-        return any(v in model_lower for v in ("opus-4-7", "opus_4_7", "opus-4.7", "opus_4.7"))
-
-    @staticmethod
     def _supports_effort_level(model: str, level: str, custom_llm_provider: str) -> bool:
         """Check ``supports_{level}_reasoning_effort`` in the model map."""
         return AnthropicConfig._supports_model_capability(
