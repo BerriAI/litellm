@@ -457,7 +457,8 @@ async def _run(
 
             return GatewayNativeToolRun(_result(_listed(prepared.artifact).model_dump_json()), commit)
         case _ListArguments():
-            page: Final = await service.list_own(prisma_client, viewer, offset=call.offset)
+            gateway: Final = await service.sharing_for(prisma_client, settings)
+            page: Final = await service.list_own(prisma_client, viewer, gateway, offset=call.offset)
             return GatewayNativeToolRun(
                 _result(
                     _ArtifactListing(

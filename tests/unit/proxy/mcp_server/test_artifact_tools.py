@@ -1246,3 +1246,18 @@ async def test_share_is_refused_in_the_limits_words_when_it_asks_for_more_than_t
         "An admin allows this page to be shared with invited people only. The limit is set for the whole gateway.",
     )
     assert (invited.is_error, _invited(prisma, published["artifact_id"])) == (False, ["guest"])
+
+
+@pytest.mark.asyncio
+async def test_list_shows_the_owner_the_limit_on_each_of_their_pages(prisma):
+    unlimited = await _publish(title="unlimited")
+    limited = await _publish(title="limited")
+    published_minutes_apart(prisma, unlimited["artifact_id"], limited["artifact_id"])
+    await limits.set_limit(prisma, "artifact", limited["artifact_id"], "users", "root")
+
+    listed = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)))
+
+    assert [(artifact["title"], artifact["max_audience"]) for artifact in listed["artifacts"]] == [
+        ("limited", "users"),
+        ("unlimited", None),
+    ]

@@ -1906,12 +1906,16 @@ async def test_a_sharing_change_is_held_to_the_limit_on_its_page_and_can_always_
     invited = await _share(prisma, page.artifact_id, add=["mate"])
     await limits.set_limit(prisma, "artifact", page.artifact_id, "none", "root")
     no_new_invites = await _share(prisma, page.artifact_id, add=["out"])
+    with_someone_new = await _share(prisma, page.artifact_id, add=["mate", "out"])
+    already_invited = await _share(prisma, page.artifact_id, add=["MATE@example.com"])
     removed = await _share(prisma, page.artifact_id, remove=["guest"])
 
-    assert [_refusal(wider), _refusal(no_new_invites)] == [
+    assert [_refusal(wider), _refusal(no_new_invites), _refusal(with_someone_new)] == [
         f"{ONLY_INVITED} The limit is set for the whole gateway.",
+        f"{SHARING_OFF} The limit is set for this page.",
         f"{SHARING_OFF} The limit is set for this page.",
     ]
     assert ([person.user_id for person in invited.shared_with], invited.max_audience) == (["guest", "mate"], "users")
+    assert [person.user_id for person in already_invited.shared_with] == ["guest", "mate"]
     assert ([person.user_id for person in removed.shared_with], removed.max_audience) == (["mate"], "none")
     assert _invited_ids(prisma, page.artifact_id) == ["mate"]

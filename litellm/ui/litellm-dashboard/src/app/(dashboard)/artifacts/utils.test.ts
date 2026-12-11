@@ -1,8 +1,20 @@
 import { describe, expect, it } from "vitest";
 
-import { artifactViewerHref, selectableVisibilities } from "./utils";
+import { allowsNewInvites, artifactViewerHref, selectableVisibilities } from "./utils";
 
 const EVERYTHING = { publicLinks: true, everyone: true, team: true };
+
+describe("allowsNewInvites", () => {
+  it.each([
+    ["none", false],
+    ["users", true],
+    ["public", true],
+    [null, true],
+    [undefined, true],
+  ] as const)("under a limit of %s", (maxAudience, allowed) => {
+    expect(allowsNewInvites(maxAudience)).toBe(allowed);
+  });
+});
 
 describe("selectableVisibilities", () => {
   it("offers the organization only for an artifact that belongs to one", () => {

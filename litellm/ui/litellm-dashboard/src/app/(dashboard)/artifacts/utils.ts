@@ -50,6 +50,9 @@ export const selectableVisibilities = (allowed: SharingAllowed, current: Artifac
   );
 };
 
+/** Whether new people can be invited. A limit of none still lets the people already invited be removed. */
+export const allowsNewInvites = (maxAudience?: ArtifactAudience | null): boolean => maxAudience !== "none";
+
 const FRAME_POLICY = [
   "default-src 'none'",
   "script-src 'unsafe-inline'",

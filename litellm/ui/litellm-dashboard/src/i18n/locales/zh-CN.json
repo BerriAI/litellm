@@ -2026,6 +2026,7 @@
       "invite": "邀请成员",
       "invitePlaceholder": "按邮箱或用户 ID 搜索",
       "inviteHelp": "无论可见性如何都可以打开此制品的网关用户。移除所有人即可撤销全部邀请。",
+      "inviteOff": "管理员已关闭此制品的共享。您可以移除已邀请的人，但无法邀请新的人。",
       "inviteEmpty": "没有匹配的用户",
       "inviteLoading": "正在加载用户…",
       "inviteClear": "移除所有邀请",

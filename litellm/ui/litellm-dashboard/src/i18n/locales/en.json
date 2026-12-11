@@ -2060,6 +2060,7 @@
       "invite": "Invite people",
       "invitePlaceholder": "Search by email or user ID",
       "inviteHelp": "Gateway users who can open this artifact whatever its visibility. Remove everyone to withdraw all invites.",
+      "inviteOff": "An admin has turned sharing off for this artifact. You can remove people, and nobody new can be invited.",
       "inviteEmpty": "No matching users",
       "inviteLoading": "Loading users…",
       "inviteClear": "Remove all invites",

@@ -15,10 +15,10 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
 from pydantic import BaseModel, ConfigDict
 
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import (
     ArtifactRepository,
     OrganizationMembershipRepository,
+    PrismaTableRepository,
     TeamRepository,
 )
 from litellm.repositories.user_repository import UserRepository
@@ -205,10 +205,14 @@ async def organization_ids_of(prisma_client: "PrismaClient", user_id: str) -> fr
     return frozenset(membership.organization_id for membership in memberships)
 
 
+class _Organizations(PrismaTableRepository[object]):
+    table_name = "litellm_organizationtable"
+
+
 async def _exists(prisma_client: "PrismaClient", level: LimitLevel, target_id: str) -> bool:
     match level:
         case "organization":
-            organizations: Final = OrganizationRepository(prisma_client).table
+            organizations: Final = _Organizations(prisma_client, use_writer=True).table
             return await organizations.find_unique(where={"organization_id": target_id}) is not None
         case "team":
             teams: Final = TeamRepository(prisma_client, use_writer=True).table

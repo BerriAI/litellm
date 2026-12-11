@@ -580,6 +580,10 @@ def _among(name: str, people: Sequence[ArtifactRecipient]) -> tuple[_Match, ...]
     )
 
 
+def _is_invited(name: str, people: Sequence[ArtifactRecipient]) -> bool:
+    return any(match.exact for match in _among(name, people))
+
+
 def _described(people: Sequence[ArtifactRecipient]) -> str:
     shown: Final = ", ".join(
         f"{person.user_email or 'no email'} (user ID {person.user_id})" for person in people[:_MATCHES_SHOWN]
@@ -932,8 +936,11 @@ async def _page_of(
     )
 
 
-async def list_own(prisma_client: "PrismaClient", viewer: Viewer, *, offset: int = 0) -> ArtifactPage:
-    return await _page_of(prisma_client, {"user_id": viewer.user_id}, viewer, offset)
+async def list_own(
+    prisma_client: "PrismaClient", viewer: Viewer, sharing: Sharing | None = None, *, offset: int = 0
+) -> ArtifactPage:
+    """The viewer's own pages. With ``sharing``, each carries the limit on it."""
+    return await _page_of(prisma_client, {"user_id": viewer.user_id}, viewer, offset, sharing)
 
 
 async def list_visible(
@@ -1130,9 +1137,9 @@ async def prepare_sharing(
     refused: Final = None if change is None else _visibility_refused(change, existing.team_id, sharing)
     if refused is not None:
         return refused
-    if add and not sharing.limit.allows("users"):
-        return _over_limit(sharing.limit)
     before: Final = _as_artifact(existing, viewer, sharing)
+    if not sharing.limit.allows("users") and not all(_is_invited(name, before.shared_with) for name in add):
+        return _over_limit(sharing.limit)
     joining: Final = _named(
         add,
         await _in_directory(prisma_client, add, viewer, sharing) if add else (),
