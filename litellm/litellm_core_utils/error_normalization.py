@@ -120,6 +120,14 @@ _PROXY_ERROR_TYPE_MAP: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
+_PROXY_ERROR_TYPE_FIELD: Final = re.compile(r'"litellm_error_type"\s*:\s*"(\w+)"')
+
+
+def is_proxy_model_access_denial(text: str) -> bool:
+    found: Final = _PROXY_ERROR_TYPE_FIELD.search(text)
+    return found is not None and _PROXY_ERROR_TYPE_MAP.get(found[1]) == MODEL_ACCESS_DENIED
+
+
 _STATUS_CODE_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
         "400": INVALID_REQUEST,
