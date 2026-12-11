@@ -383,9 +383,11 @@ def _listed_for(
     own: Final = {"user_id": viewer.user_id}
     others: Final = {"user_id": {"not": viewer.user_id}}
     invited: Final = limits.list_grant({"shares": {"some": {"user_id": viewer.user_id}}}, "users", stored)
-    # bounded-ok: the teams on one user row
     team: Final = limits.list_grant(
-        {"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}, "team", stored
+        # bounded-ok: the teams on one user row
+        {"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}},
+        "team",
+        stored,
     )
     everyone: Final = limits.list_grant({"visibility": ArtifactVisibility.EVERYONE.value}, "everyone", stored)
     discoverable: Final = [invited, team, *([everyone] if sharing.everyone else [])]

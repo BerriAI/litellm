@@ -172,6 +172,8 @@ def limit_of(scope: Scope, stored: Sequence[StoredLimit]) -> Limit:
 
 
 def _target_filter(level: LimitLevel, ids: Sequence[str]) -> Mapping[str, object]:
+    # bounded-ok: set_limit caps all stored targets together at MAX_SHARING_LIMITS
+    matching_ids: Final = {"in": ids}
     if level == "organization":
         # A team with an organization decides it. Otherwise exactly one owner membership must match.
         unplaced: Final = {"OR": [{"team_id": None}, {"team": {"is": {"organization_id": None}}}]}
@@ -190,13 +192,13 @@ def _target_filter(level: LimitLevel, ids: Sequence[str]) -> Mapping[str, object
         ]
         return {
             "OR": [
-                {"team": {"is": {"organization_id": {"in": ids, "not": None}}}},
+                {"team": {"is": {"organization_id": {**matching_ids, "not": None}}}},
                 {**unplaced, "AND": [{"OR": memberships}]},
             ]
         }
     if level == "team":
-        return {"team_id": {"in": ids, "not": None}}
-    return {"artifact_id" if level == "artifact" else "user_id": {"in": ids}}
+        return {"team_id": {**matching_ids, "not": None}}
+    return {"artifact_id" if level == "artifact" else "user_id": matching_ids}
 
 
 def list_grant(grant: Mapping[str, object], audience: Audience, stored: Sequence[StoredLimit]) -> Mapping[str, object]:
