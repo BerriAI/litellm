@@ -8593,6 +8593,7 @@ async def _relay_client_frames(
     frames: Sequence[str | bytes],
     gate: WebsocketFrameModelGate | None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    client_text_rewriter: Callable[[str], str | None] | None = None,
 ) -> SimpleNamespace:
     upstream_ws: Final = RecordingUpstreamWebSocket()
     websocket: Final = _client_websocket(
@@ -8612,6 +8613,7 @@ async def _relay_client_frames(
             endpoint="/openai/v1/realtime",
             accept_websocket=False,
             client_frame_model_gate=gate,
+            client_text_rewriter=client_text_rewriter,
         )
 
     return SimpleNamespace(upstream=upstream_ws, client=websocket, success_handler=success_handler)
@@ -8899,6 +8901,57 @@ async def test_websocket_passthrough_forwards_binary_audio_untouched():
 
     assert gate.checked == []
     assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [audio]
+
+
+def _bracketed(text: str) -> str:
+    return f"<{text}>"
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_rewrites_every_client_text_frame_before_it_goes_upstream():
+    frames: Final = (json.dumps({"text": "first"}), "not json", json.dumps({"text": "second"}))
+
+    relayed: Final = await _relay_client_frames(frames, None, client_text_rewriter=_bracketed)
+
+    assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [_bracketed(frame) for frame in frames]
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_gates_the_frame_the_client_sent_not_the_rewritten_one():
+    gate: Final = RecordingFrameModelGate(MappingProxyType({"gpt-5.4": "denied"}))
+    frame: Final = json.dumps({"type": "response.create", "model": "gpt-5.4"})
+
+    relayed: Final = await _relay_client_frames(
+        [frame], gate, client_text_rewriter=lambda text: text.replace("gpt-5.4", "gpt-5.4-mini")
+    )
+
+    assert gate.checked == ["gpt-5.4"]
+    assert relayed.upstream.send.await_args_list == []
+
+
+def _bracketed_unless_unreadable(text: str) -> str | None:
+    return None if text == "unreadable" else _bracketed(text)
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_refuses_a_text_frame_its_rewriter_cannot_rewrite_without_forwarding_it():
+    frames: Final = (json.dumps({"text": "first"}), "unreadable", json.dumps({"text": "after"}))
+
+    relayed: Final = await _relay_client_frames(frames, None, client_text_rewriter=_bracketed_unless_unreadable)
+
+    assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [_bracketed(frames[0])]
+    assert json.loads(relayed.client.send_text.await_args_list[0].args[0])["type"] == "error"
+    assert relayed.client.close.await_args_list[0].kwargs["code"] == 1008
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_with_a_text_rewriter_closes_on_a_binary_frame_without_forwarding_it():
+    frames: Final = (json.dumps({"text": "first"}), b'{"text": "unpinned"}', json.dumps({"text": "after"}))
+
+    relayed: Final = await _relay_client_frames(frames, None, client_text_rewriter=_bracketed)
+
+    assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [_bracketed(frames[0])]
+    assert relayed.client.close.await_args_list[0].kwargs["code"] == 1003
 
 
 @pytest.mark.asyncio

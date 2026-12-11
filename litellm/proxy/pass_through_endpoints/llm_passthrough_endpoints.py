@@ -100,6 +100,12 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
 )
+from litellm.llms.gnani.common_utils import GNANI_API_KEY_HEADER
+from litellm.llms.gnani.text_to_speech.websocket import (
+    GnaniSpeechMeter,
+    gnani_tts_websocket_target,
+    pin_tts_frame_model,
+)
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.common_utils import is_openai_agents_api_path, openai_api_resource
@@ -241,7 +247,12 @@ from litellm.types.utils import (
     credential_api_key_secret_reference,
 )
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore, LiteLLM_ManagedVectorStoreIndex
-from litellm.utils import ProviderConfigManager, aresolve_api_key_secret_reference, with_named_credential
+from litellm.utils import (
+    ProviderConfigManager,
+    acredential_updates,
+    aresolve_api_key_secret_reference,
+    with_named_credential,
+)
 from litellm.vector_stores.fallbacks import native_store_id
 
 from .passthrough_endpoint_router import PassthroughEndpointRouter
@@ -4309,11 +4320,18 @@ class _WebsocketRelay(Protocol):
         client_frame_model_gate: WebsocketFrameModelGate | None = None,
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
+        client_text_rewriter: Callable[[str], str | None] | None = None,
     ) -> None: ...
 
 
 def _websocket_relay() -> _WebsocketRelay:
     return websocket_passthrough_request
+
+
+def _get_llm_router() -> Router | None:
+    from litellm.proxy.proxy_server import llm_router
+
+    return llm_router
 
 
 def _proxy_error_type(denial: ProxyException) -> str:
@@ -4609,6 +4627,109 @@ async def deepgram_speak_websocket_route(
         endpoint=websocket.url.path,
         accept_websocket=False,
         meter=DeepgramSpeakMeter(target, character_rate),
+    )
+
+
+_GNANI_WS_MISSING_MODEL_REASON: Final = "Name the model to stream with as ?model=<model name>"
+_GNANI_WS_NO_DEPLOYMENT_REASON: Final = "No deployment is available for model '{model}'"
+_GNANI_WS_NOT_GNANI_REASON: Final = "Model '{model}' is not served by a Gnani deployment"
+_GNANI_WS_UNPRICED_REASON: Final = (
+    "No per-character price for '{model}': set input_cost_per_character on its deployment to enable it"
+)
+_GNANI_WS_MISSING_KEY_REASON: Final = "Set api_key on the Gnani deployment or GNANI_API_KEY in the environment"
+_DEPLOYMENT_PICK_MISSES: Final = (litellm.BadRequestError, RouterRateLimitError)
+
+
+def _gnani_tts_requested_model(websocket: WebSocket) -> str:
+    return httpx.QueryParams(websocket.url.query).get("model") or ""
+
+
+async def gnani_tts_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
+    return await user_api_key_auth_websocket_for_model(websocket, model=_gnani_tts_requested_model(websocket))
+
+
+async def _picked_deployment(llm_router: Router | None, model: str, team_id: str | None) -> Mapping[str, object] | None:
+    if llm_router is None:
+        return None
+    try:
+        return as_str_mapping(
+            await llm_router.select(model, {} if team_id is None else {"metadata": {"user_api_key_team_id": team_id}})
+        )
+    except _DEPLOYMENT_PICK_MISSES:
+        return None
+
+
+def _str_param(params: Mapping[str, object], name: str) -> str | None:
+    value: Final = params.get(name)
+    return value if isinstance(value, str) and value else None
+
+
+def _gnani_provider_model(litellm_params: Mapping[str, object]) -> str | None:
+    try:
+        provider_model, provider, _, _ = get_llm_provider(
+            model=_str_param(litellm_params, "model") or "",
+            custom_llm_provider=_str_param(litellm_params, "custom_llm_provider"),
+        )
+    except litellm.BadRequestError:
+        return None
+    return provider_model if provider == LlmProviders.GNANI.value else None
+
+
+def _deployment_character_rate(
+    llm_router: Router, deployment: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> float | None:
+    deployment_id: Final = _str_param(as_str_mapping(deployment.get("model_info")) or {}, "id")
+    model_info: Final = (
+        None
+        if deployment_id is None
+        else llm_router.registry().deployment_model_info(deployment_id, _str_param(litellm_params, "model") or "")
+    )
+    return None if model_info is None else model_info.get("input_cost_per_character")
+
+
+@router.websocket("/gnani/api/v1/tts")
+async def gnani_tts_websocket_route(
+    websocket: WebSocket,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(gnani_tts_user_api_key_auth)],
+    relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
+    llm_router: Annotated[litellm.Router | None, Depends(_get_llm_router)],
+) -> None:
+    await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+    model: Final = _gnani_tts_requested_model(websocket)
+    if not model:
+        await websocket.close(code=1008, reason=_GNANI_WS_MISSING_MODEL_REASON)
+        return
+    deployment: Final = await _picked_deployment(llm_router, model, user_api_key_dict.team_id)
+    if llm_router is None or deployment is None:
+        await websocket.close(
+            code=1008, reason=truncated_close_reason(_GNANI_WS_NO_DEPLOYMENT_REASON.format(model=model))
+        )
+        return
+    declared_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    provider_model: Final = _gnani_provider_model(declared_params)
+    if provider_model is None:
+        await websocket.close(code=1008, reason=truncated_close_reason(_GNANI_WS_NOT_GNANI_REASON.format(model=model)))
+        return
+    character_rate: Final = _deployment_character_rate(llm_router, deployment, declared_params)
+    if character_rate is None:
+        await websocket.close(code=1008, reason=truncated_close_reason(_GNANI_WS_UNPRICED_REASON.format(model=model)))
+        return
+    litellm_params: Final = {**declared_params, **await acredential_updates(declared_params)}
+    api_key: Final = _str_param(litellm_params, "api_key") or get_secret_str("GNANI_API_KEY")
+    if api_key is None:
+        await websocket.close(code=1011, reason=_GNANI_WS_MISSING_KEY_REASON)
+        return
+
+    await relay(
+        websocket=websocket,
+        target=gnani_tts_websocket_target(_str_param(litellm_params, "api_base")),
+        custom_headers={GNANI_API_KEY_HEADER: api_key},
+        user_api_key_dict=user_api_key_dict,
+        forward_headers=False,
+        endpoint=websocket.url.path,
+        accept_websocket=False,
+        meter=GnaniSpeechMeter(model=provider_model, character_rate=character_rate),
+        client_text_rewriter=partial(pin_tts_frame_model, provider_model),
     )
 
 
@@ -4969,12 +5090,6 @@ def _vertex_publisher_model_suffix(model: str) -> str:
     if publishers_at != -1:
         return model[publishers_at:]
     return f"{VERTEX_PUBLISHER_MODEL_PREFIX}{model.rsplit('/', 1)[-1]}"
-
-
-def _get_llm_router() -> Router | None:
-    from litellm.proxy.proxy_server import llm_router
-
-    return llm_router
 
 
 @dataclass(frozen=True, slots=True)

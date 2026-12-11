@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig, TextToSpeechRequestData
+from litellm.llms.gnani.common_utils import GNANI_API_KEY_HEADER, gnani_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.utils import get_model_info
 
@@ -68,7 +69,6 @@ _OPENAI_VOICES_BY_MODEL: Final = MappingProxyType(
 )
 _TIMBRE_V3_SPEED_RANGE: Final = (0.8, 1.2)
 _CALLER_FIELDS: Final = ("language", "audio_config")
-_KEY_HEADER: Final = "X-API-Key-ID"
 _RAW_AUDIO: Final = "application/octet-stream"
 
 
@@ -184,7 +184,7 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
             raise AuthenticationError(
                 message="Set GNANI_API_KEY or pass api_key for Gnani speech", llm_provider="gnani", model=model
             )
-        return {**headers, _KEY_HEADER: key, "Content-Type": "application/json"}
+        return {**headers, GNANI_API_KEY_HEADER: key, "Content-Type": "application/json"}
 
     def get_complete_url(
         self,
@@ -192,9 +192,7 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
         api_base: str | None,
         litellm_params: dict[str, object],  # mutable-ok: signature fixed by BaseTextToSpeechConfig
     ) -> str:
-        return join_api_base(
-            api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai", "api/v1/tts/inference"
-        )
+        return join_api_base(gnani_api_base(api_base), "api/v1/tts/inference")
 
     def transform_text_to_speech_request(
         self,

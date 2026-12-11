@@ -3074,6 +3074,7 @@ def _rewrite_vertex_live_setup_model(text_data: str, setup_model_rewriter: Calla
 
 
 VERTEX_LIVE_UNDECODABLE_BINARY_CLOSE_REASON: Final = "Rejected Request: binary messages must be UTF-8 encoded JSON"
+TEXT_ONLY_BINARY_CLOSE_REASON: Final = "Rejected Request: this endpoint accepts only text messages"
 
 
 def _rewrite_vertex_live_binary_setup_model(
@@ -3572,6 +3573,26 @@ _UNDECODABLE_BINARY_CLIENT_FRAME: Final = _RefuseClientFrame(
         message=VERTEX_LIVE_UNDECODABLE_BINARY_CLOSE_REASON, error_type="invalid_request_error"
     )
 )
+_TEXT_ONLY_BINARY_CLIENT_FRAME: Final = _RefuseClientFrame(
+    refusal=WebsocketFrameModelRefused(message=TEXT_ONLY_BINARY_CLOSE_REASON, error_type="invalid_request_error")
+)
+
+
+async def _relay_client_text_frame(
+    websocket: WebSocket,
+    upstream_ws: ClientConnection,
+    text_data: str,
+    setup_model_rewriter: Callable[[str], str] | None,
+    client_text_rewriter: Callable[[str], str | None] | None,
+    gate: WebsocketFrameModelGate | None,
+    ledger: _WebsocketTurnLedger,
+) -> _ForwardClientFrame | _RefuseClientFrame:
+    setup_rewritten: Final = _rewrite_vertex_live_setup_model(text_data, setup_model_rewriter)
+    forwarded: Final = setup_rewritten if client_text_rewriter is None else client_text_rewriter(setup_rewritten)
+    if forwarded is None:
+        await refuse_websocket(websocket, _UNREADABLE_CLIENT_FRAME.refusal)
+        return _UNREADABLE_CLIENT_FRAME
+    return await _relay_client_frame(websocket, upstream_ws, text_data, forwarded, gate, ledger)
 
 
 async def _relay_client_binary_frame(
@@ -3581,7 +3602,11 @@ async def _relay_client_binary_frame(
     setup_model_rewriter: Callable[[str], str] | None,
     gate: WebsocketFrameModelGate | None,
     ledger: _WebsocketTurnLedger,
+    text_only: bool,
 ) -> _ForwardClientFrame | _RefuseClientFrame:
+    if text_only:
+        await websocket.close(code=CloseCode.UNSUPPORTED_DATA, reason=TEXT_ONLY_BINARY_CLOSE_REASON)
+        return _TEXT_ONLY_BINARY_CLIENT_FRAME
     rewritten_bytes: Final = _rewrite_vertex_live_binary_setup_model(bytes_data, setup_model_rewriter)
     if rewritten_bytes is None:
         await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=VERTEX_LIVE_UNDECODABLE_BINARY_CLOSE_REASON)
@@ -3620,6 +3645,7 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
+    client_text_rewriter: Callable[[str], str | None] | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3641,6 +3667,9 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
+        client_text_rewriter: Optional rewrite of every client text frame before it reaches the upstream, returning None
+            for a frame it cannot rewrite, which refuses the client. A relay with one forwards text frames only and
+            closes the client with 1003 on a binary frame
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj
@@ -3969,11 +3998,12 @@ async def websocket_passthrough_request(
                                     # Not a JSON message or doesn't contain setup data
 
                             if isinstance(
-                                await _relay_client_frame(
+                                await _relay_client_text_frame(
                                     websocket,
                                     upstream_ws,
                                     text_data,
-                                    _rewrite_vertex_live_setup_model(text_data, setup_model_rewriter),
+                                    setup_model_rewriter,
+                                    client_text_rewriter,
                                     client_frame_model_gate,
                                     ledger,
                                 ),
@@ -3991,6 +4021,7 @@ async def websocket_passthrough_request(
                                     setup_model_rewriter,
                                     client_frame_model_gate,
                                     ledger,
+                                    text_only=client_text_rewriter is not None,
                                 ),
                                 _RefuseClientFrame,
                             ):

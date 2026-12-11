@@ -25,7 +25,7 @@ from litellm.llms.base_llm.realtime.transcription_protocol import (
     transcription_session_created_event,
 )
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
-from litellm.llms.gnani.common_utils import normalize_language
+from litellm.llms.gnani.common_utils import gnani_api_base, normalize_language
 from litellm.llms.gnani.realtime.audio import WIRE_RATE, GnaniAudioStream
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -122,7 +122,7 @@ class GnaniRealtimeConfig(BaseRealtimeConfig):
         self._started_items: frozenset[str] = frozenset()
 
     def get_complete_url(self, api_base: str | None, model: str, api_key: str | None = None) -> str:
-        base: Final = urlsplit(api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai")
+        base: Final = urlsplit(gnani_api_base(api_base))
         if base.scheme not in ("https", "wss"):
             raise ValueError("Gnani realtime api_base must be an https:// or wss:// URL")
         path: Final = ensure_api_route(base.path, "stt/v3/stream")

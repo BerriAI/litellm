@@ -19,7 +19,7 @@ from litellm.llms.base_llm.audio_transcription.transformation import (
     BaseAudioTranscriptionConfig,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.gnani.common_utils import is_prisma_v25, normalize_language
+from litellm.llms.gnani.common_utils import GNANI_API_KEY_HEADER, gnani_api_base, is_prisma_v25, normalize_language
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, OpenAIAudioTranscriptionOptionalParams
 from litellm.types.utils import FileTypes, TranscriptionResponse
@@ -40,7 +40,6 @@ _NOT_FORWARDED: Final = frozenset(
 )
 _STRING_LIST: Final = TypeAdapter(list[str])
 _V25_RECOMMENDED_BIAS_SCORE: Final = 1.0
-_KEY_HEADER: Final = "X-API-Key-ID"
 
 
 class _PrismaTranscript(BaseModel):
@@ -149,7 +148,7 @@ def _caller_headers(headers: Mapping[str, object]) -> Mapping[str, str]:
     return {
         name: value if isinstance(value, str) else json.dumps(value)
         for name, value in headers.items()
-        if value is not None and name.lower() != _KEY_HEADER.lower()
+        if value is not None and name.lower() != GNANI_API_KEY_HEADER.lower()
     }
 
 
@@ -213,7 +212,7 @@ class GnaniAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 message="Set GNANI_API_KEY or pass api_key for Gnani transcription", llm_provider="gnani", model=model
             )
         extra_headers: Final = as_str_mapping(optional_params.get("extra_headers")) or {}
-        return {**_caller_headers({**headers, **extra_headers}), _KEY_HEADER: key}
+        return {**_caller_headers({**headers, **extra_headers}), GNANI_API_KEY_HEADER: key}
 
     def get_complete_url(
         self,
@@ -224,7 +223,7 @@ class GnaniAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        return join_api_base(api_base or get_secret_str("GNANI_API_BASE") or "https://api.vachana.ai", "stt/v3")
+        return join_api_base(gnani_api_base(api_base), "stt/v3")
 
     def transform_audio_transcription_request(
         self,
