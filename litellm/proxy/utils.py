@@ -4927,6 +4927,10 @@ class ProxyLogging:
         # its end-of-stream block (inside current_response), so by the time
         # we reach this point the metadata is fully populated.
         await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        ProxyLogging.drop_unfinished_chat_stream_dispatch(
+            request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+            upstream,
+        )
         ProxyLogging.fire_deferred_stream_logging(request_data)
 
     async def async_post_call_event_stream_iterator_hook(

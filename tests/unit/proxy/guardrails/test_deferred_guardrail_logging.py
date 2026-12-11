@@ -35,15 +35,16 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.types.utils import ModelResponseStream, StandardLoggingPayload
+from litellm.types.utils import GenericGuardrailAPIInputs, ModelResponseStream, StandardLoggingPayload
 from litellm.utils import _dispatch_success_logging
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
-from litellm.types.caching import LiteLLMCacheType
+from litellm.types.caching import DEFAULT_CACHING_SUPPORTED_CALL_TYPES, CachingSupportedCallTypes, LiteLLMCacheType
 from litellm.types.guardrails import GuardrailEventHooks
 
 # ---------------------------------------------------------------------------
@@ -412,13 +413,17 @@ async def test_deferred_anthropic_messages_bridged_to_the_responses_api_logs_the
     assert recorder.standard_logging_object["response_cost"] == pytest.approx(3 * 2e-7 + 7333 * 2e-8 + 23 * 1.25e-6)
 
 
+_REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK: Final = ("pi", "ne", "ap", "ple")
+_REPLY: Final = "".join(_REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK)
+
+
 def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
     message: Final = {
         "id": "msg_bridged",
         "type": "message",
         "role": "assistant",
         "status": "completed",
-        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        "content": [{"type": "output_text", "text": _REPLY, "annotations": []}],
     }
     completed: Final = {
         "id": "resp_bridged",
@@ -432,13 +437,16 @@ def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
     events: Final = (
         {"type": "response.created", "response": {**completed, "status": "in_progress", "output": [], "usage": None}},
         {"type": "response.output_item.added", "output_index": 0, "item": {**message, "content": []}},
-        {
-            "type": "response.output_text.delta",
-            "item_id": "msg_bridged",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": "hi",
-        },
+        *(
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_bridged",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": delta,
+            }
+            for delta in _REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK
+        ),
         {"type": "response.completed", "response": completed},
     )
     return httpx.Response(
@@ -470,6 +478,10 @@ _ROUTE_PATHS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+def _chat_delta(index: int, content: str) -> Mapping[str, str]:
+    return {"role": "assistant", "content": content} if index == 0 else {"content": content}
+
+
 def _chat_sse_stream() -> httpx.Response:
     chunk: Final[Mapping[str, object]] = {
         "id": "chatcmpl-plain",
@@ -478,7 +490,10 @@ def _chat_sse_stream() -> httpx.Response:
         "model": "gpt-4o-mini",
     }
     events: Final[tuple[Mapping[str, object], ...]] = (
-        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        *(
+            {**chunk, "choices": [{"index": 0, "delta": _chat_delta(index, delta), "finish_reason": None}]}
+            for index, delta in enumerate(_REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK)
+        ),
         {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
         {**chunk, "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}},
     )
@@ -623,6 +638,54 @@ class _RelayedFrame(BaseModel):
     choices: tuple[_RelayedChoice, ...] = ()
 
 
+_BLOCK_PINEAPPLE: Final = """
+def apply_guardrail(inputs, request_data, input_type):
+    if input_type == "response":
+        for text in inputs.get("texts") or []:
+            if contains(lower(text), "pineapple"):
+                return block("Blocked pineapple in the response")
+    return allow()
+"""
+
+
+class _PassthroughPineappleBlocker(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="passthrough-pineapple", default_on=True, event_hook=GuardrailEventHooks.post_call
+        )
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if input_type == "response" and "pineapple" in "".join(inputs.get("texts") or ()):
+            self.raise_passthrough_exception(
+                violation_message="Blocked pineapple in the response", request_data=request_data
+            )
+        return inputs
+
+
+def _stream_guardrails(ending: str) -> tuple[CustomGuardrail, ...]:
+    match ending:
+        case "blocked_with_custom_code_block":
+            return (
+                CustomCodeGuardrail(
+                    custom_code=_BLOCK_PINEAPPLE,
+                    guardrail_name="block-pineapple",
+                    default_on=True,
+                    event_hook=GuardrailEventHooks.post_call,
+                ),
+            )
+        case "blocked_with_passthrough_block":
+            return (_PassthroughPineappleBlocker(),)
+        case _:
+            block: Final = _BLOCKS.get(ending)
+            return () if block is None else (_FinishChunkBlocker(block()),)
+
+
 def _relays_the_finish_chunk(frame: object) -> bool:
     text: Final = frame.decode() if isinstance(frame, bytes) else str(frame)
     if not text.startswith("data: {"):
@@ -678,8 +741,7 @@ async def _relay_guarded_chat_stream(
     running: Final = frozenset(asyncio.all_tasks())
     _send_provider_calls_through_respx(monkeypatch)
     audit: Final = _AuditOnlyGuardrail()
-    block: Final = _BLOCKS.get(ending)
-    monkeypatch.setattr(litellm, "callbacks", [audit] if block is None else [audit, _FinishChunkBlocker(block())])
+    monkeypatch.setattr(litellm, "callbacks", [audit, *_stream_guardrails(ending)])
     rows: Final = _SpendRows()
     logging_obj: Final = _spend_logged_call(deployment, "acompletion", f"guarded-chat-{ending}", rows)
     response: Final = await litellm.acompletion(
@@ -702,6 +764,8 @@ async def _relay_guarded_chat_stream(
         ("blocked_with_http_exception", ("failure",), 0, 1),
         ("blocked_with_guardrail_raised_exception", ("failure",), 0, 1),
         ("blocked_with_value_error", (), 0, 1),
+        ("blocked_with_custom_code_block", (), 0, 0),
+        ("blocked_with_passthrough_block", (), 0, 0),
         ("left_at_finish", ("success",), 0, 0),
         ("left_mid_stream", ("success",), 0, 0),
     ],
@@ -785,6 +849,32 @@ async def test_cached_bridged_chat_stream_the_client_leaves_at_its_finish_chunk_
     _, rows = await _relay_guarded_chat_stream(_RESPONSES_DEPLOYMENT, "left_at_finish", monkeypatch)
 
     assert (provider.call_count, rows.rows) == (provider_calls, (logged,))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment", "cached_call_types"),
+    [
+        pytest.param(_CHAT_DEPLOYMENT, DEFAULT_CACHING_SUPPORTED_CALL_TYPES, id="plain_chat-all_call_types"),
+        pytest.param(_RESPONSES_DEPLOYMENT, DEFAULT_CACHING_SUPPORTED_CALL_TYPES, id="bridged-all_call_types"),
+        pytest.param(_RESPONSES_DEPLOYMENT, ("aresponses",), id="bridged-aresponses_only"),
+    ],
+)
+async def test_chat_stream_served_from_a_cache_a_full_read_filled_logs_a_cache_hit_when_the_client_leaves_at_finish(
+    deployment: str,
+    cached_call_types: tuple[CachingSupportedCallTypes, ...],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=list(cached_call_types))
+    )
+    _mock_provider_stream(respx_mock, deployment)
+    await _relay_guarded_chat_stream(deployment, "full_read", monkeypatch)
+
+    _, rows = await _relay_guarded_chat_stream(deployment, "left_at_finish", monkeypatch)
+
+    assert (len(respx_mock.calls), [(row[0], row[5], row[6]) for row in rows.rows]) == (1, [("success", 0.0, True)])
 
 
 @pytest.mark.asyncio
