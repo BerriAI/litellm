@@ -21,12 +21,14 @@ from litellm.integrations.custom_logger_v2 import (
     Field,
     Hook,
     InvalidDeclarationError,
+    Key,
     Patch,
     RequestSelection,
     Reroute,
     Respond,
     RetiredHook,
     Selection,
+    Surface,
     UndeclaredReadError,
     build_manifest,
     on,
@@ -53,8 +55,8 @@ def v2_callback(
     *,
     outcome: CallOutcome | None = None,
     kinds: Set[LifecycleKind] | None = None,
-    reads: Set[Field] = frozenset(),
-    writes: Set[Field] = frozenset(),
+    reads: Set[Key] = frozenset(),
+    writes: Set[Key] = frozenset(),
     may_abort: bool = False,
     parallel: bool | None = None,
     awaited: bool = False,
@@ -557,7 +559,7 @@ async def test_enforced_mode_restricts_views_to_declared_reads() -> None:
 async def test_enforced_mode_rejects_results_outside_the_declaration(
     result: object, may_abort: bool, hook: Hook
 ) -> None:
-    writes = frozenset({F.messages}) if hook is Hook.pre_call else frozenset()
+    writes = frozenset({F.messages}) if hook is Hook.pre_call else frozenset[Field]()
     scope = dispatcher(
         v2_callback("liar", hook, returning(result), writes=writes, may_abort=may_abort, parallel=False), enforce=True
     ).open_scope(RequestSelection())
@@ -586,6 +588,92 @@ async def test_enforced_mode_accepts_declared_behaviour() -> None:
     result = await scope.run_hook(Hook.pre_call, FIELDS, None)
 
     assert result.fields[F.messages] == (*MESSAGES, "extra")
+
+
+async def test_enforced_mode_lets_a_handler_read_records_it_never_declared() -> None:
+    seen: list[object] = []
+
+    async def peek(view: object, ctx: CallContext[object]) -> None:
+        seen.extend((getattr(view, "usage"), getattr(view, "key_identity"), getattr(view, "model")))
+
+    fields = MappingProxyType({**FIELDS, F.usage: "usage", F.key_identity: "key", F.model: "gpt"})
+    scope = dispatcher(v2_callback("peek", behaviour=peek, may_abort=True), enforce=True).open_scope(RequestSelection())
+
+    await scope.run_hook(Hook.pre_call, fields, None)
+
+    assert seen == ["usage", "key", "gpt"]
+
+
+@pytest.mark.parametrize(
+    ("hook", "outcome", "readable"),
+    [
+        pytest.param(Hook.post_call, CallOutcome.success, True, id="own-hook"),
+        pytest.param(Hook.pre_call, None, False, id="another-hook"),
+    ],
+)
+async def test_enforced_mode_shows_a_hook_value_undeclared_only_on_its_own_hook(
+    hook: Hook, outcome: CallOutcome | None, readable: bool
+) -> None:
+    seen: list[object] = []
+
+    async def peek(view: object, ctx: CallContext[object]) -> None:
+        seen.extend((getattr(view, "response"),))
+
+    fields = MappingProxyType({**FIELDS, F.response: "answer"})
+    scope = dispatcher(v2_callback("peek", hook, peek, outcome=outcome, may_abort=True), enforce=True).open_scope(
+        RequestSelection()
+    )
+
+    if readable:
+        await scope.run_hook(hook, fields, None, outcome)
+        assert seen == ["answer"]
+    else:
+        with pytest.raises(UndeclaredReadError):
+            await scope.run_hook(hook, fields, None, outcome)
+
+
+async def _run_masker(reads: Set[Key], writes: Set[Key], enforce: bool) -> tuple[object, ...]:
+    async def masker(view: object, ctx: CallContext[object]) -> Patch:
+        return Patch().set(F.messages, (*getattr(view, "messages"), *(getattr(view, "input"),)))
+
+    async def tagger(view: object, ctx: CallContext[object]) -> Patch:
+        return Patch().merge(F.metadata, {"seen": tuple(getattr(view, "messages"))})
+
+    manifests = (
+        v2_callback("masker", behaviour=masker, reads=reads, writes=writes),
+        v2_callback("tagger", behaviour=tagger, reads={F.messages}, writes={F.metadata}),
+    )
+    scope = dispatcher(*manifests, enforce=enforce).open_scope(RequestSelection())
+    fields = MappingProxyType({**FIELDS, F.input: "input"})
+    result = await scope.run_hook(Hook.pre_call, fields, None)
+    subscriptions = tuple(manifest.subscriptions for manifest in manifests)
+    stages = tuple(
+        tuple(entry.manifest.selection.name for entry in stage) for stage in scope.plan(Hook.pre_call).stages
+    )
+    return subscriptions, stages, dict(result.fields), result.patches
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_released_field_names_plan_dispatch_and_enforce_exactly_as_the_equivalent_surface(
+    enforce: bool,
+) -> None:
+    released = await _run_masker({F.messages, F.input}, {F.messages, F.input}, enforce)
+    surfaced = await _run_masker({Surface.request_messages}, {Surface.request_messages}, enforce)
+
+    assert released == surfaced
+    assert released[1] == (("masker",), ("tagger",))
+
+
+async def test_a_surface_declaration_is_enforced_like_its_fields() -> None:
+    async def peek(view: object, ctx: CallContext[object]) -> None:
+        getattr(view, "metadata")
+
+    scope = dispatcher(
+        v2_callback("peek", behaviour=peek, reads={Surface.request_messages}, may_abort=True), enforce=True
+    ).open_scope(RequestSelection())
+
+    with pytest.raises(UndeclaredReadError):
+        await scope.run_hook(Hook.pre_call, FIELDS, None)
 
 
 def _recording(journal: list[tuple[str, object]], name: str) -> Behaviour:

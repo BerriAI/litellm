@@ -3,6 +3,7 @@ from typing import Final, Protocol
 
 from litellm.integrations.custom_logger_v2.enums import Field
 from litellm.integrations.custom_logger_v2.hooks import Subscription, allowed_outcomes
+from litellm.integrations.custom_logger_v2.keys import implicit_reads
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch, Reroute, Respond
 
 
@@ -87,7 +88,7 @@ def _result_problem(subscription: Subscription, result: object) -> str | None:
 
 class Enforced:
     def view(self, subscription: Subscription, fields: Mapping[Field, object]) -> object:
-        return DeclaredView(fields, subscription.reads)
+        return DeclaredView(fields, subscription.reads | implicit_reads(subscription.hook))
 
     def check(self, subscription: Subscription, result: object) -> None:
         problem: Final = _result_problem(subscription, result)
