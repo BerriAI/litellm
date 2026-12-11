@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -4068,6 +4069,131 @@ def test_upload_logo_allows_proxy_admin(monkeypatch, tmp_path):
         uploaded_path = resp.json().get("file_path")
         if uploaded_path and os.path.exists(uploaded_path):
             os.remove(uploaded_path)
+
+
+_PNG_BYTES: Final = b"\x89PNG\r\n\x1a\n" + b"x" * 32
+_JPEG_BYTES: Final = b"\xff\xd8\xff\xe0" + b"x" * 32
+_GIF_BYTES: Final = b"GIF89a" + b"x" * 32
+_SVG_NS: Final = b'xmlns="http://www.w3.org/2000/svg"'
+_SVG_DOCTYPE: Final = (
+    b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">'
+)
+_INKSCAPE_SVG: Final = (
+    b'<svg xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
+    b'xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" ' + _SVG_NS + b' inkscape:version="1.2">'
+    b'<sodipodi:namedview/><metadata/></svg>'
+)
+
+_SHIFT_JIS_SVG: Final = (
+    '<?xml version="1.0" encoding="shift_jis"?><svg xmlns="http://www.w3.org/2000/svg"><title>ロゴ</title></svg>'
+).encode("shift_jis")
+_SHIFT_JIS_HTML: Final = (
+    '<?xml version="1.0" encoding="shift_jis"?><html><title>ロゴ</title></html>'
+).encode("shift_jis")
+_UTF8_LABEL_SVG: Final = (
+    '<?xml version="1.0" encoding="utf8"?><svg xmlns="http://www.w3.org/2000/svg"><title>Café</title></svg>'
+).encode("utf-8")
+
+
+@pytest.fixture
+def logo_upload_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints
+
+    (tmp_path / "ui_crud_endpoints").mkdir()
+    monkeypatch.setattr(proxy_setting_endpoints, "__file__", str(tmp_path / "ui_crud_endpoints" / "module.py"))
+    return str(tmp_path / "uploads")
+
+
+@pytest.fixture
+def admin_client() -> Iterator[TestClient]:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    async def _admin_auth() -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(user_id="admin-1", api_key="hashed-admin-key", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    app.dependency_overrides[user_api_key_auth] = _admin_auth
+    yield client
+    app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.parametrize(
+    "filename,content",
+    [
+        ("logo.png", _PNG_BYTES),
+        ("LOGO.PNG", _PNG_BYTES),
+        ("logo.jpg", _JPEG_BYTES),
+        ("logo.jpeg", _JPEG_BYTES),
+        ("logo.svg", b"<svg " + _SVG_NS + b"/>"),
+        ("logo.svg", b'<?xml version="1.0" encoding="UTF-8"?>\n<svg ' + _SVG_NS + b"/>"),
+        ("logo.svg", b"<?xml version=\"1.0\"?>\n<!-- exported -->\n" + _SVG_DOCTYPE + b"\n<svg " + _SVG_NS + b"/>"),
+        ("logo.svg", b"\xef\xbb\xbf<svg " + _SVG_NS + b"/>"),
+        ("logo.svg", b'<svg:svg xmlns:svg="http://www.w3.org/2000/svg"/>'),
+        ("logo.svg", _INKSCAPE_SVG),
+        ("logo.svg", b'<svg width="10" height="10"/>'),
+        ("logo.svg", _SHIFT_JIS_SVG),
+        ("logo.svg", _UTF8_LABEL_SVG),
+        ("logo.svg", b'<?xml version="1.0" encoding="no-such-encoding"?><svg/>'),
+    ],
+)
+def test_upload_logo_stores_an_image_that_matches_its_extension(
+    admin_client: TestClient, logo_upload_dir: str, filename: str, content: bytes
+) -> None:
+    resp: Final = admin_client.post("/upload/logo", files={"file": (filename, content, "application/octet-stream")})
+
+    assert resp.status_code == 200, resp.text
+    assert os.path.dirname(os.path.normpath(resp.json()["file_path"])) == logo_upload_dir
+    with open(resp.json()["file_path"], "rb") as stored:
+        assert stored.read() == content
+
+
+@pytest.mark.parametrize(
+    "filename,content",
+    [
+        ("logo.png", b"CHECKED_VALUE\nregion = us-east-1\n"),
+        ("logo.svg", b"CHECKED_VALUE\nregion = us-east-1\n"),
+        ("logo.png", b""),
+        ("logo.png", _JPEG_BYTES),
+        ("logo.png", _GIF_BYTES),
+        ("logo.jpg", _PNG_BYTES),
+        ("logo.jpeg", b"CHECKED_VALUE"),
+        ("logo.svg", _PNG_BYTES),
+        ("logo.svg", b"<html/>"),
+        ("logo.svg", b"<svg " + _SVG_NS + b"><g></svg>"),
+        ("logo.svg", _SHIFT_JIS_HTML),
+        ("logo.svg", b'\n<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'),
+        ("logo.svg", b'<svg xmlns="http://www.w3.org/2000/svg">&nbsp;</svg>'),
+        ("logo.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>\x00'),
+        ("logo.svg", '<svg xmlns="http://www.w3.org/2000/svg"/>'.encode("utf-32")),
+    ],
+)
+def test_upload_logo_refuses_bytes_that_do_not_match_the_extension(
+    admin_client: TestClient, logo_upload_dir: str, filename: str, content: bytes
+) -> None:
+    resp: Final = admin_client.post("/upload/logo", files={"file": (filename, content, "application/octet-stream")})
+
+    assert (resp.status_code, resp.json()) == (400, {"detail": "Invalid image file."}), resp.text
+    assert not os.path.exists(logo_upload_dir)
+
+
+def test_upload_logo_reports_an_oversize_file_by_size_first(admin_client: TestClient, logo_upload_dir: str) -> None:
+    resp: Final = admin_client.post(
+        "/upload/logo",
+        files={"file": ("logo.png", b"CHECKED_VALUE" * (1024 * 1024), "application/octet-stream")},
+    )
+
+    assert (resp.status_code, resp.json()) == (400, {"detail": "File size too large. Maximum size is 5MB."})
+
+
+def test_upload_logo_result_is_served_by_get_image(
+    admin_client: TestClient, logo_upload_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uploaded: Final = admin_client.post("/upload/logo", files={"file": ("logo.png", _PNG_BYTES, "image/png")})
+    monkeypatch.setenv("UI_LOGO_PATH", uploaded.json()["file_path"])
+
+    resp: Final = admin_client.get("/get_image")
+
+    assert (resp.status_code, resp.headers["content-type"], resp.content) == (200, "image/png", _PNG_BYTES)
 
 
 class TestPtuCostAttributionUISetting:
