@@ -109,7 +109,13 @@ pub fn resolve(manifests: &[Manifest], grants: &Grants) -> Result<Plans, Resolve
     );
     let namespaces: Vec<KeySet> = manifests
         .iter()
-        .map(|manifest| keys.set(namespace_keys(manifest).into_iter().filter(|key| shared.contains(key))))
+        .map(|manifest| {
+            keys.set(
+                namespace_keys(manifest)
+                    .into_iter()
+                    .filter(|key| shared.contains(key)),
+            )
+        })
         .collect();
     let entries = |hook: Hook| -> Vec<PlanEntry> {
         manifests
@@ -193,7 +199,10 @@ mod tests {
     fn counting(name: &str, namespace: Option<&str>) -> Manifest {
         Manifest {
             capabilities: vec![counters(namespace)],
-            ..manifest(name, vec![subscription(Hook::PreCall, Some(Vec::new()), Vec::new())])
+            ..manifest(
+                name,
+                vec![subscription(Hook::PreCall, Some(Vec::new()), Vec::new())],
+            )
         }
     }
 
@@ -222,7 +231,11 @@ mod tests {
         let grants = Grants {
             granted: vec![grant("first", first), grant("second", second)],
         };
-        let plans = resolve(&[counting("first", first), counting("second", second)], &grants).unwrap();
+        let plans = resolve(
+            &[counting("first", first), counting("second", second)],
+            &grants,
+        )
+        .unwrap();
         assert_eq!(pre_call(&plans).writer_stages, stages);
         assert_eq!(pre_call(&plans).off_path, off_path);
     }
@@ -240,7 +253,11 @@ mod tests {
             }],
             ..manifest(
                 "budgets",
-                vec![subscription(Hook::PreCall, Some(Vec::new()), vec![reservation.clone()])],
+                vec![subscription(
+                    Hook::PreCall,
+                    Some(Vec::new()),
+                    vec![reservation.clone()],
+                )],
             )
         };
         let reader = manifest(
@@ -253,7 +270,11 @@ mod tests {
         );
         let unrelated = manifest(
             "unrelated",
-            vec![subscription(Hook::PreCall, Some(Vec::new()), vec![surface(Surface::RequestHeaders)])],
+            vec![subscription(
+                Hook::PreCall,
+                Some(Vec::new()),
+                vec![surface(Surface::RequestHeaders)],
+            )],
         );
         let plans = resolve(&[budgets, reader, unrelated], &Grants::default()).unwrap();
         assert_eq!(pre_call(&plans).writer_stages, vec![vec![0, 2], vec![1]]);
@@ -266,16 +287,26 @@ mod tests {
         };
         let plans = resolve(
             &[
-                manifest("fixer", vec![subscription(Hook::PostCall, Some(Vec::new()), vec![error])]),
+                manifest(
+                    "fixer",
+                    vec![subscription(Hook::PostCall, Some(Vec::new()), vec![error])],
+                ),
                 manifest(
                     "tagger",
-                    vec![subscription(Hook::PostCall, Some(Vec::new()), vec![surface(Surface::Metadata)])],
+                    vec![subscription(
+                        Hook::PostCall,
+                        Some(Vec::new()),
+                        vec![surface(Surface::Metadata)],
+                    )],
                 ),
             ],
             &Grants::default(),
         )
         .unwrap();
-        assert_eq!(plans.hooks[&Hook::PostCall].writer_stages, vec![vec![0], vec![1]]);
+        assert_eq!(
+            plans.hooks[&Hook::PostCall].writer_stages,
+            vec![vec![0], vec![1]]
+        );
     }
 
     #[rstest]
@@ -298,7 +329,9 @@ mod tests {
         let result = resolve(&[counting("first", None)], &Grants::default());
         assert!(matches!(
             result,
-            Err(ResolveError::Invalid(ManifestError::CapabilityNotGranted { .. }))
+            Err(ResolveError::Invalid(
+                ManifestError::CapabilityNotGranted { .. }
+            ))
         ));
     }
 
@@ -308,6 +341,9 @@ mod tests {
             &[manifest("same", Vec::new()), manifest("same", Vec::new())],
             &Grants::default(),
         );
-        assert!(matches!(result, Err(ResolveError::DuplicateCallback { .. })));
+        assert!(matches!(
+            result,
+            Err(ResolveError::DuplicateCallback { .. })
+        ));
     }
 }

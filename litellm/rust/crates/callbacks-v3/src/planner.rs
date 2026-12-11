@@ -300,18 +300,16 @@ mod tests {
             let input = read.map_or_else(String::new, |key| state[key].clone());
             format!("{write}<-{input}+{position}")
         };
-        stages
-            .iter()
-            .fold(initial, |state, stage| {
-                let patches: Vec<(usize, String)> = stage
-                    .iter()
-                    .map(|position| (chain[*position].1, seen(&state, *position)))
-                    .collect();
-                patches.into_iter().fold(state, |mut next, (key, value)| {
-                    next[key] = value;
-                    next
-                })
+        stages.iter().fold(initial, |state, stage| {
+            let patches: Vec<(usize, String)> = stage
+                .iter()
+                .map(|position| (chain[*position].1, seen(&state, *position)))
+                .collect();
+            patches.into_iter().fold(state, |mut next, (key, value)| {
+                next[key] = value;
+                next
             })
+        })
     }
 
     #[rstest]
@@ -323,7 +321,10 @@ mod tests {
             writer(2, &[Y], &[Z]),
         ]);
         let serial: Vec<Vec<usize>> = vec![vec![0], vec![1], vec![2]];
-        assert_eq!(run_staged(&plan.writer_stages, &chain), run_staged(&serial, &chain));
+        assert_eq!(
+            run_staged(&plan.writer_stages, &chain),
+            run_staged(&serial, &chain)
+        );
         assert_eq!(plan.writer_stages, serial);
     }
 
@@ -333,6 +334,9 @@ mod tests {
         let plan = plan_hook(&[writer(0, &[X], &[Y]), writer(1, &[], &[X])]);
         let serial: Vec<Vec<usize>> = vec![vec![0], vec![1]];
         assert_eq!(plan.writer_stages.len(), 1);
-        assert_eq!(run_staged(&plan.writer_stages, &chain), run_staged(&serial, &chain));
+        assert_eq!(
+            run_staged(&plan.writer_stages, &chain),
+            run_staged(&serial, &chain)
+        );
     }
 }

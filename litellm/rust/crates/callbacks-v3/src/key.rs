@@ -15,11 +15,23 @@ use crate::contract::{CapabilityKind, Record, Surface};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Key {
-    Surface { surface: Surface },
-    Record { record: Record },
-    HookValue { name: String },
-    Output { callback: String, name: String },
-    Namespace { capability: CapabilityKind, namespace: String },
+    Surface {
+        surface: Surface,
+    },
+    Record {
+        record: Record,
+    },
+    HookValue {
+        name: String,
+    },
+    Output {
+        callback: String,
+        name: String,
+    },
+    Namespace {
+        capability: CapabilityKind,
+        namespace: String,
+    },
 }
 
 impl fmt::Display for Key {
@@ -29,8 +41,15 @@ impl fmt::Display for Key {
             Self::Record { record } => formatter.write_str((*record).into()),
             Self::HookValue { name } => formatter.write_str(name),
             Self::Output { callback, name } => write!(formatter, "{callback}.{name}"),
-            Self::Namespace { capability, namespace } => {
-                write!(formatter, "{}:{namespace}", <&'static str>::from(*capability))
+            Self::Namespace {
+                capability,
+                namespace,
+            } => {
+                write!(
+                    formatter,
+                    "{}:{namespace}",
+                    <&'static str>::from(*capability)
+                )
             }
         }
     }
@@ -49,7 +68,11 @@ impl KeySpace {
         let builtin = Surface::VARIANTS
             .iter()
             .map(|surface| Key::Surface { surface: *surface })
-            .chain(Record::VARIANTS.iter().map(|record| Key::Record { record: *record }));
+            .chain(
+                Record::VARIANTS
+                    .iter()
+                    .map(|record| Key::Record { record: *record }),
+            );
         builtin.chain(seen).fold(Self::default(), |mut space, key| {
             if !space.index.contains_key(&key) {
                 space.index.insert(key.clone(), space.keys.len());
@@ -186,7 +209,10 @@ mod tests {
         let first = space.index_of(&output("a", "x"));
         assert!(first.is_some());
         assert_ne!(first, space.index_of(&output("b", "x")));
-        assert_eq!(space.len(), Surface::VARIANTS.len() + Record::VARIANTS.len() + 2);
+        assert_eq!(
+            space.len(),
+            Surface::VARIANTS.len() + Record::VARIANTS.len() + 2
+        );
     }
 
     #[rstest]
