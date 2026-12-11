@@ -379,6 +379,31 @@ fn estimable_body(value: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
     Ok(Some(Value::Object(fields)))
 }
 
+impl PyParallelRequestLimiter {
+    fn hook_input(
+        &self,
+        hook: Hook,
+        fields: &Bound<'_, PyDict>,
+        call: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<HookInput> {
+        let subscription = self
+            .limiter
+            .manifest()
+            .subscription(hook)
+            .ok_or_else(|| PyValueError::new_err(format!("{hook:?} has no subscription")))?;
+        let mut values = FieldValues::new(subscription.reads);
+        for (name, value) in fields {
+            let field: Field = named(&name.extract::<String>()?)?;
+            values.insert(field, json_from_py(&value)?);
+        }
+        Ok(HookInput {
+            hook,
+            fields: values,
+            call: call.map(from_py::<CallFacts>).transpose()?,
+        })
+    }
+}
+
 #[pymethods]
 impl PyParallelRequestLimiter {
     #[pyo3(signature = (data, call_type, min_configured_tpm_limit, configured_output_tokens, include_media = true))]
@@ -497,26 +522,11 @@ impl PyParallelRequestLimiter {
         inputs: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inputs: Value = inputs.map(json_from_py).transpose()?.unwrap_or(Value::Null);
-        let hook: Hook = named(hook)?;
-        let subscription = self
-            .limiter
-            .manifest()
-            .subscription(hook)
-            .ok_or_else(|| PyValueError::new_err(format!("{hook:?} has no subscription")))?;
-        let mut values = FieldValues::new(subscription.reads);
-        for (name, value) in fields {
-            let field: Field = named(&name.extract::<String>()?)?;
-            values.insert(field, json_from_py(&value)?);
-        }
+        let input = self.hook_input(named(hook)?, fields, call)?;
         let state = state.map(|state| Arc::clone(&state.0));
         if let Some(state) = &state {
             state.bind_request(request.map(|request| request.0.clone()));
         }
-        let input = HookInput {
-            hook,
-            fields: values,
-            call: call.map(from_py::<CallFacts>).transpose()?,
-        };
         let limiter = Arc::clone(&self.limiter);
         limiter_async(py, async move {
             let verdict: Option<Verdict> = limiter
@@ -525,6 +535,25 @@ impl PyParallelRequestLimiter {
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
             Ok(Pythonized(verdict))
         })
+    }
+
+    #[pyo3(signature = (fields, call, state, /, inputs = None))]
+    fn pre_call_without_limits(
+        &self,
+        fields: &Bound<'_, PyDict>,
+        call: Option<&Bound<'_, PyAny>>,
+        state: PyRef<'_, ParallelRequestLimiterState>,
+        inputs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        let inputs: Value = inputs.map(json_from_py).transpose()?.unwrap_or(Value::Null);
+        let input = self.hook_input(Hook::PreCall, fields, call)?;
+        self.limiter
+            .pre_call_without_limits(&state.0, &input, inputs)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn post_call_changes_nothing(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
+        self.limiter.post_call_changes_nothing(&state.0)
     }
 
     #[pyo3(signature = (hook, fields, call, state, host, /, request = None, inputs = None, body = None))]
