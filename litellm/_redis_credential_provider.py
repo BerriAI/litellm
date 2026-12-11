@@ -134,6 +134,7 @@ class GCPIAMCredentialProvider(CredentialProvider):
 
 
 _SLOW_READ_WAIT_SECONDS: Final = 1.0
+_LONGEST_READ_WAIT_SECONDS: Final = 20.0
 
 
 class _ReadThread(threading.local):
@@ -157,8 +158,10 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
     """Re-reads a static Redis password by its secret name, so a rotated password reaches every new connection.
 
     A password is reused for `refresh_seconds`. One read runs at a time, on its own thread. A connection waits for
-    it when no password was read yet, and otherwise for at most `read_wait_seconds` before it goes on with the last
-    password read. A read that fails or finds nothing keeps the last password read, and an outage is logged once.
+    it at most `read_wait_seconds` before it goes on with the last password read, and at most
+    `longest_read_wait_seconds` when no password was read yet. A read that fails or finds nothing keeps the last
+    password read, and an outage is logged once. `longest_read_wait_seconds` stays under the native client's
+    30-second fetch timeout, so a hung read never holds more than one of its threads.
     """
 
     def __init__(
@@ -169,6 +172,7 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         username: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         read_wait_seconds: float = _SLOW_READ_WAIT_SECONDS,
+        longest_read_wait_seconds: float = _LONGEST_READ_WAIT_SECONDS,
     ) -> None:
         self._secret_name: Final = secret_name
         self._read: Final = read
@@ -176,6 +180,7 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         self._username: Final = username
         self._clock: Final = clock
         self._read_wait_seconds: Final = read_wait_seconds
+        self._longest_read_wait_seconds: Final = longest_read_wait_seconds
         self._lock: Final = threading.Lock()
         self._held: tuple[str, float] | None = None
         self._read_is_failing: bool = False
@@ -204,9 +209,12 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         with self._lock:
             if read is None and not self._read_is_failing:
                 verbose_logger.warning(
-                    "Redis password refresh could not read secret %s (%s). Keeping the last password read.",
+                    "Redis password refresh could not read secret %s (%s). %s",
                     self._secret_name,
                     problem,
+                    "Keeping the last password read."
+                    if self._held is not None
+                    else "No password was read yet, so new Redis connections fail until a read works.",
                 )
             self._read_is_failing = read is None
             password: Final = read if read is not None else (None if self._held is None else self._held[0])
@@ -242,11 +250,16 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
             if self._reading is not None and held is not None:
                 return held[0]
             reading: Final = self._reading or self._started_read()
-        if held is None:
-            return reading.result()
+        return self._waited(reading, held, self._longest_read_wait_seconds if held is None else self._read_wait_seconds)
+
+    def _waited(self, reading: Future[str], held: tuple[str, float] | None, wait_seconds: float) -> str:
         try:
-            return reading.result(timeout=self._read_wait_seconds)
+            return reading.result(timeout=wait_seconds)
         except ReadStillRunning:
+            if held is None:
+                raise AuthenticationError(
+                    f"Reading the Redis password from secret {self._secret_name} did not finish in time"
+                ) from None
             return held[0]
 
     def _credentials(self, password: str) -> tuple[str] | tuple[str, str]:
@@ -261,10 +274,12 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
         return self._refresh_seconds
 
     def read_credentials(self) -> tuple[str] | tuple[str, str]:
-        """Credentials from a read made now, for a client that asks on a timer instead of once per connection."""
+        """Credentials from a read made now, or the last password read while that read hangs, for a client that asks
+        on a timer instead of once per connection."""
         with self._lock:
+            held: Final = self._held
             reading: Final = self._reading or self._started_read()
-        return self._credentials(reading.result())
+        return self._credentials(self._waited(reading, held, self._longest_read_wait_seconds))
 
     def get_credentials(self) -> tuple[str] | tuple[str, str]:
         return self._credentials(self._password())
