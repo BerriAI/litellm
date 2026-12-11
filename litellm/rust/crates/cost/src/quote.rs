@@ -15,6 +15,8 @@ pub struct Quote<'a> {
     off_peak: Option<&'a OffPeakRates>,
     /// Whether this crate prices the call at all
     priced_here: bool,
+    /// The call's channel, whose prices are read ahead of the online ones
+    channel: Channel,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,10 +27,13 @@ pub struct Rate {
 }
 
 impl Prices {
-    /// A batch or decisions call, or one with custom pricing, gets a quote with no rates. Python still prices those
+    /// A batch call, or one with custom pricing, gets a quote with no rates. Python still prices those.
+    /// A decisions call reads each `_decisions` price ahead of the online one (`apply_decisions_pricing`)
     pub fn quote(&self, call: &CallContext, prompt_tokens: u64) -> Quote<'_> {
         Quote {
-            priced_here: call.channel == Channel::Online && call.overlay.is_none(),
+            priced_here: matches!(call.channel, Channel::Online | Channel::Decisions)
+                && call.overlay.is_none(),
+            channel: call.channel,
             prices: self,
             tier: call.tier,
             prompt_tokens,
@@ -198,13 +203,19 @@ impl Quote<'_> {
     }
 
     fn base(&self, meter: &Meter, tier: ServiceTier) -> Option<UnitPrice> {
-        self.prices.get(&Price::online(
-            meter.clone(),
-            When {
-                tier,
-                band: Band::Base,
-            },
-        ))
+        let when = When {
+            tier,
+            band: Band::Base,
+        };
+        [self.channel, Channel::Online]
+            .into_iter()
+            .find_map(|channel| {
+                self.prices.get(&Price {
+                    meter: meter.clone(),
+                    channel,
+                    when,
+                })
+            })
     }
 
     fn fallback_rate(&self, from: &Meter) -> Option<Rate> {
@@ -224,18 +235,25 @@ impl Quote<'_> {
     }
 
     /// The meter's online price at the highest of its own bands the prompt reaches, the call's
-    /// tier ahead of standard within a band. `counts` narrows which of those prices may be read
+    /// tier ahead of standard within a band, and a decisions price ahead of the online price it
+    /// names. `counts` narrows which of those prices may be read
     fn highest(&self, meter: &Meter, counts: impl Fn(When) -> bool) -> Option<(When, UnitPrice)> {
         self.prices
             .iter()
             .filter(|(price, _)| {
                 price.meter == *meter
-                    && price.channel == Channel::Online
+                    && (price.channel == Channel::Online || price.channel == self.channel)
                     && self.reads(price.when.tier)
                     && counts(price.when)
                     && self.reaches(price.when.band)
             })
-            .max_by_key(|(price, _)| (price.when.band, price.when.tier == self.tier))
+            .max_by_key(|(price, _)| {
+                (
+                    price.when.band,
+                    price.when.tier == self.tier,
+                    price.channel != Channel::Online,
+                )
+            })
             .map(|(price, rate)| (price.when, rate))
     }
 
@@ -764,7 +782,6 @@ mod tests {
 
     #[rstest]
     #[case::batch(CallContext { channel: Channel::Batch, ..call() })]
-    #[case::decisions(CallContext { channel: Channel::Decisions, ..call() })]
     #[case::custom_pricing(CallContext { overlay: Some(Prices::default()), ..call() })]
     fn a_call_this_crate_cannot_price_yet_has_no_rates(#[case] call: CallContext) {
         let prices = prices(&[(INPUT, Standard, BASE, 1.0), (OUTPUT, Standard, BASE, 3.0)]);
@@ -788,5 +805,101 @@ mod tests {
             Billing::default(),
         );
         assert_eq!(quote_rate(&prices, &call(), 10, &INPUT), None);
+    }
+
+    fn decisions_prices(
+        online: &[(Meter, ServiceTier, Band, f64)],
+        decisions: &[(Meter, Band, f64)],
+    ) -> Prices {
+        let listed = online
+            .iter()
+            .map(|(meter, tier, band, rate)| {
+                (
+                    Price::online(
+                        meter.clone(),
+                        When {
+                            tier: *tier,
+                            band: *band,
+                        },
+                    ),
+                    UnitPrice::new(*rate).unwrap(),
+                )
+            })
+            .chain(decisions.iter().map(|(meter, band, rate)| {
+                (
+                    Price {
+                        meter: meter.clone(),
+                        channel: Channel::Decisions,
+                        when: When {
+                            tier: Standard,
+                            band: *band,
+                        },
+                    },
+                    UnitPrice::new(*rate).unwrap(),
+                )
+            }))
+            .collect();
+        Prices::new(listed, None, Billing::default())
+    }
+
+    fn decisions_call() -> CallContext {
+        CallContext {
+            channel: Channel::Decisions,
+            ..call()
+        }
+    }
+
+    #[rstest]
+    #[case::own_decisions_input(&INPUT, 10, 0.5)]
+    #[case::output_without_a_decisions_price_keeps_its_online_price(&OUTPUT, 10, 3.0)]
+    #[case::the_decisions_band_reached(&INPUT, 300_000, 0.7)]
+    #[case::an_online_band_with_no_decisions_twin_still_applies(&OUTPUT, 300_000, 4.0)]
+    fn a_decisions_call_reads_each_decisions_price_over_the_online_one_it_names(
+        #[case] meter: &Meter,
+        #[case] prompt_tokens: u64,
+        #[case] expected: f64,
+    ) {
+        let prices = decisions_prices(
+            &[
+                (INPUT, Standard, BASE, 1.0),
+                (INPUT, Standard, over(272_000), 2.0),
+                (OUTPUT, Standard, BASE, 3.0),
+                (OUTPUT, Standard, over(272_000), 4.0),
+            ],
+            &[(INPUT, BASE, 0.5), (INPUT, over(272_000), 0.7)],
+        );
+        assert_eq!(
+            quote_rate(&prices, &decisions_call(), prompt_tokens, meter),
+            Some((expected, None))
+        );
+    }
+
+    #[rstest]
+    #[case::input(&INPUT, 1.0)]
+    #[case::output(&OUTPUT, 3.0)]
+    fn a_decisions_call_on_a_row_with_no_decisions_prices_is_priced_online(
+        #[case] meter: &Meter,
+        #[case] expected: f64,
+    ) {
+        let prices = prices(&[(INPUT, Standard, BASE, 1.0), (OUTPUT, Standard, BASE, 3.0)]);
+        assert_eq!(
+            quote_rate(&prices, &decisions_call(), 10, meter),
+            Some((expected, None))
+        );
+    }
+
+    #[rstest]
+    fn a_cache_write_without_its_own_price_borrows_the_decisions_input() {
+        let prices = decisions_prices(&[(INPUT, Standard, BASE, 1.0)], &[(INPUT, BASE, 0.5)]);
+        assert_eq!(
+            quote_rate(&prices, &decisions_call(), 10, &Meter::CACHE_WRITE),
+            Some((0.5, Some(INPUT)))
+        );
+    }
+
+    #[rstest]
+    fn an_online_call_never_reads_a_decisions_price() {
+        let prices = decisions_prices(&[(INPUT, Standard, BASE, 1.0)], &[(INPUT, BASE, 0.5)]);
+        assert_eq!(quote_rate(&prices, &call(), 10, &INPUT), Some((1.0, None)));
     }
 }

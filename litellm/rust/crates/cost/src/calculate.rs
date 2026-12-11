@@ -195,8 +195,8 @@ mod tests {
     use crate::call::{InferenceGeo, Speed};
     use crate::money::UnitPrice;
     use crate::price::{
-        Billing, CacheReadMode, CacheTtl, Channel, OffPeakRates, Residency, ServiceTier::Standard,
-        Uplift,
+        Billing, CacheReadMode, CacheTtl, Channel, OffPeakRates, Residency, ServiceTier,
+        ServiceTier::Standard, Uplift,
     };
     use crate::testing::{
         AUDIO_INPUT, BASE, CACHE_WRITE_HOUR, call, off_peak_all_day, over, prices, prices_with,
@@ -638,5 +638,85 @@ mod tests {
 
         assert_eq!(sides(&priced), (0.0, 0.0));
         assert!(priced.lines.is_empty());
+    }
+
+    /// Standard and priority rates with `_decisions` rates for the standard tier, laid out like the bundled
+    /// `gpt-6-luna` row
+    fn tiered_decisions_row() -> Prices {
+        use crate::price::{Price, ServiceTier::Priority, When};
+        let online = |meter: Meter, tier, band, rate| {
+            (
+                Price::online(meter, When { tier, band }),
+                UnitPrice::new(rate).unwrap(),
+            )
+        };
+        let decisions = |meter: Meter, band, rate| {
+            (
+                Price {
+                    meter,
+                    channel: Channel::Decisions,
+                    when: When {
+                        tier: Standard,
+                        band,
+                    },
+                },
+                UnitPrice::new(rate).unwrap(),
+            )
+        };
+        Prices::new(
+            [
+                online(INPUT, Standard, BASE, 1e-7),
+                online(INPUT, Standard, over(272_000), 2e-7),
+                online(INPUT, Priority, BASE, 2e-7),
+                online(INPUT, Priority, over(272_000), 4e-7),
+                online(OUTPUT, Standard, BASE, 5e-7),
+                online(OUTPUT, Standard, over(272_000), 7.5e-7),
+                online(OUTPUT, Priority, BASE, 1e-6),
+                online(OUTPUT, Priority, over(272_000), 1.5e-6),
+                decisions(INPUT, BASE, 1e-7),
+                decisions(INPUT, over(272_000), 2e-7),
+                decisions(OUTPUT, BASE, 0.0),
+                decisions(OUTPUT, over(272_000), 0.0),
+            ]
+            .into(),
+            None,
+            Billing::default(),
+        )
+    }
+
+    #[rstest]
+    #[case::standard(1_000, Standard, (1e-4, 0.0))]
+    #[case::standard_over_272k(300_000, Standard, (0.06, 0.0))]
+    #[case::priority_keeps_its_own_rates(1_000, ServiceTier::Priority, (2e-4, 1e-4))]
+    #[case::priority_over_272k(300_000, ServiceTier::Priority, (0.12, 1.5e-4))]
+    fn a_decisions_call_reads_decisions_rates_only_where_its_tier_has_none_of_its_own(
+        #[case] prompt_tokens: u64,
+        #[case] tier: ServiceTier,
+        #[case] expected: (f64, f64),
+    ) {
+        let call = CallContext {
+            tier,
+            channel: Channel::Decisions,
+            ..call()
+        };
+        let Outcome::Priced(priced) = calculate(
+            &tiered_decisions_row(),
+            &Adjustments::default(),
+            &text(prompt_tokens, prompt_tokens, 100),
+            &call,
+        ) else {
+            panic!("a decisions call is priced");
+        };
+        let (prompt, completion) = sides(&priced);
+        assert!(
+            (prompt - expected.0).abs() < 1e-12,
+            "{prompt} != {}",
+            expected.0
+        );
+        assert!(
+            (completion - expected.1).abs() < 1e-12,
+            "{completion} != {}",
+            expected.1
+        );
     }
 }
