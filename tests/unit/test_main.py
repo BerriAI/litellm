@@ -15195,9 +15195,8 @@ def _model_without_pdf_input() -> str:
     )
 
 
-@pytest.mark.parametrize("drop_params", [True, False])
-def test_pdf_to_another_litellm_proxy_is_sent_whatever_a_same_named_cost_map_row_says(
-    respx_mock: respx.MockRouter, drop_params: bool
+def test_drop_params_drops_a_pdf_a_litellm_proxy_deployment_named_after_a_row_without_pdf_input(
+    respx_mock: respx.MockRouter,
 ) -> None:
     api_base: Final = "http://localhost:12364"
     _mock_pdf_chat_route(respx_mock, api_base)
@@ -15207,10 +15206,10 @@ def test_pdf_to_another_litellm_proxy_is_sent_whatever_a_same_named_cost_map_row
         messages=_pdf_messages(),
         api_base=api_base,
         api_key="fake_litellm_proxy_key",
-        drop_params=drop_params,
+        drop_params=True,
     )
 
-    assert _sent_messages(respx_mock) == _pdf_messages()
+    assert _sent_messages(respx_mock) == [{"role": "user", "content": [_SUMMARIZE_TEXT_PART]}]
 
 
 def _azure_ai_model_without_pdf_input() -> str:

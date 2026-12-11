@@ -532,15 +532,9 @@ def _cost_map_pdf_input_support(model: str, custom_llm_provider: str) -> bool | 
     return None
 
 
-def _model_name_pdf_input_support(model: str, custom_llm_provider: str) -> bool | None:
-    if custom_llm_provider == "litellm_proxy":
-        return None
-    return _cost_map_pdf_input_support(model, custom_llm_provider)
-
-
 def _deployment_pdf_input_support(model: str, base_model: str, custom_llm_provider: str) -> bool | None:
     supports: Final = (
-        _model_name_pdf_input_support(model, custom_llm_provider),
+        _cost_map_pdf_input_support(model, custom_llm_provider),
         _cost_map_pdf_input_support(base_model, custom_llm_provider),
     )
     if False in supports:
@@ -559,7 +553,7 @@ def _declared_pdf_input_support(
         case _ if base_model:
             return _deployment_pdf_input_support(model, base_model, custom_llm_provider)
         case _:
-            return _model_name_pdf_input_support(model, custom_llm_provider)
+            return _cost_map_pdf_input_support(model, custom_llm_provider)
 
 
 def pdf_input_unreadable(
