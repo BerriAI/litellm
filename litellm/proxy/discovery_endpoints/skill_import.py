@@ -4,6 +4,7 @@ import re
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import takewhile
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote, unquote, urlsplit
@@ -28,6 +29,7 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
 from litellm.types.proxy.skill_hub import SkillHostKind
 
 MAX_IMPORT_BYTES: Final = 10 * 1024 * 1024
+MAX_BROWSER_REF_SEGMENTS: Final = 8
 _SEGMENT: Final = re.compile(r"[A-Za-z0-9_.-]+")
 _HOST: Final = re.compile(r"[A-Za-z0-9.-]+")
 _ACCESS_TOKEN: Final = re.compile(r"[A-Za-z0-9._~+/=-]{8,4096}")
@@ -49,6 +51,7 @@ _HOST_BLOCKED: Final = (
     "user_url_allowed_hosts in general_settings."
 )
 _UNREACHABLE: Final = "The skill source could not be reached"
+_SELECT_ONE_SKILL: Final = "Select exactly one skill using its name or repository-relative path"
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +128,7 @@ def _is_gitlab_browser(parts: tuple[str, ...]) -> bool:
     return separator >= 2 and separator + 1 < len(parts) and parts[separator + 1] in ("tree", "blob")
 
 
-def _browser_source(
+def _browser_sources(
     owner: str,
     repository: str,
     kind: str,
@@ -137,15 +140,32 @@ def _browser_source(
     source_kind: SkillHostKind,
     project_path: str,
     port: int | None,
-) -> GitHubSkillSource | SkillImportError:
+) -> tuple[GitHubSkillSource, ...] | SkillImportError:
     if len(rest) < 2 or path is not None or ref != "HEAD":
         return SkillImportError(400, "Use a repository URL with ref and path, or a tree or SKILL.md blob URL")
     if kind == "blob" and rest[-1] != "SKILL.md":
         return SkillImportError(400, "Blob URLs must identify a SKILL.md file")
     if not _valid_ref(rest[0]):
         return SkillImportError(400, "The git ref must be a branch, tag, or commit")
-    directory: Final = "/".join(rest[1:-1] if kind == "blob" else rest[1:])
-    return GitHubSkillSource(owner, repository, rest[0], skill, directory, host, source_kind, project_path, port)
+    prefix: Final = rest[:-1] if kind == "blob" else rest
+    splits: Final = takewhile(
+        lambda split: _valid_ref("/".join(prefix[:split])),
+        range(1, min(len(prefix), MAX_BROWSER_REF_SEGMENTS) + 1),
+    )
+    return tuple(
+        GitHubSkillSource(
+            owner,
+            repository,
+            "/".join(prefix[:split]),
+            skill,
+            "/".join(prefix[split:]),
+            host,
+            source_kind,
+            project_path,
+            port,
+        )
+        for split in splits
+    )
 
 
 def _parse_github_path(
@@ -155,17 +175,17 @@ def _parse_github_path(
     path: str | None,
     host: str,
     port: int | None,
-) -> GitHubSkillSource | SkillImportError:
+) -> tuple[GitHubSkillSource, ...] | SkillImportError:
     if len(parts) < 2 or not _valid_segments(parts[:2]):
         return SkillImportError(400, "The source URL must identify an owner and repository")
     if len(parts) == 2:
         repository: Final = parts[1].removesuffix(".git")
         if not _valid_segments((repository,)) or not _valid_ref(ref):
             return SkillImportError(400, "The source URL must identify an owner and repository")
-        return GitHubSkillSource(parts[0], repository, ref, skill, path, host, "github", "", port)
+        return (GitHubSkillSource(parts[0], repository, ref, skill, path, host, "github", "", port),)
     if len(parts) < 5 or parts[2] not in ("tree", "blob"):
         return SkillImportError(400, "Use a repository URL with ref and path, or a GitHub tree or SKILL.md blob URL")
-    return _browser_source(parts[0], parts[1], parts[2], parts[3:], ref, skill, path, host, "github", "", port)
+    return _browser_sources(parts[0], parts[1], parts[2], parts[3:], ref, skill, path, host, "github", "", port)
 
 
 def _parse_gitlab_path(
@@ -175,13 +195,13 @@ def _parse_gitlab_path(
     path: str | None,
     host: str,
     port: int | None,
-) -> GitHubSkillSource | SkillImportError:
+) -> tuple[GitHubSkillSource, ...] | SkillImportError:
     separator: Final = parts.index("-") if "-" in parts else -1
     if separator >= 2 and separator + 1 < len(parts) and parts[separator + 1] in ("tree", "blob"):
         project: Final = parts[:separator]
         if not _valid_segments(project):
             return SkillImportError(400, "The source URL must identify a GitLab group and project")
-        return _browser_source(
+        return _browser_sources(
             project[0],
             project[-1],
             parts[separator + 1],
@@ -200,17 +220,17 @@ def _parse_gitlab_path(
     if not _valid_segments((repository,)) or not _valid_ref(ref):
         return SkillImportError(400, "The source URL must identify a GitLab group and project")
     project_path: Final = "/".join((*parts[:-1], repository))
-    return GitHubSkillSource(parts[0], repository, ref, skill, path, host, "gitlab", project_path, port)
+    return (GitHubSkillSource(parts[0], repository, ref, skill, path, host, "gitlab", project_path, port),)
 
 
-def parse_skill_source(
+def parse_skill_sources(
     url: str,
     *,
     skill: str | None,
     ref: str,
     path: str | None,
     git_host: SkillHostKind | None = None,
-) -> GitHubSkillSource | SkillImportError:
+) -> tuple[GitHubSkillSource, ...] | SkillImportError:
     try:
         parsed: Final = urlsplit(url)
         port: Final = parsed.port
@@ -234,7 +254,7 @@ def parse_skill_source(
             return SkillImportError(400, "Use skills.sh/<owner>/<repository>/<skill> with a matching skill selection")
         if not _valid_ref(ref):
             return SkillImportError(400, "The git ref must be a branch, tag, or commit")
-        return GitHubSkillSource(parts[0], parts[1], ref, parts[2], path)
+        return (GitHubSkillSource(parts[0], parts[1], ref, parts[2], path),)
     if _is_gitlab_browser(parts) and git_host == "github":
         return SkillImportError(400, "git_host github does not apply to a GitLab browser URL")
     if host == "gitlab.com" and git_host == "github":
@@ -244,6 +264,18 @@ def parse_skill_source(
             return SkillImportError(400, "git_host gitlab does not apply to a GitHub repository")
         return _parse_github_path(parts, ref, skill, path, host, port)
     return _parse_gitlab_path(parts, ref, skill, path, host, port)
+
+
+def parse_skill_source(
+    url: str,
+    *,
+    skill: str | None,
+    ref: str,
+    path: str | None,
+    git_host: SkillHostKind | None = None,
+) -> GitHubSkillSource | SkillImportError:
+    sources: Final = parse_skill_sources(url, skill=skill, ref=ref, path=path, git_host=git_host)
+    return sources if isinstance(sources, SkillImportError) else sources[0]
 
 
 def _download_headers(token: str | None, *, gitlab: bool) -> Mapping[str, str]:
@@ -340,18 +372,18 @@ def _status_error(status_code: int, *, has_token: bool) -> SkillImportError:
     return SkillImportError(422, _DOWNLOAD_FAILED)
 
 
-async def fetch_skill_source(
+async def _fetch_skill_source_once(
     source: GitHubSkillSource,
     client: httpx.AsyncClient,
     access_token: SecretStr | str | None = None,
-) -> bytes | SkillImportError:
+) -> tuple[bytes | SkillImportError, int | None]:
     token: Final = normalize_access_token(access_token)
     if isinstance(token, SkillImportError):
-        return token
+        return token, None
     download: Final = _build_skill_download(source, token)
     validated: Final = await asyncio.to_thread(_validate_fetch_url, download.url)
     if isinstance(validated, SkillImportError):
-        return validated
+        return validated, None
     target_url, host_header = validated
     try:
         response: Final = await client.send(
@@ -365,10 +397,10 @@ async def fetch_skill_source(
                 location: Final[str | None] = response.headers.get("location")
                 redirect_url: Final = _resolve_redirect(download.url, location)
                 if isinstance(redirect_url, SkillImportError):
-                    return redirect_url
+                    return redirect_url, None
                 redirect_validated: Final = await asyncio.to_thread(_validate_fetch_url, redirect_url)
                 if isinstance(redirect_validated, SkillImportError):
-                    return redirect_validated
+                    return redirect_validated, None
                 redirect_target, redirect_host_header = redirect_validated
                 redirect_headers: Final = (
                     download.headers
@@ -383,17 +415,56 @@ async def fetch_skill_source(
                 )
                 try:
                     if redirected.status_code != 200:
-                        return _status_error(redirected.status_code, has_token=token is not None)
-                    return await _read_bounded_zip(redirected)
+                        return _status_error(
+                            redirected.status_code, has_token=token is not None
+                        ), redirected.status_code
+                    return await _read_bounded_zip(redirected), None
                 finally:
                     await redirected.aclose()
             if response.status_code != 200:
-                return _status_error(response.status_code, has_token=token is not None)
-            return await _read_bounded_zip(response)
+                return _status_error(response.status_code, has_token=token is not None), response.status_code
+            return await _read_bounded_zip(response), None
         finally:
             await response.aclose()
     except httpx.HTTPError:
-        return SkillImportError(502, _UNREACHABLE)
+        return SkillImportError(502, _UNREACHABLE), None
+
+
+async def fetch_skill_source(
+    source: GitHubSkillSource,
+    client: httpx.AsyncClient,
+    access_token: SecretStr | str | None = None,
+) -> bytes | SkillImportError:
+    result, _ = await _fetch_skill_source_once(source, client, access_token)
+    return result
+
+
+async def import_skill_archive(
+    sources: tuple[GitHubSkillSource, ...],
+    client: httpx.AsyncClient,
+    access_token: SecretStr | str | None = None,
+) -> SkillArchive | SkillImportError:
+    token: Final = normalize_access_token(access_token)
+    if isinstance(token, SkillImportError):
+        return token
+    first_error: SkillImportError | None = None  # rebind-ok: tracks first 404 across candidates
+    selection_error: SkillImportError | None = None  # rebind-ok: tracks first miss across candidates
+    for source in sources:
+        content, upstream_status = await _fetch_skill_source_once(source, client, token)
+        if isinstance(content, SkillImportError):
+            if upstream_status != 404:
+                return content
+            if first_error is None:
+                first_error = content
+            continue
+        archive = await asyncio.to_thread(select_imported_skill, content, source)
+        if not isinstance(archive, SkillImportError):
+            return archive
+        if archive.message != _SELECT_ONE_SKILL:
+            return archive
+        if selection_error is None:
+            selection_error = archive
+    return selection_error or first_error or SkillImportError(422, _DOWNLOAD_FAILED)
 
 
 def select_imported_skill(content: bytes, source: GitHubSkillSource) -> SkillArchive | SkillImportError:
@@ -410,7 +481,7 @@ def select_imported_skill(content: bytes, source: GitHubSkillSource) -> SkillArc
                 return SkillImportError(422, "Repository contains unsafe skill manifests")
             selected: Final = tuple(info for info in candidates if _matches_selection(info, archive, source))
             if len(selected) != 1:
-                return SkillImportError(422, "Select exactly one skill using its name or repository-relative path")
+                return SkillImportError(422, _SELECT_ONE_SKILL)
             root: Final = selected[0].filename.rsplit("/", 1)[0]
             skill: Final = build_agent_skill_archive(content, skill_path=root)
             return (

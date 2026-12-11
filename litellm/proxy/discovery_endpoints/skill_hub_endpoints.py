@@ -75,9 +75,8 @@ from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
 from litellm.proxy.discovery_endpoints.skill_import import (
     MAX_IMPORT_BYTES,
     SkillImportError,
-    fetch_skill_source,
-    parse_skill_source,
-    select_imported_skill,
+    import_skill_archive,
+    parse_skill_sources,
 )
 from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
@@ -518,13 +517,12 @@ async def import_skill(
 
 
 async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:
-    source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host)
-    if isinstance(source, SkillImportError):
-        raise HTTPException(source.status, source.message)
-    content: Final = await fetch_skill_source(source, client, body.access_token)
-    if isinstance(content, SkillImportError):
-        raise HTTPException(content.status, content.message)
-    archive: Final = await asyncio.to_thread(select_imported_skill, content, source)
+    sources: Final = parse_skill_sources(
+        body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host
+    )
+    if isinstance(sources, SkillImportError):
+        raise HTTPException(sources.status, sources.message)
+    archive: Final = await import_skill_archive(sources, client, body.access_token)
     if isinstance(archive, SkillImportError):
         raise HTTPException(archive.status, archive.message)
     return archive
