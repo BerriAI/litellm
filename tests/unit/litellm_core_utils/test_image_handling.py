@@ -1423,6 +1423,40 @@ async def test_serves_pdf_treats_a_corrupt_compressed_body_as_a_failed_probe(pro
     assert await _serves_pdf(mode, url) is False
 
 
+def _gzip_with_comment(data: bytes, comment_chunks: Iterator[bytes]) -> Iterator[bytes]:
+    return chain(
+        (b"\x1f\x8b\x08\x10\x00\x00\x00\x00\x00\xff",),
+        comment_chunks,
+        (b"\x00", _raw_deflate(data), struct.pack("<II", zlib.crc32(data), len(data))),
+    )
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_serves_pdf_reads_a_gzip_pdf_whose_header_alone_is_longer_than_twice_its_signature_window(
+    monkeypatch, mode
+):
+    _serve_stream(
+        monkeypatch,
+        mode,
+        {"content-type": "application/octet-stream", "content-encoding": "gzip"},
+        lambda: _gzip_with_comment(PDF_BODY, repeat(b"c" * 256, 16)),
+    )
+
+    assert await _serves_pdf(mode, f"https://files.example.com/{uuid.uuid4()}/report.pdf") is True
+
+
+async def test_async_serves_pdf_treats_a_compressed_body_its_reader_refuses_as_a_failed_probe(monkeypatch):
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1 / 256)
+    _serve_stream(
+        monkeypatch,
+        "async",
+        {"content-type": "application/octet-stream", "content-encoding": "gzip"},
+        lambda: _gzip_after_empty_blocks(PDF_BODY, repeat(_EMPTY_DEFLATE_BLOCKS, 4)),
+    )
+
+    assert await async_serves_pdf(f"https://files.example.com/{uuid.uuid4()}/report.pdf") is False
+
+
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_serves_pdf_is_false_when_the_host_refuses_the_connection(probe_server, mode):
     assert await _serves_pdf(mode, "http://127.0.0.1:1/report.pdf") is False

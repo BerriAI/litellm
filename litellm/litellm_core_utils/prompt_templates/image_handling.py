@@ -25,6 +25,7 @@ import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, NON_LLM_CONNECTION_TIMEOUT
+from litellm.exceptions import ImageFetchError
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,
 )
@@ -153,7 +154,9 @@ async def async_convert_url_to_base64(
                 await async_safe_get(client, url, timeout=attempt_timeout)
                 if max_bytes is None
                 else await async_safe_get(
-                    _AsyncBodyPrefixReader(client.client, max_bytes + 1), url, timeout=attempt_timeout
+                    _AsyncBodyPrefixReader(client.client, max_bytes + 1, _wire_cap(max_bytes + 1)),
+                    url,
+                    timeout=attempt_timeout,
                 )
             )
             return _process_image_response(response, url, max_bytes)
@@ -263,7 +266,7 @@ _PDF_SIGNATURE_WINDOW: Final = 1024
 _PDF_PROBE_HEADERS: Final = MappingProxyType({"Range": f"bytes=0-{_PDF_SIGNATURE_WINDOW - 1}"})
 _PDF_PROBE_STATUSES: Final = frozenset({200, 206})
 _PDF_PROBE_FAILURES: Final = (httpx.HTTPError, httpx.InvalidURL, ValueError)
-_ASYNC_PDF_PROBE_FAILURES: Final = (*_PDF_PROBE_FAILURES, asyncio.TimeoutError)
+_ASYNC_PDF_PROBE_FAILURES: Final = (*_PDF_PROBE_FAILURES, asyncio.TimeoutError, ImageFetchError)
 _PDF_PROBE_VERDICT_TTL: Final = 600
 _PDF_PROBE_FAILURE_TTL: Final = 60
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
@@ -510,12 +513,16 @@ class _WireLimited:
         return self.decode(chunk, limit)
 
 
+def _wire_cap(max_bytes: int) -> int:
+    return _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes
+
+
 def _streaming_decoder(
-    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int
+    codings: tuple[str, ...], first_chunk: bytes, max_wire_bytes: int
 ) -> Callable[[bytes, int], _Decoded]:
     match codings:
         case (coding,):
-            return _WireLimited(_LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
+            return _WireLimited(_LAYER_DECODERS[coding](first_chunk), max_wire_bytes)
         case _:
             return _identity_prefix
 
@@ -552,7 +559,7 @@ def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     codings: Final = _content_codings(response)
     chunks: Final = _chunks_before(response.iter_raw(), deadline)
     first: Final = _leading_bytes(chunks)
-    decode: Final = _streaming_decoder(codings, first, max_bytes)
+    decode: Final = _streaming_decoder(codings, first, _wire_cap(max_bytes))
     body: Final = bytearray()
     for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chain((first,), chunks)):
         body.extend(decoded.data)
@@ -597,11 +604,11 @@ async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
     return first + await anext(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
 
 
-async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
+async def _async_decoded_prefix(response: Response, max_bytes: int, max_wire_bytes: int) -> bytes:
     codings: Final = _content_codings(response)
     chunks: Final = response.aiter_raw()
     first: Final = await _async_leading_bytes(chunks)
-    decode: Final = _streaming_decoder(codings, first, max_bytes)
+    decode: Final = _streaming_decoder(codings, first, max_wire_bytes)
     body: Final = bytearray()
     async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):
         body.extend(decoded.data)
@@ -614,6 +621,7 @@ async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
 class _AsyncBodyPrefixReader:
     client: httpx.AsyncClient
     max_bytes: int
+    max_wire_bytes: int
 
     async def get(
         self,
@@ -634,7 +642,7 @@ class _AsyncBodyPrefixReader:
             prefix: Final = (
                 response.content[: self.max_bytes]
                 if response.is_stream_consumed
-                else await _async_decoded_prefix(response, self.max_bytes)
+                else await _async_decoded_prefix(response, self.max_bytes, self.max_wire_bytes)
             )
             return _with_body_prefix(response, prefix)
 
@@ -686,7 +694,11 @@ async def async_serves_pdf(url: str, timeout: float = NON_LLM_CONNECTION_TIMEOUT
     try:
         response: Final = await asyncio.wait_for(
             async_safe_get(
-                _AsyncBodyPrefixReader(litellm.module_level_aclient.client, _PDF_SIGNATURE_WINDOW),
+                _AsyncBodyPrefixReader(
+                    litellm.module_level_aclient.client,
+                    _PDF_SIGNATURE_WINDOW,
+                    _wire_cap(int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)),
+                ),
                 url,
                 headers=dict(_PDF_PROBE_HEADERS),
                 timeout=timeout,
