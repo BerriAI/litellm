@@ -725,6 +725,11 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.utils": MappingProxyType(
             {
+                "claude_json_str": (
+                    "litellm.litellm_core_utils.tokenizers.anthropic_tokenizer_json",
+                    "claude_json_str",
+                ),
+                "json_data": ("litellm.litellm_core_utils.tokenizers.anthropic_tokenizer_json", "json_data"),
                 "encoding": ("litellm.main", "encoding"),
                 "BaseVectorStore": (
                     "litellm.integrations.vector_store_integrations.base_vector_store",
