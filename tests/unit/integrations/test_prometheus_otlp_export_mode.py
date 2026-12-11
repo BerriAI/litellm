@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 from fastapi import FastAPI
 from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
-from prometheus_client import REGISTRY, generate_latest
+from prometheus_client import REGISTRY, CollectorRegistry, Gauge, generate_latest
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
@@ -314,6 +314,31 @@ def test_a_gauge_the_push_expired_frees_its_series_slot_before_the_next_idle_che
     logger.otlp_metrics_pusher.push()
 
     assert [attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[-1], name)] == ["c"]
+
+
+def test_a_gauge_refreshed_after_the_push_expired_it_keeps_its_series_slot(monkeypatch) -> None:
+    """A request can set a gauge between the push expiring it and the push telling the series cap, so the cap keeps
+    the slot of a series admitted again, or one more series than the cap gets in."""
+    from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
+    from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker import (
+        BoundedPrometheusSeriesTracker,
+        PrometheusSeriesLimits,
+    )
+
+    now = [1000.0]
+    monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
+    tracker: Final = BoundedPrometheusSeriesTracker()
+    limits: Final = PrometheusSeriesLimits(max_series=2, ttl_seconds=600, cleanup_interval_seconds=86400)
+    gauge: Final = Gauge("refreshed_gauge_series_slot", "test", ["key"], registry=CollectorRegistry())
+
+    assert tracker.admit_series(gauge, "g", ("a",), limits)
+    assert tracker.admit_series(gauge, "g", ("b",), limits)
+    now[0] += 1200.0
+    assert tracker.admit_series(gauge, "g", ("a",), limits)
+    tracker.forget_expired({"g": (("a",), ("b",))}, idle_for_seconds=600)
+
+    assert tracker.admit_series(gauge, "g", ("c",), limits)
+    assert not tracker.admit_series(gauge, "g", ("d",), limits)
 
 
 def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(monkeypatch, pushing_logger) -> None:

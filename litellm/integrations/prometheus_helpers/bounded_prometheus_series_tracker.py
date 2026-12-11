@@ -109,12 +109,18 @@ class BoundedPrometheusSeriesTracker:
             for metric_name in metric_names:
                 self._series.pop(metric_name, None)
 
-    def forget_expired(self, expired: Mapping[str, tuple[tuple[str | None, ...], ...]]) -> None:
-        """Give back the slots of series an OTLP push expired."""
+    def forget_expired(
+        self, expired: Mapping[str, tuple[tuple[str | None, ...], ...]], idle_for_seconds: float
+    ) -> None:
+        """Give back the slots of series an OTLP push expired. A series admitted again since it expired is kept,
+        because a request can refresh it between the push expiring it and this call."""
+        now: Final = time.monotonic()
         with self.lock:
-            for metric_name, series in expired.items():
-                for label_values in series:
-                    self._series.get(metric_name, OrderedDict()).pop(label_values, None)
+            for metric_name, expired_series in expired.items():
+                series = self._series.get(metric_name, OrderedDict())
+                for label_values in expired_series:
+                    if now - series.get(label_values, now) > idle_for_seconds:
+                        del series[label_values]
 
     def remove_series(self, metric: _RemovableMetric, label_values: tuple[str | None, ...]) -> bool:
         """Drop one child series, True when it is gone (removed or never existed)."""
