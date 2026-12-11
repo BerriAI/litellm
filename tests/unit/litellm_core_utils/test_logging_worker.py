@@ -7,6 +7,7 @@ import contextvars
 import gc
 import io
 import logging
+import weakref
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -589,6 +590,38 @@ class TestLoggingWorker:
             second_loop.close()
 
         assert finished == ["slow callback"], "the callback the stopped worker was running must still finish"
+
+    def test_worker_whose_loop_is_abandoned_while_finishing_its_queue_can_be_garbage_collected(self):
+        worker = LoggingWorker(timeout=5.0, max_queue_size=10)
+
+        async def never_finishes() -> None:
+            await asyncio.Event().wait()
+
+        async def stop_before_the_queue_is_cleared() -> weakref.ref[asyncio.Task[None]]:
+            worker.start()
+            await asyncio.sleep(0)
+            worker.enqueue(never_finishes())
+            await worker.stop(timeout=0)
+            await asyncio.sleep(0.01)
+            assert worker._worker_task is not None
+            return weakref.ref(worker._worker_task)
+
+        async def log_on_another_loop() -> None:
+            worker._ensure_queue()
+
+        abandoned_loop = asyncio.new_event_loop()
+        abandoned_loop.set_exception_handler(lambda _loop, _context: None)
+        second_loop: Final = asyncio.new_event_loop()
+        try:
+            abandoned_worker: Final = abandoned_loop.run_until_complete(stop_before_the_queue_is_cleared())
+            second_loop.run_until_complete(log_on_another_loop())
+        finally:
+            abandoned_loop.close()
+            second_loop.close()
+        del abandoned_loop
+        gc.collect()
+
+        assert abandoned_worker() is None, "the logging worker must not keep an abandoned loop's worker alive"
 
     @pytest.mark.parametrize("stranded", ["still_queued", "dequeued_never_started"])
     def test_flush_on_new_loop_drains_tasks_stranded_on_previous_loop(self, stranded):

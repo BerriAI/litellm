@@ -6,6 +6,7 @@ import atexit
 import contextvars
 import inspect
 import logging
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Final
 
@@ -76,7 +77,7 @@ class LoggingWorker:
         self._queue: asyncio.Queue[LoggingTask] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._running_tasks: set[asyncio.Task[None]] = set()
-        self._workers_clearing_their_queue: set[asyncio.Task[None]] = set()  # mutable-ok: workers remove themselves
+        self._workers_clearing_their_queue: weakref.WeakSet[asyncio.Task[None]] = weakref.WeakSet()
         self._overflow_tasks: set[asyncio.Task[None]] = set()  # mutable-ok: done callbacks discard refs
         self._pending_enqueues: dict[int, LoggingTask] = {}  # mutable-ok: retries and shutdown share callback ownership
         self._retry_sleep = retry_sleep
@@ -298,7 +299,8 @@ class LoggingWorker:
             try:
                 await self.clear_queue(queue)
             finally:
-                self._workers_clearing_their_queue.discard(worker_task)
+                if worker_task is not None:
+                    self._workers_clearing_their_queue.discard(worker_task)
 
     def enqueue(self, coroutine: Coroutine[object, None, object]) -> None:
         """
