@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
 from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -534,6 +535,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
+        keepalive_timeout: Final = (
+            normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
+        )
         client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
             if not isinstance(max_retries, int):
@@ -550,7 +554,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 if isinstance(cached_client, OpenAI) or isinstance(cached_client, AsyncOpenAI):
                     return cached_client
             if is_async:
-                async_http_client: Final = OpenAIChatCompletion._get_async_http_client(shared_session=shared_session)
+                async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
+                    shared_session=shared_session,
+                    keepalive_timeout=keepalive_timeout,
+                )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
                     AsyncOpenAI(
@@ -1042,7 +1049,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         except Exception as e:
             status_code: Final = getattr(e, "status_code", 500)
             error_headers = getattr(e, "headers", None)
-            error_text: Final = getattr(e, "text", str(e))
+            error_text: Final = getattr(e, "text", getattr(e, "message", str(e)))
             error_response: Final[object] = getattr(e, "response", None)
             error_body: Final = getattr(e, "body", None)
             if error_headers is None and error_response:

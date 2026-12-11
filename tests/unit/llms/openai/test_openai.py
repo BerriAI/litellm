@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
-from openai import AsyncOpenAI, AzureOpenAI, Omit, OpenAI, omit
+from openai import AsyncOpenAI, AzureOpenAI, Omit, OpenAI, OpenAIError as OpenAISDKError, omit
 from openai._legacy_response import LegacyAPIResponse
 from openai._types import Response as SDKResponse
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -3058,3 +3058,53 @@ async def test_streamed_chat_chunks_decode_exactly_like_the_sdk_for_strict_and_l
     assert [_model_state(chunk) for chunk in decoded] == [
         _model_state(construct_type(type_=ChatCompletionChunk, value=payload)) for payload in _STREAM_CHUNK_PAYLOADS
     ]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_keeps_the_provider_message_from_a_200_error_body(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json={"error": {"message": "Conversation roles must alternate user/assistant", "code": 400}}
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}, {"role": "user", "content": "Hi again"}],
+            num_retries=0,
+        )
+
+    assert exc_info.value.message.endswith("OpenAIException - Conversation roles must alternate user/assistant")
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "message, expected_error, expected_status",
+    [
+        ("Provider returned error: upstream overloaded", litellm.BadGatewayError, 502),
+        ("Request timed out", litellm.Timeout, 408),
+        ("Rate limit exceeded", litellm.RateLimitError, 429),
+        ("This model's maximum context length is 4096 tokens", litellm.ContextWindowExceededError, 502),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_classifies_a_200_error_body_by_its_provider_message(
+    respx_mock: respx.MockRouter, message: str, expected_error: type[OpenAISDKError], expected_status: int
+) -> None:
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"error": {"message": message, "code": 502}})
+    )
+
+    with pytest.raises(OpenAISDKError) as exc_info:
+        _ = litellm.completion(
+            model="openai/gpt-5.4",
+            api_base="https://api.openai.com/v1",
+            api_key="<API_KEY>",
+            messages=[{"role": "user", "content": "Hi"}],
+            num_retries=0,
+        )
+
+    assert (type(exc_info.value), getattr(exc_info.value, "status_code", None)) == (expected_error, expected_status)
