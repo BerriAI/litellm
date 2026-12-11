@@ -371,6 +371,10 @@ def _namespace_members(namespace: Tool) -> tuple[Tool, ...]:
     return tuple(member for member in map(_as_tool, members) if member is not None)
 
 
+def _namespace_description(namespace: Tool) -> str:
+    return str(namespace.get("description") or "")
+
+
 def _function_fields(tool: Tool) -> Tool:
     function: Final = _as_tool(tool.get("function"))
     return function if function is not None else MappingProxyType({})
@@ -429,7 +433,7 @@ def _rebuilt_namespace(
     group_keys: Sequence[IndexedKey],
     guardrailed_by_key: Mapping[IndexedKey, Tool],
 ) -> tuple[Tool, ...]:
-    namespace_description: Final = str(original.get("description") or "")
+    namespace_description: Final = _namespace_description(original)
     rebuilt_flattened: Final = iter(
         _rebuilt_flattened_members(
             tuple(member for member in members if _has_chat_tool(member)),
@@ -490,9 +494,7 @@ def _member_types(original: Tool, group_size: int) -> tuple[str | None, ...]:
 
 def _source(original: Tool, group: Sequence[Tool], member_type: str | None) -> _Source:
     rebuildable: Final = original if _rebuilds_from_chat_tools(original, group) else None
-    namespace_description: Final = (
-        (_text(original.get("description")) or "") if original.get("type") == "namespace" else None
-    )
+    namespace_description: Final = _namespace_description(original) if original.get("type") == "namespace" else None
     owner: Final = _Owner(_text(original.get("type")), _text(original.get("name")), namespace_description, member_type)
     return _Source(owner=owner, rebuildable=rebuildable)
 

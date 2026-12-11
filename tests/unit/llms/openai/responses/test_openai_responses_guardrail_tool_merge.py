@@ -505,12 +505,17 @@ def test_edits_to_two_of_three_same_named_members_stay_on_the_members_they_were_
             {"type": "namespace", "name": "crm", "description": "CRM", "tools": [_function("lookup", "Look up")]},
             {"type": "namespace", "name": "crm", "description": "CRM tools", "tools": [_function("lookup", "Fetch")]},
         ),
+        (
+            {"type": "namespace", "name": "crm", "description": 1, "tools": [_function("lookup", "Look up")]},
+            {"type": "namespace", "name": "crm", "description": 2, "tools": [_function("lookup", "Fetch")]},
+        ),
     ],
     ids=[
         "function_and_namespace_member",
         "members_of_differently_named_namespaces",
         "function_and_custom_tool",
         "members_of_same_named_namespaces_with_different_descriptions",
+        "members_of_same_named_namespaces_with_different_non_string_descriptions",
     ],
 )
 def test_keeping_one_of_two_same_named_tools_from_different_request_tools_unrecognizably_is_refused(first, second):
