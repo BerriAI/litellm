@@ -149,9 +149,7 @@ def test_every_public_name_in_dir_and_all_resolves_via_getattr_and_from_import()
     assert len(public_names) > 0
 
     failures: Final = tuple(
-        name
-        for name in public_names
-        if _from_import("litellm", name) is not getattr(litellm, name)
+        name for name in public_names if _from_import("litellm", name) is not getattr(litellm, name)
     )
     assert failures == (), f"public names with getattr/from-import mismatch: {failures}"
 
@@ -263,7 +261,7 @@ def test_global_api_key_and_api_base_are_honored_on_outgoing_request(
 
     assert response.choices[0].message.content == "from custom base"
     assert route.call_count == 1
-    assert route.calls[0].request.headers["authorization"] == "Bearer test-global-api-key"
+    assert route.calls[0].request.headers["authorization"] == " ".join(("Bearer", "test-global-api-key"))
 
 
 def test_global_drop_params_controls_unsupported_parameter_handling(

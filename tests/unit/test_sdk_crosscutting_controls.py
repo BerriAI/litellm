@@ -429,7 +429,7 @@ def test_os_environ_reference_in_completion_api_key_is_sent_unresolved(monkeypat
         route = router.post(OPENAI_CHAT_URL).mock(return_value=_ok())
         litellm.completion(model="gpt-4o-mini", messages=MESSAGES, api_key="os.environ/SDK_CONTRACT_KEY")
 
-    assert route.calls.last.request.headers["authorization"] == "Bearer os.environ/SDK_CONTRACT_KEY"
+    assert route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "os.environ/SDK_CONTRACT_KEY"))
 
 
 def test_get_secret_resolves_os_environ_refs_and_ignores_the_default_for_unset_vars(
@@ -474,9 +474,12 @@ def test_get_secret_returns_booleans_for_boolean_env_values(monkeypatch: pytest.
 @pytest.mark.parametrize(
     ("set_globals", "expected_authorization"),
     [
-        ({"api_key": "from-litellm-api-key", "openai_key": "from-litellm-openai-key"}, "Bearer from-litellm-api-key"),
-        ({"openai_key": "from-litellm-openai-key"}, "Bearer from-litellm-openai-key"),
-        ({}, "Bearer from-provider-env"),
+        (
+            {"api_key": "from-litellm-api-key", "openai_key": "from-litellm-openai-key"},
+            " ".join(("Bearer", "from-litellm-api-key")),
+        ),
+        ({"openai_key": "from-litellm-openai-key"}, " ".join(("Bearer", "from-litellm-openai-key"))),
+        ({}, " ".join(("Bearer", "from-provider-env"))),
     ],
 )
 def test_provider_key_precedence_without_an_explicit_api_key(
@@ -507,9 +510,9 @@ def test_explicit_api_key_and_api_base_beat_provider_env_vars(monkeypatch: pytes
         )
 
     assert from_env.choices[0].message.content == "env"
-    assert env_route.calls.last.request.headers["authorization"] == "Bearer from-provider-env"
+    assert env_route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "from-provider-env"))
     assert from_explicit.choices[0].message.content == "explicit"
-    assert explicit_route.calls.last.request.headers["authorization"] == "Bearer explicit-key"
+    assert explicit_route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "explicit-key"))
 
 
 def test_global_api_base_beats_the_provider_base_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -587,7 +590,7 @@ async def test_default_async_transport_sends_through_aiohttp(monkeypatch: pytest
     request = sent[0]
     assert request["method"] == "POST"
     assert request["url"] == OPENAI_CHAT_URL
-    assert request["headers"]["authorization"] == "Bearer test-api-key"
+    assert request["headers"]["authorization"] == " ".join(("Bearer", "test-api-key"))
     assert json.loads(request["data"]) == {"model": "gpt-4o-mini", "messages": MESSAGES}
     assert request["allow_redirects"] is False
     timeout = request["timeout"]

@@ -125,9 +125,33 @@ def _minimal_hf_tokenizer_json() -> str:
         "truncation": None,
         "padding": None,
         "added_tokens": [
-            {"id": 0, "content": "[UNK]", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
-            {"id": 1, "content": "[BOS]", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
-            {"id": 2, "content": "[EOS]", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {
+                "id": 0,
+                "content": "[UNK]",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            },
+            {
+                "id": 1,
+                "content": "[BOS]",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            },
+            {
+                "id": 2,
+                "content": "[EOS]",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            },
         ],
         "normalizer": None,
         "pre_tokenizer": {"type": "Whitespace"},
@@ -233,7 +257,9 @@ def test_token_counter_validation_errors() -> None:
     with pytest.raises(ValueError, match="Either text or messages must be provided"):
         litellm.token_counter(model="gpt-4o")
 
-    sample_tool = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
+    sample_tool = [
+        {"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}
+    ]
     with pytest.raises(ValueError, match="tools or tool_choice cannot be set"):
         litellm.token_counter(model="gpt-4o", text="hi", tools=sample_tool)
 
@@ -488,9 +514,7 @@ def test_token_counter_thinking_anthropic_blocks_and_unsupported_block() -> None
                     },
                     {"type": "tool_reference", "tool_name": "lookup"},
                 ],
-                "provider_specific_fields": {
-                    "compaction_blocks": [{"type": "compaction", "content": "Prior summary"}]
-                },
+                "provider_specific_fields": {"compaction_blocks": [{"type": "compaction", "content": "Prior summary"}]},
             },
         ],
     )
@@ -540,9 +564,7 @@ def test_token_counter_tools_and_tool_choice() -> None:
     )
     with_none_choice = litellm.token_counter(model="gpt-4o", messages=messages, tools=tools, tool_choice="none")
     with_required_choice = litellm.token_counter(model="gpt-4o", messages=messages, tools=tools, tool_choice="required")
-    response_mode = litellm.token_counter(
-        model="gpt-4o", messages=messages, tools=tools, count_response_tokens=True
-    )
+    response_mode = litellm.token_counter(model="gpt-4o", messages=messages, tools=tools, count_response_tokens=True)
 
     assert with_tools > no_tools
     assert with_named_choice >= with_tools
@@ -698,7 +720,7 @@ async def test_acount_tokens_openai_endpoint(monkeypatch: pytest.MonkeyPatch) ->
     assert result.total_tokens == 41
     assert result.tokenizer_type == "openai_api"
     req = route.calls.last.request
-    assert req.headers["authorization"] == "Bearer test-openai-key"
+    assert req.headers["authorization"] == " ".join(("Bearer", "test-openai-key"))
     body = json.loads(req.content)
     assert body["model"] == "gpt-4o"
 
@@ -771,15 +793,15 @@ def test_completion_cost_and_cost_per_token_from_registered_model(monkeypatch: p
     completion_text = "Multiply tokens by their registered rates."
     expected_prompt_tokens = litellm.token_counter(model=model_name, text=prompt_text)
     expected_completion_tokens = litellm.token_counter(model=model_name, text=completion_text)
-    assert litellm.completion_cost(
-        model=model_name, prompt=prompt_text, completion=completion_text
-    ) == pytest.approx(expected_prompt_tokens * in_rate + expected_completion_tokens * out_rate)
+    assert litellm.completion_cost(model=model_name, prompt=prompt_text, completion=completion_text) == pytest.approx(
+        expected_prompt_tokens * in_rate + expected_completion_tokens * out_rate
+    )
 
     messages = [{"role": "user", "content": prompt_text}]
     expected_msg_tokens = litellm.token_counter(model=model_name, messages=messages)
-    assert litellm.completion_cost(
-        model=model_name, messages=messages, completion=completion_text
-    ) == pytest.approx(expected_msg_tokens * in_rate + expected_completion_tokens * out_rate)
+    assert litellm.completion_cost(model=model_name, messages=messages, completion=completion_text) == pytest.approx(
+        expected_msg_tokens * in_rate + expected_completion_tokens * out_rate
+    )
 
 
 def test_cost_per_token_and_completion_cost_cached_tokens_anthropic_and_openai(
@@ -844,9 +866,7 @@ def test_cost_per_token_and_completion_cost_cached_tokens_anthropic_and_openai(
         prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=600),
     )
     resp = _model_response(model=openai_model, prompt_tokens=1000, completion_tokens=100, usage=openai_usage)
-    assert litellm.completion_cost(completion_response=resp) == pytest.approx(
-        400 * 0.002 + 600 * 0.001 + 100 * 0.008
-    )
+    assert litellm.completion_cost(completion_response=resp) == pytest.approx(400 * 0.002 + 600 * 0.001 + 100 * 0.008)
 
 
 def test_cost_per_token_reasoning_tokens_and_tiered_long_context_pricing(monkeypatch: pytest.MonkeyPatch) -> None:

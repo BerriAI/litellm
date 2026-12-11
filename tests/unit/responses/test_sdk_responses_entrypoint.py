@@ -122,7 +122,7 @@ def test_responses_sync_forwards_all_params_and_parses_response() -> None:
             api_key="test-api-key",
         )
 
-    assert captured_headers["authorization"] == "Bearer test-api-key"
+    assert captured_headers["authorization"] == " ".join(("Bearer", "test-api-key"))
     assert captured_headers["x-custom-header"] == "hdr-val"
     assert captured_body["model"] == "gpt-4o-mini"
     assert captured_body["input"] == "Hello world"

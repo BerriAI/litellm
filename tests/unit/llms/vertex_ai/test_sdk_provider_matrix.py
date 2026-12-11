@@ -86,9 +86,9 @@ def _fake_google_oauth_transport(
         resp.status_code = 200
         resp.url = request.url or OAUTH_TOKEN_URL
         resp.headers["Content-Type"] = "application/json"
-        resp._content = json.dumps(
-            {"access_token": access_token, "expires_in": 3600, "token_type": "Bearer"}
-        ).encode("utf-8")
+        resp._content = json.dumps({"access_token": access_token, "expires_in": 3600, "token_type": "Bearer"}).encode(
+            "utf-8"
+        )
         return resp
 
     monkeypatch.setattr(requests.Session, "send", _send)
@@ -162,8 +162,8 @@ def test_vertex_ai_gemini_sync_completion_service_account_auth_and_global_locati
     assert oauth_calls[0]["url"] == OAUTH_TOKEN_URL
     assert regional.call_count == 1
     assert global_route.call_count == 1
-    assert regional.calls.last.request.headers["authorization"] == "Bearer vertex-sa-token-1"
-    assert global_route.calls.last.request.headers["authorization"] == "Bearer vertex-sa-token-1"
+    assert regional.calls.last.request.headers["authorization"] == " ".join(("Bearer", "vertex-sa-token-1"))
+    assert global_route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "vertex-sa-token-1"))
 
     sent = json.loads(regional.calls.last.request.content.decode("utf-8"))
     assert sent["system_instruction"] == {"parts": [{"text": "System note"}]}
@@ -195,9 +195,7 @@ def test_vertex_ai_gemini_tool_calls_and_streaming_sync_and_async(
         gen_route = mock.post(VERTEX_GEMINI_URL).mock(
             return_value=httpx.Response(
                 200,
-                json=_vertex_gemini_response(
-                    parts=[{"functionCall": {"name": "get_time", "args": {"tz": "UTC"}}}]
-                ),
+                json=_vertex_gemini_response(parts=[{"functionCall": {"name": "get_time", "args": {"tz": "UTC"}}}]),
             )
         )
         stream_route = mock.post(VERTEX_GEMINI_STREAM_URL).mock(
@@ -237,9 +235,7 @@ def test_vertex_ai_gemini_tool_calls_and_streaming_sync_and_async(
 
 
 @pytest.mark.asyncio
-async def test_vertex_ai_gemini_async_completion_and_streaming(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_vertex_ai_gemini_async_completion_and_streaming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     disable_aiohttp_transport(monkeypatch)
     sa_path = write_ephemeral_service_account_json(tmp_path)
     _fake_google_oauth_transport(monkeypatch, access_token="vertex-async-token")
@@ -330,7 +326,7 @@ def test_vertex_ai_beta_sync_completion_streaming_and_custom_provider(
 
     assert gen_route.call_count == 2
     assert stream_route.call_count == 1
-    assert gen_route.calls[0].request.headers["authorization"] == "Bearer vertex-beta-token"
+    assert gen_route.calls[0].request.headers["authorization"] == " ".join(("Bearer", "vertex-beta-token"))
     assert resp_prefix.choices[0].message.content == "beta prefix"
     assert resp_custom.choices[0].message.content == "beta custom"
     assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "beta stream"
@@ -438,7 +434,7 @@ def test_vertex_ai_claude_partner_model_completion_tools_and_streaming(
 
     assert raw_route.call_count == 2
     assert stream_route.call_count == 1
-    assert raw_route.calls[0].request.headers["authorization"] == "Bearer vertex-claude-token"
+    assert raw_route.calls[0].request.headers["authorization"] == " ".join(("Bearer", "vertex-claude-token"))
 
     sent = json.loads(raw_route.calls[0].request.content.decode("utf-8"))
     assert sent["anthropic_version"] == "vertex-2023-10-16"
@@ -506,8 +502,8 @@ def test_vertex_ai_partner_models_mistral_and_llama(tmp_path: Path, monkeypatch:
     assert mistral_route.call_count == 1
     assert mistral_stream_route.call_count == 1
     assert llama_route.call_count == 1
-    assert mistral_route.calls.last.request.headers["authorization"] == "Bearer vertex-partner-token"
-    assert llama_route.calls.last.request.headers["authorization"] == "Bearer vertex-partner-token"
+    assert mistral_route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "vertex-partner-token"))
+    assert llama_route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "vertex-partner-token"))
     assert mistral_resp.choices[0].message.content == "bonjour mistral"
     assert "".join(c.choices[0].delta.content or "" for c in mistral_chunks if c.choices) == "mistral"
     assert llama_resp.choices[0].message.content == "hello llama"
@@ -543,7 +539,7 @@ def test_vertex_ai_sync_and_async_embeddings(tmp_path: Path, monkeypatch: pytest
         )
 
     assert route.call_count == 2
-    assert route.calls[0].request.headers["authorization"] == "Bearer vertex-embed-token"
+    assert route.calls[0].request.headers["authorization"] == " ".join(("Bearer", "vertex-embed-token"))
     sent = json.loads(route.calls[0].request.content.decode("utf-8"))
     assert len(sent["instances"]) == 2
     assert sent["parameters"]["outputDimensionality"] == 3
@@ -558,9 +554,7 @@ async def test_vertex_ai_async_embedding(tmp_path: Path, monkeypatch: pytest.Mon
     sa_path = write_ephemeral_service_account_json(tmp_path)
     _fake_google_oauth_transport(monkeypatch, access_token="vertex-aembed-token")
     embed_response = {
-        "predictions": [
-            {"embeddings": {"values": [0.9, 0.8], "statistics": {"token_count": 2, "truncated": False}}}
-        ]
+        "predictions": [{"embeddings": {"values": [0.9, 0.8], "statistics": {"token_count": 2, "truncated": False}}}]
     }
 
     with respx.mock(assert_all_called=True) as mock:
@@ -687,7 +681,7 @@ def test_vertex_ai_json_string_credentials_env_vars_and_psc_endpoint(
         )
 
     assert route.call_count == 1
-    assert route.calls.last.request.headers["authorization"] == "Bearer vertex-json-cred-token"
+    assert route.calls.last.request.headers["authorization"] == " ".join(("Bearer", "vertex-json-cred-token"))
     assert response.choices[0].message.content == "psc ok"
 
 

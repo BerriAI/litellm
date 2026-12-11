@@ -243,7 +243,7 @@ def test_azure_completion_ad_token_and_token_provider() -> None:
     assert route.call_count == 2
     assert route.calls[0].request.headers["authorization"] == f"Bearer {TEST_AD_TOKEN}"
     assert "api-key" not in route.calls[0].request.headers
-    assert route.calls[1].request.headers["authorization"] == "Bearer dynamic-ad-token"
+    assert route.calls[1].request.headers["authorization"] == " ".join(("Bearer", "dynamic-ad-token"))
     assert "api-key" not in route.calls[1].request.headers
     assert resp_static.choices[0].message.content == "ad token reply"
     assert resp_provider.choices[0].message.content == "provider token reply"

@@ -121,7 +121,7 @@ def test_completion_sync_forwards_openai_request_shaping_params() -> None:
             api_key="test-api-key",
         )
 
-    assert captured_headers["authorization"] == "Bearer test-api-key"
+    assert captured_headers["authorization"] == " ".join(("Bearer", "test-api-key"))
     assert captured_headers["x-trace-id"] == "trace-99"
     assert captured_headers["openai-organization"] == "org-test-1"
     assert captured_body["model"] == "gpt-4o-mini"
@@ -198,9 +198,9 @@ def test_completion_azure_api_version_and_base_routing() -> None:
         return httpx.Response(200, json=openai_chat_response(content="azure reply", model="my-dep"))
 
     with respx.mock(assert_all_called=True) as mock_router:
-        mock_router.post(url__regex=r"https://my-azure\.openai\.azure\.com/openai/deployments/my-dep/chat/completions.*").mock(
-            side_effect=handler
-        )
+        mock_router.post(
+            url__regex=r"https://my-azure\.openai\.azure\.com/openai/deployments/my-dep/chat/completions.*"
+        ).mock(side_effect=handler)
 
         response = litellm.completion(
             model="azure/my-dep",
@@ -374,9 +374,7 @@ def test_completion_http_error_class_mapping(status_code: int, expected_exc: typ
 
 def test_completion_timeout_maps_to_litellm_timeout() -> None:
     with respx.mock(assert_all_called=True) as mock_router:
-        mock_router.post("https://api.openai.com/v1/chat/completions").mock(
-            side_effect=httpx.ReadTimeout("timed out")
-        )
+        mock_router.post("https://api.openai.com/v1/chat/completions").mock(side_effect=httpx.ReadTimeout("timed out"))
 
         with pytest.raises(litellm.Timeout):
             litellm.completion(

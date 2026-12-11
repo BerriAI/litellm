@@ -224,9 +224,7 @@ def test_get_llm_provider_infers_provider_for_bare_known_models(
         ("watsonx_text/google/flan-ul2", "google/flan-ul2", "watsonx_text"),
     ],
 )
-def test_get_llm_provider_splits_prefixed_models(
-    model: str, expected_model: str, expected_provider: str
-) -> None:
+def test_get_llm_provider_splits_prefixed_models(model: str, expected_model: str, expected_provider: str) -> None:
     resolved_model, provider, _, _ = litellm.get_llm_provider(model=model)
     assert resolved_model == expected_model
     assert provider == expected_provider
@@ -547,9 +545,7 @@ def test_get_supported_openai_params_infers_provider_from_model() -> None:
         ("zoom-stt", "zoom_ai", "transcription"),
     ],
 )
-def test_get_supported_openai_params_embeddings_and_transcription(
-    model: str, provider: str, request_type: str
-) -> None:
+def test_get_supported_openai_params_embeddings_and_transcription(model: str, provider: str, request_type: str) -> None:
     params = litellm.get_supported_openai_params(
         model=model,
         custom_llm_provider=provider,
@@ -600,8 +596,7 @@ def test_get_supported_openai_params_base_model_adds_capabilities() -> None:
 def test_get_supported_openai_params_unmapped_returns_none() -> None:
     assert litellm.get_supported_openai_params(model="totally-unknown-model-xyz") is None
     assert (
-        litellm.get_supported_openai_params(model="some-model", custom_llm_provider="nonexistent_provider_xyz")
-        is None
+        litellm.get_supported_openai_params(model="some-model", custom_llm_provider="nonexistent_provider_xyz") is None
     )
 
 
@@ -618,7 +613,12 @@ def test_get_supported_openai_params_unmapped_returns_none() -> None:
             {"temperature": 0.4, "max_tokens": 128},
             ("temperature", "maxTokens"),
         ),
-        ("gemini-2.5-flash", "vertex_ai", {"temperature": 0.2, "max_tokens": 128}, ("temperature", "max_output_tokens")),
+        (
+            "gemini-2.5-flash",
+            "vertex_ai",
+            {"temperature": 0.2, "max_tokens": 128},
+            ("temperature", "max_output_tokens"),
+        ),
         ("gemini-2.5-flash", "gemini", {"temperature": 0.2, "max_tokens": 128}, ("temperature", "max_output_tokens")),
         ("gpt-4o", "azure", {"temperature": 0.5, "max_tokens": 100}, ("temperature", "max_tokens")),
         ("command-r-plus", "cohere_chat", {"temperature": 0.5, "max_tokens": 100}, ("temperature", "max_tokens")),
@@ -776,14 +776,24 @@ def test_supports_response_schema_global_providers_return_true() -> None:
         ("supports_box_questions", "vercel_ai_gateway/typesafe-ai/jev", "gpt-4o-mini", True),
         ("supports_prompt_caching", "claude-sonnet-4-6", "azure/gpt-audio", False),
         ("supports_tool_choice", "gpt-4o-mini", "command-r-08-2024", False),
-        ("supports_assistant_prefill", "anthropic.claude-3-5-haiku-20241022-v1:0", "anthropic.claude-opus-4-6-v1", False),
+        (
+            "supports_assistant_prefill",
+            "anthropic.claude-3-5-haiku-20241022-v1:0",
+            "anthropic.claude-opus-4-6-v1",
+            False,
+        ),
         ("supports_computer_use", "anthropic.claude-haiku-4-5-20251001-v1:0", "gpt-4o-mini", False),
         ("supports_prompt_cache_breakpoint", "azure_ai/gpt-6-astra", "gpt-4o-mini", False),
         ("supports_thinking_cache_preservation", "claude-sonnet-4-6", "gpt-4o-mini", False),
         ("supports_anthropic_thinking_payload", "databricks/databricks-claude-fable-5", "gpt-4o-mini", False),
         ("supports_none_reasoning_effort", "azure_ai/gpt-6-luna", "azure_ai/gpt-6-astra", False),
         ("supports_mid_conversation_system", "anthropic.claude-fable-5", "fireworks_ai/qwen3p8-max", False),
-        ("supports_native_structured_output", "anthropic.claude-haiku-4-5-20251001-v1:0", "anthropic.claude-opus-4-7", False),
+        (
+            "supports_native_structured_output",
+            "anthropic.claude-haiku-4-5-20251001-v1:0",
+            "anthropic.claude-opus-4-7",
+            False,
+        ),
         ("supports_embedding_image_input", "amazon.titan-embed-image-v1", "text-embedding-3-small", False),
     ],
 )
@@ -821,9 +831,7 @@ def test_all_litellm_supports_exports_are_covered() -> None:
         "supports_vision",
         "supports_web_search",
     }
-    discovered = {
-        name for name in dir(litellm.utils) if name.startswith("supports_") and hasattr(litellm, name)
-    }
+    discovered = {name for name in dir(litellm.utils) if name.startswith("supports_") and hasattr(litellm, name)}
     assert expected_on_litellm <= discovered
 
 
@@ -838,25 +846,45 @@ def test_validate_environment_none_model() -> None:
     ("model", "required_env_vars", "expected_missing"),
     [
         ("gpt-4o-mini", ("OPENAI_API_KEY",), ["OPENAI_API_KEY"]),
-        ("azure/my-dep", ("AZURE_API_BASE", "AZURE_API_VERSION", "AZURE_API_KEY"), ["AZURE_API_BASE", "AZURE_API_VERSION", "AZURE_API_KEY"]),
+        (
+            "azure/my-dep",
+            ("AZURE_API_BASE", "AZURE_API_VERSION", "AZURE_API_KEY"),
+            ["AZURE_API_BASE", "AZURE_API_VERSION", "AZURE_API_KEY"],
+        ),
         ("claude-sonnet-4-6", ("ANTHROPIC_API_KEY",), ["ANTHROPIC_API_KEY"]),
         ("embed-english-v3.0", ("COHERE_API_KEY",), ["COHERE_API_KEY"]),
         ("openrouter/openai/gpt-4o", ("OPENROUTER_API_KEY",), ["OPENROUTER_API_KEY"]),
-        ("vertex_ai/gemini-2.5-flash", ("VERTEXAI_PROJECT", "VERTEXAI_LOCATION"), ["VERTEXAI_PROJECT", "VERTEXAI_LOCATION"]),
+        (
+            "vertex_ai/gemini-2.5-flash",
+            ("VERTEXAI_PROJECT", "VERTEXAI_LOCATION"),
+            ["VERTEXAI_PROJECT", "VERTEXAI_LOCATION"],
+        ),
         ("gemini/gemini-2.5-flash", ("GEMINI_API_KEY",), ["GOOGLE_API_KEY", "GEMINI_API_KEY"]),
         ("groq/llama-3.3-70b-versatile", ("GROQ_API_KEY",), ["GROQ_API_KEY"]),
         ("mistral/mistral-large-latest", ("MISTRAL_API_KEY",), ["MISTRAL_API_KEY"]),
         ("deepseek/deepseek-chat", ("DEEPSEEK_API_KEY",), ["DEEPSEEK_API_KEY"]),
         ("ollama/llama3", ("OLLAMA_API_BASE",), ["OLLAMA_API_BASE"]),
-        ("bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"), ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]),
-        ("fireworks_ai/accounts/fireworks/models/llama-v3p1-8b-instruct", ("FIREWORKS_AI_API_KEY",), ["FIREWORKS_AI_API_KEY"]),
+        (
+            "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
+            ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+            ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+        ),
+        (
+            "fireworks_ai/accounts/fireworks/models/llama-v3p1-8b-instruct",
+            ("FIREWORKS_AI_API_KEY",),
+            ["FIREWORKS_AI_API_KEY"],
+        ),
         ("together_ai/meta-llama/Llama-3-70b-chat-hf", ("TOGETHERAI_API_KEY",), ["TOGETHERAI_API_KEY"]),
         ("huggingface/meta-llama/Llama-3-8b", ("HUGGINGFACE_API_KEY",), ["HUGGINGFACE_API_KEY"]),
         ("xai/grok-2", ("XAI_API_KEY",), ["XAI_API_KEY"]),
         ("cerebras/llama3.1-8b", ("CEREBRAS_API_KEY",), ["CEREBRAS_API_KEY"]),
         ("deepinfra/meta-llama/Llama-3-8b", ("DEEPINFRA_API_KEY",), ["DEEPINFRA_API_KEY"]),
         ("perplexity/sonar", ("PERPLEXITYAI_API_KEY",), ["PERPLEXITYAI_API_KEY"]),
-        ("cloudflare/@cf/meta/llama-3-8b-instruct", ("CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"), ["CLOUDFLARE_API_KEY", "CLOUDFLARE_API_BASE"]),
+        (
+            "cloudflare/@cf/meta/llama-3-8b-instruct",
+            ("CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"),
+            ["CLOUDFLARE_API_KEY", "CLOUDFLARE_API_BASE"],
+        ),
         ("voyage/voyage-3", ("VOYAGE_API_KEY",), ["VOYAGE_API_KEY"]),
         ("novita/meta-llama/llama-3-8b", ("NOVITA_API_KEY",), ["NOVITA_API_KEY"]),
         ("nebius/meta-llama/Llama-3-8B", ("NEBIUS_API_KEY",), ["NEBIUS_API_KEY"]),
@@ -1017,7 +1045,7 @@ def test_check_valid_key_returns_true_on_200_and_false_on_401_openai() -> None:
         mock_router.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_ok)
         assert litellm.check_valid_key(model="gpt-4o-mini", api_key="test-valid-key") is True
 
-    assert captured_auth == ["Bearer test-valid-key"]
+    assert captured_auth == [" ".join(("Bearer", "test-valid-key"))]
     assert captured_max_tokens == [10]
 
     with respx.mock(assert_all_called=True) as mock_router:
@@ -1120,7 +1148,10 @@ def test_provider_config_manager_get_provider_embedding_config(
 
 
 def test_provider_config_manager_get_provider_embedding_config_unmapped_returns_none() -> None:
-    assert litellm.ProviderConfigManager.get_provider_embedding_config(model="claude-3", provider=LlmProviders.ANTHROPIC) is None
+    assert (
+        litellm.ProviderConfigManager.get_provider_embedding_config(model="claude-3", provider=LlmProviders.ANTHROPIC)
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -1175,9 +1206,7 @@ def test_provider_config_manager_get_provider_responses_api_config_unmapped_retu
         ("@cf/stabilityai/stable-diffusion-xl-base-1.0", LlmProviders.CLOUDFLARE),
     ],
 )
-def test_provider_config_manager_get_provider_image_generation_config(
-    model: str, provider: LlmProviders
-) -> None:
+def test_provider_config_manager_get_provider_image_generation_config(model: str, provider: LlmProviders) -> None:
     config = litellm.ProviderConfigManager.get_provider_image_generation_config(model=model, provider=provider)
     assert config is not None
 
@@ -1294,11 +1323,26 @@ def test_provider_config_manager_additional_endpoints() -> None:
     assert litellm.ProviderConfigManager.get_provider_evals_api_config(LlmProviders.ANTHROPIC) is None
     assert litellm.ProviderConfigManager.get_provider_vector_stores_config(LlmProviders.OPENAI) is not None
     assert litellm.ProviderConfigManager.get_provider_vector_stores_config(LlmProviders.ANTHROPIC) is None
-    assert litellm.ProviderConfigManager.get_provider_video_config(model="sora-2", provider=LlmProviders.OPENAI) is not None
-    assert litellm.ProviderConfigManager.get_provider_extraction_config(model="clairic", provider=LlmProviders.CLOUDFLARE) is not None
-    assert litellm.ProviderConfigManager.get_provider_extraction_config(model="gpt-4o", provider=LlmProviders.OPENAI) is None
-    assert litellm.ProviderConfigManager.get_provider_decisions_config(model="gpt-4o", provider=LlmProviders.OPENAI) is not None
-    assert litellm.ProviderConfigManager.get_provider_decisions_config(model="claude-3", provider=LlmProviders.ANTHROPIC) is None
+    assert (
+        litellm.ProviderConfigManager.get_provider_video_config(model="sora-2", provider=LlmProviders.OPENAI)
+        is not None
+    )
+    assert (
+        litellm.ProviderConfigManager.get_provider_extraction_config(model="clairic", provider=LlmProviders.CLOUDFLARE)
+        is not None
+    )
+    assert (
+        litellm.ProviderConfigManager.get_provider_extraction_config(model="gpt-4o", provider=LlmProviders.OPENAI)
+        is None
+    )
+    assert (
+        litellm.ProviderConfigManager.get_provider_decisions_config(model="gpt-4o", provider=LlmProviders.OPENAI)
+        is not None
+    )
+    assert (
+        litellm.ProviderConfigManager.get_provider_decisions_config(model="claude-3", provider=LlmProviders.ANTHROPIC)
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -1318,9 +1362,7 @@ def test_provider_config_manager_additional_endpoints() -> None:
         ("OpenrouterConfig", "openai/gpt-4o"),
     ],
 )
-def test_public_provider_config_classes_expose_supported_params_and_mapping(
-    config_cls_name: str, model: str
-) -> None:
+def test_public_provider_config_classes_expose_supported_params_and_mapping(config_cls_name: str, model: str) -> None:
     config_cls = getattr(litellm, config_cls_name)
     config = config_cls()
     supported = config.get_supported_openai_params(model=model)

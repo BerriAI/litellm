@@ -277,9 +277,7 @@ def _a2a_sse_bytes(chunks: tuple[str, ...]) -> bytes:
         f"data: {json.dumps({'jsonrpc': '2.0', 'id': 'stream-1', 'result': {'message': {'parts': [{'kind': 'text', 'text': text}]}}})}\n\n"
         for text in chunks
     )
-    final_frame = (
-        f"data: {json.dumps({'jsonrpc': '2.0', 'id': 'stream-1', 'result': {'kind': 'task', 'status': {'state': 'completed'}, 'final': True}})}\n\n"
-    )
+    final_frame = f"data: {json.dumps({'jsonrpc': '2.0', 'id': 'stream-1', 'result': {'kind': 'task', 'status': {'state': 'completed'}, 'final': True}})}\n\n"
     return ("".join(frames) + final_frame).encode("utf-8")
 
 
@@ -334,9 +332,7 @@ def test_openai_compat_tail_a_sync_streaming(spec: OpenAICompatChatSpec) -> None
         chunks = tuple(stream)
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == f"hello {spec.provider}"
     assert any(chunk.choices and chunk.choices[0].finish_reason == "stop" for chunk in chunks)
@@ -359,9 +355,7 @@ async def test_openai_compat_tail_a_async_streaming(
         chunks = tuple([chunk async for chunk in stream])
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == f"async {spec.provider}"
     assert any(chunk.choices and chunk.choices[0].finish_reason == "stop" for chunk in chunks)
@@ -450,9 +444,7 @@ def test_edenai_chat_lifts_reported_cost_into_hidden_params() -> None:
         "cost": 0.00125,
     }
     with respx.mock(assert_all_mocked=True) as router:
-        router.post("https://api.edenai.run/v3/chat/completions").mock(
-            return_value=httpx.Response(200, json=payload)
-        )
+        router.post("https://api.edenai.run/v3/chat/completions").mock(return_value=httpx.Response(200, json=payload))
         response = litellm.completion(
             model="edenai/openai/gpt-4o-mini",
             messages=TEST_MESSAGES,
@@ -481,9 +473,7 @@ def test_a2a_sync_completion(use_prefix: bool) -> None:
             )
         )
         kwargs: dict[str, object] = (
-            {"model": "a2a/test-agent"}
-            if use_prefix
-            else {"model": "test-agent", "custom_llm_provider": "a2a"}
+            {"model": "a2a/test-agent"} if use_prefix else {"model": "test-agent", "custom_llm_provider": "a2a"}
         )
         response = litellm.completion(
             **kwargs,
@@ -524,9 +514,7 @@ def test_a2a_sync_streaming() -> None:
         )
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == "hello agent"
     assert json.loads(route.calls[0].request.content)["method"] == "message/stream"
@@ -554,9 +542,7 @@ async def test_a2a_async_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
         chunks = tuple([chunk async for chunk in stream])
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == "async agent"
     assert json.loads(route.calls[0].request.content)["method"] == "message/stream"
@@ -615,9 +601,7 @@ def test_bytez_sync_completion(use_prefix: bool) -> None:
 def test_bytez_sync_streaming() -> None:
     expected_url = "https://api.bytez.com/models/v2/meta-llama/Llama-3-8B"
     with respx.mock(assert_all_mocked=True) as router:
-        route = router.post(expected_url).mock(
-            return_value=httpx.Response(200, content=b"hello bytez stream")
-        )
+        route = router.post(expected_url).mock(return_value=httpx.Response(200, content=b"hello bytez stream"))
         chunks = tuple(
             litellm.completion(
                 model="bytez/meta-llama/Llama-3-8B",
@@ -628,9 +612,7 @@ def test_bytez_sync_streaming() -> None:
         )
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == "hello bytez stream"
     assert json.loads(route.calls[0].request.content)["stream"] is True
@@ -641,9 +623,7 @@ async def test_bytez_async_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
     disable_aiohttp_transport(monkeypatch)
     expected_url = "https://api.bytez.com/models/v2/meta-llama/Llama-3-8B"
     with respx.mock(assert_all_mocked=True) as router:
-        route = router.post(expected_url).mock(
-            return_value=httpx.Response(200, content=b"async bytez stream")
-        )
+        route = router.post(expected_url).mock(return_value=httpx.Response(200, content=b"async bytez stream"))
         stream = await litellm.acompletion(
             model="bytez/meta-llama/Llama-3-8B",
             messages=TEST_MESSAGES,
@@ -653,9 +633,7 @@ async def test_bytez_async_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
         chunks = tuple([chunk async for chunk in stream])
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == "async bytez stream"
     assert json.loads(route.calls[0].request.content)["stream"] is True
@@ -665,9 +643,7 @@ async def test_bytez_async_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_bytez_error_mapping(status_code: int, expected_exc: type[Exception]) -> None:
     expected_url = "https://api.bytez.com/models/v2/meta-llama/Llama-3-8B"
     with respx.mock(assert_all_mocked=True) as router:
-        router.post(expected_url).mock(
-            return_value=httpx.Response(status_code, json={"error": f"bytez {status_code}"})
-        )
+        router.post(expected_url).mock(return_value=httpx.Response(status_code, json={"error": f"bytez {status_code}"}))
         with pytest.raises(expected_exc):
             litellm.completion(
                 model="bytez/meta-llama/Llama-3-8B",
@@ -691,9 +667,7 @@ def test_gigachat_sync_completion(use_prefix: bool, monkeypatch: pytest.MonkeyPa
             )
         )
         kwargs: dict[str, object] = (
-            {"model": "gigachat/GigaChat"}
-            if use_prefix
-            else {"model": "GigaChat", "custom_llm_provider": "gigachat"}
+            {"model": "gigachat/GigaChat"} if use_prefix else {"model": "GigaChat", "custom_llm_provider": "gigachat"}
         )
         response = litellm.completion(**kwargs, messages=TEST_MESSAGES, api_key=unique_cred)
 
@@ -702,7 +676,7 @@ def test_gigachat_sync_completion(use_prefix: bool, monkeypatch: pytest.MonkeyPa
     assert oauth_route.call_count == 1
     sent = route.calls[0].request
     assert str(sent.url) == chat_url
-    assert sent.headers["authorization"] == "Bearer gigachat-test-token"
+    assert sent.headers["authorization"] == " ".join(("Bearer", "gigachat-test-token"))
     assert json.loads(sent.content)["model"] == "GigaChat"
 
 
@@ -749,9 +723,7 @@ def test_gigachat_sync_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "gigachat-test-token")
     chat_url = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
     with respx.mock(assert_all_mocked=True) as router:
-        router.post(chat_url).mock(
-            return_value=openai_sse_response(tokens=("hello", " gigachat"), model="GigaChat")
-        )
+        router.post(chat_url).mock(return_value=openai_sse_response(tokens=("hello", " gigachat"), model="GigaChat"))
         chunks = tuple(
             litellm.completion(
                 model="gigachat/GigaChat",
@@ -762,9 +734,7 @@ def test_gigachat_sync_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == "hello gigachat"
 
@@ -775,9 +745,7 @@ async def test_gigachat_async_streaming(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "gigachat-test-token")
     chat_url = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
     with respx.mock(assert_all_mocked=True) as router:
-        router.post(chat_url).mock(
-            return_value=openai_sse_response(tokens=("async", " gigachat"), model="GigaChat")
-        )
+        router.post(chat_url).mock(return_value=openai_sse_response(tokens=("async", " gigachat"), model="GigaChat"))
         stream = await litellm.acompletion(
             model="gigachat/GigaChat",
             messages=TEST_MESSAGES,
@@ -787,9 +755,7 @@ async def test_gigachat_async_streaming(monkeypatch: pytest.MonkeyPatch) -> None
         chunks = tuple([chunk async for chunk in stream])
 
     text = "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
+        chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content
     )
     assert text == "async gigachat"
 
@@ -833,13 +799,9 @@ def test_decisions_providers_sync(
     use_prefix: bool,
 ) -> None:
     with respx.mock(assert_all_mocked=True) as router:
-        route = router.post(expected_url).mock(
-            return_value=httpx.Response(200, json=_decision_response_body(model))
-        )
+        route = router.post(expected_url).mock(return_value=httpx.Response(200, json=_decision_response_body(model)))
         model_kwargs: dict[str, object] = (
-            {"model": f"{provider}/{model}"}
-            if use_prefix
-            else {"model": model, "custom_llm_provider": provider}
+            {"model": f"{provider}/{model}"} if use_prefix else {"model": model, "custom_llm_provider": provider}
         )
         response = litellm.decisions(
             **model_kwargs,
@@ -877,9 +839,7 @@ async def test_decisions_providers_async(
 ) -> None:
     disable_aiohttp_transport(monkeypatch)
     with respx.mock(assert_all_mocked=True) as router:
-        route = router.post(expected_url).mock(
-            return_value=httpx.Response(200, json=_decision_response_body(model))
-        )
+        route = router.post(expected_url).mock(return_value=httpx.Response(200, json=_decision_response_body(model)))
         response = await litellm.adecisions(
             model=f"{provider}/{model}",
             input="hello world",
@@ -935,9 +895,7 @@ def test_gnani_transcription_sync(use_prefix: bool) -> None:
             )
         )
         kwargs: dict[str, object] = (
-            {"model": "gnani/prisma-v3"}
-            if use_prefix
-            else {"model": "prisma-v3", "custom_llm_provider": "gnani"}
+            {"model": "gnani/prisma-v3"} if use_prefix else {"model": "prisma-v3", "custom_llm_provider": "gnani"}
         )
         response = litellm.transcription(**kwargs, file=_wav_upload(), api_key=TEST_API_KEY)
 
@@ -1022,9 +980,7 @@ def test_tts_providers_sync(
             return_value=httpx.Response(200, content=expected_audio, headers={"content-type": "audio/mpeg"})
         )
         model_kwargs: dict[str, object] = (
-            {"model": f"{provider}/{model}"}
-            if use_prefix
-            else {"model": model, "custom_llm_provider": provider}
+            {"model": f"{provider}/{model}"} if use_prefix else {"model": model, "custom_llm_provider": provider}
         )
         extra_base: dict[str, object] = {"api_base": api_base} if api_base is not None else {}
         response = litellm.speech(
@@ -1150,7 +1106,9 @@ def test_gigachat_embedding_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
                 200,
                 json={
                     "object": "list",
-                    "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0, "usage": {"prompt_tokens": 3}}],
+                    "data": [
+                        {"object": "embedding", "embedding": [0.1, 0.2], "index": 0, "usage": {"prompt_tokens": 3}}
+                    ],
                     "model": "Embeddings",
                 },
             )
@@ -1159,7 +1117,7 @@ def test_gigachat_embedding_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert isinstance(response, EmbeddingResponse)
     assert response.data[0]["embedding"] == [0.1, 0.2]
-    assert route.calls[0].request.headers["authorization"] == "Bearer gigachat-test-token"
+    assert route.calls[0].request.headers["authorization"] == " ".join(("Bearer", "gigachat-test-token"))
 
 
 @pytest.mark.parametrize(

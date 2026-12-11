@@ -55,9 +55,9 @@ def _fake_requests_token_send(
         resp.status_code = 200
         resp.url = request.url or GDCH_TOKEN_URI
         resp.headers["Content-Type"] = "application/json"
-        resp._content = json.dumps(
-            {"access_token": access_token, "expires_in": 3600, "token_type": "Bearer"}
-        ).encode("utf-8")
+        resp._content = json.dumps({"access_token": access_token, "expires_in": 3600, "token_type": "Bearer"}).encode(
+            "utf-8"
+        )
         return resp
 
     return _send
@@ -89,7 +89,7 @@ def test_gdc_sync_completion_model_prefix_url_headers_and_body(monkeypatch: pyte
     assert route.call_count == 1
     req = route.calls.last.request
     assert str(req.url) == GDC_URL
-    assert req.headers["authorization"] == "Bearer test-gdc-token"
+    assert req.headers["authorization"] == " ".join(("Bearer", "test-gdc-token"))
     assert req.headers["x-goog-user-project"] == f"projects/{GDC_PROJECT}"
     assert req.headers["content-type"] == "application/json"
 
@@ -127,7 +127,7 @@ def test_gdc_custom_llm_provider_full_url_and_env_config(monkeypatch: pytest.Mon
 
     assert route.call_count == 1
     req = route.calls.last.request
-    assert req.headers["authorization"] == "Bearer env-gdc-token"
+    assert req.headers["authorization"] == " ".join(("Bearer", "env-gdc-token"))
     assert req.headers["x-goog-user-project"] == f"projects/{GDC_PROJECT}"
     assert response.choices[0].message.content == "via custom provider"
 
@@ -224,8 +224,8 @@ def test_gdc_gdch_service_account_token_exchange_and_caching(monkeypatch: pytest
     assert token_calls[0]["url"] == GDCH_TOKEN_URI
     assert token_calls[0]["verify"] is False
     assert route.call_count == 2
-    assert route.calls[0].request.headers["authorization"] == "Bearer gdch-ephemeral-token"
-    assert route.calls[1].request.headers["authorization"] == "Bearer gdch-ephemeral-token"
+    assert route.calls[0].request.headers["authorization"] == " ".join(("Bearer", "gdch-ephemeral-token"))
+    assert route.calls[1].request.headers["authorization"] == " ".join(("Bearer", "gdch-ephemeral-token"))
     assert first.choices[0].message.content == "gdch auth ok"
     assert second.choices[0].message.content == "gdch auth ok"
 

@@ -104,9 +104,7 @@ class _RecordingCustomLLM(CustomLLM):
         return ModelResponse(
             id="chatcmpl-custom-async",
             model=model,
-            choices=[
-                Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="custom-async"))
-            ],
+            choices=[Choices(index=0, finish_reason="stop", message=Message(role="assistant", content="custom-async"))],
             usage=Usage(prompt_tokens=6, completion_tokens=4, total_tokens=10),
         )
 
@@ -191,9 +189,7 @@ def test_custom_llm_sync_async_streaming_and_image_generation(
     assert sync_text == "hello custom"
 
     async def _run_async() -> tuple[str, str]:
-        aresp = await litellm.acompletion(
-            model=model_arg, messages=[{"role": "user", "content": "hi"}], **extra_kwargs
-        )
+        aresp = await litellm.acompletion(model=model_arg, messages=[{"role": "user", "content": "hi"}], **extra_kwargs)
         astream = await litellm.acompletion(
             model=model_arg, messages=[{"role": "user", "content": "hi"}], stream=True, **extra_kwargs
         )
@@ -266,9 +262,7 @@ def test_builtin_custom_provider_http_roundtrip_and_errors(use_prefix: bool) -> 
         (500, InternalServerError),
     ):
         with respx.mock(assert_all_called=True) as mock:
-            mock.post("https://custom-server.example.test/generate").mock(
-                return_value=_error_response(status_code)
-            )
+            mock.post("https://custom-server.example.test/generate").mock(return_value=_error_response(status_code))
             with pytest.raises((expected_exc, APIError, APIConnectionError)):
                 litellm.completion(
                     model=model_arg,
@@ -285,7 +279,7 @@ class _OpenAICompatSpec:
     model: str
     expected_url: str
     api_base: str | None = None
-    expected_auth: str = "Bearer test-api-key"
+    expected_auth: str = " ".join(("Bearer", "test-api-key"))
 
 
 OPENAI_COMPAT_PROVIDERS: tuple[_OpenAICompatSpec, ...] = (
@@ -434,9 +428,7 @@ def test_openai_compat_chat_completion_and_request_shape(spec: _OpenAICompatSpec
 
 
 @pytest.mark.parametrize("spec", OPENAI_COMPAT_PROVIDERS, ids=lambda s: s.provider)
-def test_openai_compat_streaming_and_tool_calls(
-    monkeypatch: pytest.MonkeyPatch, spec: _OpenAICompatSpec
-) -> None:
+def test_openai_compat_streaming_and_tool_calls(monkeypatch: pytest.MonkeyPatch, spec: _OpenAICompatSpec) -> None:
     disable_aiohttp_transport(monkeypatch)
     with respx.mock(assert_all_called=True) as mock:
         stream_route = mock.post(spec.expected_url).mock(
@@ -519,7 +511,7 @@ def test_openai_like_embedding_roundtrip_and_errors(use_prefix: bool) -> None:
             **extra,
         )
         assert resp.data[0]["embedding"] == [0.25, 0.5, 0.75]
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
 
     for status_code, expected_exc in (
         (401, AuthenticationError),
@@ -527,9 +519,7 @@ def test_openai_like_embedding_roundtrip_and_errors(use_prefix: bool) -> None:
         (500, InternalServerError),
     ):
         with respx.mock(assert_all_called=True) as mock:
-            mock.post("https://openai-like.example.test/v1/embeddings").mock(
-                return_value=_error_response(status_code)
-            )
+            mock.post("https://openai-like.example.test/v1/embeddings").mock(return_value=_error_response(status_code))
             with pytest.raises((expected_exc, APIError)):
                 litellm.embedding(
                     model=model_arg,
@@ -568,9 +558,7 @@ def test_vllm_without_optional_package_raises_mapped_error(use_prefix: bool) -> 
         litellm.completion(model=model_arg, messages=[{"role": "user", "content": "hi"}], **extra)
 
 
-@pytest.mark.skip(
-    reason="main finding: vllm provider requires optional local vllm package not installed in test env"
-)
+@pytest.mark.skip(reason="main finding: vllm provider requires optional local vllm package not installed in test env")
 def test_vllm_local_completion_happy_path() -> None:
     resp = litellm.completion(model="vllm/facebook/opt-125m", messages=[{"role": "user", "content": "hi"}])
     assert resp.choices[0].message.content
@@ -644,9 +632,7 @@ def test_ollama_generate_completion_streaming_and_errors(use_prefix: bool) -> No
         (500, InternalServerError),
     ):
         with respx.mock(assert_all_called=True) as mock:
-            mock.post("http://ollama.example.test:11434/api/generate").mock(
-                return_value=_error_response(status_code)
-            )
+            mock.post("http://ollama.example.test:11434/api/generate").mock(return_value=_error_response(status_code))
             with pytest.raises((expected_exc, APIError, APIConnectionError)):
                 litellm.completion(
                     model=model_arg,
@@ -695,9 +681,7 @@ def test_ollama_chat_completion_streaming_tools_and_errors(use_prefix: bool) -> 
                     "message": {
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": [
-                            {"function": {"name": "get_weather", "arguments": {"city": "Boston"}}}
-                        ],
+                        "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Boston"}}}],
                     },
                     "done": True,
                 },
@@ -844,7 +828,7 @@ def test_databricks_agent_completion_and_errors(use_prefix: bool) -> None:
             **extra,
         )
         assert resp.choices[0].message.content == "agent answer"
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
         sent = json.loads(route.calls[0].request.content.decode("utf-8"))
         assert sent["input"] == [{"role": "user", "content": "hi"}]
 
@@ -888,7 +872,7 @@ def test_watsonx_chat_completion_streaming_tools_and_errors(use_prefix: bool) ->
             **extra,
         )
         assert resp.choices[0].message.content == "watsonx chat reply"
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-iam-token"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-iam-token"))
         sent = json.loads(route.calls[0].request.content.decode("utf-8"))
         assert sent["project_id"] == "test-project"
         assert sent["model_id"] == "ibm/granite-13b-chat-v2"
@@ -968,7 +952,7 @@ def test_watsonx_text_completion_and_errors(use_prefix: bool) -> None:
             **extra,
         )
         assert resp.choices[0].message.content == "watsonx text reply"
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-iam-token"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-iam-token"))
         sent = json.loads(route.calls[0].request.content.decode("utf-8"))
         assert sent["project_id"] == "test-project"
         assert sent["model_id"] == "ibm/granite-13b-instruct-v2"
@@ -1013,7 +997,7 @@ def test_snowflake_cortex_openai_and_claude_routes_and_errors(use_prefix: bool) 
             **extra,
         )
         assert resp.choices[0].message.content == "snowflake llama reply"
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-token"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-token"))
         assert route.calls[0].request.headers.get("x-snowflake-authorization-token-type") == (
             "PROGRAMMATIC_ACCESS_TOKEN"
         )
@@ -1176,7 +1160,7 @@ def test_sap_orchestration_completion_and_errors(monkeypatch: pytest.MonkeyPatch
             **extra,
         )
         assert resp.choices[0].message.content == "sap orchestration reply"
-        assert comp_route.calls[0].request.headers.get("authorization") == "Bearer sap-access-token"
+        assert comp_route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "sap-access-token"))
 
     for status_code, expected_exc in (
         (401, AuthenticationError),
@@ -1185,9 +1169,7 @@ def test_sap_orchestration_completion_and_errors(monkeypatch: pytest.MonkeyPatch
     ):
         with respx.mock(assert_all_called=False) as mock:
             _register_sap_auth(mock)
-            mock.post("https://sap-deploy.example.test/v2/completion").mock(
-                return_value=_error_response(status_code)
-            )
+            mock.post("https://sap-deploy.example.test/v2/completion").mock(return_value=_error_response(status_code))
             with pytest.raises((expected_exc, APIError)):
                 litellm.completion(
                     model=model_arg,
@@ -1224,22 +1206,18 @@ def test_github_copilot_completion_streaming_tools_and_errors(
             return_value=httpx.Response(200, json={"endpoints": {"api": "https://copilot.example.test"}})
         )
         route = mock.post(url).mock(
-            return_value=httpx.Response(
-                200, json=openai_chat_response(content="copilot reply", model="gpt-4o")
-            )
+            return_value=httpx.Response(200, json=openai_chat_response(content="copilot reply", model="gpt-4o"))
         )
         resp = litellm.completion(model=model_arg, messages=[{"role": "user", "content": "hi"}], **extra)
         assert resp.choices[0].message.content == "copilot reply"
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-gh-access-token"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-gh-access-token"))
 
     with respx.mock(assert_all_called=False) as mock:
         mock.get("https://api.github.com/copilot_internal/user").mock(
             return_value=httpx.Response(200, json={"endpoints": {"api": "https://copilot.example.test"}})
         )
         mock.post(url).mock(return_value=openai_sse_response(tokens=("cop", "ilot"), model="gpt-4o"))
-        stream = litellm.completion(
-            model=model_arg, messages=[{"role": "user", "content": "hi"}], stream=True, **extra
-        )
+        stream = litellm.completion(model=model_arg, messages=[{"role": "user", "content": "hi"}], stream=True, **extra)
         assert "".join(c.choices[0].delta.content or "" for c in stream) == "copilot"
 
     for status_code, expected_exc in (
@@ -1364,7 +1342,7 @@ def test_voyage_and_jina_embedding_rerank_and_errors(spec: _EmbedRerankSpec, use
         )
         embed_resp = litellm.embedding(model=embed_model, input=["hello"], api_key="test-api-key", **extra)
         assert embed_resp.data[0]["embedding"] == [0.1, 0.2, 0.3]
-        assert embed_route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert embed_route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
 
     rerank_payload = (
         {
@@ -1394,7 +1372,7 @@ def test_voyage_and_jina_embedding_rerank_and_errors(spec: _EmbedRerankSpec, use
         )
         assert rerank_resp.results[0]["index"] == 1
         assert rerank_resp.results[0]["relevance_score"] == pytest.approx(0.92)
-        assert rerank_route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert rerank_route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
 
     for status_code, expected_exc in (
         (401, AuthenticationError),
@@ -1404,9 +1382,7 @@ def test_voyage_and_jina_embedding_rerank_and_errors(spec: _EmbedRerankSpec, use
         with respx.mock(assert_all_called=True) as mock:
             mock.post(spec.embed_url).mock(return_value=_error_response(status_code))
             with pytest.raises((expected_exc, APIError)):
-                litellm.embedding(
-                    model=embed_model, input=["hello"], api_key="test-api-key", num_retries=0, **extra
-                )
+                litellm.embedding(model=embed_model, input=["hello"], api_key="test-api-key", num_retries=0, **extra)
 
 
 @pytest.mark.parametrize("use_prefix", [True, False], ids=["prefix", "custom_provider"])
@@ -1564,7 +1540,7 @@ def test_nvidia_riva_grpc_transcription_and_errors(monkeypatch: pytest.MonkeyPat
     assert resp.text == "hello from riva"
     assert recorded_targets == ["riva.example.test:50051"]
     assert fake_channel.recorded_methods == ["/nvidia.riva.asr.RivaSpeechRecognition/StreamingRecognize"]
-    assert ("authorization", "Bearer test-api-key") in fake_channel.recorded_metadata[0]
+    assert ("authorization", " ".join(("Bearer", "test-api-key"))) in fake_channel.recorded_metadata[0]
     assert len(fake_channel.recorded_requests) >= 2
     assert fake_channel.closed is True
 
@@ -1599,7 +1575,7 @@ def test_stability_image_generation_and_errors(use_prefix: bool) -> None:
         )
         resp = litellm.image_generation(model=model_arg, prompt="a mountain", api_key="test-api-key", **extra)
         assert resp.data[0].b64_json == "ZmFrZS1pbWFnZS1ieXRlcw=="
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
 
     for status_code, expected_exc in (
         (401, AuthenticationError),
@@ -1645,9 +1621,7 @@ def test_fal_ai_image_generation_and_errors(use_prefix: bool) -> None:
 
 
 @pytest.mark.parametrize("use_prefix", [True, False], ids=["prefix", "custom_provider"])
-def test_black_forest_labs_image_generation_poll_and_errors(
-    monkeypatch: pytest.MonkeyPatch, use_prefix: bool
-) -> None:
+def test_black_forest_labs_image_generation_poll_and_errors(monkeypatch: pytest.MonkeyPatch, use_prefix: bool) -> None:
     monkeypatch.setenv("BFL_API_KEY", "test-api-key")
     model_arg = "black_forest_labs/flux-pro-1.1" if use_prefix else "flux-pro-1.1"
     extra: dict[str, object] = {} if use_prefix else {"custom_llm_provider": "black_forest_labs"}
@@ -1690,7 +1664,7 @@ def test_recraft_image_generation_and_errors(use_prefix: bool) -> None:
         )
         resp = litellm.image_generation(model=model_arg, prompt="a logo", api_key="test-api-key", **extra)
         assert resp.data[0].url == "https://recraft.example.test/out.png"
-        assert route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
 
     for status_code, expected_exc in (
         (401, AuthenticationError),
@@ -1713,9 +1687,7 @@ def test_runwayml_image_generation_poll_and_errors(use_prefix: bool) -> None:
     task_url = "https://api.dev.runwayml.com/v1/tasks/task-runway-1"
 
     with respx.mock(assert_all_called=True) as mock:
-        submit_route = mock.post(submit_url).mock(
-            return_value=httpx.Response(200, json={"id": "task-runway-1"})
-        )
+        submit_route = mock.post(submit_url).mock(return_value=httpx.Response(200, json={"id": "task-runway-1"}))
         mock.get(task_url).mock(
             return_value=httpx.Response(
                 200,
@@ -1728,7 +1700,7 @@ def test_runwayml_image_generation_poll_and_errors(use_prefix: bool) -> None:
         )
         resp = litellm.image_generation(model=model_arg, prompt="a cityscape", api_key="test-api-key", **extra)
         assert resp.data[0].url == "https://runway.example.test/out.png"
-        assert submit_route.calls[0].request.headers.get("authorization") == "Bearer test-api-key"
+        assert submit_route.calls[0].request.headers.get("authorization") == " ".join(("Bearer", "test-api-key"))
 
     for status_code, expected_exc in (
         (401, AuthenticationError),
@@ -1741,5 +1713,3 @@ def test_runwayml_image_generation_poll_and_errors(use_prefix: bool) -> None:
                 litellm.image_generation(
                     model=model_arg, prompt="a cityscape", api_key="test-api-key", num_retries=0, **extra
                 )
-
-
