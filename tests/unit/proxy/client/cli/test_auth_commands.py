@@ -1,6 +1,7 @@
 import dataclasses
 import datetime
 import functools
+import itertools
 import json
 import os
 import stat
@@ -142,7 +143,7 @@ class TestPollingErrorSurfacing:
         ):
             result = CliRunner().invoke(login, obj=mock_context.obj)
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Authentication failed:" in result.output
         assert "CLI login session not found or expired." in result.output
         assert "Authentication timed out" not in result.output
@@ -469,7 +470,7 @@ class TestLoginCommand:
             # Mock time.sleep to avoid actual delays in tests
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 0
+            assert result.exit_code == 1
             assert "Authentication timed out" in result.output
 
     def test_login_http_error(self):
@@ -489,7 +490,7 @@ class TestLoginCommand:
         ):
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 0
+            assert result.exit_code == 1
             assert "Authentication timed out" in result.output
 
     def test_login_request_exception(self):
@@ -510,7 +511,7 @@ class TestLoginCommand:
         ):
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 0
+            assert result.exit_code == 1
             assert "Authentication timed out" in result.output
 
     def test_login_keyboard_interrupt(self):
@@ -525,7 +526,7 @@ class TestLoginCommand:
         ):
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 0
+            assert result.exit_code == 130
             assert "Authentication cancelled by user" in result.output
 
     def test_login_no_api_key_in_response(self):
@@ -549,8 +550,9 @@ class TestLoginCommand:
         ):
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 0
-            assert "Authentication timed out" in result.output
+            assert result.exit_code == 1
+            assert "sent no key" in result.output
+            assert "Authentication timed out" not in result.output
 
     def test_login_general_exception(self):
         """Test login with general exception (not requests exception)"""
@@ -564,7 +566,7 @@ class TestLoginCommand:
         ):
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 0
+            assert result.exit_code == 1
             assert "Authentication failed: Invalid value" in result.output
 
 
@@ -935,6 +937,41 @@ class TestCLIKeyRegenerationFlow:
             assert saved_data.user_id == "test-user-456"
 
             mock_show_commands.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("team_poll_body", "team_choice", "reason"),
+        [
+            ({"status": "ready", "user_id": "test-user-456"}, "2", "The proxy sent no key for team team-beta."),
+            ({"status": "pending"}, "2", "Timed out waiting for the proxy to issue a key for team team-beta."),
+            ({"status": "pending"}, KeyboardInterrupt(), "No team selected."),
+        ],
+    )
+    def test_login_fails_with_the_team_reason_when_the_team_key_never_comes(
+        self, team_poll_body: dict[str, str], team_choice: str | KeyboardInterrupt, reason: str
+    ):
+        team_selection = Mock(status_code=200)
+        team_selection.json.return_value = {
+            "status": "ready",
+            "requires_team_selection": True,
+            "user_id": "test-user-456",
+            "teams": ["team-alpha", "team-beta"],
+        }
+        team_poll = Mock(status_code=200)
+        team_poll.json.return_value = team_poll_body
+
+        with (
+            patch("webbrowser.open"),
+            patch("requests.post", return_value=_mock_cli_sso_start_response()),
+            patch("requests.get", side_effect=itertools.chain([team_selection], itertools.repeat(team_poll))),
+            patch("time.sleep"),
+            patch("litellm.proxy.client.cli.commands.auth.save_cli_token") as mock_save,
+            patch("click.prompt", side_effect=[team_choice]),
+        ):
+            result = self.runner.invoke(login, obj={"base_url": "https://test.example.com"})
+
+        assert result.exit_code == 1
+        assert f"Error: {reason}" in result.output
+        mock_save.assert_not_called()
 
     def test_login_without_teams_flow(self):
         """Test complete login flow when user has no teams - JWT generated without team"""
@@ -2068,7 +2105,7 @@ class TestPkceLoginCommand:
         ):
             result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Authentication failed: sign-in was not approved (access_denied): no details" in result.output
         save.assert_not_called()
 
@@ -2698,9 +2735,9 @@ def test_login_shows_the_error_detail_only_when_the_proxy_answers_with_a_json_ob
 
     result = CliRunner().invoke(login, obj={"base_url": "https://test.example.com"})
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert result.output == (
-        "Authentication failed: Starting CLI login failed: HTTP 429 from https://test.example.com/sso/cli/start"
+        "Error: Authentication failed: Starting CLI login failed: HTTP 429 from https://test.example.com/sso/cli/start"
         f"{expected_detail}\n"
     )
 
