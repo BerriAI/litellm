@@ -3,6 +3,7 @@
 import asyncio
 import time
 from typing import Final
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -265,6 +266,38 @@ async def test_disable_blog_posts_stops_the_outbound_fetch(
             response: Final = await get_litellm_blog_posts()
         assert fetcher.await_count == (1 if fetches else 0)
         assert response.posts == (GetBlogPosts.parse_rss_to_posts(rss) if fetches else ())
+    finally:
+        await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
+        GetBlogPosts._cached_posts = None
+
+
+def _uisettings_table(saved: dict[str, bool]) -> SimpleNamespace:
+    return SimpleNamespace(
+        litellm_uisettings=SimpleNamespace(find_unique=AsyncMock(return_value=SimpleNamespace(ui_settings=saved)))
+    )
+
+
+@pytest.mark.asyncio
+async def test_disabling_on_another_worker_stops_the_fetch_before_its_cache_catches_up() -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
+
+    fetcher: Final = AsyncMock(return_value=b"<rss><channel /></rss>")
+    primary: Final = _uisettings_table({"disable_blog_posts": True})
+    prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({}))
+    await proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value={})
+    GetBlogPosts._cached_posts = None
+    try:
+        with (
+            patch.dict(proxy_server.general_settings, {}, clear=True),
+            patch.object(proxy_server, "prisma_client", prisma),
+            patch("litellm.proxy.public_endpoints.public_endpoints._fetch_remote_bytes", fetcher),
+        ):
+            first: Final = await get_litellm_blog_posts()
+            second: Final = await get_litellm_blog_posts()
+        assert fetcher.await_count == 0
+        assert first.posts == second.posts == GetBlogPosts.load_local_blog_posts()
+        assert primary.litellm_uisettings.find_unique.await_count == 1
     finally:
         await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
         GetBlogPosts._cached_posts = None
