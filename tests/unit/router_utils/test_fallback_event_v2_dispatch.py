@@ -8,6 +8,7 @@ import pytest
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
 from litellm.router_utils import fallback_event_handlers as handlers
 
 EventLogger = Callable[[str, dict[str, object], Exception], Awaitable[None]]
@@ -66,7 +67,7 @@ class Watcher(CustomLoggerV2):
         self.journal = journal
         self.done = done
 
-    @on(Hook.router_event, reads={Field.model, Field.outcome, Field.error})
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.router_event,), reads={Field.model, Field.outcome, Field.error})
     async def watch(self, view: object, ctx: CallContext[object]) -> None:
         self.journal.append(
             ("v2", getattr(view, "model"), getattr(view, "outcome"), str(getattr(view, "error")))  # noqa: B009  # the view's declared fields

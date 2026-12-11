@@ -30,8 +30,9 @@ from litellm.caching.redis_cache import RedisCache
 from litellm.constants import BATCH_ENQUEUED_TOKEN_TTL_SECONDS, REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 from litellm.integrations.custom_logger_v2.call import CallContext, CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.integrations.custom_logger_v2.field_sources import FieldSource, HookArgs, with_sources
+from litellm.integrations.custom_logger_v2.hooks import Point
 from litellm.integrations.custom_logger_v2.legacy import PROXY_REQUEST_KEYS, KwargsFields
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.patches import apply_patch
@@ -278,11 +279,12 @@ def _data(index: int, request: Request) -> dict[str, object]:
     }
 
 
-def _ctx(side: Side, index: int, hook: Hook, request: Request) -> CallContext[object]:
+def _ctx(side: Side, index: int, hook: Hook, request: Request, event: CallOutcome | None = None) -> CallContext[object]:
     model: Final = request.body.get("model")
     state: Final = side.states.get(index)
     return CallContext(
         hook=hook,
+        event=event,
         call=CallFacts(
             ids=CallIds(call_id=f"call-{index}"),
             kind=CallKind(call_type=request.call_type),
@@ -293,9 +295,12 @@ def _ctx(side: Side, index: int, hook: Hook, request: Request) -> CallContext[ob
     )
 
 
-def _proxy_ctx(side: Side, index: int, hook: Hook, request: Request, data: Mapping[str, object]) -> CallContext[object]:
+def _proxy_ctx(
+    side: Side, index: int, hook: Hook, request: Request, data: Mapping[str, object], event: CallOutcome | None = None
+) -> CallContext[object]:
     return CallContext(
         hook=hook,
+        event=event,
         call=proxy_call_facts(data, request.call_type, request.auth, request.endpoint_type.value),
         state=side.states.get(index),
     )
@@ -402,10 +407,10 @@ async def _ended(
                 await side.dynamic.async_post_call_success_hook(data, request.auth, response)  # pyright: ignore[reportArgumentType]  # a batch object stands in for the response like the proxy passes it
             if side.native is not None:
                 await side.native.run_rust(
-                    Hook.post_call_success,
-                    declared_reads(side.native, Hook.post_call_success),
+                    Hook.post_call,
+                    declared_reads(side.native, Hook.post_call, CallOutcome.success),
                     SimpleNamespace(deprecated_kwargs=data, deprecated_response_obj=response),
-                    _ctx(side, index, Hook.post_call_success, request),
+                    _ctx(side, index, Hook.post_call, request, CallOutcome.success),
                 )
             await side.limiter.async_post_call_success_hook(data, request.auth, response)  # pyright: ignore[reportArgumentType]  # a batch object stands in for the response like the proxy passes it
             if side.native is not None:
@@ -441,10 +446,10 @@ async def _ended(
         case "proxy_failure":
             if side.native is not None:
                 await side.native.run_rust(
-                    Hook.post_call_failure,
-                    declared_reads(side.native, Hook.post_call_failure),
+                    Hook.post_call,
+                    declared_reads(side.native, Hook.post_call, CallOutcome.failure),
                     _proxy_view(request, data, DERIVED_POST_CALL_FAILURE_PROXY_FIELDS),
-                    _proxy_ctx(side, index, Hook.post_call_failure, request, data),
+                    _proxy_ctx(side, index, Hook.post_call, request, data, CallOutcome.failure),
                 )
             await side.limiter.async_post_call_failure_hook(data, Exception("guardrail"), request.auth)
         case "disconnect":
@@ -1920,9 +1925,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 )
 
 
-async def _native_first_pass(
-    side: Side, request: Request, data: dict[str, object]
-) -> "ParallelRequestLimiterState":
+async def _native_first_pass(side: Side, request: Request, data: dict[str, object]) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state
@@ -2835,8 +2838,10 @@ async def test_a_rust_callback_exception_decides_the_pre_call_hook(monkeypatch: 
         )
 
 
-@pytest.mark.parametrize("hook", (Hook.pre_call, Hook.post_call_failure))
-def test_a_rust_callback_exception_is_treated_like_a_python_one(hook: Hook) -> None:
+@pytest.mark.parametrize(
+    "point", (Point(Hook.pre_call), Point(Hook.post_call, CallOutcome.failure)), ids=("pre_call", "post_call_failure")
+)
+def test_a_rust_callback_exception_is_treated_like_a_python_one(point: Point) -> None:
     from litellm.integrations.custom_logger_v2.dispatcher import (
         _decides,  # pyright: ignore[reportPrivateUsage]  # the dispatcher's decision under test
     )
@@ -2846,8 +2851,8 @@ def test_a_rust_callback_exception_is_treated_like_a_python_one(hook: Hook) -> N
     def entry(logger: object) -> object:
         return SimpleNamespace(subscription=SimpleNamespace(legacy=False), manifest=SimpleNamespace(logger=logger))
 
-    assert _decides(hook, entry(side.native), RuntimeError("rust failed")) == (hook is Hook.pre_call)  # pyright: ignore[reportArgumentType]  # only the subscription and logger are read
-    assert _decides(hook, entry(SimpleNamespace()), RuntimeError("python failed")) == (hook is Hook.pre_call)  # pyright: ignore[reportArgumentType]  # only the subscription and logger are read
+    assert _decides(point, entry(side.native), RuntimeError("rust failed")) == (point.hook is Hook.pre_call)  # pyright: ignore[reportArgumentType]  # only the subscription and logger are read
+    assert _decides(point, entry(SimpleNamespace()), RuntimeError("python failed")) == (point.hook is Hook.pre_call)  # pyright: ignore[reportArgumentType]  # only the subscription and logger are read
 
 
 @pytest.mark.asyncio

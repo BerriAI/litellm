@@ -6,13 +6,13 @@ with their initialized instances, preventing duplicate entries (string + instanc
 that caused double-counting of metrics like litellm_proxy_total_requests_metric.
 """
 
-from typing import List, Union
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
 
 
 class FakeCustomLogger(CustomLogger):
@@ -57,16 +57,12 @@ class TestInitLitellmCallbacks:
 
         # The string "lago" should be replaced by the instance, not appended
         string_entries = [c for c in litellm.callbacks if isinstance(c, str)]
-        instance_entries = [
-            c for c in litellm.callbacks if isinstance(c, FakeCustomLogger)
-        ]
+        instance_entries = [c for c in litellm.callbacks if isinstance(c, FakeCustomLogger)]
 
-        assert (
-            len(string_entries) == 0
-        ), f"String callbacks should have been replaced, but found: {string_entries}"
-        assert (
-            len(instance_entries) == 1
-        ), f"Expected exactly one FakeCustomLogger instance, found {len(instance_entries)}"
+        assert len(string_entries) == 0, f"String callbacks should have been replaced, but found: {string_entries}"
+        assert len(instance_entries) == 1, (
+            f"Expected exactly one FakeCustomLogger instance, found {len(instance_entries)}"
+        )
         assert instance_entries[0] is fake_logger
 
         # Clean up
@@ -90,9 +86,7 @@ class TestInitLitellmCallbacks:
         proxy_logging._init_litellm_callbacks(llm_router=None)
 
         # Count how many FakeCustomLogger instances are in litellm.callbacks
-        instance_count = sum(
-            1 for c in litellm.callbacks if isinstance(c, FakeCustomLogger)
-        )
+        instance_count = sum(1 for c in litellm.callbacks if isinstance(c, FakeCustomLogger))
         assert instance_count == 1, (
             f"Expected exactly 1 FakeCustomLogger instance, found {instance_count}. "
             f"litellm.callbacks = {litellm.callbacks}"
@@ -158,16 +152,10 @@ class TestInitLitellmCallbacks:
             proxy_logging._init_litellm_callbacks(llm_router=None)
 
         string_entries = [c for c in litellm.callbacks if isinstance(c, str)]
-        instance_entries = [
-            c for c in litellm.callbacks if isinstance(c, FakeCustomLogger)
-        ]
+        instance_entries = [c for c in litellm.callbacks if isinstance(c, FakeCustomLogger)]
 
-        assert (
-            len(string_entries) == 0
-        ), f"All string callbacks should have been replaced: {string_entries}"
-        assert (
-            len(instance_entries) == 2
-        ), f"Expected 2 FakeCustomLogger instances, found {len(instance_entries)}"
+        assert len(string_entries) == 0, f"All string callbacks should have been replaced: {string_entries}"
+        assert len(instance_entries) == 2, f"Expected 2 FakeCustomLogger instances, found {len(instance_entries)}"
         assert instance_entries[0] is fake_logger_a
         assert instance_entries[1] is fake_logger_b
 
@@ -180,7 +168,7 @@ def test_startup_fans_a_v2_callback_out_to_every_event_list(monkeypatch: pytest.
     from litellm.proxy.utils import ProxyLogging
 
     class Observer(CustomLoggerV2):
-        @on(Hook.attempt_ended)
+        @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,))
         def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
             return None
 

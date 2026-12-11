@@ -9,6 +9,7 @@ import pytest
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
 from litellm.integrations.opentelemetry import OpenTelemetry
@@ -190,10 +191,11 @@ async def test_slack_alerting_callback_registration(callback_manager):
     Test that litellm callbacks are correctly registered for slack alerting
     when outage_alerts or region_outage_alerts are enabled
     """
-    from litellm.caching.caching import DualCache
-    from litellm.proxy.utils import ProxyLogging
-    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
     from unittest.mock import patch
+
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy.utils import ProxyLogging
 
     with patch("litellm.integrations.SlackAlerting.slack_alerting.get_async_httpx_client") as mock_http:
         mock_http.return_value = AsyncMock()
@@ -562,7 +564,7 @@ def test_a_v2_callback_is_added_to_every_event_list_once_per_logger_key(monkeypa
         def __init__(self, bucket: str) -> None:
             self.bucket = bucket
 
-        @on(Hook.attempt_ended)
+        @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,))
         def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
             return None
 

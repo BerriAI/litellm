@@ -1436,7 +1436,7 @@ def _v2_requires_inference_controls(callback: object) -> bool:
         return False
     return any(
         subscription.may_abort or bool(subscription.writes)
-        for subscription in callback.subscriptions.values()
+        for subscription in callback.subscriptions
         if HOOK_SPECS[subscription.hook].request_path and subscription.hook is not Hook.response_headers
     )
 

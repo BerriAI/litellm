@@ -11,8 +11,8 @@ import pytest
 
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.derivations import DERIVED_ATTEMPT_FIELDS
-from litellm.integrations.custom_logger_v2.enums import Hook
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
+from litellm.integrations.custom_logger_v2.enums import Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
 from litellm.integrations.custom_logger_v2.legacy import KwargsFields
 from litellm.integrations.custom_logger_v2.rust import WireManifest
@@ -133,10 +133,15 @@ async def log_attempt(
     args: Final = HookArgs(request=kwargs, start_time=start_time, end_time=start_time, outcome=outcome)
     view: Final = FieldView(with_sources(KwargsFields(kwargs, LOGGING_KEYS), DERIVED_ATTEMPT_FIELDS, args))
     manifest: Final = WireManifest.model_validate_json(logger.rust.manifest())
-    reads: Final = next(s.reads for s in manifest.subscriptions if s.hook is Hook.attempt_ended)
+    reads: Final = next(s.reads for s in manifest.subscriptions if s.hook is Hook.lifecycle_event)
     line: Final = V2_ASYNC_LOGGING_LINE.set(True)
     try:
-        _ = await logger.run_rust(Hook.attempt_ended, reads, view, CallContext(Hook.attempt_ended, None, None))
+        _ = await logger.run_rust(
+            Hook.lifecycle_event,
+            reads,
+            view,
+            CallContext(Hook.lifecycle_event, None, None, LifecycleKind.attempt_ended),
+        )
     finally:
         V2_ASYNC_LOGGING_LINE.reset(line)
 

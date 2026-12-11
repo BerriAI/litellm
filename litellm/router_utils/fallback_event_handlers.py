@@ -8,7 +8,7 @@ from typing import Final, cast  # noqa: TID251  # the router passes the request 
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.legacy import Admit, hook_subscribers, kwargs_after, run_subscribers
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
@@ -410,7 +410,9 @@ async def _log_fallback_event(
             Field.outcome: Outcome.fallback_success if succeeded else Outcome.fallback_failure,
         }
     )
-    subscribers: Final = hook_subscribers(Hook.router_event, callbacks, admit=Admit.every_logger)
+    subscribers: Final = hook_subscribers(
+        Hook.lifecycle_event, callbacks, event=LifecycleKind.router_event, admit=Admit.every_logger
+    )
     _ = kwargs_after(
         await run_subscribers(
             subscribers, fields, partial(_start_fallback_event, succeeded, original_model_group, original_exception)

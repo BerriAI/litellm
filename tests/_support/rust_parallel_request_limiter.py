@@ -10,12 +10,12 @@ from pydantic import TypeAdapter
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.integrations.custom_logger_v2.field_sources import FieldSource, HookArgs, with_sources
 from litellm.integrations.custom_logger_v2.legacy import PROXY_REQUEST_KEYS, KwargsFields
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.patches import apply_patch
-from litellm.integrations.custom_logger_v2.rust import WireManifest
+from litellm.integrations.custom_logger_v2.rust import WireKindsFilter, WireManifest, WireOnFilter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     _NATIVE_STASH,  # pyright: ignore[reportPrivateUsage]  # the replicas read the native's stash in the limiter's own shape
@@ -73,9 +73,14 @@ def _failure_view(data: dict[str, object], auth: object, error: Exception) -> Fi
 
 
 def _context(
-    hook: Hook, data: dict[str, object], call_type: str | None, auth: object, endpoint_type: str
+    hook: Hook,
+    data: dict[str, object],
+    call_type: str | None,
+    auth: object,
+    endpoint_type: str,
+    event: CallOutcome | None = None,
 ) -> CallContext[object]:
-    return CallContext(hook=hook, call=proxy_call_facts(data, call_type, auth, endpoint_type), state=None)
+    return CallContext(hook=hook, call=proxy_call_facts(data, call_type, auth, endpoint_type), state=None, event=event)
 
 
 def _raise(outcome: object) -> None:
@@ -177,10 +182,10 @@ class RustParallelRequestLimiter(ParallelRequestLimiterHook):
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: UserAPIKeyAuth, response) -> None:  # pyright: ignore[reportMissingTypeArgument, reportMissingParameterType]  # the legacy hook's signature
         outcome: Final = await self.native_logger.run_rust(
-            Hook.post_call_success,
-            declared_reads(self.native_logger, Hook.post_call_success),
+            Hook.post_call,
+            declared_reads(self.native_logger, Hook.post_call, CallOutcome.success),
             SimpleNamespace(deprecated_kwargs=data, deprecated_response_obj=response),
-            _context(Hook.post_call_success, data, None, user_api_key_dict, EndpointType.GENERIC.value),
+            _context(Hook.post_call, data, None, user_api_key_dict, EndpointType.GENERIC.value, CallOutcome.success),
         )
         _raise(outcome)
         return await super().async_post_call_success_hook(data, user_api_key_dict, response)
@@ -207,10 +212,17 @@ class RustParallelRequestLimiter(ParallelRequestLimiterHook):
         traceback_str: str | None = None,
     ) -> None:
         await self.native_logger.run_rust(
-            Hook.post_call_failure,
-            declared_reads(self.native_logger, Hook.post_call_failure),
+            Hook.post_call,
+            declared_reads(self.native_logger, Hook.post_call, CallOutcome.failure),
             _failure_view(request_data, user_api_key_dict, original_exception),
-            _context(Hook.post_call_failure, request_data, None, user_api_key_dict, EndpointType.GENERIC.value),
+            _context(
+                Hook.post_call,
+                request_data,
+                None,
+                user_api_key_dict,
+                EndpointType.GENERIC.value,
+                CallOutcome.failure,
+            ),
         )
         return await super().async_post_call_failure_hook(
             request_data, original_exception, user_api_key_dict, traceback_str
@@ -276,6 +288,16 @@ __all__ = [
 ]
 
 
-def declared_reads(native: ParallelRequestLimiterNativeLogger, hook: Hook) -> frozenset[Field]:
+def _runs_on(filter: WireOnFilter | WireKindsFilter | None, event: CallOutcome | None) -> bool:
+    return filter is None or (isinstance(filter, WireOnFilter) and filter.on is event)
+
+
+def declared_reads(
+    native: ParallelRequestLimiterNativeLogger, hook: Hook, event: CallOutcome | None = None
+) -> frozenset[Field]:
     manifest: Final = WireManifest.model_validate_json(native.bridge.manifest())
-    return next(subscription.reads for subscription in manifest.subscriptions if subscription.hook is hook)
+    return next(
+        subscription.reads
+        for subscription in manifest.subscriptions
+        if subscription.hook is hook and _runs_on(subscription.filter, event)
+    )
