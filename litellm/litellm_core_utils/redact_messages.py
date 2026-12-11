@@ -19,7 +19,12 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 import litellm
-from litellm.constants import REDACTED_BY_LITELLM, VLLM_PROMPT_DERIVED_FIELDS, VLLM_PROMPT_FIELD_REQUEST_PARAMS
+from litellm.constants import (
+    JSON_MODE_PREAMBLE_TEXT_KEY,
+    REDACTED_BY_LITELLM,
+    VLLM_PROMPT_DERIVED_FIELDS,
+    VLLM_PROMPT_FIELD_REQUEST_PARAMS,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.enums import Field
 from litellm.integrations.custom_logger_v2.outcomes import Patch
@@ -568,6 +573,11 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
         **({"reasoning_content": REDACTED_BY_LITELLM} if fields.get("reasoning_content") is not None else {}),
         **({"reasoning": REDACTED_BY_LITELLM} if fields.get("reasoning") is not None else {}),
         **({"reasoning_text": REDACTED_BY_LITELLM} if fields.get("reasoning_text") is not None else {}),
+        **(
+            {JSON_MODE_PREAMBLE_TEXT_KEY: REDACTED_BY_LITELLM}
+            if fields.get(JSON_MODE_PREAMBLE_TEXT_KEY) is not None
+            else {}
+        ),
         **{
             key: None
             for key in (

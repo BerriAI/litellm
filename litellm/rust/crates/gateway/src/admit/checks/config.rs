@@ -142,7 +142,7 @@ fn unhonored_settings<'a>(
         .chain(litellm(config))
         .chain(registration::unserved_callbacks(config))
         .chain(s3_log::python_hosted(config, environment))
-        .chain(sections(config))
+        .chain(sections(config, companion))
 }
 
 /// A variable holding a word the key is not read from leaves the key unset here, where the proxy
@@ -328,6 +328,10 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         additional_fields,
         database_url: _,
     } = &config.general_settings;
+    let supervised_search_tools = companion == Companion::Python
+        && additional_fields
+            .get("search_tools")
+            .is_some_and(|value| value.is_sequence());
     set!(
         "general_settings.",
         [
@@ -341,7 +345,6 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
             disable_error_logs,
             plugins,
             coordination_redis,
-            pass_through_endpoints,
             enable_oauth2_auth,
             enable_oauth2_proxy_auth,
             allow_client_side_credentials,
@@ -366,9 +369,15 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
             store_prompts_in_spend_logs => stores_prompts,
         ]
     )
+    .chain(
+        set!("general_settings.", [pass_through_endpoints])
+            .filter(move |_| companion == Companion::Alone),
+    )
     .chain(other(
         "general_settings.",
-        additional_fields.keys(),
+        additional_fields
+            .keys()
+            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools"),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
@@ -572,7 +581,7 @@ fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option
     }
 }
 
-fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
     let Config {
         model_list: _,
         general_settings: _,
@@ -611,7 +620,6 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             guardrails,
             prompts,
             sandbox_tools,
-            search_tools,
             files_settings,
             finetune_settings,
             mcp_tools,
@@ -623,6 +631,7 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             policy_attachments,
         ]
     )
+    .chain(set!("", [search_tools]).filter(move |_| companion == Companion::Alone))
     .chain(unknown("", additional_fields))
 }
 
@@ -961,6 +970,25 @@ mod tests {
                 "general_settings:\n  encryption_algorithm: {algorithm}\n"
             )),
             Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
+    #[case::search("search_tools: [{search_tool_name: docs}]", "search_tools")]
+    #[case::pass_through(
+        "general_settings: {pass_through_endpoints: [{path: /external, target: https://upstream.invalid}]}",
+        "general_settings.pass_through_endpoints"
+    )]
+    fn standalone_refuses_registrations_served_by_python(#[case] yaml: &str, #[case] name: &str) {
+        let config = Config::from_yaml(yaml).unwrap();
+        let admit = Admit::over(&config, vec![]);
+        let (request, _) = axum::http::Request::post("/v1/messages")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            settings(&admit, &request),
+            Some(Reason::new(Refused::Settings, name))
         );
     }
 

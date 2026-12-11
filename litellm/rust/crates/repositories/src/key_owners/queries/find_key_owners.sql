@@ -5,8 +5,16 @@ SELECT
       'models', COALESCE(to_jsonb(u.models), '[]'::jsonb),
       'allowed_cache_controls', COALESCE(to_jsonb(u.allowed_cache_controls), '[]'::jsonb),
       'policies', COALESCE(to_jsonb(u.policies), '[]'::jsonb),
+      'last_breach_check_at', to_char(u.last_breach_check_at, utc.format),
+      'budget_reset_at', to_char(u.budget_reset_at, utc.format),
+      'created_at', to_char(u.created_at, utc.format),
+      'updated_at', to_char(u.updated_at, utc.format),
       'organization_memberships', COALESCE((
-        SELECT jsonb_agg(to_jsonb(om)) FROM "LiteLLM_OrganizationMembership" om WHERE om.user_id = u.user_id
+        SELECT jsonb_agg(to_jsonb(om) || jsonb_build_object(
+          'created_at', to_char(om.created_at, utc.format),
+          'updated_at', to_char(om.updated_at, utc.format)
+        ))
+        FROM "LiteLLM_OrganizationMembership" om WHERE om.user_id = u.user_id
       ), '[]'::jsonb)
     )
     FROM "LiteLLM_UserTable" u WHERE u.user_id = $1
@@ -20,8 +28,15 @@ SELECT
       'access_group_ids', COALESCE(to_jsonb(t.access_group_ids), '[]'::jsonb),
       'policies', COALESCE(to_jsonb(t.policies), '[]'::jsonb),
       'default_team_member_models', COALESCE(to_jsonb(t.default_team_member_models), '[]'::jsonb),
+      'budget_reset_at', to_char(t.budget_reset_at, utc.format),
+      'created_at', to_char(t.created_at, utc.format),
+      'updated_at', to_char(t.updated_at, utc.format),
       'litellm_model_table', (
-        SELECT (to_jsonb(m) - 'aliases') || jsonb_build_object('model_aliases', m.aliases)
+        SELECT (to_jsonb(m) - 'aliases') || jsonb_build_object(
+          'model_aliases', m.aliases,
+          'created_at', to_char(m.created_at, utc.format),
+          'updated_at', to_char(m.updated_at, utc.format)
+        )
         FROM "LiteLLM_ModelTable" m WHERE m.id = t.model_id
       ),
       'object_permission', (
@@ -45,7 +60,13 @@ SELECT
   (
     SELECT to_jsonb(tm) || jsonb_build_object(
       'litellm_budget_table', (
-        SELECT to_jsonb(b) || jsonb_build_object('allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb))
+        SELECT to_jsonb(b) || jsonb_build_object(
+          'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),
+          'budget_reset_at', to_char(b.budget_reset_at, utc.format),
+          'temp_budget_expiry', to_char(b.temp_budget_expiry, utc.format),
+          'created_at', to_char(b.created_at, utc.format),
+          'updated_at', to_char(b.updated_at, utc.format)
+        )
         FROM "LiteLLM_BudgetTable" b WHERE b.budget_id = tm.budget_id
       )
     )
@@ -54,8 +75,16 @@ SELECT
   (
     SELECT to_jsonb(o) || jsonb_build_object(
       'models', COALESCE(to_jsonb(o.models), '[]'::jsonb),
+      'created_at', to_char(o.created_at, utc.format),
+      'updated_at', to_char(o.updated_at, utc.format),
       'litellm_budget_table', (
-        SELECT to_jsonb(b) || jsonb_build_object('allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb))
+        SELECT to_jsonb(b) || jsonb_build_object(
+          'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),
+          'budget_reset_at', to_char(b.budget_reset_at, utc.format),
+          'temp_budget_expiry', to_char(b.temp_budget_expiry, utc.format),
+          'created_at', to_char(b.created_at, utc.format),
+          'updated_at', to_char(b.updated_at, utc.format)
+        )
         FROM "LiteLLM_BudgetTable" b WHERE b.budget_id = o.budget_id
       ),
       'object_permission', (
@@ -79,8 +108,16 @@ SELECT
   (
     SELECT to_jsonb(p) || jsonb_build_object(
       'models', COALESCE(to_jsonb(p.models), '[]'::jsonb),
+      'created_at', to_char(p.created_at, utc.format),
+      'updated_at', to_char(p.updated_at, utc.format),
       'litellm_budget_table', (
-        SELECT to_jsonb(b) || jsonb_build_object('allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb))
+        SELECT to_jsonb(b) || jsonb_build_object(
+          'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),
+          'budget_reset_at', to_char(b.budget_reset_at, utc.format),
+          'temp_budget_expiry', to_char(b.temp_budget_expiry, utc.format),
+          'created_at', to_char(b.created_at, utc.format),
+          'updated_at', to_char(b.updated_at, utc.format)
+        )
         FROM "LiteLLM_BudgetTable" b WHERE b.budget_id = p.budget_id
       ),
       'object_permission', (
@@ -101,3 +138,4 @@ SELECT
     )
     FROM "LiteLLM_ProjectTable" p WHERE p.project_id = $5
   ) AS "project_row: RawJson"
+FROM (SELECT 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"' AS format) AS utc

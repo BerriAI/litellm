@@ -3694,3 +3694,13 @@ async def test_a_video_pin_never_reaches_a_deployment_the_key_could_not_reach_by
     assert pinned_pool != {pinned} or pinned in await _reachable_with_some_caller_tags(router, inherited), (
         f"the pin reached {pinned} with key tags {inherited}, which no caller tags reach by ordinary routing"
     )
+
+
+def test_litellm_provisioned_tags_are_not_routing_tags() -> None:
+    from litellm.router_strategy.tag_based_routing import get_routing_tags_from_request_kwargs
+
+    request_kwargs: Final = {
+        "metadata": {"tags": ["region-b", "LITELLM_AI_TOOL:cursor:team:platform", "litellm:ai-tool:cursor"]}
+    }
+
+    assert tuple(get_routing_tags_from_request_kwargs(request_kwargs)) == ("region-b",)
