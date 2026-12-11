@@ -9,7 +9,12 @@ import { ModelMaxBudget, modelMaxBudgetToEntries } from "@/components/key_team_h
 interface UserBudgetDetailsProps {
   userData: Pick<
     UserInfoV2Response,
-    "max_budget" | "budget_duration" | "budget_limits" | "budget_limits_usage" | "model_max_budget" | "model_max_budget_usage"
+    | "max_budget"
+    | "budget_duration"
+    | "budget_limits"
+    | "budget_limits_usage"
+    | "model_max_budget"
+    | "model_max_budget_usage"
   >;
 }
 

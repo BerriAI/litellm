@@ -175,9 +175,8 @@ export function UserEditView({
   const { t } = useTranslation();
   const canEditPermissions = !isBulkEdit && isProxyAdminRole(userRole || "");
   const [unlimitedBudget, setUnlimitedBudget] = useState(false);
-  const [budgetLimits, setBudgetLimits] = useSeededState<BudgetWindowEntry[]>(
-    userData.user_id,
-    () => budgetLimitsToEntries(userData.user_info?.budget_limits),
+  const [budgetLimits, setBudgetLimits] = useSeededState<BudgetWindowEntry[]>(userData.user_id, () =>
+    budgetLimitsToEntries(userData.user_info?.budget_limits),
   );
   const [modelMaxBudget, setModelMaxBudget] = useSeededState<ModelMaxBudget>(
     userData.user_id,

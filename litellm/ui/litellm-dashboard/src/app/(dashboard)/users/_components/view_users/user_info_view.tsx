@@ -83,6 +83,28 @@ interface TeamOption {
 const shouldRefreshBudget = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
   user.rollover_max_budget != null || changes.rollover_max_budget !== undefined;
 
+const mergeUpdatedUserData = (
+  userData: UserInfoV2Response,
+  formValues: Partial<UserInfoV2Response>,
+  objectPermission: Record<string, unknown> | null,
+): UserInfoV2Response => ({
+  ...userData,
+  user_email: formValues.user_email ?? userData.user_email,
+  user_alias: formValues.user_alias ?? userData.user_alias,
+  user_role: formValues.user_role ?? userData.user_role,
+  models: formValues.models ?? userData.models,
+  max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
+  tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
+  rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
+  budget_duration: formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
+  budget_limits: formValues.budget_limits === undefined ? userData.budget_limits : formValues.budget_limits,
+  metadata: formValues.metadata ?? userData.metadata,
+  model_max_budget: formValues.model_max_budget ?? userData.model_max_budget,
+  object_permission: objectPermission
+    ? { ...userData.object_permission, ...objectPermission }
+    : userData.object_permission,
+});
+
 export default function UserInfoView({
   userId,
   onClose,
@@ -343,25 +365,9 @@ export default function UserInfoView({
       // Update local state with new values
       if (shouldRefreshBudget(userData, formValues)) {
         setUserData(await userGetInfoV2(accessToken, userData.user_id));
-      } else
-        setUserData({
-          ...userData,
-          user_email: formValues.user_email ?? userData.user_email,
-          user_alias: formValues.user_alias ?? userData.user_alias,
-          user_role: formValues.user_role ?? userData.user_role,
-          models: formValues.models ?? userData.models,
-          max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
-          tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
-          rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
-          budget_duration:
-            formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
-          budget_limits: formValues.budget_limits === undefined ? userData.budget_limits : formValues.budget_limits,
-          metadata: formValues.metadata ?? userData.metadata,
-          model_max_budget: formValues.model_max_budget ?? userData.model_max_budget,
-          object_permission: objectPermission
-            ? { ...userData.object_permission, ...objectPermission }
-            : userData.object_permission,
-        });
+      } else {
+        setUserData(mergeUpdatedUserData(userData, formValues, objectPermission));
+      }
 
       toast.success(t("users.userInfo.toasts.updated"));
       setIsEditing(false);

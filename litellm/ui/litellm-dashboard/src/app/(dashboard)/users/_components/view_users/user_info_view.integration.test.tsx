@@ -311,7 +311,9 @@ describe("UserInfoView add-to-team form", () => {
       await user.click(screen.getByRole("button", { name: /save changes/i }));
 
       await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
-      expect(mockUserUpdateUserCall.mock.calls[0][1].budget_limits).toEqual([{ budget_duration: "24h", max_budget: 30 }]);
+      expect(mockUserUpdateUserCall.mock.calls[0][1].budget_limits).toEqual([
+        { budget_duration: "24h", max_budget: 30 },
+      ]);
       expect(await screen.findByText(/\$30 per 24h/i)).toBeVisible();
 
       await user.click(screen.getByRole("button", { name: /edit settings/i }));
