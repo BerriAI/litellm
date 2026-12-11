@@ -4508,7 +4508,7 @@ async def _priced_chat_stream(
 
     return proxy_server.async_data_generator(
         response,
-        UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions", parent_otel_span=parent_otel_span),
+        UserAPIKeyAuth(api_key="<API_KEY>", request_route="/chat/completions", parent_otel_span=parent_otel_span),
         {"model": "priced/m", "metadata": metadata, "litellm_logging_obj": response.logging_obj},
         Request({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}, client_gone),
     )
@@ -4734,7 +4734,7 @@ def _logging_obj_with_a_success_log_held_until(
         messages=[{"role": "user", "content": "Repeat my phone number"}],
         stream=True,
         call_type=call_type,
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="held-success-log",
         function_id="held-success-log",
     )
@@ -4766,7 +4766,7 @@ async def test_a_failure_waiting_for_a_streams_success_log_leaves_the_logging_wo
                 "litellm_logging_obj": _logging_obj_with_a_success_log_held_until(success_log_done),
             },
             original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
         worker.ensure_initialized_and_enqueue(async_coroutine=unrelated_callback())
         await asyncio.wait_for(unrelated_callback_ran.wait(), timeout=2)
@@ -4834,7 +4834,7 @@ async def test_a_spend_row_hook_deferred_behind_a_streams_success_log_sees_what_
                 "litellm_logging_obj": _logging_obj_with_a_success_log_held_until(success_log_done),
             },
             original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
     finally:
         success_log_done.set()
@@ -4876,7 +4876,7 @@ async def test_a_spend_row_hook_deferred_behind_a_streams_success_log_still_runs
                 "litellm_logging_obj": _logging_obj_with_a_success_log_held_until(success_log_done),
             },
             original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
     )
     try:
@@ -4926,7 +4926,7 @@ async def _fail_while_a_success_log_is_held(
         await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
             request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
             original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
     finally:
         logging_obj.model_call_details.update(success_logged)
@@ -5064,7 +5064,7 @@ async def test_a_failure_while_a_streams_success_log_runs_retires_its_baseline_c
         await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
             request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
             original_exception=failure,
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
         await asyncio.sleep(0.1)
         retired_while_the_success_log_runs: Final = logging_obj.baseline_cache_context.invalidated
@@ -5112,7 +5112,7 @@ async def test_a_failure_waiting_past_the_logging_workers_timeout_still_runs_its
                 "litellm_logging_obj": _logging_obj_with_a_success_log_held_until(success_log_done),
             },
             original_exception=ValueError("callback crashed after the last event"),
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
         await asyncio.sleep(worker_timeout * 2)
         success_log_done.set()
@@ -5265,7 +5265,7 @@ async def _spend_logs_of_a_chat_stream_a_callback_failed_after(
         _PricedChatProvider(),
         [failing, gate, ProxyDBLogger(spend_writer=lambda: writer), success_logged],
         drained_on_disconnect=False,
-        request_metadata={"user_api_key": "sk-1"},
+        request_metadata={"user_api_key": "<API_KEY>"},
     )
     try:
         frames: Final = await asyncio.wait_for(_read_all(relayed), timeout=10)
@@ -5502,7 +5502,7 @@ async def test_refused_chat_stream_bills_its_failure_once_when_the_client_discon
     relayed: Final = _relayed_chat_stream(
         _deferred_chat_stream_logging_obj(spend_rows),
         UserAPIKeyAuth(
-            api_key="sk-1",
+            api_key="<API_KEY>",
             request_route="/chat/completions",
             budget_reservation={"reserved_cost": 0.01, "input_cost": 0.0001, "entries": []},
         ),
@@ -5586,7 +5586,7 @@ async def test_refused_messages_stream_still_logs_its_masked_failure_when_one_lo
 
     relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=provider(),
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
     )
@@ -5932,7 +5932,7 @@ async def test_messages_stream_bridged_to_the_responses_api_writes_no_failure_ro
         messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="crashed-bridged-stream",
         function_id="crashed-bridged-stream",
         dynamic_async_success_callbacks=[HeldSuccessRow()],
@@ -5956,7 +5956,7 @@ async def test_messages_stream_bridged_to_the_responses_api_writes_no_failure_ro
         model="gpt-5.4-mini",
         litellm_logging_obj=logging_obj,
     ).async_anthropic_sse_wrapper()
-    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
     if guardrail_parks_the_success_log:
         ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
             response=served, route_type="anthropic_messages", user_api_key_dict=user_api_key_dict, logging_obj=logging_obj
@@ -6038,7 +6038,7 @@ async def test_native_messages_stream_a_callback_crashes_after_its_last_event_fi
         messages=[{"role": "user", "content": "Repeat my phone number"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="crashed-native-stream",
         function_id="crashed-native-stream",
         dynamic_async_success_callbacks=[SuccessRow()],
@@ -6070,7 +6070,7 @@ async def test_native_messages_stream_a_callback_crashes_after_its_last_event_fi
         litellm_logging_obj=logging_obj, request_body={"model": "claude-sonnet-4-5", "stream": True}
     ).async_sse_wrapper(upstream())
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
-    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
     request_data: Final = {"model": "claude", "litellm_logging_obj": logging_obj}
     relayed: Final = proxy_logging.async_post_call_streaming_iterator_hook(
         response=served, user_api_key_dict=user_api_key_dict, request_data=request_data

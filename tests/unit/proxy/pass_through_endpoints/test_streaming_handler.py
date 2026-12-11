@@ -217,7 +217,7 @@ async def test_a_finished_messages_stream_counts_its_success_log_as_in_flight_un
         messages=[],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="success-log-in-flight",
         function_id="success-log-in-flight",
     )
@@ -241,7 +241,7 @@ async def test_a_finished_messages_stream_counts_its_success_log_as_in_flight_un
             request_body={"model": model, "stream": True},
             litellm_logging_obj=logger,
             endpoint_type=EndpointType.ANTHROPIC,
-            start_time=datetime.now(),
+            start_time=datetime(2026, 1, 1),
             passthrough_success_handler_obj=PassThroughEndpointLogging(),
             url_route="/v1/messages",
             route_streaming_logging=held_success_log,

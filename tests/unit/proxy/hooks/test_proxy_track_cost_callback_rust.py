@@ -234,7 +234,7 @@ async def test_a_failure_while_a_streams_success_log_runs_queues_its_row_only_on
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="acompletion",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="streamed",
         function_id="streamed",
     )
@@ -366,7 +366,7 @@ async def _native_rows_of_a_stream_a_hook_crashed_after(
         messages=[{"role": "user", "content": "Repeat my phone number"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id=call_id,
         function_id=call_id,
     )

@@ -19550,7 +19550,7 @@ def _messages_stream_logging_obj(callback: CustomLogger | None = None) -> LiteLL
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.datetime.now(),
+        start_time=datetime.datetime(2026, 1, 1),
         litellm_call_id="deferred-success-log-in-flight",
         function_id="deferred-success-log-in-flight",
         dynamic_async_success_callbacks=None if callback is None else [callback],
@@ -19577,7 +19577,7 @@ async def test_a_native_messages_stream_released_after_its_guardrails_counts_its
     ProxyBaseLLMRequestProcessing(data={"model": "claude-sonnet-4-5"})._arm_deferred_stream_dispatch(
         response=raw_stream(),
         route_type="anthropic_messages",
-        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-1"),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
         logging_obj=logging_obj,
     )
     logging_obj._deferred_stream_complete_args = (held_success_log(),)
@@ -19601,7 +19601,7 @@ async def test_a_stream_logged_after_its_deferred_guardrails_counts_its_success_
 
     await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
         captured_data={"model": "claude-sonnet-4-5", "metadata": {}},
-        captured_user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-1"),
+        captured_user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
         captured_logging_obj=logging_obj,
         assembled_response=litellm.ModelResponse(model="claude-sonnet-4-5"),
         cache_hit=False,

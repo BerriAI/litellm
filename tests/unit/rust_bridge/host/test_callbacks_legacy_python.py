@@ -600,7 +600,7 @@ async def test_a_finished_native_stream_counts_its_success_log_as_in_flight_unti
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.datetime.now(),
+        start_time=datetime.datetime(2026, 1, 1),
         litellm_call_id="native-success-log-in-flight",
         function_id="native-success-log-in-flight",
         dynamic_async_success_callbacks=[held],
@@ -614,9 +614,9 @@ async def test_a_finished_native_stream_counts_its_success_log_as_in_flight_unti
         {"type": "message_stop"},
     )
     chunks: Final = [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events]
-    now: Final = datetime.datetime.now()
+    stream_time: Final = datetime.datetime(2026, 1, 1)
 
-    legacy.stream_success(logger, "/v1/messages", "anthropic", {}, chunks, now, now, None, False)
+    legacy.stream_success(logger, "/v1/messages", "anthropic", {}, chunks, stream_time, stream_time, None, False)
     in_flight_once_the_stream_ended: Final = logger.stream_success_log_in_flight
     await asyncio.wait_for(held.started.wait(), timeout=2)
     in_flight_while_it_runs: Final = logger.stream_success_log_in_flight
