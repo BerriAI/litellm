@@ -1,7 +1,7 @@
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Annotated, Final
+from typing import Annotated, Final, Literal
 
 from fastapi import Depends, HTTPException
 from typing_extensions import assert_never
@@ -68,6 +68,14 @@ def submission_editor(caller: UserAPIKeyAuth) -> str | SkillMutationError:
 
 
 async def archive_writer(caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> UserAPIKeyAuth:
+    return await _charge_archive_request(caller, "publish")
+
+
+async def draft_scanner(caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> UserAPIKeyAuth:
+    return await _charge_archive_request(caller, "scan")
+
+
+async def _charge_archive_request(caller: UserAPIKeyAuth, operation: Literal["publish", "scan"]) -> UserAPIKeyAuth:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     error: Final = writer_error(caller)
@@ -75,16 +83,16 @@ async def archive_writer(caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_
         raise HTTPException(error.status, error.message)
     limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
     if not isinstance(limiter, ParallelRequestLimiterHook):
-        raise HTTPException(503, "Skills Hub publishing requires the default v3 rate limiter")
+        raise HTTPException(503, "Skills Hub requires the default v3 rate limiter")
     key_identity: Final = caller.api_key or caller.token
     identity: Final = (
         f"user:{caller.user_id}" if caller.user_id else f"key:{key_identity}" if key_identity else "local-admin"
     )
-    result: Final = await charge_skill_hub_publish(limiter, hashlib.sha256(identity.encode()).hexdigest())
+    bucket: Final = f"scan:{identity}" if operation == "scan" else identity
+    result: Final = await charge_skill_hub_publish(limiter, hashlib.sha256(bucket.encode()).hexdigest())
     if result["overall_code"] == "OVER_LIMIT":
-        raise HTTPException(
-            429, "Skills Hub allows 10 uploads or imports per minute per user", headers={"Retry-After": "60"}
-        )
+        actions: Final = "draft scans" if operation == "scan" else "uploads or imports"
+        raise HTTPException(429, f"Skills Hub allows 10 {actions} per minute per user", headers={"Retry-After": "60"})
     return caller
 
 
