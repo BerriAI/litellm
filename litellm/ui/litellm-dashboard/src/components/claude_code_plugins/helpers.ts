@@ -152,12 +152,20 @@ const parseGitHubSource = (
     return null;
   }
   const repoFull = `${org}/${repoBase}`;
-  const repoUrl = `https://github.com/${repoFull}`;
-  const repoPreview: SkillSourcePreview = {
-    parsed: { source: "github", repo: repoFull },
-    label: i18n.t("claudeCodePlugins.sources.githubRepo", { repo: repoFull }),
-    suggestedName: toKebabCase(repoBase),
-  };
+  const host = withoutWww(url.host);
+  const repoUrl = `${url.protocol}//${host}/${repoFull}`;
+  const repoPreview: SkillSourcePreview =
+    host === GITHUB_HOST
+      ? {
+          parsed: { source: "github", repo: repoFull },
+          label: i18n.t("claudeCodePlugins.sources.githubRepo", { repo: repoFull }),
+          suggestedName: toKebabCase(repoBase),
+        }
+      : {
+          parsed: { source: "url", url: repoUrl },
+          label: i18n.t("claudeCodePlugins.sources.gitRepo", { kind: "Git", url: repoUrl }),
+          suggestedName: toKebabCase(repoBase),
+        };
 
   const kind = parts[2];
   const location = kind === "tree" || kind === "blob" ? browserLocation(parts.slice(3), kind, ref, subPath) : undefined;
@@ -263,13 +271,23 @@ const parseArchiveSource = (url: URL): SkillSourcePreview => ({
   suggestedName: toKebabCase(lastSegment(url.pathname).replace(ZIP_ARCHIVE_REGEX, "")),
 });
 
+const PUBLIC_IMPORT_HOSTS = new Set([GITHUB_HOST, "gitlab.com", "skills.sh"]);
+
 const parseSkillImportUrl = (rawUrl: string): URL | null => {
   const url = parseRepoUrl(rawUrl);
-  if (!url) return null;
-  const host = withoutWww(url.host);
-  return [GITHUB_HOST, "skills.sh"].includes(host)
-    ? toUrl(`${url.protocol}//${host}${url.pathname}${url.search}${url.hash}`)
-    : null;
+  if (!url || ZIP_ARCHIVE_REGEX.test(url.pathname)) return null;
+  const host = withoutWww(url.hostname);
+  const isPublic = PUBLIC_IMPORT_HOSTS.has(host);
+  if (isPublic && url.port && url.port !== "443") return null;
+  if (pathSegments(url).length < 2) return null;
+  const normalizedHost = isPublic ? host : url.host;
+  return toUrl(`${url.protocol}//${normalizedHost}${url.pathname}${url.search}${url.hash}`);
+};
+
+export const isCustomGitImportHost = (rawUrl: string): boolean => {
+  const url = parseSkillImportUrl(rawUrl);
+  if (!url) return false;
+  return !PUBLIC_IMPORT_HOSTS.has(withoutWww(url.hostname));
 };
 
 export const requiresBrowserRefConfirmation = (preview: SkillSourcePreview | null | undefined, ref: string): boolean =>
@@ -286,7 +304,7 @@ export const availableSkillUrlModes = (rawUrl: string) => {
 };
 
 interface SkillImportSource {
-  selection: Pick<SkillImport, "url" | "skill" | "ref" | "path">;
+  selection: Pick<SkillImport, "url" | "skill" | "ref" | "path" | "git_host">;
   preview: SkillSourcePreview | null;
   skillFromUrl?: string;
 }
@@ -314,25 +332,44 @@ const parseDirectorySkillSource = (url: URL, path?: string, ref?: string): Skill
   }
 };
 
+const parseGitImportPreview = (
+  url: URL,
+  host: string,
+  options: { path?: string; ref?: string; gitHost?: "github" | "gitlab" | "" },
+): SkillSourcePreview | null => {
+  const { path, ref, gitHost } = options;
+  const isGitLabBrowser = /\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname);
+  if ((host === "gitlab.com" || isGitLabBrowser) && gitHost === "github") return null;
+  if (host === GITHUB_HOST && gitHost === "gitlab") return null;
+  if (host === GITHUB_HOST || gitHost === "github") return parseGitHubSource(url, path, ref, "portable");
+  if (isGitLabBrowser) return parseGitLabBrowserSource(url, path, ref);
+  return withGitRef(parseRawGitSource(url, path), ref);
+};
+
 export const parseSkillImportSource = (
   rawUrl: string,
   path?: string,
   ref?: string,
-  skill?: string,
+  selector?: string | { skill?: string; gitHost?: "github" | "gitlab" | "" },
 ): SkillImportSource | null => {
+  const skill = typeof selector === "string" ? selector : selector?.skill;
+  const gitHost = typeof selector === "string" ? undefined : selector?.gitHost;
   const url = parseSkillImportUrl(rawUrl);
   if (!url || url.search || url.hash) return null;
-  if (url.host === "skills.sh") return parseDirectorySkillSource(url, path, ref);
-  const preview = parseGitHubSource(url, path, ref, "portable");
+  const host = withoutWww(url.hostname);
+  if (host === "skills.sh") return gitHost === "gitlab" ? null : parseDirectorySkillSource(url, path, ref);
+  const preview = parseGitImportPreview(url, host, { path, ref, gitHost });
   if (!preview || (preview.fileFromUrl && preview.fileFromUrl !== "SKILL.md")) return null;
   const source = preview.parsed;
   const revision = source.sha ?? source.ref;
+  const customHost = !PUBLIC_IMPORT_HOSTS.has(host);
   return {
     selection: {
       url: source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href,
       ...(skill?.trim() ? { skill: skill.trim() } : {}),
       ...(revision ? { ref: revision } : {}),
       ...(source.path || preview.fileFromUrl ? { path: source.path ?? "" } : {}),
+      ...(customHost && gitHost ? { git_host: gitHost } : {}),
     },
     preview,
   };
@@ -358,7 +395,7 @@ export const parseSkillSource = (rawUrl: string, subPath?: string, ref?: string)
   if (host === GITHUB_HOST && ["tree", "blob"].includes(pathSegments(url)[2])) {
     return parseGitHubSource(url, subPath, ref);
   }
-  if (host === "gitlab.com" && /\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname)) {
+  if (/\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname)) {
     return parseGitLabBrowserSource(url, subPath, ref);
   }
   if (ZIP_ARCHIVE_REGEX.test(url.pathname)) {

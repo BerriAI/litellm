@@ -2271,6 +2271,8 @@
         "skill": "Match the name inside SKILL.md. If you also select a path, both must match. Clear this field to select by path only.",
         "skillFromUrl": "This skills.sh URL supplies the skill name. Change the URL to select a different skill.",
         "ref": "For browser URLs, match the ref in the URL, including any slashes. For clone URLs, choose a branch, tag, or 40-character commit SHA.",
+        "gitHost": "Choose GitLab (default for self-hosted URLs) or GitHub Enterprise so LiteLLM downloads the repository archive using the right API.",
+        "accessToken": "Optional read-only token used only for this download. LiteLLM never stores, logs, or returns it.",
         "sha256": "Optional SHA-256 digest for verifying the ZIP archive’s integrity.",
         "name": "Unique identifier in kebab-case format (e.g., my-skill)",
         "domain": "Top-level grouping in the Skills Hub (e.g., Productivity)",
@@ -2305,7 +2307,7 @@
         "zipTooLarge": "The ZIP file must be 10 MiB or smaller",
         "urlRequired": "Please enter a repository or zip archive URL",
         "browserRefRequired": "Enter the full Git ref from this URL, including any slashes, to confirm where the repository path starts",
-        "importUrlInvalid": "Use a public GitHub repository, tree or SKILL.md URL, or a skills.sh skill URL. Check the ref and remove query parameters and fragments.",
+        "importUrlInvalid": "Use an HTTPS GitHub, GitLab, self-hosted Git, or skills.sh URL. Check the ref and remove query parameters and fragments.",
         "subPathInvalid": "Subfolder must be a relative path like skills/my-skill (letters, numbers, dots, hyphens, underscores)",
         "sha256Invalid": "SHA-256 must be a 64-character hex digest",
         "nameRequired": "Please enter skill name",
@@ -2344,6 +2346,8 @@
         "skill": "Skill selector (optional)",
         "ref": "Git ref",
         "path": "Path (optional)",
+        "gitHost": "Git host API",
+        "accessToken": "Access token (optional)",
         "domain": "Domain (optional)",
         "namespace": "Namespace (optional)",
         "keywords": "Tags (optional)"
@@ -2355,8 +2359,12 @@
         "register": "Use the external source",
         "import": "Store a copy in LiteLLM"
       },
-      "urlStorageHint": "Store public GitHub or skills.sh content in LiteLLM, or let clients install from an external repository or archive. skills.sh links require a stored copy.",
-      "importHint": "Store a portable skill from public GitHub or skills.sh for downloads and installation across supported agents. Use a selector or path for repositories with several skills. Browser URLs supply their revision; repository URLs use HEAD unless you set a ref.",
+      "urlStorageHint": "Store a cached copy in LiteLLM from GitHub, GitLab, a self-hosted Git server, or skills.sh, or let clients install from an external repository or archive. skills.sh links require a stored copy.",
+      "gitHosts": {
+        "gitlab": "GitLab",
+        "github": "GitHub Enterprise"
+      },
+      "importHint": "Store a cached skill copy in LiteLLM from GitHub, GitLab, a self-hosted Git server, or skills.sh so clients download from LiteLLM directly. Use a selector or path for repositories with several skills. Browser URLs supply their revision; repository URLs use HEAD unless you set a ref.",
       "registerHint": "Register a Git repository, subfolder, or HTTPS ZIP for clients to install. LiteLLM stores the reference without downloading its contents.",
       "replaceHint": "Replace the published source with this reference. This removes the current managed archive and portable descriptor when published. Previous versions remain available.",
       "registryName": "Registry name",

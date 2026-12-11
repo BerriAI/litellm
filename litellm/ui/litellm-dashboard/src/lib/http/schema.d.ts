@@ -17213,7 +17213,7 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
         delete?: never;
@@ -38124,6 +38124,17 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -38144,7 +38155,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL
              */
             url: string;
             /**

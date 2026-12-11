@@ -21,6 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import {
   availableSkillUrlModes,
+  isCustomGitImportHost,
   parseSkillImportSource,
   parseSkillSource,
   requiresBrowserRefConfirmation,
@@ -46,6 +47,7 @@ const EDIT_SKILL_SOURCES = ["metadata", "upload", "replace"] as const;
 const SUBMISSION_SOURCES = ["metadata", "upload"] as const;
 const NEW_SKILL_SOURCES = ["upload", "register"] as const;
 const URL_SKILL_SOURCES = ["register", "import"] as const;
+const GIT_HOST_OPTIONS = ["gitlab", "github"] as const;
 
 const ADVANCED_FIELDS = [
   "authorName",
@@ -86,14 +88,58 @@ interface SkillSourceSelectorsProps {
   mode: "register" | "import" | "replace";
 }
 
+function SkillImportAuthFields({ form, sourceUrl }: { form: UseFormReturn<SkillFormValues>; sourceUrl: string }) {
+  const { t } = useTranslation();
+  const customImportHost = isCustomGitImportHost(sourceUrl);
+  return (
+    <>
+      {customImportHost && (
+        <FormField
+          key="gitHost"
+          control={form.control}
+          name="gitHost"
+          label={t("skills.addForm.neutralLabels.gitHost")}
+          description={t("skills.addForm.hints.gitHost")}
+        >
+          {({ value, onChange }) => (
+            <RadioGroup
+              value={value || "gitlab"}
+              onValueChange={onChange}
+              aria-label={t("skills.addForm.neutralLabels.gitHost")}
+              className="gap-3"
+            >
+              {GIT_HOST_OPTIONS.map((option) => (
+                <label key={option} className="flex items-center gap-2 text-sm">
+                  <RadioGroupItem value={option} />
+                  {t(`skills.addForm.gitHosts.${option}`)}
+                </label>
+              ))}
+            </RadioGroup>
+          )}
+        </FormField>
+      )}
+      <FormField
+        key="accessToken"
+        control={form.control}
+        name="accessToken"
+        label={t("skills.addForm.neutralLabels.accessToken")}
+        description={t("skills.addForm.hints.accessToken")}
+      >
+        {(field) => <Input {...field} type="password" autoComplete="off" />}
+      </FormField>
+    </>
+  );
+}
+
 function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
   const { t } = useTranslation();
   const sourceUrl = form.watch("url");
   const sourcePath = form.watch("path");
   const sourceRef = form.watch("ref");
+  const gitHost = form.watch("gitHost");
   const source =
     mode === "import"
-      ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef)
+      ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef, { gitHost })
       : { preview: parseSkillSource(sourceUrl, sourcePath, sourceRef), skillFromUrl: undefined };
   const sourcePreview = source?.preview;
   const needsRef = requiresBrowserRefConfirmation(sourcePreview, sourceRef);
@@ -132,6 +178,7 @@ function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
           )}
         </FormField>
       ))}
+      {mode === "import" && <SkillImportAuthFields form={form} sourceUrl={sourceUrl} />}
       <p className="text-sm text-muted-foreground">{t(`skills.addForm.${mode}Hint`)}</p>
       {displayPreview && (
         <p className="text-sm text-muted-foreground">
