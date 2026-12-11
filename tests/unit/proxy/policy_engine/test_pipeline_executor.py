@@ -2628,7 +2628,6 @@ async def test_pipeline_steps_are_counted_in_the_guardrail_prometheus_metrics(
             AlwaysFailGuardrail(guardrail_name="blocks"),
             HttpStatusGuardrail("outage", status_code=503),
             StreamScopedPassGuardrail(guardrail_name="stream-only", stream_scope="streaming"),
-            CustomGuardrail(guardrail_name="post-call-only", event_hook="post_call", default_on=True),
         ],
     )
 
@@ -2638,7 +2637,6 @@ async def test_pipeline_steps_are_counted_in_the_guardrail_prometheus_metrics(
             PipelineStep(guardrail="blocks", on_pass="next", on_fail="next"),
             PipelineStep(guardrail="outage", on_pass="next", on_fail="block", on_error="next"),
             PipelineStep(guardrail="stream-only", on_pass="next", on_fail="block"),
-            PipelineStep(guardrail="post-call-only", on_pass="next", on_fail="block"),
             PipelineStep(guardrail="not-configured", on_pass="next", on_fail="next"),
         ],
         mode="pre_call",

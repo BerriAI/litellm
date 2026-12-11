@@ -494,15 +494,7 @@ class PipelineExecutor:
 
             duration = time.perf_counter() - start_time
 
-            if record_metrics and (
-                outcome != "pass"
-                or _guardrail_accepts_step(
-                    step.guardrail,
-                    cast(Mapping[str, object], working_data),  # cast-ok: the request payload is str-keyed
-                    mode,
-                    is_stream=streaming_chunks is not None,
-                )
-            ):
+            if record_metrics:
                 _record_step_metrics(step.guardrail, outcome, original_exception, duration, mode)
 
             action = _pipeline_action_for_step(step, outcome, original_exception)
@@ -854,25 +846,6 @@ def _carry_working_guardrail_information(
     if recorded is existing:
         return
     _append_guardrail_information(request_data=request_data, entries=[e for e in recorded if e not in existing])
-
-
-def _guardrail_accepts_step(
-    guardrail_name: str,
-    data: Mapping[str, object],
-    mode: str,
-    *,
-    is_stream: bool,
-) -> bool:
-    """Whether the step's guardrail agrees to run on this request. A guardrail that declines
-    (wrong event hook, opted out by the request) returns from its hook without scanning,
-    which the step reports as a pass."""
-    callback: Final = PipelineExecutor.find_guardrail_callback(guardrail_name)
-    event_type: Final = _PIPELINE_EVENT_HOOKS.get(mode)
-    if callback is None or event_type is None:
-        return False
-    return callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # untyped data param
-        {**data, "stream": True} if is_stream else data, event_type
-    )
 
 
 def _step_metric_status(outcome: str, original_exception: Exception | None) -> tuple[str, str | None] | None:
