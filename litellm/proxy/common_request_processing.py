@@ -158,6 +158,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -199,6 +200,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayed_provider_specific_fields,
     sendable_headers,
     under_caller_headers,
+    with_notice_when_the_create_may_exist,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import (
     ATTEMPTED_FALLBACKS_HEADER,
@@ -1979,6 +1981,13 @@ def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-o
 
 def _safe_proxy_set_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
     return {name: str(value) for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
+
+
+def _with_notice_when_the_route_creates(
+    exc: ProxyException, error: Exception, route_type: str | None
+) -> ProxyException:
+    created: Final = None if route_type is None else NON_IDEMPOTENT_CREATES.get(route_type)
+    return exc if created is None else with_notice_when_the_create_may_exist(exc, error, created)
 
 
 def _openai_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -6018,14 +6027,18 @@ class ProxyBaseLLMRequestProcessing:
                 headers=safe_headers,
                 provider_specific_fields=provider_specific_fields,
             )
-        raise ProxyException(
-            message=redacted_client_message,
-            type=openai_error_type(failure, _code),
-            param=openai_error_param(failure),
-            openai_code=getattr(failure, "code", None),
-            code=_code,
-            provider_specific_fields=provider_specific_fields,
-            headers=safe_headers,
+        raise _with_notice_when_the_route_creates(
+            ProxyException(
+                message=redacted_client_message,
+                type=openai_error_type(failure, _code),
+                param=openai_error_param(failure),
+                openai_code=getattr(failure, "code", None),
+                code=_code,
+                provider_specific_fields=provider_specific_fields,
+                headers=safe_headers,
+            ),
+            e,
+            self.route_type,
         )
 
     _handle_llm_api_exception = handle_llm_api_exception

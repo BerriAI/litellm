@@ -7,7 +7,7 @@ import re
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
@@ -23,7 +23,7 @@ from litellm.constants import (
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
-from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.openai.common_utils import CreatedResource, create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
@@ -362,16 +362,26 @@ def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> Pr
     return exc
 
 
-_CREATE_MAY_EXIST_NOTICES: Final[Mapping[Literal["file", "batch"], str]] = MappingProxyType(
+_CREATE_MAY_EXIST_NOTICES: Final[Mapping[CreatedResource, str]] = MappingProxyType(
     {
         "file": "The provider may already have created this file, so check your newest files before you send it again",
         "batch": "The provider may already have created this batch, so check your newest batches before you send it again",
+        "video": (
+            "The provider may already have created this video, so check your newest videos before you send it again"
+        ),
+        "character": (
+            "The provider may already have created this character, so check your characters before you send it again"
+        ),
+        "container": (
+            "The provider may already have created this container, "
+            "so check your newest containers before you send it again"
+        ),
     }
 )
 
 
 def with_notice_when_the_create_may_exist(
-    exc: ProxyException, error: BaseException, created: Literal["file", "batch"]
+    exc: ProxyException, error: BaseException, created: CreatedResource
 ) -> ProxyException:
     if not create_may_already_exist(error):
         return exc

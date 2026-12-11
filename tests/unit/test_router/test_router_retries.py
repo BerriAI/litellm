@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 from collections.abc import Mapping
 from typing import Final
@@ -806,7 +807,15 @@ _CREATED_OBJECTS: Final = {
         "purpose": "batch",
         "status": "processed",
     },
+    **{
+        create: {"id": "video_abc", "object": "video", "status": "queued", "created_at": 1, "model": "sora-2"}
+        for create in ("video", "remix", "edit", "extension")
+    },
+    "character": {"id": "char_abc", "object": "character", "created_at": 1, "name": "c"},
+    "container": {"id": "cntr_abc", "object": "container", "created_at": 1, "status": "running", "name": "c"},
 }
+
+_CREATES: Final = ("batch", "file", "video", "remix", "edit", "extension", "character", "container")
 
 
 def _batch_router(api_bases: tuple[str, ...], num_retries: int, orders: tuple[int, ...] | None = None) -> Router:
@@ -834,18 +843,35 @@ _NO_FALLBACK_NOTE: Final = (
 
 
 async def _create(router: Router, create: str) -> object:
-    if create == "batch":
-        return await router.acreate_batch(
-            model="batch-primary",
-            completion_window="24h",
-            endpoint="/v1/chat/completions",
-            input_file_id="file-abc123",
-        )
-    return await router.acreate_file(
-        model="batch-primary",
-        file=("batch.jsonl", b'{"custom_id": "1", "body": {"model": "gpt-batch"}}\n', "application/jsonl"),
-        purpose="batch",
-    )
+    match create:
+        case "batch":
+            return await router.acreate_batch(
+                model="batch-primary",
+                completion_window="24h",
+                endpoint="/v1/chat/completions",
+                input_file_id="file-abc123",
+            )
+        case "file":
+            return await router.acreate_file(
+                model="batch-primary",
+                file=("batch.jsonl", b'{"custom_id": "1", "body": {"model": "gpt-batch"}}\n', "application/jsonl"),
+                purpose="batch",
+            )
+        case "video":
+            return await router.avideo_generation(model="batch-primary", prompt="a cat on a skateboard")
+        case "remix":
+            return await router.avideo_remix(model="batch-primary", video_id="video_abc", prompt="make it rain")
+        case "edit":
+            return await router.avideo_edit(model="batch-primary", video_id="video_abc", prompt="make it rain")
+        case "extension":
+            return await router.avideo_extension(
+                model="batch-primary", video_id="video_abc", prompt="keep going", seconds="4"
+            )
+        case "character":
+            return await router.avideo_create_character(model="batch-primary", name="c", video=io.BytesIO(b"x"))
+        case "container":
+            return await router.acreate_container(model="batch-primary", name="c")
+    pytest.fail(f"no create named {create}")
 
 
 @pytest.mark.parametrize(
@@ -853,7 +879,7 @@ async def _create(router: Router, create: str) -> object:
     [(2, 1), (0, 2)],
     ids=["retries", "order-fallback"],
 )
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", _CREATES)
 async def test_a_create_that_times_out_is_neither_retried_nor_sent_to_a_fallback(
     create: str,
     num_retries: int,
@@ -879,7 +905,25 @@ async def test_a_create_that_times_out_is_neither_retried_nor_sent_to_a_fallback
     ]
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", _CREATES)
+async def test_a_create_whose_connection_drops_after_the_send_is_not_retried(
+    create: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = f"https://router-{create}-dropped.test"
+    create_route: Final = respx_mock.post(url__startswith=api_base).mock(
+        side_effect=httpx.RemoteProtocolError("Server disconnected without sending a response.")
+    )
+
+    with pytest.raises(openai.APIError):
+        await _create(_batch_router((api_base,), num_retries=2), create)
+
+    assert create_route.call_count == 1
+
+
+@pytest.mark.parametrize("create", _CREATES)
 async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     create: str,
     respx_mock: respx.MockRouter,
@@ -901,7 +945,7 @@ async def test_a_create_that_times_out_on_a_retry_is_not_retried_again(
     assert create_route.call_count == 2
 
 
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", _CREATES)
 async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fallback(
     create: str,
     respx_mock: respx.MockRouter,
@@ -914,7 +958,7 @@ async def test_a_create_that_times_out_on_a_fallback_is_not_sent_to_the_next_fal
         for api_base, side_effect in zip(
             api_bases,
             (
-                httpx.ConnectError("connection refused"),
+                httpx.ConnectTimeout("no connection to the provider before the caller's timeout"),
                 httpx.ReadTimeout("the provider answered after the caller's timeout"),
                 httpx.Response(200, json=_CREATED_OBJECTS[create]),
             ),
@@ -971,7 +1015,7 @@ async def test_a_batch_create_that_times_out_on_a_fallback_raises_the_fallbacks_
     [(1, 1), (0, 2)],
     ids=["retries", "order-fallback"],
 )
-@pytest.mark.parametrize("create", ["batch", "file"])
+@pytest.mark.parametrize("create", _CREATES)
 async def test_a_create_that_timed_out_before_it_was_sent_is_still_retried_and_sent_to_a_fallback(
     create: str,
     num_retries: int,
@@ -991,8 +1035,33 @@ async def test_a_create_that_timed_out_before_it_was_sent_is_still_retried_and_s
 
     created: Final = await _create(_batch_router((api_base,) * orders, num_retries), create)
 
-    assert getattr(created, "id") == _CREATED_OBJECTS[create]["id"]
+    assert getattr(created, "object") == _CREATED_OBJECTS[create]["object"]
     assert create_route.call_count == 2
+
+
+async def _read(router: Router, read: str) -> object:
+    if read == "video":
+        return await router.avideo_status(model="batch-primary", video_id="video_abc")
+    return await router.aretrieve_container(model="batch-primary", container_id="cntr_abc")
+
+
+@pytest.mark.parametrize("read", ["video", "container"])
+async def test_a_read_that_times_out_beside_a_create_is_still_retried(
+    read: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _patch_asyncio_sleep(monkeypatch)
+    api_base: Final = f"https://router-{read}-read-timeout.test"
+    read_route: Final = respx_mock.get(url__startswith=api_base).mock(
+        return_value=httpx.Response(504, json={"error": {"message": "the gateway gave up waiting"}})
+    )
+
+    with pytest.raises(openai.APITimeoutError):
+        await _read(_batch_router((api_base,), num_retries=2), read)
+
+    assert read_route.call_count == 3
 
 
 def _one_deployment_router(model: str, api_base: str) -> Router:

@@ -6236,6 +6236,66 @@ class TestHandleLLMApiExceptionProviderOverload:
         assert original_exception.status_code == expected_status
 
 
+class TestHandleLLMApiExceptionCreateMayExist:
+    async def _invoke(self, exc: Exception, route_type: str, monkeypatch: pytest.MonkeyPatch) -> ProxyException:
+        processor: Final = ProxyBaseLLMRequestProcessing(data={})
+        processor.route_type = route_type
+        monkeypatch.setattr(litellm, "callbacks", [])
+
+        with pytest.raises(ProxyException) as raised:
+            await processor.handle_llm_api_exception(
+                e=exc,
+                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+                proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            )
+
+        return raised.value
+
+    @pytest.mark.parametrize(
+        ("route_type", "created"),
+        (
+            ("avideo_generation", "video"),
+            ("avideo_remix", "video"),
+            ("avideo_edit", "video"),
+            ("avideo_extension", "video"),
+            ("avideo_create_character", "character"),
+            ("acreate_container", "container"),
+        ),
+    )
+    async def test_a_create_that_timed_out_tells_the_caller_not_to_send_it_again(
+        self, route_type: str, created: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
+
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert f"The provider may already have created this {created}," in proxy_exc.message
+
+    @pytest.mark.parametrize(
+        ("route_type", "exc"),
+        (
+            pytest.param(
+                "avideo_status",
+                litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai"),
+                id="read-timeout",
+            ),
+            pytest.param(
+                "avideo_generation",
+                litellm.BadRequestError(message="prompt is required", model="sora-2", llm_provider="openai"),
+                id="create-rejected",
+            ),
+        ),
+    )
+    async def test_a_read_or_a_rejected_create_leaves_retries_to_the_caller(
+        self, route_type: str, exc: Exception, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert "x-should-retry" not in proxy_exc.headers
+        assert "may already have created" not in proxy_exc.message
+
+
 class TestHandleLLMApiExceptionFramingHeaders:
     """HTTP-framing headers on the provider exception must be stripped before the
     proxy builds its own response, or they conflict with the framing the proxy

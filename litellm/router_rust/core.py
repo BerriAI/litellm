@@ -121,7 +121,6 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
-    python_handler_name,
     realtime_session_refusal,
     reports_own_success,
     scoped_fallback_fields,
@@ -5465,7 +5464,7 @@ class _Driver:
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
         from litellm.router_utils.fallback_event_handlers import is_create_that_may_already_exist
 
-        return is_create_that_may_already_exist(python_handler_name(self._plan), error)
+        return is_create_that_may_already_exist(self._plan.handler, error)
 
     def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
         from litellm.router_utils.fallback_event_handlers import log_create_not_resent
