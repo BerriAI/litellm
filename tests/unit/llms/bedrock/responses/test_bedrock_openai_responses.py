@@ -591,3 +591,25 @@ class TestRemoteImageInlining:
         )
         assert [i.get("type") or i.get("role") for i in body["input"]] == ["message", "user"]
         assert body["input"][1]["content"] == [{"type": "input_image", "image_url": self._INLINED}]
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_breakpoint_keys_bedrock_rejects_are_trimmed_only_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, drop_params: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    catalog_row: Final = {"litellm_provider": "bedrock", "supports_prompt_cache_breakpoint": True}
+    monkeypatch.setattr(litellm, "model_cost", {MODEL: catalog_row})
+    marker: Final = {"mode": "explicit", "ttl": "30m"}
+    part: Final = {"type": "input_text", "text": "stable prefix", "prompt_cache_breakpoint": marker}
+
+    body: Final = _cfg().transform_responses_api_request(
+        model=MODEL,
+        input=[{"role": "user", "content": [part]}],
+        response_api_optional_request_params={},
+        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+        headers={},
+    )
+
+    sent: Final = {"mode": "explicit"} if drop_params else marker
+    assert body["input"] == [{"role": "user", "content": [{**part, "prompt_cache_breakpoint": sent}]}]
