@@ -179,43 +179,15 @@ describe("MCPDiscovery", () => {
     });
   });
 
-  it("keeps local servers searchable and enables selection only when the proxy supports stdio", async () => {
-    const local = { ...slackServer, name: "local", title: "Local server", transport: "stdio" };
-    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [githubServer, local], categories: [] });
-    const onSelectServer = vi.fn();
-    const { rerender } = render(
-      <MCPDiscovery {...defaultProps} stdioEnabled={false} onSelectServer={onSelectServer} />,
-    );
-
-    expect(await screen.findByRole("button", { name: "GitHub" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Local server" })).not.toBeInTheDocument();
-    await userEvent.type(screen.getByPlaceholderText("Search servers..."), "Local server");
-    const localButton = await screen.findByRole("button", { name: "Local server" });
-    expect(localButton).toBeDisabled();
-    expect(localButton).toHaveTextContent("Requires stdio");
-    rerender(<MCPDiscovery {...defaultProps} stdioEnabled onSelectServer={onSelectServer} />);
-    await userEvent.click(localButton);
-    expect(onSelectServer).toHaveBeenCalledWith(local);
-  });
-
-  it("opens the HTTP deployment setup when a local preset also supports a remote server", async () => {
-    const preset = {
-      ...slackServer,
-      transport: "stdio",
-      http_setup_url: "https://example.com/setup",
-    };
+  it("labels deployments that require a server URL before the admin selects one", async () => {
+    const preset = { ...githubServer, self_hosted: true, http_setup_url: "https://example.com/setup" };
     vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [preset], categories: [preset.category] });
     const onSelectServer = vi.fn();
-    const { rerender } = render(
-      <MCPDiscovery {...defaultProps} stdioEnabled={false} onSelectServer={onSelectServer} />,
-    );
+    render(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
     const choice = await screen.findByRole("button", { name: preset.title });
     expect(choice).toHaveTextContent("Your server URL required");
     await userEvent.click(choice);
-    expect(onSelectServer).toHaveBeenLastCalledWith({ ...preset, transport: "http", self_hosted: true });
-    rerender(<MCPDiscovery {...defaultProps} stdioEnabled onSelectServer={onSelectServer} />);
-    await userEvent.click(choice);
-    expect(onSelectServer).toHaveBeenLastCalledWith(preset);
+    expect(onSelectServer).toHaveBeenCalledWith(preset);
   });
 
   it("offers a custom-server escape hatch", async () => {

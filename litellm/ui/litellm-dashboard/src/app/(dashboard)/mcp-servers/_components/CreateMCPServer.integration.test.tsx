@@ -1995,60 +1995,23 @@ describe("CreateMCPServer", () => {
       fireEvent.change(secret, { target: { value: "example-secret" } });
       await userEvent.click(signIn);
       expect(oauthHook.start).toHaveBeenCalledOnce();
+      const connection = { url: slack.url, transport: "http", auth_type: "oauth2" };
       expect(oauthHook.getTemporaryPayload?.()).toMatchObject({
-        url: "https://mcp.slack.com/mcp",
-        transport: "http",
-        auth_type: "oauth2",
+        ...connection,
         credentials: { client_id: "example-client", client_secret: "example-secret" },
       });
       await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      const savedServer = {
+        ...connection,
+        server_name: "slack",
+        credentials: expect.objectContaining({ client_id: "example-client", scopes: slack.oauth_client!.scopes }),
+      };
       await waitFor(() =>
         expect(networking.createMCPServer).toHaveBeenCalledWith(
           defaultProps.accessToken,
-          expect.objectContaining({
-            server_name: "slack",
-            url: slack.url,
-            transport: "http",
-            auth_type: "oauth2",
-            credentials: expect.objectContaining({ client_id: "example-client", scopes: slack.oauth_client!.scopes }),
-          }),
+          expect.objectContaining(savedServer),
         ),
       );
-    });
-
-    it("starts a manual stdio preset with an empty command after another server was saved", async () => {
-      const local = {
-        name: "local",
-        title: "Local",
-        description: "",
-        category: "Other",
-        transport: "stdio",
-        command: "node",
-        args: ["old-server.js"],
-      };
-      const manual = {
-        name: "manual",
-        title: "Manual",
-        description: "",
-        category: "Other",
-        transport: "stdio",
-        manual_setup: true,
-      };
-      const { rerender } = render(<CreateMCPServer {...defaultProps} prefillData={local} />);
-      const label = "Stdio Configuration (JSON)";
-      expect(await screen.findByLabelText(label)).toHaveValue(
-        JSON.stringify({ command: "node", args: ["old-server.js"] }, null, 2),
-      );
-      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
-      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledOnce());
-      rerender(<CreateMCPServer {...defaultProps} isModalVisible={false} prefillData={local} />);
-      rerender(<CreateMCPServer {...defaultProps} prefillData={manual} />);
-      const config = await screen.findByLabelText(label);
-      expect(config).toHaveValue("");
-      fireEvent.change(config, { target: { value: "{}" } });
-      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
-      expect(await screen.findByText("Enter the command that launches this MCP server.")).toBeVisible();
-      expect(networking.createMCPServer).toHaveBeenCalledOnce();
     });
 
     it("reveals and focuses an invalid field after its settings have been collapsed", async () => {

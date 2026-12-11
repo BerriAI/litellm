@@ -47,7 +47,7 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 
@@ -74,6 +74,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
 )
+from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_enabled
 from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_DESCRIPTION,
     LITELLM_MCP_SERVER_NAME,
@@ -3476,21 +3477,48 @@ if MCP_AVAILABLE:
         "mcp_registry.json",
     )
 
-    _mcp_registry_cache: Mapping[str, Sequence[Mapping[str, str]]] | None = None
+    class _CatalogPreset(TypedDict):
+        name: ReadOnly[str]
+        title: ReadOnly[str]
+        description: ReadOnly[str]
+        category: ReadOnly[str]
+        transport: ReadOnly[str]
+        self_hosted: ReadOnly[NotRequired[bool]]
+        icon_url: ReadOnly[str | None]
+        registry_url: ReadOnly[str | None]
 
-    def _load_mcp_registry() -> Mapping[str, Sequence[Mapping[str, str]]]:
-        """Load the curated MCP registry from disk. Cached after first read."""
-        global _mcp_registry_cache
-        if _mcp_registry_cache is not None:
-            return _mcp_registry_cache
+    class _StdioLauncher(TypedDict):
+        name: ReadOnly[str]
+        command: ReadOnly[str]
+        args: ReadOnly[Sequence[str]]
+        env_vars: ReadOnly[Sequence[Mapping[str, object]]]
+
+    class _CatalogRegistry(TypedDict):
+        servers: ReadOnly[Sequence[_CatalogPreset]]
+        stdio_launchers: ReadOnly[NotRequired[Sequence[_StdioLauncher]]]
+
+    @functools.lru_cache(maxsize=1)
+    def _load_mcp_registry() -> _CatalogRegistry:
         try:
-            with open(_MCP_REGISTRY_PATH, "r") as f:
-                data: Mapping[str, Sequence[Mapping[str, str]]] = json.load(f)
-        except Exception as e:
+            with open(_MCP_REGISTRY_PATH) as f:
+                registry: Final[_CatalogRegistry] = json.load(f)
+        except (OSError, ValueError) as e:
             verbose_proxy_logger.warning("Failed to load MCP registry from %s: %s", _MCP_REGISTRY_PATH, e)
-            data = {"servers": []}
-        _mcp_registry_cache = data
-        return data
+            return {"servers": (), "stdio_launchers": ()}
+        return registry
+
+    def _with_stdio_launcher(server: _CatalogPreset, launcher: _StdioLauncher) -> Mapping[str, object]:
+        if not server.get("self_hosted"):
+            return {**server, **launcher}
+        return {
+            **launcher,
+            "title": server["title"],
+            "description": server["description"],
+            "category": server["category"],
+            "icon_url": server["icon_url"],
+            "registry_url": server["registry_url"],
+            "transport": "stdio",
+        }
 
     @router.get(
         "/discover",
@@ -3518,30 +3546,27 @@ if MCP_AVAILABLE:
             )
 
         registry: Final = _load_mcp_registry()
-        servers = registry.get("servers", [])
+        stdio_enabled: Final = is_mcp_stdio_enabled()
+        launchers: Final = (
+            {entry["name"]: entry for entry in registry.get("stdio_launchers", ())} if stdio_enabled else {}
+        )
+        available: Final = tuple(
+            server for server in registry["servers"] if stdio_enabled or server["transport"] != "stdio"
+        )
+        search: Final = (query or "").casefold()
 
-        # Apply query filter
-        if query:
-            query_lower: Final = query.lower()
-            servers = [
-                s
-                for s in servers
-                if query_lower in s.get("name", "").lower()
-                or query_lower in s.get("title", "").lower()
-                or query_lower in s.get("description", "").lower()
-            ]
-
-        # Apply category filter
-        if category:
-            servers = [s for s in servers if s.get("category", "") == category]
-
-        # Extract unique categories from the full list (before filtering)
-        all_servers: Final = registry.get("servers", [])
-        categories: Final = sorted(set(s.get("category", "Other") for s in all_servers))
+        def matches(server: _CatalogPreset) -> bool:
+            if category and server["category"] != category:
+                return False
+            return any(search in value.casefold() for value in (server["name"], server["title"], server["description"]))
 
         return {
-            "servers": servers,
-            "categories": categories,
+            "servers": [
+                _with_stdio_launcher(server, launcher) if (launcher := launchers.get(server["name"])) else server
+                for server in available
+                if matches(server)
+            ],
+            "categories": sorted({server["category"] for server in available}),
             "oauth_callback_url": f"{get_request_base_url(request)}/callback",
         }
 

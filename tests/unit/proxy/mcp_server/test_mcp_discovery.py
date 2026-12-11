@@ -22,9 +22,7 @@ class TestMCPRegistryFile:
         )
 
     def test_registry_file_exists(self, registry_path):
-        assert os.path.exists(
-            registry_path
-        ), f"Registry file not found at {registry_path}"
+        assert os.path.exists(registry_path), f"Registry file not found at {registry_path}"
 
     def test_registry_file_is_valid_json(self, registry_path):
         with open(registry_path, "r") as f:
@@ -41,33 +39,32 @@ class TestMCPRegistryFile:
         required_fields = ["name", "title", "description", "category", "transport"]
         for server in servers:
             for field in required_fields:
-                assert (
-                    field in server
-                ), f"Server {server.get('name', '?')} missing field '{field}'"
+                assert field in server, f"Server {server.get('name', '?')} missing field '{field}'"
 
     def test_registry_server_names_are_unique(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = [s["name"] for s in data["servers"]]
-        assert len(names) == len(
-            set(names)
-        ), f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
+        assert len(names) == len(set(names)), (
+            f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
+        )
 
     def test_registry_transport_values_are_valid(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         valid_transports = {"stdio", "http", "sse"}
         for server in data["servers"]:
-            assert (
-                server["transport"] in valid_transports
-            ), f"Server {server['name']} has invalid transport '{server['transport']}'"
+            assert server["transport"] in valid_transports, (
+                f"Server {server['name']} has invalid transport '{server['transport']}'"
+            )
 
-    def test_stdio_servers_have_a_launch_command_or_require_custom_setup(self, registry_path):
-        with open(registry_path, "r") as f:
-            data = json.load(f)
-        for server in data["servers"]:
-            if server["transport"] == "stdio":
-                assert bool(server.get("command")) != bool(server.get("manual_setup")), server["name"]
+    def test_local_launchers_belong_to_catalog_presets(self, registry_path: str) -> None:
+        with open(registry_path) as f:
+            registry: Final = json.load(f)
+        names: Final = {server["name"] for server in registry["servers"]}
+        for launcher in registry["stdio_launchers"]:
+            assert launcher["name"] in names
+            assert launcher["command"]
 
     def test_http_servers_provide_an_endpoint_or_deployment_instructions(self, registry_path):
         with open(registry_path, "r") as f:
@@ -109,9 +106,7 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
-        parallel_search: Final = next(
-            server for server in data["servers"] if server["name"] == "parallel_search"
-        )
+        parallel_search: Final = next(server for server in data["servers"] if server["name"] == "parallel_search")
         # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
         # https://docs.parallel.ai/integrations/mcp/search-mcp
         assert parallel_search["url"] == "https://search.parallel.ai/mcp"
@@ -133,7 +128,7 @@ class TestMCPRegistryFile:
             data = json.load(f)
         entry: Final = next(s for s in data["servers"] if s["name"] == "microsoft_365")
         assert entry["transport"] == "http"
-        assert entry["url"].endswith("/mcp")
+        assert entry["self_hosted"] and entry["http_setup_url"]
         assert entry["category"] == "Productivity"
         assert "ms-365-mcp-server" in entry["registry_url"]
 
@@ -142,9 +137,7 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data = json.load(f)
         proxy_dir: Final = os.path.dirname(registry_path)
-        source_logos_dir: Final = os.path.join(
-            proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos"
-        )
+        source_logos_dir: Final = os.path.join(proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos")
         bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:

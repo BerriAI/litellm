@@ -6,7 +6,10 @@ import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
 import { catalogServerDraft } from "./catalogServerDraft";
 
 const path = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../../../proxy/mcp_registry.json");
-const { servers } = JSON.parse(readFileSync(path, "utf8")) as { servers: DiscoverableMCPServer[] };
+const { servers, stdio_launchers } = JSON.parse(readFileSync(path, "utf8")) as {
+  servers: DiscoverableMCPServer[];
+  stdio_launchers: Pick<DiscoverableMCPServer, "name" | "command" | "args" | "env_vars">[];
+};
 
 describe("bundled discovery presets", () => {
   it.each(servers.filter((server) => server.transport !== "stdio"))(
@@ -23,17 +26,12 @@ describe("bundled discovery presets", () => {
     },
   );
 
-  it.each(servers.filter((server) => server.command))("$name supplies the stdio launch configuration", (server) => {
-    const draft = catalogServerDraft(server);
+  it.each(stdio_launchers)("$name supplies the stdio launch configuration", (server) => {
+    const preset = servers.find((entry) => entry.name === server.name)!;
+    const draft = catalogServerDraft({ ...preset, ...server, transport: "stdio" });
     const config = JSON.parse(String(draft.stdio_config));
     expect(config.command).toBe(server.command);
     expect(config.args).toEqual(server.args);
     expect(Object.keys(config.env ?? {})).toEqual((server.env_vars ?? []).map((variable) => variable.name));
-  });
-
-  it.each(servers.filter((server) => server.manual_setup))("$name asks for its custom command", (server) => {
-    const draft = catalogServerDraft(server);
-    expect(draft.transport).toBe("stdio");
-    expect(draft.stdio_config).toBeUndefined();
   });
 });

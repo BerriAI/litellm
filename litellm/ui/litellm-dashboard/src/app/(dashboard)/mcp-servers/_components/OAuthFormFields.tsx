@@ -82,6 +82,45 @@ const UpstreamResourceField: React.FC = () => {
   );
 };
 
+function OAuthSignIn({
+  oauthFlow,
+  isEditing,
+  providerName,
+}: Pick<OAuthFormFieldsProps, "isEditing" | "providerName"> & { oauthFlow: OAuthFlowStatus }) {
+  const { t } = useTranslation();
+  const authorizeLabel = () => {
+    if (oauthFlow.status === "authorizing") return t("mcpServers.oauthFormFields.interactive.authorize.authorizing");
+    if (oauthFlow.status === "exchanging") return t("mcpServers.oauthFormFields.interactive.authorize.exchanging");
+    return providerName
+      ? t("mcpServers.createMcpServer.signInProvider", { name: providerName })
+      : t("mcpServers.oauthFormFields.interactive.authorize.start");
+  };
+  return (
+    <div className="rounded-lg border border-dashed border-border p-4 space-y-2">
+      <p className="text-sm text-muted-foreground">
+        {isEditing
+          ? t("mcpServers.oauthFormFields.interactive.authorize.description")
+          : t("mcpServers.createMcpServer.signInDescription")}
+      </p>
+      <Button
+        variant="secondary"
+        onClick={oauthFlow.startOAuthFlow}
+        disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
+      >
+        {authorizeLabel()}
+      </Button>
+      {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
+      {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
+        <p className="text-sm text-success">
+          {t("mcpServers.oauthFormFields.interactive.authorize.success", {
+            expiresIn: oauthFlow.tokenResponse.expires_in ?? "?",
+          })}
+        </p>
+      )}
+    </div>
+  );
+}
+
 const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
   isM2M,
   isEditing = false,
@@ -134,13 +173,6 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
       )}
     </MountedFormField>
   );
-  const authorizeLabel = () => {
-    if (oauthFlow?.status === "authorizing") return t("mcpServers.oauthFormFields.interactive.authorize.authorizing");
-    if (oauthFlow?.status === "exchanging") return t("mcpServers.oauthFormFields.interactive.authorize.exchanging");
-    return providerName
-      ? t("mcpServers.createMcpServer.signInProvider", { name: providerName })
-      : t("mcpServers.oauthFormFields.interactive.authorize.start");
-  };
   const interactiveClientFields = (
     <>
       <MountedFormField
@@ -463,30 +495,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
             </>
           )}
           {isEditing && interactiveOptions}
-          {oauthFlow && (
-            <div className="rounded-lg border border-dashed border-border p-4 space-y-2">
-              <p className="text-sm text-muted-foreground">
-                {isEditing
-                  ? t("mcpServers.oauthFormFields.interactive.authorize.description")
-                  : t("mcpServers.createMcpServer.signInDescription")}
-              </p>
-              <Button
-                variant="secondary"
-                onClick={oauthFlow.startOAuthFlow}
-                disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
-              >
-                {authorizeLabel()}
-              </Button>
-              {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
-              {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
-                <p className="text-sm text-success">
-                  {t("mcpServers.oauthFormFields.interactive.authorize.success", {
-                    expiresIn: oauthFlow.tokenResponse.expires_in ?? "?",
-                  })}
-                </p>
-              )}
-            </div>
-          )}
+          {oauthFlow && <OAuthSignIn oauthFlow={oauthFlow} isEditing={isEditing} providerName={providerName} />}
           {!isEditing && interactiveOptions}
         </>
       )}

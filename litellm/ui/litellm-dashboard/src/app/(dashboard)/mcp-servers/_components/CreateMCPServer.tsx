@@ -545,10 +545,12 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     setTransportType(value);
     // Clear fields that are not relevant for the selected transport
     if (value === TRANSPORT.STDIO) {
-      setFieldsValue(form, { url: undefined, spec_path: undefined, auth_type: undefined, credentials: undefined });
+      const remoteFields = { url: undefined, spec_path: undefined, auth_type: undefined, credentials: undefined };
+      setFieldsValue(form, remoteFields);
     } else {
       const inactiveUrl = value === TRANSPORT.OPENAPI ? "url" : "spec_path";
-      setFieldsValue(form, { [inactiveUrl]: undefined, command: undefined, args: undefined, env: undefined });
+      const unusedFields = { [inactiveUrl]: undefined, command: undefined, args: undefined, env: undefined };
+      setFieldsValue(form, unusedFields);
     }
     if (transportType === TRANSPORT.STDIO && prefillData?.transport === value && catalogDraft) {
       setFieldsValue(form, {
@@ -925,27 +927,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
                     {/* Stdio Configuration - only show for stdio transport */}
                     {transportType === "stdio" && !stdioEnabled && <StdioDisabledBanner />}
-                    {transportType === "stdio" && prefillData?.manual_setup && (
-                      <p className="text-sm text-muted-foreground">
-                        {t("mcpServers.createMcpServer.manualStdio")}{" "}
-                        {prefillData.registry_url && (
-                          <a
-                            href={prefillData.registry_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-info underline"
-                          >
-                            {t("mcpServers.createMcpServer.appSetup")}
-                          </a>
-                        )}
-                      </p>
-                    )}
                     <StdioConfiguration
                       isVisible={transportType === "stdio"}
                       catalogTemplate={
                         typeof catalogDraft?.stdio_config === "string" ? catalogDraft.stdio_config : undefined
                       }
-                      manualSetup={prefillData?.manual_setup}
                     />
                   </div>
 

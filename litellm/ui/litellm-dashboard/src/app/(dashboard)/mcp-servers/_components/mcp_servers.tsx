@@ -445,7 +445,6 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onImported={() => refetch()}
         />
         <MCPDiscovery
-          stdioEnabled={stdioEnabled === true}
           isVisible={isDiscoveryVisible}
           onClose={() => setDiscoveryVisible(false)}
           onSelectServer={(server: DiscoverableMCPServer) => {

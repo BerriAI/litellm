@@ -56,11 +56,6 @@
       "category": "Developer Tools",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
       "transport": "http",
-      "command": "npx",
-      "args": ["-y", "@sentry/mcp-server"],
-      "env_vars": [
-        {"name": "SENTRY_ACCESS_TOKEN", "description": "Sentry Access Token", "secret": true}
-      ],
       "url": "https://mcp.sentry.dev/mcp",
       "auth_type": "oauth2"
     },
@@ -72,26 +67,9 @@
       "category": "Communication",
       "registry_url": null,
       "transport": "http",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-slack"],
-      "env_vars": [
-        {"name": "SLACK_BOT_TOKEN", "description": "Slack Bot User OAuth Token", "secret": true},
-        {"name": "SLACK_TEAM_ID", "description": "Slack Team/Workspace ID", "secret": false}
-      ],
       "url": "https://mcp.slack.com/mcp",
       "auth_type": "oauth2",
       "oauth_client": {"setup_url": "https://docs.slack.dev/ai/slack-mcp-server/", "scopes": ["channels:read"]}
-    },
-    {
-      "name": "discord",
-      "title": "Discord",
-      "description": "Discord server management, messaging, and bot integration",
-      "icon_url": "https://cdn.simpleicons.org/discord",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "env_vars": [],
-      "manual_setup": true
     },
     {
       "name": "postgresql",
@@ -100,11 +78,9 @@
       "icon_url": "https://cdn.simpleicons.org/postgresql",
       "category": "Databases",
       "registry_url": null,
-      "transport": "stdio",
-      "http_setup_url": "https://mcp-toolbox.dev/integrations/postgres/prebuilt-configs/postgresql/",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-postgres", "<PostgreSQL URL without a password>"],
-      "env_vars": []
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://mcp-toolbox.dev/integrations/postgres/prebuilt-configs/postgresql/"
     },
     {
       "name": "sqlite",
@@ -113,11 +89,9 @@
       "icon_url": "https://cdn.simpleicons.org/sqlite",
       "category": "Databases",
       "registry_url": null,
-      "transport": "stdio",
-      "http_setup_url": "https://mcp-toolbox.dev/integrations/sqlite/prebuilt-configs/sqlite/",
-      "command": "uvx",
-      "args": ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "<Database file path>"],
-      "env_vars": []
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://mcp-toolbox.dev/integrations/sqlite/prebuilt-configs/sqlite/"
     },
     {
       "name": "mysql",
@@ -126,10 +100,9 @@
       "icon_url": "https://cdn.simpleicons.org/mysql",
       "category": "Databases",
       "registry_url": null,
-      "transport": "stdio",
-      "http_setup_url": "https://mcp-toolbox.dev/integrations/mysql/prebuilt-configs/mysql/",
-      "env_vars": [],
-      "manual_setup": true
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://mcp-toolbox.dev/integrations/mysql/prebuilt-configs/mysql/"
     },
     {
       "name": "mongodb",
@@ -141,12 +114,7 @@
       "transport": "http",
       "url": "https://mcp.mongodb.com",
       "auth_type": "oauth2",
-      "oauth_client": {"setup_url": "https://www.mongodb.com/docs/mcp-server/get-started/", "scopes": []},
-      "command": "npx",
-      "args": ["-y", "mongodb-mcp-server", "--readOnly"],
-      "env_vars": [
-        {"name": "MDB_MCP_CONNECTION_STRING", "description": "MongoDB connection string", "secret": true}
-      ]
+      "oauth_client": {"setup_url": "https://www.mongodb.com/docs/mcp-server/get-started/", "scopes": []}
     },
     {
       "name": "redis",
@@ -155,13 +123,9 @@
       "icon_url": "https://cdn.simpleicons.org/redis",
       "category": "Databases",
       "registry_url": null,
-      "transport": "stdio",
-      "http_setup_url": "https://github.com/redis/mcp-redis#transports",
-      "command": "uvx",
-      "args": ["redis-mcp-server", "--host", "<Redis host>", "--port", "<Redis port>"],
-      "env_vars": [
-        {"name": "REDIS_PWD", "description": "Redis password, or remove if unused", "secret": true}
-      ]
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/redis/mcp-redis#transports"
     },
     {
       "name": "snowflake",
@@ -170,15 +134,9 @@
       "icon_url": "https://cdn.simpleicons.org/snowflake",
       "category": "Databases",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Snowflake-Labs%2Fmcp",
-      "transport": "stdio",
-      "http_setup_url": "https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp",
-      "command": "uvx",
-      "args": ["snowflake-labs-mcp", "--service-config-file", "<Service configuration file>"],
-      "env_vars": [
-        {"name": "SNOWFLAKE_ACCOUNT", "description": "Snowflake account identifier (e.g., xy12345.us-east-1)", "secret": false},
-        {"name": "SNOWFLAKE_USER", "description": "Snowflake username", "secret": false},
-        {"name": "SNOWFLAKE_PASSWORD", "description": "Snowflake password", "secret": true}
-      ]
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
     },
     {
       "name": "notion",
@@ -260,20 +218,9 @@
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Softeria%2Fms-365-mcp-server",
       "self_hosted": true,
       "transport": "http",
-      "url": "http://localhost:3000/mcp",
+      "http_setup_url": "https://github.com/Softeria/ms-365-mcp-server#2-oauth-authorization-code-flow-http-mode-only",
       "env_vars": [],
       "auth_type": "oauth2"
-    },
-    {
-      "name": "obsidian",
-      "title": "Obsidian",
-      "description": "Read, search, and manage Obsidian vault notes and files",
-      "icon_url": "https://cdn.simpleicons.org/obsidian",
-      "category": "Productivity",
-      "registry_url": null,
-      "transport": "stdio",
-      "env_vars": [],
-      "manual_setup": true
     },
     {
       "name": "brave_search",
@@ -282,13 +229,9 @@
       "icon_url": "https://cdn.simpleicons.org/brave",
       "category": "Search",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.brave%2Fbrave-search-mcp-server",
-      "transport": "stdio",
-      "http_setup_url": "https://github.com/brave/brave-search-mcp-server#configuration",
-      "command": "npx",
-      "args": ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"],
-      "env_vars": [
-        {"name": "BRAVE_API_KEY", "description": "Brave Search API Key", "secret": true}
-      ]
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/brave/brave-search-mcp-server#configuration"
     },
     {
       "name": "exa",
@@ -327,29 +270,15 @@
       "auth_type": "oauth2"
     },
     {
-      "name": "puppeteer",
-      "title": "Puppeteer",
-      "description": "Browser automation, web scraping, and screenshot capture",
-      "icon_url": "https://cdn.simpleicons.org/puppeteer",
-      "category": "Web & Browser",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-puppeteer"],
-      "env_vars": []
-    },
-    {
       "name": "playwright",
       "title": "Playwright",
       "description": "Browser automation and testing with Playwright",
       "icon_url": "https://raw.githubusercontent.com/microsoft/playwright/2f6148bcd1a96ec687d55ce08645fc6315b1514e/packages/recorder/public/playwright-logo.svg",
       "category": "Web & Browser",
       "registry_url": null,
-      "transport": "stdio",
-      "http_setup_url": "https://github.com/microsoft/playwright-mcp#standalone-mcp-server",
-      "command": "npx",
-      "args": ["-y", "@playwright/mcp"],
-      "env_vars": []
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/microsoft/playwright-mcp#standalone-mcp-server"
     },
     {
       "name": "browserbase",
@@ -372,14 +301,7 @@
       "registry_url": null,
       "transport": "http",
       "url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
-      "auth_type": "oauth2",
-      "command": "uvx",
-      "args": ["awslabs.aws-api-mcp-server"],
-      "env_vars": [
-        {"name": "AWS_ACCESS_KEY_ID", "description": "AWS Access Key ID", "secret": true},
-        {"name": "AWS_SECRET_ACCESS_KEY", "description": "AWS Secret Access Key", "secret": true},
-        {"name": "AWS_REGION", "description": "AWS Region (e.g., us-east-1)", "secret": false}
-      ]
+      "auth_type": "oauth2"
     },
     {
       "name": "cloudflare",
@@ -400,22 +322,9 @@
       "icon_url": "https://cdn.simpleicons.org/files",
       "category": "System",
       "registry_url": null,
-      "transport": "stdio",
-      "http_setup_url": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem#streamable-http",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "<Allowed directory>"],
-      "env_vars": []
-    },
-    {
-      "name": "docker",
-      "title": "Docker",
-      "description": "Manage Docker containers, images, and networks",
-      "icon_url": "https://cdn.simpleicons.org/docker",
-      "category": "System",
-      "registry_url": null,
-      "transport": "stdio",
-      "env_vars": [],
-      "manual_setup": true
+      "transport": "http",
+      "self_hosted": true,
+      "http_setup_url": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem#streamable-http"
     },
     {
       "name": "stripe",
@@ -430,25 +339,15 @@
       "env_vars": []
     },
     {
-      "name": "shopify",
-      "title": "Shopify",
-      "description": "Manage Shopify stores, products, orders, and customers",
-      "icon_url": "https://cdn.simpleicons.org/shopify",
-      "category": "E-Commerce",
-      "registry_url": null,
-      "transport": "stdio",
-      "env_vars": [],
-      "manual_setup": true
-    },
-    {
       "name": "twilio",
       "title": "Twilio",
-      "description": "Use your configured Twilio Labs MCP launcher to access Twilio services",
+      "description": "Search Twilio tools and manage connected accounts, phone numbers, and messaging services.",
       "icon_url": "/ui/assets/logos/twilio.svg",
       "category": "Communication",
-      "registry_url": "https://github.com/twilio-labs/mcp",
-      "transport": "stdio",
-      "manual_setup": true,
+      "registry_url": "https://www.twilio.com/docs/ai/mcp",
+      "transport": "http",
+      "url": "https://mcp.twilio.com/mcp",
+      "auth_type": "oauth2",
       "env_vars": []
     },
     {
@@ -462,6 +361,93 @@
       "env_vars": [],
       "url": "https://mcp.supabase.com/mcp",
       "auth_type": "oauth2"
+    }
+  ],
+  "stdio_launchers": [
+    {
+      "name": "aws",
+      "command": "uvx",
+      "args": ["awslabs.aws-api-mcp-server"],
+      "env_vars": [
+        {"name": "AWS_ACCESS_KEY_ID", "description": "AWS Access Key ID", "secret": true},
+        {"name": "AWS_SECRET_ACCESS_KEY", "description": "AWS Secret Access Key", "secret": true},
+        {"name": "AWS_REGION", "description": "AWS Region (e.g., us-east-1)", "secret": false}
+      ]
+    },
+    {
+      "name": "mongodb",
+      "command": "npx",
+      "args": ["-y", "mongodb-mcp-server", "--readOnly"],
+      "env_vars": [
+        {"name": "MDB_MCP_CONNECTION_STRING", "description": "MongoDB connection string", "secret": true}
+      ]
+    },
+    {
+      "name": "slack",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-slack"],
+      "env_vars": [
+        {"name": "SLACK_BOT_TOKEN", "description": "Slack Bot User OAuth Token", "secret": true},
+        {"name": "SLACK_TEAM_ID", "description": "Slack Team/Workspace ID", "secret": false}
+      ]
+    },
+    {
+      "name": "sentry",
+      "command": "npx",
+      "args": ["-y", "@sentry/mcp-server"],
+      "env_vars": [
+        {"name": "SENTRY_ACCESS_TOKEN", "description": "Sentry Access Token", "secret": true}
+      ]
+    },
+    {
+      "name": "postgresql",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "<PostgreSQL URL without a password>"],
+      "env_vars": []
+    },
+    {
+      "name": "sqlite",
+      "command": "uvx",
+      "args": ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "<Database file path>"],
+      "env_vars": []
+    },
+    {
+      "name": "redis",
+      "command": "uvx",
+      "args": ["redis-mcp-server", "--host", "<Redis host>", "--port", "<Redis port>"],
+      "env_vars": [
+        {"name": "REDIS_PWD", "description": "Redis password, or remove if unused", "secret": true}
+      ]
+    },
+    {
+      "name": "snowflake",
+      "command": "uvx",
+      "args": ["snowflake-labs-mcp", "--service-config-file", "<Service configuration file>"],
+      "env_vars": [
+        {"name": "SNOWFLAKE_ACCOUNT", "description": "Snowflake account identifier (e.g., xy12345.us-east-1)", "secret": false},
+        {"name": "SNOWFLAKE_USER", "description": "Snowflake username", "secret": false},
+        {"name": "SNOWFLAKE_PASSWORD", "description": "Snowflake password", "secret": true}
+      ]
+    },
+    {
+      "name": "brave_search",
+      "command": "npx",
+      "args": ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"],
+      "env_vars": [
+        {"name": "BRAVE_API_KEY", "description": "Brave Search API Key", "secret": true}
+      ]
+    },
+    {
+      "name": "playwright",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp"],
+      "env_vars": []
+    },
+    {
+      "name": "filesystem",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "<Allowed directory>"],
+      "env_vars": []
     }
   ]
 }
