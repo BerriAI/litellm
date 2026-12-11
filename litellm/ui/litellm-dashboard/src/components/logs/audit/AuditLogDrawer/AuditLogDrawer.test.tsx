@@ -101,6 +101,54 @@ describe("AuditLogDrawer", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it("should show a list-valued update whole instead of diffing it by index", () => {
+    const entry = { id: "env_credential_login", ignore: { ignored_by: "admin" } };
+    render(
+      <AuditLogDrawer
+        {...defaultProps}
+        log={{ ...baseLog, table_name: "LiteLLM_UISettings", before_value: [entry], updated_values: [entry, entry] }}
+      />,
+    );
+
+    expect(within(blockNamed("Before")).getByText(/^\[\s+\{\s+"id": "env_credential_login"/)).toBeInTheDocument();
+    expect(within(blockNamed("After")).getAllByText(/env_credential_login/)).toHaveLength(1);
+  });
+
+  it("should show an empty list as an empty list next to the list it became", () => {
+    render(
+      <AuditLogDrawer
+        {...defaultProps}
+        log={{ ...baseLog, before_value: [], updated_values: [{ id: "env_credential_login", ignore: null }] }}
+      />,
+    );
+
+    expect(within(blockNamed("Before")).getByText("[]")).toBeInTheDocument();
+    expect(within(blockNamed("After")).getByText(/"id": "env_credential_login"/)).toBeInTheDocument();
+  });
+
+  it("should show a non-object value on a key update whole", () => {
+    render(
+      <AuditLogDrawer
+        {...defaultProps}
+        log={{ ...baseLog, table_name: "LiteLLM_VerificationToken", before_value: 3, updated_values: { max_budget: 5 } }}
+      />,
+    );
+
+    expect(within(blockNamed("Before")).getByText("3")).toBeInTheDocument();
+    expect(within(blockNamed("After")).getByText(/5\.000000/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["5m", "1h", '"5m"', '"1h"'],
+    [0.5, 0, "0.5", "0"],
+    [true, false, "true", "false"],
+  ])("should show a scalar update from %j to %j as the stored values", (before, after, shownBefore, shownAfter) => {
+    render(<AuditLogDrawer {...defaultProps} log={{ ...baseLog, before_value: before, updated_values: after }} />);
+
+    expect(within(blockNamed("Before")).getByText(shownBefore)).toBeInTheDocument();
+    expect(within(blockNamed("After")).getByText(shownAfter)).toBeInTheDocument();
+  });
+
   it("should show only the fields that changed in the before and after blocks", () => {
     render(<AuditLogDrawer {...defaultProps} />);
 

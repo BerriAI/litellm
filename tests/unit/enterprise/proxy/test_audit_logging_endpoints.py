@@ -225,6 +225,43 @@ def test_a_row_stored_as_json_text_is_fetched_by_id_as_an_object(mock_prisma_cli
     assert "sk-abcdef1234567890" not in response.text
 
 
+WARNING_IGNORE_ENTRIES: Final = [
+    {"id": "debug_logging", "ignore": None},
+    {"id": "env_credential_login", "ignore": {"ignored_by": "admin", "ignored_until": "2026-12-10T00:00:00Z"}},
+]
+NON_OBJECT_STORED_VALUES: Final = (WARNING_IGNORE_ENTRIES, [], 0.5, False, "5m")
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+@pytest.mark.parametrize("stored", NON_OBJECT_STORED_VALUES)
+def test_a_row_stored_as_a_list_or_scalar_is_listed_with_the_stored_value(
+    mock_prisma_client: MagicMock, field: str, stored: object
+) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [
+        _StoredAuditRow.model_validate({"before_value": {"team_id": "team-1"}}),
+        _StoredAuditRow.model_validate({"id": "non-object-row", field: stored}),
+    ]
+    mock_prisma_client.db.litellm_auditlog.count.return_value = 2
+
+    response: Final = client.get("/audit")
+
+    assert response.status_code == 200, response.text
+    assert [log[field] for log in response.json()["audit_logs"] if log["id"] == "non-object-row"] == [stored]
+
+
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+@pytest.mark.parametrize("stored", NON_OBJECT_STORED_VALUES)
+def test_a_row_stored_as_a_list_or_scalar_is_fetched_by_id_with_the_stored_value(
+    mock_prisma_client: MagicMock, field: str, stored: object
+) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = _StoredAuditRow.model_validate({field: stored})
+
+    response: Final = client.get("/audit/old-row-1")
+
+    assert response.status_code == 200, response.text
+    assert response.json()[field] == stored
+
+
 def _audit_client(role: str | None) -> TestClient:
     role_app: Final = FastAPI()
     role_app.include_router(audit_router)
