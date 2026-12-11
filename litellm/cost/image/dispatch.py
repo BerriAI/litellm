@@ -36,6 +36,10 @@ def _deployment_prices_image_from_usage(pricing: ModelInfo | None, image_respons
     )
 
 
+def _deployment_prices_image_units_only(pricing: ModelInfo | None) -> bool:
+    return pricing is not None and prices_image_units(pricing) and not prices_tokens(pricing)
+
+
 def _openai_image_cost_from_usage(
     model: str,
     image_response: ImageResponse,
@@ -43,6 +47,8 @@ def _openai_image_cost_from_usage(
     pricing: ModelInfo | None,
     report_token_cost: ImageTokenCostReporter | None,
 ) -> float | None:
+    if _deployment_prices_image_units_only(pricing):
+        return None
     from litellm.cost.image.providers.openai import cost_calculator as openai_gpt_image_cost_calculator
 
     bill_usage: Final = partial(

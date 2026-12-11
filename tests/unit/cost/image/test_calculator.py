@@ -7,7 +7,7 @@ from litellm.cost.image.calculator import (
     ImageGenerationCostRequest,
     ProviderImageGenerationCostCalculator,
 )
-from litellm.types.utils import ImageObject, ImageResponse
+from litellm.types.utils import ImageObject, ImageResponse, ImageUsage, ImageUsageInputTokensDetails, ModelInfo
 
 
 @pytest.mark.parametrize("image_count", [1, 3])
@@ -31,3 +31,52 @@ def test_image_calculator_uses_deployment_prices_for_every_generated_image(image
         None,
         None,
     )
+
+
+def _gpt_image_2_response() -> ImageResponse:
+    return ImageResponse(
+        data=[ImageObject(b64_json="aGk=")],
+        usage=ImageUsage(
+            input_tokens=11,
+            output_tokens=196,
+            total_tokens=207,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=11),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_prices", "expected_cost"),
+    [
+        ({"output_cost_per_image": 0.123}, 0.123),
+        ({"input_cost_per_image": 0.123}, 0.123),
+        ({"input_cost_per_pixel": 1e-7}, 1024 * 1024 * 1e-7),
+    ],
+)
+def test_gpt_image_deployment_unit_price_is_billed_instead_of_cost_map_token_rates(
+    deployment_prices: ModelInfo, expected_cost: float
+) -> None:
+    request: Final = ImageGenerationCostRequest(
+        model="gpt-image-2",
+        custom_llm_provider="openai",
+        completion_response=_gpt_image_2_response(),
+        model_info=deployment_prices,
+        size="1024x1024",
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(expected_cost)
+
+
+def test_gpt_image_deployment_without_prices_is_billed_from_cost_map_token_rates() -> None:
+    request: Final = ImageGenerationCostRequest(
+        model="gpt-image-2",
+        custom_llm_provider="openai",
+        completion_response=_gpt_image_2_response(),
+        size="1024x1024",
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(11 * 5e-06 + 196 * 3e-05)
