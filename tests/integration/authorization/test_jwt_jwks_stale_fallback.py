@@ -2,7 +2,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Final
 
@@ -151,6 +151,59 @@ def test_jwt_request_during_a_jwks_refresh_is_served_the_stale_keys_without_wait
         assert during.status_code == 200, during.text
         assert refreshed.status_code == 200, refreshed.text
         assert refetched == fetched + 1
+
+
+def test_jwt_request_during_a_refresh_after_a_refused_one_waits_and_is_denied(tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys: Final = _signing_keys(private_key)
+    token: Final = _admin_jwt(private_key)
+    refusing, holding, refresh_held, released = (threading.Event() for _ in range(4))
+
+    def respond(request: Request) -> Reply:
+        assert request.target == "/jwks"
+        if holding.is_set():
+            refresh_held.set()
+            _ = released.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 5)
+        if refusing.is_set():
+            return Reply(status=404, body=b'{"error":"not found"}')
+        return Reply(body=keys)
+
+    with (
+        gateway_from_environment() as base,
+        wire_server(respond) as jwks,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{jwks.url}/jwks"},
+            config=_proxy_config(tmp_path, _REFRESH_WINDOW_TTL_SECONDS),
+        ) as gateway,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = gateway.request("GET", "/v1/models", key=token)
+            return response, jwks.received.qsize()
+
+        warm, fetched = models_then_fetches()
+        assert warm.status_code == 200, warm.text
+        refusing.set()
+        refused, _ = eventually(
+            models_then_fetches, lambda seen: seen[1] > fetched, seconds=_REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        assert refused.status_code == 401, refused.text
+        holding.set()
+        refreshing: Final = pool.submit(models_then_fetches)
+        try:
+            assert refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(models_then_fetches)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            released.set()
+
+        assert (refreshing.result()[0].status_code, during.result()[0].status_code) == (401, 401), (
+            refreshing.result()[0].text,
+            during.result()[0].text,
+        )
 
 
 def _expired_reply_after_idp_fails(
