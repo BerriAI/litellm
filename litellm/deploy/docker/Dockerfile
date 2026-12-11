@@ -214,6 +214,8 @@ COPY litellm/ui/nginx.conf /etc/nginx/nginx.conf
 COPY litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh
 
 RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
+    python -m compileall -q -j0 --invalidation-mode checked-hash \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
     mkdir -p /app/.cache /var/run/litellm && \
     chown -R 65532:0 /app /var/lib/litellm /var/run/litellm && \
     chmod -R g=u,g+w /app/.cache /var/lib/litellm /var/run/litellm && \
@@ -226,6 +228,7 @@ RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
     python -c "from litellm.rust_bridge import _native" && \
+    python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
     python -c "import gateway.launch, litellm.runtime.backend.main"
 
 USER 65532:65532
