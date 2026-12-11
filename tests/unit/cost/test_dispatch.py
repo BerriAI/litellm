@@ -7504,14 +7504,13 @@ def _azure_responses_result(deployment: str, served_model: str) -> ResponsesAPIR
 
 
 def _azure_served_model_rows(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, float]:
-    served_row: Final = {
-        "input_cost_per_token": 3e-6,
-        "output_cost_per_token": 5e-6,
-        "litellm_provider": "azure",
-        "mode": "responses",
-    }
-    monkeypatch.setitem(litellm.model_cost, "azure/served-cost-sol-2026-01-01", served_row)
-    return served_row
+    rates: Final = {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-cost-sol-2026-01-01",
+        {**rates, "litellm_provider": "azure", "mode": "responses"},
+    )
+    return rates
 
 
 def test_azure_responses_deployment_name_is_priced_from_the_served_model_header(
