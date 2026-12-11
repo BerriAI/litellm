@@ -15319,6 +15319,54 @@ async def test_handle_llm_api_exception_forwards_exactly_the_upstream_headers_of
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "mapped_error", "plain_retry_after"),
+    (
+        (429, litellm.RateLimitError, ("7", "7000")),
+        (503, litellm.ServiceUnavailableError, (None, None)),
+        (400, litellm.BadRequestError, (None, None)),
+    ),
+)
+async def test_handle_llm_api_exception_sends_a_plain_retry_after_only_for_an_upstream_429(
+    status_code: int, mapped_error: type[Exception], plain_retry_after: tuple[str | None, str | None]
+) -> None:
+    wire_body, wire_headers = _upstream_rejection_wire(None)
+    upstream_headers: Final = {**wire_headers, "retry-after": "7", "retry-after-ms": "7000"}
+    transport: Final = httpx.MockTransport(
+        lambda _request: httpx.Response(status_code, content=wire_body, headers=upstream_headers)
+    )
+    with pytest.raises(mapped_error) as mapped:
+        await litellm.acompletion(
+            model="openai/gpt-5.6",
+            messages=[{"role": "user", "content": "hi"}],
+            num_retries=0,
+            client=openai.AsyncOpenAI(
+                api_key="transport-only",
+                base_url="https://upstream.example/v1",
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=transport),
+            ),
+        )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(ProxyException) as forwarded:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=mapped.value,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    forwarded_headers: Final = forwarded.value.headers
+    assert (forwarded_headers["llm_provider-retry-after"], forwarded_headers["llm_provider-retry-after-ms"]) == (
+        "7",
+        "7000",
+    )
+    assert (forwarded_headers.get("retry-after"), forwarded_headers.get("retry-after-ms")) == plain_retry_after
+
+
 async def _call_the_shared_handler(route: Literal["responses", "chat", "anthropic"], client: AsyncHTTPHandler) -> None:
     match route:
         case "responses":

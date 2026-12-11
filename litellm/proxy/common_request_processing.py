@@ -5412,7 +5412,9 @@ class ProxyBaseLLMRequestProcessing:
                 else None
             )
             if _provider_headers:
-                headers = get_response_headers(dict(_provider_headers))
+                headers = get_response_headers(
+                    dict(_provider_headers), rate_limited=attribute_of(failure, "status_code") == 429
+                )
         headers.update(custom_headers)
 
         # Call response headers hook for failure

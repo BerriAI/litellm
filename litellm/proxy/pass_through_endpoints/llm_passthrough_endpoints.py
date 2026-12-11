@@ -1827,7 +1827,9 @@ async def _bedrock_count_tokens(
         raise HTTPException(
             status_code=e.status_code,
             detail={"error": e.message},
-            headers=get_response_headers(provider_headers) if provider_headers else None,
+            headers=get_response_headers(provider_headers, rate_limited=e.status_code == 429)
+            if provider_headers
+            else None,
         )
     except HTTPException:
         # Re-raise HTTP exceptions as-is

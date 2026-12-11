@@ -7109,6 +7109,12 @@ class ProxyConfig:
                     setattr(litellm, key, value)
                 elif isinstance(key, str) and key in HEADER_KEEP_LISTS and isinstance(value, list):
                     setattr(litellm, key, HEADER_KEEP_LISTS[key].validate_python(value))
+                elif isinstance(key, str) and key in HEADER_KEEP_LISTS and not isinstance(value, bool | None):
+                    verbose_proxy_logger.warning(
+                        "litellm_settings.%s is not true, false, or a list of header names, so every header is kept",
+                        key,
+                    )
+                    setattr(litellm, key, True)
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
                 elif key == "suppress_startup_output":

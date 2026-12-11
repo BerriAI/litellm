@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Final
 
-from pydantic import StringConstraints, TypeAdapter
+from pydantic import ConfigDict, StringConstraints, TypeAdapter
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from typing_extensions import TypeAliasType
@@ -17,14 +17,17 @@ _LLM_PROVIDER_PREFIX: Final = "llm_provider-"
 _HEADER_NAME_TAIL: Final = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
 
 
-def _keep_list(prefix: str) -> TypeAdapter[tuple[str, ...]]:
-    return TypeAdapter(tuple[Annotated[str, StringConstraints(pattern=f"(?i)^{prefix}{_HEADER_NAME_TAIL}")], ...])
+def _keep_list(setting: str, prefix: str) -> TypeAdapter[tuple[str, ...]]:
+    return TypeAdapter(
+        tuple[Annotated[str, StringConstraints(pattern=f"(?i)^{prefix}{_HEADER_NAME_TAIL}")], ...],
+        config=ConfigDict(title=setting),
+    )
 
 
 HEADER_KEEP_LISTS: Final = MappingProxyType(
     {
-        "include_litellm_headers": _keep_list(_LITELLM_PREFIX),
-        "include_llm_provider_headers": _keep_list(_LLM_PROVIDER_PREFIX),
+        "include_litellm_headers": _keep_list("include_litellm_headers", _LITELLM_PREFIX),
+        "include_llm_provider_headers": _keep_list("include_llm_provider_headers", _LLM_PROVIDER_PREFIX),
     }
 )
 

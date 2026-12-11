@@ -4138,10 +4138,36 @@ async def test_ProxyConfig_load_config_refuses_a_keep_list_entry_outside_its_pre
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
     monkeypatch.setattr(litellm, key, True)
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=f"validation error for {key}"):
         await ProxyConfig().load_config(router=None, config_file_path=str(f))
 
     assert getattr(litellm, key) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "configured"),
+    [
+        ("include_llm_provider_headers", "llm_provider-x-request-id"),
+        ("include_litellm_headers", "x-litellm-call-id"),
+        ("include_litellm_headers", "{x-litellm-call-id: true}"),
+    ],
+)
+async def test_ProxyConfig_load_config_warns_and_keeps_every_header_for_a_header_setting_that_is_no_flag_or_list(
+    tmp_path, monkeypatch, caplog, key, configured
+):
+    f = tmp_path / "c.yaml"
+    f.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {configured}\n")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(litellm, key, False)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(f))
+
+    assert getattr(litellm, key) is True
+    assert f"litellm_settings.{key} is not true, false, or a list" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -13,9 +13,8 @@ _OPENAI_HEADERS: Final = (
     "x-ratelimit-remaining-requests",
     "x-ratelimit-limit-tokens",
     "x-ratelimit-remaining-tokens",
-    "retry-after",
-    "retry-after-ms",
 )
+_RETRY_HEADERS: Final = ("retry-after", "retry-after-ms")
 
 
 def get_provider_request_id(headers: object) -> str | None:
@@ -37,24 +36,13 @@ def provider_request_id_headers(headers: Mapping[str, object] | None) -> httpx.H
     return httpx.Headers(request_id_headers) if request_id_headers else None
 
 
-def get_response_headers(_response_headers: Mapping[str, str] | None = None) -> dict:
-    """
-
-    Sets the Appropriate OpenAI headers for the response and forward all headers as llm_provider-{header}
-
-    Note: _response_headers Passed here should be OpenAI compatible headers
-
-    Args:
-        _response_headers (Optional[dict], optional): _response_headers. Defaults to None.
-
-    Returns:
-        dict: _response_headers with OpenAI headers and llm_provider-{header}
-
-    """
+def get_response_headers(_response_headers: Mapping[str, str] | None = None, *, rate_limited: bool = False) -> dict:
+    """Provider headers as llm_provider-{name}, plus OpenAI rate limit headers and, when rate limited, retry hints."""
     if _response_headers is None:
         return {}
 
-    openai_headers: Final = {name: _response_headers[name] for name in _OPENAI_HEADERS if name in _response_headers}
+    promoted: Final = _OPENAI_HEADERS + _RETRY_HEADERS if rate_limited else _OPENAI_HEADERS
+    openai_headers: Final = {name: _response_headers[name] for name in promoted if name in _response_headers}
     llm_provider_headers: Final = _get_llm_provider_headers(_response_headers)
     request_id: Final = get_provider_request_id(_response_headers)
     native_headers: Final = {"request-id": request_id} if request_id is not None else {}
