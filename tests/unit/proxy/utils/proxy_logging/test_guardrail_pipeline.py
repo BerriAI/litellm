@@ -5380,15 +5380,27 @@ async def test_logging_only_guardrail_still_redacts_when_proxy_utils_cannot_be_i
 
 
 @pytest.mark.asyncio
-async def test_logging_only_guardrail_verdicts_in_standard_logging_object_are_counted(monkeypatch):
+async def test_logging_only_guardrail_verdicts_in_standard_logging_object_are_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging, _LogHookRun
 
-    prom_logger = _fresh_prometheus_logger()
+    prom_logger: Final = _fresh_prometheus_logger()
 
     class LoggingOnlyScanGuardrail(CustomGuardrail):
-        async def async_logging_hook(self, kwargs, result, call_type):
-            slo = dict(kwargs["standard_logging_object"])
-            existing = list(slo.get("guardrail_information") or [])
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger.async_logging_hook contract
+            result: object,
+            call_type: object,
+        ) -> tuple[dict[str, object], object]:
+            raw_slo: Final = kwargs["standard_logging_object"]
+            assert isinstance(raw_slo, dict)
+            slo: Final[dict[str, object]] = dict(raw_slo)  # mutable-ok: builds updated standard_logging_object copy
+            raw_existing: Final = slo.get("guardrail_information")
+            existing: Final[list[object]] = (  # mutable-ok: appends synthetic guardrail verdict entry
+                list(raw_existing) if isinstance(raw_existing, list) else []
+            )
             existing.append(
                 {
                     "guardrail_name": self.guardrail_name,
@@ -5399,14 +5411,14 @@ async def test_logging_only_guardrail_verdicts_in_standard_logging_object_are_co
             slo["guardrail_information"] = existing
             return {**kwargs, "standard_logging_object": slo}, result
 
-    guardrail = LoggingOnlyScanGuardrail(
+    guardrail: Final = LoggingOnlyScanGuardrail(
         guardrail_name="log-only-scanner",
         event_hook=GuardrailEventHooks.logging_only,
         default_on=True,
     )
     monkeypatch.setattr(litellm, "callbacks", [prom_logger, guardrail])
 
-    logging_obj = Logging(
+    logging_obj: Final = Logging(
         model="gpt-4o",
         messages=[{"role": "user", "content": "unchanged"}],
         stream=False,
@@ -5454,46 +5466,67 @@ async def test_logging_only_guardrail_verdicts_in_standard_logging_object_are_co
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled_guardrails(monkeypatch):
+async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
+    from dataclasses import dataclass
     from datetime import datetime, timezone
-    from types import SimpleNamespace
+
+    from mcp.types import CallToolResult, TextContent
 
     from litellm.litellm_core_utils.litellm_logging import Logging, _McpToolCallRun
     from litellm.types.llms.base import HiddenParams
 
-    prom_logger = _fresh_prometheus_logger()
+    @dataclass
+    class _StructuredResult:
+        structured_content: object = None
+        is_error: bool = False
+
+    prom_logger: Final = _fresh_prometheus_logger()
 
     class IdleGuardrail(CustomGuardrail):
         pass
 
     class UnmatchedMcpHookGuardrail(CustomGuardrail):
-        async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
+        async def async_post_mcp_tool_call_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger.async_post_mcp_tool_call_hook contract
+            response_obj: object,
+            start_time: object,
+            end_time: object,
+        ) -> None:
             return None
 
     class CancelledMcpHookGuardrail(CustomGuardrail):
-        async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
+        async def async_post_mcp_tool_call_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger.async_post_mcp_tool_call_hook contract
+            response_obj: object,
+            start_time: object,
+            end_time: object,
+        ) -> None:
             raise asyncio.CancelledError
 
-    idle_cb = IdleGuardrail(
+    idle_cb: Final = IdleGuardrail(
         guardrail_name="idle-pre-call-gr",
         event_hook=GuardrailEventHooks.pre_call,
         default_on=True,
     )
-    unmatched_cb = UnmatchedMcpHookGuardrail(
+    unmatched_cb: Final = UnmatchedMcpHookGuardrail(
         guardrail_name="unmatched-mcp-gr",
         event_hook=GuardrailEventHooks.post_mcp_call,
         default_on=False,
     )
-    cancelled_cb = CancelledMcpHookGuardrail(
+    cancelled_cb: Final = CancelledMcpHookGuardrail(
         guardrail_name="cancelled-mcp-gr",
         event_hook=GuardrailEventHooks.post_mcp_call,
         default_on=True,
     )
     monkeypatch.setattr(litellm, "callbacks", [prom_logger, idle_cb, unmatched_cb, cancelled_cb])
 
-    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    logging_obj = Logging(
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logging_obj: Final = Logging(
         model="gpt-4o",
         messages=[],
         stream=False,
@@ -5504,15 +5537,11 @@ async def test_post_mcp_tool_call_skips_metrics_for_idle_unmatched_and_cancelled
     )
 
     def _mcp_run() -> _McpToolCallRun:
-        response_obj = SimpleNamespace(
-            content=[SimpleNamespace(type="text", text="raw")],
-            structured_content=None,
-            is_error=False,
-        )
+        response_obj: Final = CallToolResult(content=[TextContent(type="text", text="raw")], isError=False)
         return _McpToolCallRun(
             kwargs={"metadata": {"user_api_key_team_alias": "platform-eng"}},
-            response_obj=response_obj,  # type: ignore[arg-type]
-            structured_result=response_obj,  # type: ignore[arg-type]
+            response_obj=response_obj,
+            structured_result=_StructuredResult(),
             start_time=now,
             end_time=now,
             hidden_params=HiddenParams(),
