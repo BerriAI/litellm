@@ -1,9 +1,13 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Final, TypedDict
 
 from typing_extensions import ReadOnly
 
 from litellm._internal_context import current_billing_time
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.cost.shared.token_details import (
     CompletionTokensDetailsResult,
     PromptTokensDetailsResult,
@@ -11,7 +15,8 @@ from litellm.cost.shared.token_details import (
     parse_prompt_tokens_details,
     whole_token_count,
 )
-from litellm.rust_bridge._rust import RustCallContext, RustQuote, RustTokenUsage
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
+from litellm.rust_bridge._rust import RustCallContext, RustPrices, RustQuote, RustTokenUsage
 from litellm.types.utils import (
     Usage,
 )
@@ -207,6 +212,27 @@ def billed_usage(usage: Usage) -> BilledUsage:
 
 def billed_quantities(usage: Usage) -> RustTokenUsage:
     return RustTokenUsage(billed_usage(usage))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Row:
+    row: Mapping[str, object]
+
+    def __hash__(self) -> int:
+        return id(self.row)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Row) and other.row is self.row
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _prices_at(_version: ModelCostVersion, row: _Row, provider: str | None) -> RustPrices:
+    return RustPrices(row.row, provider)
+
+
+def prices_for(row: Mapping[str, object], provider: str | None) -> RustPrices:
+    """``RustPrices`` for ``row``, built once per row object and cost map version."""
+    return _prices_at(model_cost_version(), _Row(row), provider)
 
 
 def call_context(

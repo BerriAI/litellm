@@ -6,7 +6,7 @@ from typing import Final
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.cost.shared.billed_usage import billed_cache_read_rate, billed_quantities, call_context
+from litellm.cost.shared.billed_usage import billed_cache_read_rate, billed_quantities, call_context, prices_for
 from litellm.cost.shared.token_details import (
     cache_token_counts,
     parse_prompt_tokens_details,
@@ -14,7 +14,6 @@ from litellm.cost.shared.token_details import (
     whole_token_count,
 )
 from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier, get_provider_specific_speed_multiplier
-from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CostPerToken,
@@ -153,7 +152,7 @@ def generic_cost_per_token(
     row: Final = (
         get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
     )
-    priced: Final = RustPrices(row, custom_llm_provider).calculate(
+    priced: Final = prices_for(row, custom_llm_provider).calculate(
         billed_quantities(usage),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -232,7 +231,7 @@ def _cost_map_billed_rates(
     vertex_location: str | None,
     current_time: datetime | None,
 ) -> BilledTokenRates:
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         whole_token_count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
@@ -386,7 +385,7 @@ def calculate_prompt_caching_savings(
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
     biller saw them rather than at the later spend write.
     """
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         whole_token_count(usage.prompt_tokens),
         call_context(service_tier, data_residency, vertex_location, billed_at),
     )
