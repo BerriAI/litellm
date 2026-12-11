@@ -29,8 +29,9 @@ function proxy({
   role = "proxy_admin",
   version = "1.103.0",
   usage = summary as WrappedSummary | WrappedStatus | null,
+  personal = { ...summary, top_model: "personal-model" },
 } = {}) {
-  const wrapped = vi.fn(() => Response.json(usage));
+  const wrapped = vi.fn((scope: string | null) => Response.json(scope === "personal" ? personal : usage));
   const currentUser = vi.fn(() => Response.json({ user_id: "ada", user_email: "ada@example.com", user_role: role }));
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
@@ -39,7 +40,8 @@ function proxy({
     if (url.pathname === "/health/readiness/details")
       return Response.json({ db: "connected", litellm_version: version });
     if (url.pathname === "/get/latest_release_info") return Response.json(null);
-    if (url.pathname === "/wrapped/summary" && url.searchParams.get("year") === "2026") return wrapped();
+    if (url.pathname === "/wrapped/summary" && url.searchParams.get("year") === "2026")
+      return wrapped(url.searchParams.get("scope"));
     throw new Error(`Unexpected request: ${url}`);
   });
   return { wrapped, currentUser };
@@ -85,7 +87,7 @@ describe("LiteLLM Wrapped", () => {
     await user.click(announcement.getByRole("button", { name: announcementName }));
     const dialog = await screen.findByRole("dialog", { name: dialogName });
     expect(within(dialog).getByRole("img", { name: "LiteLLM", exact: true })).toBeVisible();
-    expect(within(dialog).getByText("My 2026")).toBeInTheDocument();
+    expect(within(dialog).getByText("Gateway 2026")).toBeInTheDocument();
     expect(within(dialog).getByText("Top model", { exact: true })).toBeVisible();
     expect(within(dialog).queryByText("Request growth")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Top AI tool")).not.toBeInTheDocument();
@@ -166,12 +168,34 @@ describe("LiteLLM Wrapped", () => {
 
   it("does not request gateway-wide usage for an admin viewer", async () => {
     const { currentUser, wrapped } = proxy({ role: "proxy_admin_viewer" });
+    const user = userEvent.setup();
     renderWithProviders(dashboard());
 
     await waitFor(() => expect(currentUser).toHaveBeenCalledOnce());
-    expect(screen.queryByRole("region", { name: homeCardName })).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: announcementName })).not.toBeInTheDocument();
+    const open = await homeCardButton();
     expect(wrapped).not.toHaveBeenCalled();
+    await user.click(open);
+    const dialog = within(await screen.findByRole("dialog", { name: "Your 2026, wrapped." }));
+    expect(await dialog.findByText("personal-model")).toBeVisible();
+    expect(dialog.queryByRole("group", { name: "Recap scope" })).not.toBeInTheDocument();
+    expect(wrapped.mock.calls).toEqual([["personal"]]);
+  });
+
+  it("lets admins switch from an empty gateway recap to their own usage and back", async () => {
+    const { wrapped } = proxy({ usage: null });
+    const user = userEvent.setup();
+    renderWithProviders(dashboard());
+
+    await user.click(await homeCardButton());
+    const gateway = within(await screen.findByRole("dialog", { name: dialogName }));
+    expect(await gateway.findByText("No usage recorded for this year yet.")).toBeVisible();
+    await user.click(gateway.getByRole("button", { name: "Personal", exact: true }));
+    const personal = within(await screen.findByRole("dialog", { name: "Your 2026, wrapped." }));
+    expect(await personal.findByText("personal-model")).toBeVisible();
+    expect(personal.getByRole("article", { name: "My 2026" })).toBeVisible();
+    await user.click(personal.getByRole("button", { name: "Gateway", exact: true }));
+    expect(await screen.findByText("No usage recorded for this year yet.")).toBeVisible();
+    expect(wrapped.mock.calls).toEqual([["gateway"], ["personal"]]);
   });
 
   it("requests the recap only after the admin opens Wrapped", async () => {
@@ -185,7 +209,7 @@ describe("LiteLLM Wrapped", () => {
     expect(wrapped).not.toHaveBeenCalled();
 
     await user.click(within(banner).getByRole("button", { name: "Open Wrapped" }));
-    expect(await screen.findByText("My 2026")).toBeVisible();
+    expect(await screen.findByText("Gateway 2026")).toBeVisible();
     expect(wrapped).toHaveBeenCalledOnce();
   });
 
@@ -210,7 +234,7 @@ describe("LiteLLM Wrapped", () => {
     expect(dialog.getByRole("button", { name: "Download PNG" })).toBeVisible();
     const linkedIn = dialog.getByRole("link", { name: "Share on LinkedIn" });
     const x = dialog.getByRole("link", { name: "Share on X" });
-    const caption = "My 2026 LiteLLM Wrapped: 825 requests and 8.2K tokens. https://www.litellm.ai/";
+    const caption = "Our gateway’s 2026 LiteLLM Wrapped: 825 requests and 8.2K tokens. https://www.litellm.ai/";
     expect(dialog.getByRole("button", { name: "Tokens", pressed: true })).toBeVisible();
     expect(dialog.getByText("8.2K")).toBeVisible();
     expect(dialog.queryByText("$120")).not.toBeInTheDocument();
@@ -225,7 +249,7 @@ describe("LiteLLM Wrapped", () => {
     );
 
     await user.click(dialog.getByRole("button", { name: "Spend", exact: true }));
-    const spendCaption = "My 2026 LiteLLM Wrapped: 825 requests and $120 in spend. https://www.litellm.ai/";
+    const spendCaption = "Our gateway’s 2026 LiteLLM Wrapped: 825 requests and $120 in spend. https://www.litellm.ai/";
     expect(dialog.getByRole("button", { name: "Spend", pressed: true })).toBeVisible();
     expect(dialog.getByText("$120")).toBeVisible();
     expect(dialog.queryByText("8.2K")).not.toBeInTheDocument();
@@ -266,7 +290,7 @@ describe("LiteLLM Wrapped", () => {
     renderWithProviders(dashboard());
 
     await user.click(await homeCardButton());
-    const card = within(await screen.findByRole("article", { name: "My 2026" }));
+    const card = within(await screen.findByRole("article", { name: "Gateway 2026" }));
     expect(card.getByRole("img", { name: "openai logo" })).toBeVisible();
     expect(card.getByRole("img", { name: "anthropic logo" })).toBeVisible();
     expect(card.getByRole("img", { name: "bedrock logo" })).toBeVisible();
@@ -299,7 +323,7 @@ describe("LiteLLM Wrapped", () => {
     renderWithProviders(dashboard());
 
     await user.click(await homeCardButton());
-    const card = within(await screen.findByRole("article", { name: "My 2026" }));
+    const card = within(await screen.findByRole("article", { name: "Gateway 2026" }));
     expect(card.queryByText("Cache saved")).not.toBeInTheDocument();
   });
 
@@ -332,6 +356,6 @@ describe("LiteLLM Wrapped", () => {
 
     wrapped.mockImplementation(() => Response.json(summary));
     await user.click(await homeCardButton());
-    expect(await screen.findByText("My 2026")).toBeVisible();
+    expect(await screen.findByText("Gateway 2026")).toBeVisible();
   });
 });

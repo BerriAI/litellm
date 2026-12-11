@@ -16,7 +16,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import monogram from "../../../public/assets/logos/litellm_monogram.svg";
-import { WrappedDialog, type WrappedSummary } from "./WrappedDialog";
+import { WrappedDialog, WrappedScopeSelector, type WrappedScope, type WrappedSummary } from "./WrappedDialog";
 
 export type WrappedAnnouncement = { year: number; readKey: string; open: () => void };
 export type WrappedStatus = components["schemas"]["WrappedStatus"];
@@ -91,14 +91,18 @@ function ReadyWrappedBanner({ announcement }: { announcement: WrappedAnnouncemen
   );
 }
 
-function useWrappedSummary(scope: string | null, year: number, enabled: boolean) {
+function useWrappedSummary(account: string | null, scope: WrappedScope, year: number, enabled: boolean) {
   const options = {
-    queryKey: ["wrapped", scope, year],
+    queryKey: ["wrapped", account, scope, year],
     queryFn: async ({ signal }: { signal: AbortSignal }): Promise<WrappedSummary | WrappedStatus | null> => {
-      const { data } = await backgroundFetchClient.GET("/wrapped/summary", { params: { query: { year } }, signal });
+      const { data, response } = await backgroundFetchClient.GET("/wrapped/summary", {
+        params: { query: { year, scope } },
+        signal,
+      });
+      if (!response.ok) throw new Error("Could not load LiteLLM Wrapped");
       return data ?? null;
     },
-    enabled: scope !== null && enabled,
+    enabled: account !== null && enabled,
     staleTime: (query: { state: { data?: WrappedSummary | WrappedStatus | null } }) =>
       query.state.data && "status" in query.state.data ? 0 : 5 * 60 * 1000,
     refetchInterval: (query: { state: { data?: WrappedSummary | WrappedStatus | null } }) => {
@@ -110,20 +114,23 @@ function useWrappedSummary(scope: string | null, year: number, enabled: boolean)
   return useQuery(options);
 }
 
-function useWrappedAdmin(accessToken: string | null) {
+function useWrappedAccount(accessToken: string | null) {
   const { data: user, isError: userError } = useCurrentUser(accessToken);
-  const admin = !userError && user && user.user_role === "proxy_admin" ? user : null;
-  const adminToken = admin ? accessToken : null;
+  const admin = user?.user_role === "proxy_admin";
+  const adminToken = admin && !userError ? accessToken : null;
   const { data: health } = useHealthReadinessDetails(adminToken);
   const { data: release } = useLatestReleaseInfo(adminToken);
   const version = health?.litellm_version;
-  if (!admin?.user_id || !version || health?.db !== "connected") return null;
-  const scope = JSON.stringify([getProxyBaseUrl(), admin.user_id, version]);
+  const gatewayReady = version && health?.db === "connected";
+  if (userError || !user?.user_id) return null;
+  if (admin && !gatewayReady) return null;
+  const scope = JSON.stringify([getProxyBaseUrl(), user.user_id, version]);
   return {
+    admin,
     scope,
     storageKey: `litellm:wrapped:${scope}`,
     version,
-    releaseUrl: release?.version === version ? release.release_url : undefined,
+    releaseUrl: release && release.version === version ? release.release_url : undefined,
   };
 }
 
@@ -137,17 +144,24 @@ function WrappedStatusDialog({
   year,
   label,
   onOpenChange,
+  scope,
+  onScopeChange,
 }: {
   year: number;
   label: ReturnType<typeof wrappedStatusLabel>;
   onOpenChange: (open: boolean) => void;
+  scope: WrappedScope;
+  onScopeChange?: (scope: WrappedScope) => void;
 }) {
   const { t } = useTranslation();
   return (
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent showCloseButton={false}>
-        <DialogTitle>{t("usage.wrapped.title", { year: String(year) })}</DialogTitle>
+        <DialogTitle>
+          {t(scope === "personal" ? "usage.wrapped.personalTitle" : "usage.wrapped.title", { year: String(year) })}
+        </DialogTitle>
         <DialogDescription role="status">{t(label)}</DialogDescription>
+        {onScopeChange && <WrappedScopeSelector scope={scope} onScopeChange={onScopeChange} />}
         <Button variant="outline" onClick={() => onOpenChange(false)}>
           {t("usage.wrapped.close")}
         </Button>
@@ -157,21 +171,28 @@ function WrappedStatusDialog({
 }
 
 export function WrappedProvider({ accessToken, children }: { accessToken: string | null; children: ReactNode }) {
-  const admin = useWrappedAdmin(accessToken);
+  const account = useWrappedAccount(accessToken);
   const year = new Date().getUTCFullYear();
-  const dialogKey = admin ? `${admin.storageKey}:${year}` : null;
-  const [dialog, setDialog] = useState({ key: dialogKey, open: false });
+  const dialogKey = account ? `${account.storageKey}:${year}` : null;
+  const [dialog, setDialog] = useState<{ key: string | null; open: boolean; scope?: WrappedScope }>({
+    key: dialogKey,
+    open: false,
+  });
   if (dialog.key !== dialogKey) setDialog({ key: dialogKey, open: false });
-  const open = admin !== null && dialog.key === dialogKey && dialog.open;
-  const { data, isError } = useWrappedSummary(admin?.scope ?? null, year, open);
-  const onOpenChange = (next: boolean) => setDialog({ key: dialogKey, open: next });
-  const announcement: WrappedAnnouncement | null = admin
+  const open = account !== null && dialog.key === dialogKey && dialog.open;
+  const scope = account?.admin ? dialog.scope ?? "gateway" : "personal";
+  const { data, isError } = useWrappedSummary(account?.scope ?? null, scope, year, open);
+  const onOpenChange = (next: boolean) => setDialog({ key: dialogKey, open: next, scope });
+  const onScopeChange = account?.admin
+    ? (next: WrappedScope) => setDialog({ key: dialogKey, open: true, scope: next })
+    : undefined;
+  const announcement: WrappedAnnouncement | null = account
     ? {
         year,
-        readKey: admin.storageKey,
+        readKey: account.storageKey,
         open: () => {
-          markAnnouncementRead(admin.storageKey);
-          setDialog({ key: dialogKey, open: true });
+          markAnnouncementRead(account.storageKey);
+          onOpenChange(true);
         },
       }
     : null;
@@ -185,12 +206,20 @@ export function WrappedProvider({ accessToken, children }: { accessToken: string
           open
           onOpenChange={onOpenChange}
           summary={data}
-          version={admin.version}
-          releaseUrl={admin.releaseUrl}
+          version={account.version}
+          releaseUrl={account.releaseUrl}
+          scope={scope}
+          onScopeChange={onScopeChange}
         />
       ) : (
         open && (
-          <WrappedStatusDialog year={year} label={wrappedStatusLabel(data, isError)} onOpenChange={onOpenChange} />
+          <WrappedStatusDialog
+            year={year}
+            label={wrappedStatusLabel(data, isError)}
+            onOpenChange={onOpenChange}
+            scope={scope}
+            onScopeChange={onScopeChange}
+          />
         )
       )}
     </WrappedContext.Provider>

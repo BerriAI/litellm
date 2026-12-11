@@ -37,27 +37,39 @@ else:
 
 router: Final = APIRouter()
 
-_CHUNK_USAGE: Final = """
+_DAILY_USAGE: Final = """
     WITH daily AS (
         SELECT date AS label, SUM(api_requests)::bigint AS requests,
             SUM(prompt_tokens + completion_tokens)::bigint AS tokens,
             SUM(spend) AS spend, SUM(prompt_caching_savings_spend) AS cache_savings
         FROM "LiteLLM_DailyUserSpend"
-        WHERE date BETWEEN $1 AND $2
+        WHERE date BETWEEN $1 AND $2 {user_filter}
         GROUP BY date
     ), models AS (
         SELECT COALESCE(NULLIF(model_group, ''), NULLIF(model, '')) AS label, SUM(api_requests)::bigint AS requests
         FROM "LiteLLM_DailyUserSpend"
-        WHERE date BETWEEN $1 AND $2
+        WHERE date BETWEEN $1 AND $2 {user_filter}
         GROUP BY 1
         HAVING SUM(api_requests) > 0
     ), providers AS (
         SELECT NULLIF(custom_llm_provider, '') AS label, SUM(api_requests)::bigint AS requests
         FROM "LiteLLM_DailyUserSpend"
-        WHERE date BETWEEN $1 AND $2
+        WHERE date BETWEEN $1 AND $2 {user_filter}
         GROUP BY 1
         HAVING SUM(api_requests) > 0
-    ), agents AS (
+    )
+"""
+
+_RANKED_USAGE: Final = """
+    SELECT 'day' AS kind, daily.*, NULL::text AS display_name FROM daily
+    UNION ALL SELECT 'model', label, requests, 0, 0, 0, NULL FROM models WHERE label IS NOT NULL
+    UNION ALL SELECT 'provider', label, requests, 0, 0, 0, NULL FROM providers
+"""
+
+_CHUNK_USAGE: Final = (
+    _DAILY_USAGE.format(user_filter="")
+    + """
+    , agents AS (
         SELECT agent_id, SUM(api_requests)::bigint AS requests
         FROM "LiteLLM_DailyAgentSpend"
         WHERE date BETWEEN $1 AND $2 AND agent_id IS NOT NULL AND agent_id <> ''
@@ -70,15 +82,18 @@ _CHUNK_USAGE: Final = """
         GROUP BY tag
         HAVING SUM(api_requests) > 0
     )
-    SELECT 'day' AS kind, daily.*, NULL::text AS display_name FROM daily
-    UNION ALL SELECT 'model', label, requests, 0, 0, 0, NULL FROM models WHERE label IS NOT NULL
-    UNION ALL SELECT 'provider', label, requests, 0, 0, 0, NULL FROM providers
+"""
+    + _RANKED_USAGE
+    + """
     UNION ALL
     SELECT 'agent', agents.agent_id, requests, 0, 0, 0, a.agent_name
     FROM agents LEFT JOIN "LiteLLM_AgentsTable" a USING (agent_id)
     UNION ALL SELECT 'client', label, requests, 0, 0, 0, NULL FROM clients
     LIMIT $3
 """
+)
+
+_PERSONAL_CHUNK_USAGE: Final = _DAILY_USAGE.format(user_filter="AND user_id = $4") + _RANKED_USAGE + "LIMIT $3"
 
 
 class _SummaryCache(Protocol):
@@ -333,14 +348,17 @@ class WrappedStatus(LiteLLMBaseModel):
     status: Literal["preparing", "partial"]
 
 
-async def _read_chunk(database: PrismaClient, start: date, end: date) -> tuple[_UsageRow, ...]:
+async def _read_chunk(database: PrismaClient, start: date, end: date, user_id: str | None) -> tuple[_UsageRow, ...]:
     await sleep(0.05)
+    sql: Final = _CHUNK_USAGE if user_id is None else _PERSONAL_CHUNK_USAGE
+    user_params: Final = () if user_id is None else (user_id,)
     rows: Final = await query_raw_within_statement_timeout(
         database,
-        _CHUNK_USAGE,
+        sql,
         start.isoformat(),
         end.isoformat(),
         _CHUNK_ROWS + 1,
+        *user_params,
         what="LiteLLM Wrapped",
         timeout=_STATEMENT_TIMEOUT,
     )
@@ -348,8 +366,9 @@ async def _read_chunk(database: PrismaClient, start: date, end: date) -> tuple[_
 
 
 class _UsageAccumulator:
-    def __init__(self) -> None:
+    def __init__(self, user_id: str | None) -> None:
         self.rows: Final[dict[tuple[str, str | None], _UsageRow]] = {}  # mutable-ok: bounded incremental totals
+        self.user_id: Final = user_id
         self.partial = False
 
     def add(self, rows: Sequence[_UsageRow]) -> None:
@@ -371,7 +390,7 @@ async def _merge_chunk(
     merged: _UsageAccumulator,
 ) -> bool:
     try:
-        rows: Final = await _read_chunk(database, start, end)
+        rows: Final = await _read_chunk(database, start, end, merged.user_id)
     except HTTPException as exc:
         if exc.status_code != 503:
             raise
@@ -397,8 +416,8 @@ async def _split_chunk(
     return left and right
 
 
-async def _load_summary(database: PrismaClient, year: int) -> tuple[str, int]:
-    merged: Final = _UsageAccumulator()
+async def _load_summary(database: PrismaClient, year: int, user_id: str | None) -> tuple[str, int]:
+    merged: Final = _UsageAccumulator(user_id)
     try:
         async with timeout(_REFRESH_SECONDS):
             for month in range(1, 13):
@@ -441,10 +460,10 @@ async def _cached_summary(database: PrismaClient, key: str, redis: RedisCache | 
 
 
 async def _refresh_summary(
-    database: PrismaClient, year: int, key: str, lock_key: str, redis: RedisCache | None
+    database: PrismaClient, year: int, key: str, lock_key: str, redis: RedisCache | None, user_id: str | None
 ) -> None:
     if redis is None:
-        await _publish_summary(database, year, key, redis)
+        await _publish_summary(database, year, key, redis, user_id)
         return
     lock: Final = PodLockManager(redis)
     async with timeout(_REDIS_SECONDS):
@@ -452,7 +471,7 @@ async def _refresh_summary(
     if acquired is not True:
         return
     try:
-        await _publish_summary(database, year, key, redis)
+        await _publish_summary(database, year, key, redis, user_id)
     finally:
         try:
             async with timeout(_REDIS_SECONDS):
@@ -461,10 +480,12 @@ async def _refresh_summary(
             verbose_proxy_logger.warning("LiteLLM Wrapped lock will expire in Redis")
 
 
-async def _publish_summary(database: PrismaClient, year: int, key: str, redis: RedisCache | None) -> None:
+async def _publish_summary(
+    database: PrismaClient, year: int, key: str, redis: RedisCache | None, user_id: str | None
+) -> None:
     if await _cached_summary(database, key, redis) is not None:
         return
-    result: Final = await _load_summary(database, year)
+    result: Final = await _load_summary(database, year, user_id)
     body: Final = result[0]
     ttl: Final = result[1]
     if redis is None:
@@ -489,9 +510,12 @@ class _WrappedRefresh:
     key: str | None = None
     cache_failures = 0
 
-    async def get_summary(self, database: PrismaClient, year: int, redis: RedisCache | None) -> str:
-        scope: Final = f"litellm:wrapped:v4:{_cache_scope()}"
-        key: Final = f"{scope}:{year}"
+    async def get_summary(
+        self, database: PrismaClient, year: int, redis: RedisCache | None, user_id: str | None
+    ) -> str:
+        gateway_scope: Final = f"litellm:wrapped:v4:{_cache_scope()}"
+        scope: Final = gateway_scope if user_id is None else f"{gateway_scope}:personal"
+        key: Final = f"{scope}:{year}" if user_id is None else f"{scope}:{year}:{sha256(user_id.encode()).hexdigest()}"
         try:
             cached: Final = await _cached_summary(database, key, redis)
         except (RedisCircuitBreakerOpenError, RedisError, OSError, _AsyncTimeoutError):
@@ -506,7 +530,7 @@ class _WrappedRefresh:
             self.task = None
             return _PARTIAL
         if previous is None or previous.done():
-            task: Final = create_task(_refresh_summary(database, year, key, scope, redis))
+            task: Final = create_task(_refresh_summary(database, year, key, scope, redis, user_id))
             task.add_done_callback(_log_failed_refresh)
             self.task = task
             self.key = key
@@ -514,6 +538,7 @@ class _WrappedRefresh:
 
 
 _REFRESH: Final = _WrappedRefresh()
+_PERSONAL_REFRESH: Final = _WrappedRefresh()
 
 
 @router.get("/wrapped/summary", tags=["Budget & Spend Tracking"], response_model=WrappedSummary | WrappedStatus | None)
@@ -525,18 +550,25 @@ async def get_wrapped_summary(
     year: Annotated[
         int | None, Query(ge=1, le=9999, description="Calendar year, defaults to the current UTC year")
     ] = None,
+    scope: Annotated[
+        Literal["gateway", "personal"], Query(description="Gateway totals (proxy admins) or the caller's own usage")
+    ] = "gateway",
 ) -> Response:
-    """Summarize one calendar year of usage across this gateway for a proxy admin."""
+    """Summarize one calendar year of gateway or personal usage."""
     from litellm.proxy.proxy_server import prisma_client, redis_usage_cache
 
-    if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+    if scope == "gateway" and caller.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(status_code=403, detail="Only proxy admins can view LiteLLM Wrapped")
+    user_id: Final = caller.user_id if scope == "personal" else None
+    if scope == "personal" and not user_id:
+        raise HTTPException(status_code=403, detail="Personal LiteLLM Wrapped requires an authenticated user")
     if prisma_client is None:
         raise HTTPException(status_code=503, detail=CommonProxyErrors.db_not_connected_error.value)
 
     selected_year: Final = year if year is not None else datetime.now(timezone.utc).year
+    refresh: Final = _PERSONAL_REFRESH if scope == "personal" else _REFRESH
     return Response(
-        content=await _REFRESH.get_summary(prisma_client, selected_year, redis_usage_cache),
+        content=await refresh.get_summary(prisma_client, selected_year, redis_usage_cache, user_id),
         media_type="application/json",
         headers={"Cache-Control": "no-store"},
     )
