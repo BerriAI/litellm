@@ -3,6 +3,7 @@ import json
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from functools import partial
+from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
@@ -10,8 +11,15 @@ import pytest
 import respx
 
 import litellm
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.llms import compaction as native
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
+from litellm.proxy.utils import InternalUsageCache
 from litellm.router_api import RoutingContext
+from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
 from litellm.router_strategy.complexity_router.context_compaction import (
     CompactionState,
@@ -224,6 +232,65 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
     assert payload == original
 
 
+async def _compaction_child(
+    surface: Surface, parent_metadata: Mapping[str, object]
+) -> tuple[native.CompactionProtocol, Mapping[str, object]]:
+    router: Final = make_router(
+        settings={"enable_context_window_escalation": True, "context_compaction": {"model": "large", "max_tokens": 512}}
+    )
+    children: Final = asyncio.Queue[tuple[native.CompactionProtocol, Mapping[str, object]]]()
+
+    async def execute(
+        protocol: native.CompactionProtocol, request: Mapping[str, object], parent_model: str | None = None
+    ) -> Mapping[str, object]:
+        children.put_nowait((protocol, request))
+        return await native.dispatch(RoutingContext(router), protocol, request)
+
+    metadata_key: Final = "metadata" if surface == "chat" else "litellm_metadata"
+    token: Final = compaction_executor.set(execute)
+    try:
+        await invoke(
+            router,
+            surface,
+            {**history(surface), "litellm_session_id": "parent-session", metadata_key: {**parent_metadata}},
+        )
+    finally:
+        compaction_executor.reset(token)
+    return children.get_nowait()
+
+
+_MINTED_PARENT: Final = MappingProxyType({"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True})
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("parent_metadata", "counted_session"),
+    [(_MINTED_PARENT, None), ({}, "parent-session")],
+    ids=["minted-by-the-proxy", "sent-by-the-caller"],
+)
+async def test_compaction_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
+    wire: tuple[respx.Route, respx.Route],
+    surface: Surface,
+    parent_metadata: Mapping[str, object],
+    counted_session: str | None,
+) -> None:
+    protocol, child = await _compaction_child(surface, parent_metadata)
+    child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
+    child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
+    assert caller_session_for_accounting({"litellm_params": child_params}) == counted_session
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize("parent_metadata", [_MINTED_PARENT, {}], ids=["minted-by-the-proxy", "sent-by-the-caller"])
+async def test_compaction_never_uses_up_a_turn_of_the_parents_session(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, parent_metadata: Mapping[str, object]
+) -> None:
+    _, child = await _compaction_child(surface, parent_metadata)
+    limiter: Final = PROXY_MaxIterationsHandler(InternalUsageCache(DualCache()))
+    no_turns_left: Final = UserAPIKeyAuth(metadata={"max_iterations": 0})
+    assert await limiter.async_pre_call_hook(no_turns_left, DualCache(), dict(child), "acompletion") is None
+
+
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
 @pytest.mark.parametrize("mode", ["fitting", "false", "null"])
 async def test_fitting_and_disabled_requests_do_not_compact(
@@ -414,6 +481,28 @@ async def test_client_managed_overflow_keeps_context_window_admission(
     assert answer.call_count == 0
 
 
+async def test_client_managed_admission_leaves_an_estimated_overflow_within_the_margin_to_the_provider(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("chat")
+    estimate: Final = litellm.token_counter(
+        custom_tokenizer=stand_in_tokenizer(), messages=payload["messages"], tools=payload["tools"]
+    )
+    window: Final = min(estimate, make_router()._count_pre_call_check_tokens(payload["messages"], None, payload)) - 1
+    assert estimate <= window * STAND_IN_OVERCOUNT_MARGIN
+    router: Final = make_router(window=window)
+    deployment: Final = router.get_deployment(model_id="pinned-answer")
+    assert deployment is not None
+    request: Final = {**payload, "model": "small", "max_tokens": 64, "_context_compaction_state": CompactionState()}
+    await arm_compaction(request, ContextCompactionConfig(), ("large",))
+    managed: Final = {**request, "context_management": {"edits": []}}
+
+    admitted: Final = await compact_to_fit(RoutingContext(router), deployment.model_dump(), managed, "chat")
+
+    assert admitted is managed
+    assert all(route.call_count == 0 for route in wire)
+
+
 @pytest.mark.parametrize("case", ["conflicting_defaults", "small_window", "capability_false", "capability_missing"])
 async def test_automatic_compactor_skips_conflicts_and_requires_capacity_and_capability(
     wire: tuple[respx.Route, respx.Route], monkeypatch: pytest.MonkeyPatch, case: str,
@@ -503,3 +592,19 @@ async def test_retry_reuses_summary_or_terminal_cancellation(outcome: Literal["s
         assert calls.qsize() == 1 and stopped.is_set()
     finally:
         compaction_executor.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.rust_bridge import catalog
+    from litellm.rust_bridge.configuration import Rollout
+
+    monkeypatch.setattr(
+        catalog,
+        "RULES",
+        tuple(
+            rule
+            for rule in catalog.RULES
+            if not (rule.route is catalog.Route.MESSAGES and rule.rollout is Rollout.RUST_REQUIRED)
+        ),
+    )

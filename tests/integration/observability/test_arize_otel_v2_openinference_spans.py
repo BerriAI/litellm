@@ -810,7 +810,7 @@ def _cache_call(
             )
             response: Final = raw.parse()
             assert _normalize_responses_caller_body(response.model_dump(mode="json", exclude_unset=True)) == (
-                _responses_caller_response(_responses_response(marker), rig.model)
+                _responses_caller_response(_responses_response(marker), rig.model, cache_hit=cache_hit)
             ), response
             call: Final = response.output[0]
             assert call.type == "function_call", response
@@ -899,7 +899,7 @@ def test_arize_otel_v2_a_cache(surface: str, gateway: Gateway, tmp_path: Path) -
             request for request in rig.provider.drain() if request.method == "POST" and marker.encode() in request.body
         )
         assert len(forwarded) == 1, forwarded
-        assert re.fullmatch(r"[0-9a-f]{64}", second[2].get("x-litellm-cache-key", "")), second[2]
+        assert re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}", second[2].get("x-litellm-cache-key", "")), second[2]
         forwarded_body: Final = _json_object(forwarded[0].body)
         if surface in ("chat", "chat-stream"):
             assert "metadata" not in forwarded_body, forwarded[0]

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator, Sequence
+from itertools import count
 from typing import Final
 
 import anthropic
@@ -44,6 +45,8 @@ from integration._support.prometheus_series import (
     worker_samples,
 )
 from pydantic import JsonValue
+
+from tests.integration.caching.response_cache_case import await_entry, redis_store
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -199,15 +202,19 @@ class TestCapped:
             ), alias
 
     def test_cache_hits_past_the_cap_count_on_other(self, capped: CapRig) -> None:
-        """H8: the cache-hit twin: one populating call, hits from the warm keys, then a fourth key's hit on `other`."""
-        shared: Final = Call.new()
-        first, second, third = capped.warm
+        """H8: a hit in each caller's cache partition, with the fourth key's hit counted on `other`."""
         extra: Final = capped.key("h8")
+        calls: Final = tuple((key, Call.new()) for key in (*capped.warm, extra))
         capped.provider.drain()
         before: Final = scrape(capped.gateway)
-        for key in (first, first, second, third, extra):
-            response = capped.chat(key, shared)
-            assert response.status_code == 200 and shared.answer in response.text, response.text
+        with redis_store() as store:
+            for key, call in calls:
+                populated = capped.chat(key, call)
+                assert populated.status_code == 200 and call.answer in populated.text, populated.text
+                await_entry(store, call.marker)
+
+                cached = capped.chat(key, call)
+                assert cached.status_code == 200 and call.answer in cached.text, cached.text
         samples: Final = eventually(
             lambda: scrape(capped.gateway),
             lambda after: _grew(before, after, CACHE_HITS, 1) or extra.alias in alias_values(after, CACHE_HITS),
@@ -215,25 +222,27 @@ class TestCapped:
         )
         assert alias_values(samples, CACHE_HITS) == capped.warm_aliases
         assert overflow_total(samples, CACHE_HITS) - overflow_total(before, CACHE_HITS) == 1
-        assert received_markers(capped.provider).count(shared.marker) == 1
+        assert received_markers(capped.provider) == tuple(call.marker for _, call in calls)
 
     def test_both_workers_share_the_admitted_series(self, capped: CapRig) -> None:
         """H9: fresh connections reach both workers, and each worker's own sample file names only the warm aliases
         while counting the fourth key on `other`, since the admitted sets live in the shared directory."""
         extra: Final = capped.key("h9")
+        before: Final = scrape(capped.gateway)
+        sent: Final = count(1)
 
-        def send_on_a_fresh_connection() -> tuple[WorkerSamples, ...]:
+        def send_on_a_fresh_connection() -> tuple[int, tuple[WorkerSamples, ...]]:
             assert capped.chat(extra, Call.new()).status_code == 200
-            return worker_samples(capped.prom_dir, REQUESTS)
+            return next(sent), worker_samples(capped.prom_dir, REQUESTS)
 
-        workers: Final = eventually(
-            send_on_a_fresh_connection,
-            lambda found: (
-                sum(1 for worker in found if worker.overflow > 0) >= 2
-                or any(extra.alias in worker.aliases for worker in found)
-            ),
-            seconds=90,
-        )
+        def reached_both_workers(attempt: tuple[int, tuple[WorkerSamples, ...]]) -> bool:
+            _, found = attempt
+            return sum(1 for worker in found if worker.overflow > 0) >= 2 or any(
+                extra.alias in worker.aliases for worker in found
+            )
+
+        chats, workers = eventually(send_on_a_fresh_connection, reached_both_workers, seconds=90)
+        _overflowed(capped, extra, before, chats)
         assert all(extra.alias not in worker.aliases for worker in workers), workers
         assert sum(1 for worker in workers if worker.overflow > 0) >= 2, workers
         assert frozenset().union(*(worker.aliases for worker in workers)) == capped.warm_aliases, workers

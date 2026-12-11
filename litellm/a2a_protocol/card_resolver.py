@@ -4,19 +4,21 @@ Custom A2A Card Resolver for LiteLLM.
 Extends the A2A SDK's card resolver to support multiple well-known paths.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from litellm._logging import verbose_logger
 from litellm.a2a_protocol.exceptions import A2AAgentCardDiscoveryError
 from litellm.constants import LOCALHOST_URL_PATTERNS
+from litellm.litellm_core_utils.core_helpers import has_attributes
 
 if TYPE_CHECKING:
+    import httpx
     from a2a.types import AgentCard
 
 # Runtime imports with availability check
-_A2ACardResolver: Any = None
+_A2ACardResolver: type[object] | None = None
 AGENT_CARD_WELL_KNOWN_PATH: str = "/.well-known/agent-card.json"
 PREV_AGENT_CARD_WELL_KNOWN_PATH: str = "/.well-known/agent.json"
 FOUNDRY_AGENT_CARD_PATH: Final = "/agentCard/v1.0"
@@ -31,6 +33,39 @@ try:
     )
 except ImportError:
     pass
+
+if TYPE_CHECKING:
+
+    class _SdkCardResolver:
+        base_url: str
+
+        def __init__(
+            self,
+            httpx_client: httpx.AsyncClient,
+            base_url: str,
+            agent_card_path: str = AGENT_CARD_WELL_KNOWN_PATH,
+        ) -> None: ...
+
+        async def get_agent_card(
+            self,
+            relative_card_path: str | None = None,
+            http_kwargs: Mapping[str, object] | None = None,
+        ) -> AgentCard: ...
+
+else:
+
+    class _MissingA2ACardResolver:
+        def __init__(
+            self,
+            httpx_client: object,
+            base_url: str,
+            agent_card_path: str = AGENT_CARD_WELL_KNOWN_PATH,
+        ) -> None:
+            raise ImportError(
+                "The 'a2a' package is required for A2A agent invocation. Install it with: pip install a2a-sdk"
+            )
+
+    _SdkCardResolver: Final = _A2ACardResolver if _A2ACardResolver is not None else _MissingA2ACardResolver
 
 
 @runtime_checkable
@@ -130,15 +165,34 @@ def normalize_agent_card_interfaces(agent_card: "AgentCard", protocol_version: s
     return normalized
 
 
+class _UrlCarrier(Protocol):
+    url: str
+
+
+class _InterfacesCarrier(Protocol):
+    @property
+    def supported_interfaces(self) -> Sequence[_UrlCarrier]: ...
+
+
+def _url_of(value: object) -> str | None:
+    return value.url if has_attributes(value, _UrlCarrier, "url") else None
+
+
+def _supported_interfaces(agent_card: object) -> Sequence[_UrlCarrier] | None:
+    if has_attributes(agent_card, _InterfacesCarrier, "supported_interfaces"):
+        return agent_card.supported_interfaces
+    return None
+
+
 def get_agent_card_url(agent_card: "AgentCard") -> str | None:
     """Return the agent endpoint URL from the resolved SDK card."""
-    url: Final = getattr(agent_card, "url", None)
+    url: Final = _url_of(agent_card)
     if url:
         return url
 
-    interfaces: Final = getattr(agent_card, "supported_interfaces", None)
+    interfaces: Final = _supported_interfaces(agent_card)
     if interfaces:
-        return getattr(interfaces[0], "url", None)
+        return _url_of(interfaces[0])
     return None
 
 
@@ -168,23 +222,23 @@ def fix_agent_card_url(agent_card: "AgentCard", base_url: str) -> "AgentCard":
     Returns:
         The agent card with the URL fixed if necessary
     """
-    card_url: Final = getattr(agent_card, "url", None)
+    card_url: Final = _url_of(agent_card)
 
     if card_url and is_localhost_or_internal_url(card_url):
         # Normalize base_url to ensure it ends with /
         fixed_url: Final = base_url.rstrip("/") + "/"
         agent_card.url = fixed_url
 
-    interfaces: Final = getattr(agent_card, "supported_interfaces", None)
+    interfaces: Final = _supported_interfaces(agent_card)
     if interfaces:
-        interface_url: Final = getattr(interfaces[0], "url", None)
+        interface_url: Final = _url_of(interfaces[0])
         if interface_url and is_localhost_or_internal_url(interface_url):
             interfaces[0].url = base_url.rstrip("/") + "/"
 
     return agent_card
 
 
-class LiteLLMA2ACardResolver(_A2ACardResolver):
+class LiteLLMA2ACardResolver(_SdkCardResolver):
     """
     Custom A2A card resolver that supports multiple well-known paths.
 

@@ -128,6 +128,9 @@ def mock_prisma_client() -> MagicMock:
     client.proxy_logging_obj = MagicMock()
     client.proxy_logging_obj.failure_handler = AsyncMock()
     client.spend_log_transactions = []
+    client.baseline_accounting_transactions = []
+    client.baseline_accounting_lock = asyncio.Lock()
+    client.baseline_accounting_recovery_due_at = 0.0
     client._spend_log_transactions_lock = asyncio.Lock()
     client.spend_logs_queue_monitor_task = None
     client.spend_log_write_lock = asyncio.Lock()
@@ -142,7 +145,9 @@ def mock_prisma_client() -> MagicMock:
     client.db.stop_token_refresh_task = AsyncMock()
     client.db.query_raw = AsyncMock(return_value=[{"?column?": 1}])
     client.db.execute_raw = AsyncMock()
-    client.db.tx = MagicMock()
+    client.db.tx = MagicMock(
+        return_value=MagicMock(__aenter__=AsyncMock(return_value=client.db), __aexit__=AsyncMock(return_value=False))
+    )
     client.db.batch_ = MagicMock()
     for table_name in _PRISMA_TABLES:
         setattr(client.db, table_name, _make_table_mock())
@@ -320,18 +325,21 @@ def make_spend_log_row() -> Callable[..., Dict[str, Any]]:
 class FakeRedisList:
     def __init__(self) -> None:
         self.items: dict[str, list[str]] = {}
+        self.ttls: dict[str, int] = {}
         self.down = False
 
     def _check_up(self) -> None:
         if self.down:
             raise ConnectionError("redis unreachable")
 
-    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int) -> int:
+    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int, ttl: int | None = None) -> int:
         self._check_up()
         stored = self.items.setdefault(key, [])
         stored.extend(str(v) for v in values)
         pushed_len = len(stored)
         del stored[:-max_len]
+        if ttl is not None and ttl > 0:
+            self.ttls[key] = ttl
         return pushed_len
 
     async def async_lpop(self, key: str, count: int | None = None, **kwargs: object) -> str | list[str] | None:

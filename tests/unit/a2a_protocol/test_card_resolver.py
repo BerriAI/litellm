@@ -4,6 +4,9 @@ Mock tests for LiteLLMA2ACardResolver.
 Tests that the card resolver tries both old and new well-known paths.
 """
 
+import importlib.util
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import MagicMock, patch
@@ -14,6 +17,7 @@ import pytest
 from litellm.a2a_protocol.card_resolver import (
     LiteLLMA2ACardResolver,
     fix_agent_card_url,
+    get_agent_card_url,
     is_localhost_or_internal_url,
     normalize_agent_card_interfaces,
     resolve_a2a_protocol_version,
@@ -115,6 +119,37 @@ def test_fix_agent_card_url_updates_interface_when_top_level_is_localhost():
 
     assert result.url == "https://my-public-agent.example.com/"
     assert result.supported_interfaces[0].url == "https://my-public-agent.example.com/"
+
+
+@pytest.mark.parametrize(
+    ("card", "expected"),
+    [
+        (SimpleNamespace(url="https://agent.example.com/"), "https://agent.example.com/"),
+        (
+            SimpleNamespace(url="", supported_interfaces=[SimpleNamespace(url="https://interface.example.com/")]),
+            "https://interface.example.com/",
+        ),
+        (
+            SimpleNamespace(supported_interfaces=[SimpleNamespace(url="https://interface.example.com/")]),
+            "https://interface.example.com/",
+        ),
+        (SimpleNamespace(url=""), None),
+        (SimpleNamespace(url=None, supported_interfaces=[]), None),
+        (SimpleNamespace(), None),
+    ],
+    ids=[
+        "top_level_url",
+        "empty_url_falls_to_interface",
+        "interfaces_only",
+        "empty_url_without_interfaces",
+        "no_interfaces",
+        "bare",
+    ],
+)
+def test_get_agent_card_url_prefers_the_top_level_url_then_the_first_interface(
+    card: SimpleNamespace, expected: str | None
+):
+    assert get_agent_card_url(card) == expected
 
 
 def test_normalize_agent_card_interfaces_downgrades_miscased_interfaces_to_the_0_3_dialect():
@@ -315,3 +350,26 @@ async def test_card_resolver_discovery_error_is_404_when_every_probe_is_404():
         await resolver.get_agent_card()
 
     assert raised.value.status_code == 404
+
+
+def test_card_resolver_imports_without_a2a_sdk_and_raises_import_error_on_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _BlockA2AFinder:
+        def find_spec(self, fullname: str, _path: object, _target: object = None) -> None:
+            if fullname == "a2a" or fullname.startswith("a2a."):
+                raise ModuleNotFoundError("No module named 'a2a'")
+
+    for name in list(sys.modules):
+        if name == "a2a" or name.startswith("a2a."):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_BlockA2AFinder(), *sys.meta_path])
+
+    module_path: Final = Path(__file__).resolve().parents[3] / "litellm" / "a2a_protocol" / "card_resolver.py"
+    spec: Final = importlib.util.spec_from_file_location("_test_card_resolver_no_a2a", module_path)
+    assert spec is not None and spec.loader is not None
+    module: Final = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    with pytest.raises(ImportError, match="a2a-sdk"):
+        module.LiteLLMA2ACardResolver(httpx_client=MagicMock(), base_url=_FOUNDRY_BASE_URL)
