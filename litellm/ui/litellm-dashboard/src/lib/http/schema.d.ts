@@ -20506,6 +20506,40 @@ export interface paths {
         patch: operations["toolset_mcp_route_toolset__toolset_name__mcp_patch"];
         trace?: never;
     };
+    "/tpm-allocation/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Tpm Allocation Activity */
+        get: operations["get_tpm_allocation_activity_tpm_allocation_activity_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tpm-allocation/provider-quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Provider Tpm Quota */
+        put: operations["update_provider_tpm_quota_tpm_allocation_provider_quota_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/transcribe": {
         parameters: {
             query?: never;
@@ -47751,6 +47785,20 @@ export interface components {
             /** Tooltip */
             tooltip?: string | null;
         };
+        /** ProviderTpmQuotaUpdateRequest */
+        ProviderTpmQuotaUpdateRequest: {
+            /** Model Group */
+            model_group: string;
+            /** Provider Tpm Quota */
+            provider_tpm_quota?: number | null;
+        };
+        /** ProviderTpmQuotaUpdateResponse */
+        ProviderTpmQuotaUpdateResponse: {
+            /** Model Group */
+            model_group: string;
+            /** Provider Tpm Quota */
+            provider_tpm_quota?: number | null;
+        };
         /**
          * ProxyChatCompletionRequest
          * @description Pydantic model for chat completion requests that includes both OpenAI standard fields
@@ -54819,6 +54867,239 @@ export interface components {
             token: string;
         } & {
             [key: string]: unknown;
+        };
+        /** TpmAllocationActivityResponse */
+        TpmAllocationActivityResponse: {
+            /** End Date */
+            end_date: string;
+            /**
+             * Model Groups
+             * @default []
+             */
+            model_groups: components["schemas"]["TpmAllocationModelGroup"][];
+            /** Start Date */
+            start_date: string;
+            summary: components["schemas"]["TpmAllocationSummary"];
+            /** Underutilized Threshold Pct */
+            underutilized_threshold_pct: number;
+        };
+        /** TpmAllocationAlias */
+        TpmAllocationAlias: {
+            /** Alias */
+            alias: string;
+            /** Note */
+            note: string;
+            /** Target Model Group */
+            target_model_group: string;
+        };
+        /** TpmAllocationDeployment */
+        TpmAllocationDeployment: {
+            /** Litellm Model */
+            litellm_model?: string | null;
+            /** Model Id */
+            model_id: string;
+            /** Model Name */
+            model_name: string;
+            /** Provider */
+            provider?: string | null;
+        };
+        /** TpmAllocationFallback */
+        TpmAllocationFallback: {
+            /**
+             * Fallback Type
+             * @enum {string}
+             */
+            fallback_type: "general" | "context_window" | "content_policy";
+            /** Note */
+            note: string;
+            /** Target Model Group */
+            target_model_group: string;
+        };
+        /** TpmAllocationKeyEntry */
+        TpmAllocationKeyEntry: {
+            /**
+             * Active Minutes
+             * @default 0
+             */
+            active_minutes: number;
+            /** Api Key */
+            api_key: string;
+            /**
+             * Avg Tpm
+             * @default 0
+             */
+            avg_tpm: number;
+            /** Bucket Note */
+            bucket_note?: string | null;
+            /**
+             * Is Underutilized
+             * @default false
+             */
+            is_underutilized: boolean;
+            /** Key Alias */
+            key_alias?: string | null;
+            /** Key Name */
+            key_name?: string | null;
+            /** Limit Key */
+            limit_key: string;
+            /**
+             * Limit Source
+             * @enum {string}
+             */
+            limit_source: "key_metadata" | "key_model_max_budget";
+            /**
+             * Median Tpm
+             * @default 0
+             */
+            median_tpm: number;
+            /**
+             * Median Utilization Pct
+             * @default 0
+             */
+            median_utilization_pct: number;
+            /**
+             * Peak Tpm
+             * @default 0
+             */
+            peak_tpm: number;
+            /**
+             * Peak Utilization Pct
+             * @default 0
+             */
+            peak_utilization_pct: number;
+            /**
+             * Rate Limit 429 Count
+             * @default 0
+             */
+            rate_limit_429_count: number;
+            /** Team Alias */
+            team_alias?: string | null;
+            /** Team Id */
+            team_id?: string | null;
+            /**
+             * Total Tokens
+             * @default 0
+             */
+            total_tokens: number;
+            /** Tpm Limit */
+            tpm_limit: number;
+        };
+        /** TpmAllocationModelGroup */
+        TpmAllocationModelGroup: {
+            /**
+             * Aliases
+             * @default []
+             */
+            aliases: components["schemas"]["TpmAllocationAlias"][];
+            /**
+             * Deployments
+             * @default []
+             */
+            deployments: components["schemas"]["TpmAllocationDeployment"][];
+            /**
+             * Fallbacks
+             * @default []
+             */
+            fallbacks: components["schemas"]["TpmAllocationFallback"][];
+            /**
+             * Granted Key Tpm
+             * @default 0
+             */
+            granted_key_tpm: number;
+            /**
+             * Granted Team Tpm
+             * @default 0
+             */
+            granted_team_tpm: number;
+            /** Granted Vs Quota Pct */
+            granted_vs_quota_pct?: number | null;
+            /**
+             * Keys
+             * @default []
+             */
+            keys: components["schemas"]["TpmAllocationKeyEntry"][];
+            /**
+             * Median Tpm
+             * @default 0
+             */
+            median_tpm: number;
+            /** Model Group */
+            model_group: string;
+            /**
+             * Peak Tpm
+             * @default 0
+             */
+            peak_tpm: number;
+            /** Provider Tpm Quota */
+            provider_tpm_quota?: number | null;
+            /**
+             * Teams
+             * @default []
+             */
+            teams: components["schemas"]["TpmAllocationTeamEntry"][];
+            /**
+             * Total 429 Count
+             * @default 0
+             */
+            total_429_count: number;
+            /**
+             * Total Granted Tpm
+             * @default 0
+             */
+            total_granted_tpm: number;
+            /**
+             * Underutilized Key Count
+             * @default 0
+             */
+            underutilized_key_count: number;
+            /** Used Vs Quota Pct */
+            used_vs_quota_pct?: number | null;
+        };
+        /** TpmAllocationSummary */
+        TpmAllocationSummary: {
+            /**
+             * Over Allocated Groups
+             * @default 0
+             */
+            over_allocated_groups: number;
+            /**
+             * Total 429 Count
+             * @default 0
+             */
+            total_429_count: number;
+            /**
+             * Total Granted Tpm
+             * @default 0
+             */
+            total_granted_tpm: number;
+            /**
+             * Total Model Groups
+             * @default 0
+             */
+            total_model_groups: number;
+            /**
+             * Total Provider Quota
+             * @default 0
+             */
+            total_provider_quota: number;
+            /**
+             * Underutilized Key Count
+             * @default 0
+             */
+            underutilized_key_count: number;
+        };
+        /** TpmAllocationTeamEntry */
+        TpmAllocationTeamEntry: {
+            /** Bucket Note */
+            bucket_note?: string | null;
+            /** Limit Key */
+            limit_key: string;
+            /** Team Alias */
+            team_alias?: string | null;
+            /** Team Id */
+            team_id: string;
+            /** Tpm Limit */
+            tpm_limit: number;
         };
         /** Trace */
         Trace: {
@@ -88512,6 +88793,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tpm_allocation_activity_tpm_allocation_activity_get: {
+        parameters: {
+            query?: {
+                /** @description YYYY-MM-DD (UTC), defaults to 7 days ago */
+                start_date?: string | null;
+                /** @description YYYY-MM-DD (UTC), defaults to today */
+                end_date?: string | null;
+                /** @description Optional model group filter */
+                model_group?: string | null;
+                /** @description Keys with peak TPM below this % of limit are flagged underutilized */
+                underutilized_threshold_pct?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TpmAllocationActivityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_provider_tpm_quota_tpm_allocation_provider_quota_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderTpmQuotaUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderTpmQuotaUpdateResponse"];
                 };
             };
             /** @description Validation Error */

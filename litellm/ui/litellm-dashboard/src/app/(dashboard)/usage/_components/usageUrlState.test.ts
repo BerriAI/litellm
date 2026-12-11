@@ -82,14 +82,14 @@ describe("usage view and tab", () => {
     expect(usageViewFromParams(load(query))).toBe("user-agent-activity");
   });
 
-  it.each(["users", "errors", "reconciliation"] as const)("round-trips the %s tab", (tab) => {
+  it.each(["users", "errors", "tpm-allocation", "reconciliation"] as const)("round-trips the %s tab", (tab) => {
     const query = applyPatch("", usageTabPatch(tab));
 
     expect(query).toBe(`?tab=${tab}`);
     expect(usageTabFromParams(load(query))).toBe(tab);
   });
 
-  it.each(["errors", "reconciliation"] as const)(
+  it.each(["errors", "tpm-allocation", "reconciliation"] as const)(
     "falls back from the admin-only %s tab for an internal user",
     (tab) => {
       expect(usageTabFromParams(load(`?tab=${tab}`), false)).toBe("cost");
