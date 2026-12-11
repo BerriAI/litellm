@@ -444,6 +444,8 @@ async def _json_request_body(request: Request) -> SupportsGet:
 
 
 _METADATA_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
+_OBJECT_TUPLE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
 def get_passthrough_router_request_metadata(
@@ -480,8 +482,21 @@ def get_passthrough_router_request_metadata(
     if request is not None:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     metadata: Final = _METADATA_ADAPTER.validate_python(request_data["litellm_metadata"])
+    ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
+    verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())
+    existing_tags: Final = metadata.get("tags")
     return {
         **metadata,
+        **(
+            {
+                "tags": [
+                    *(_OBJECT_TUPLE_ADAPTER.validate_python(existing_tags) if isinstance(existing_tags, list) else ()),
+                    *verified_tags,
+                ]
+            }
+            if verified_tags
+            else {}
+        ),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
     }
 

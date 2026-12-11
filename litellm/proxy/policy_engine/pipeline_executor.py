@@ -661,6 +661,10 @@ class PipelineExecutor:
 
         hook_input, scans_raw_request = _prepare_hook_input(step, callback, data, raw_request_snapshot)
         snapshot_entries_before: Final = len(recorded_guardrail_information(hook_input))
+        data_entries_before: Final = len(recorded_guardrail_information(hook_data))
+        step_completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+        step_status = "success"  # rebind-ok: updated in except block for finally action metrics
+        step_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally action metrics
 
         # Use unified_guardrail path if callback implements apply_guardrail
         target: CustomLogger = callback
@@ -706,6 +710,8 @@ class PipelineExecutor:
             else:
                 return ("error", None, f"Unsupported pipeline mode: {mode}", None)
 
+            step_completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+
             # Normal return means pass. A scan_raw_request step is block-only,
             # same contract as run_in_parallel/scan_raw_request elsewhere: any
             # data it returned is discarded, since applying it on top of the
@@ -725,6 +731,8 @@ class PipelineExecutor:
             return ("pass", response if isinstance(response, dict) else None, None, None)
 
         except Exception as e:
+            step_exc = e  # rebind-ok: captured across try/except for finally action metrics
+            step_status = "error"  # rebind-ok: updated in except block for finally action metrics
             if CustomGuardrail._is_guardrail_intervention(e):
                 error_msg: Final = _extract_error_message(e)
                 return ("fail", None, error_msg, e)
@@ -736,6 +744,18 @@ class PipelineExecutor:
                 _append_guardrail_information(
                     request_data=data,
                     entries=recorded_guardrail_information(hook_input)[snapshot_entries_before:],
+                )
+            if step_completed or step_exc is not None:
+                from litellm.proxy.utils import ProxyLogging
+
+                ProxyLogging.emit_guardrail_action_metrics(
+                    guardrail_name=step.guardrail,
+                    hook_type=mode,
+                    request_data=hook_data,
+                    recorded_before=data_entries_before,
+                    status=step_status,
+                    exc=step_exc,
+                    user_api_key_dict=user_api_key_dict,
                 )
 
     @staticmethod

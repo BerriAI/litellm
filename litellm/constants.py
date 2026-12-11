@@ -61,6 +61,8 @@ KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS: Final = get_env_float(
     "KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS", 300.0
 )
 KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS: Final = 2.0
+KUBERNETES_POD_SESSION_TTL_SECONDS: Final = 3600
+KUBERNETES_POD_ATTEMPT_TTL_SECONDS: Final = 3600
 KUBERNETES_POD_ROUTING_KEY: Final = "kubernetes_pod_routing"
 PROXY_STAMPED_AGENT_METADATA_KEYS: Final = (
     "actor_agent_id",
@@ -1811,6 +1813,7 @@ OPENAI_FINISH_REASONS: Final = [
 ]
 HUMANLOOP_PROMPT_CACHE_TTL_SECONDS: Final = get_env_int("HUMANLOOP_PROMPT_CACHE_TTL_SECONDS", 60)  # 1 minute
 RESPONSE_FORMAT_TOOL_NAME = "json_tool_call"  # default tool name used when converting response format to tool call
+JSON_MODE_PREAMBLE_TEXT_KEY: Final = "json_mode_preamble_text"
 RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION: Final = (
     "When you are ready to answer, call this tool with your final answer as its input. Do not reply in plain text."
 )
@@ -1841,6 +1844,7 @@ REDACTED_HEADER_VALUE: Final = "***REDACTED***"
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
 CONSUMED_REQUEST_TAGS_METADATA_KEY: Final = "_consumed_request_tags"
+SYSTEM_TAG_PREFIXES: Final = ("litellm:", "LITELLM_AI_TOOL:")
 ROUTING_REQUEST_TAGS_METADATA_KEY: Final = "_routing_request_tags"
 BAGGAGE_MAPPED_TAGS_METADATA_KEY: Final = "_baggage_mapped_tags"
 VECTOR_STORE_CALLER_METADATA_KWARG: Final = "litellm_vector_store_caller_metadata"
@@ -2016,6 +2020,12 @@ LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS: Final = get_env_int(
     "LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS", 600
 )  # 10 minutes default — caps the deadlock window if a pod crashes mid-rotation
 UI_SESSION_TOKEN_TEAM_ID: Final = "litellm-dashboard"
+UI_THEME_ASSET_REFERENCE_SCHEME: Final = "litellm-ui-asset"
+UI_THEME_ASSET_S3_PREFIX: Final = "ui_theme_assets"
+UI_THEME_ASSET_MAX_SIZE_BYTES: Final = 1024 * 1024
+UI_THEME_ASSET_CACHE_MAX_ITEMS: Final = 8
+UI_THEME_ASSET_CACHE_TTL_SECONDS: Final = 3600
+UI_THEME_ASSET_MISS_CACHE_TTL_SECONDS: Final = 60
 EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
 # Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
 EXACT_CACHE_NO_PARTITION: Final = ""

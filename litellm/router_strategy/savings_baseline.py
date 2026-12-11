@@ -122,7 +122,7 @@ def _priced(ctx: "RoutingContext", candidate: Baseline) -> tuple[float, Baseline
     dimension to that engine. A candidate that prices to nothing there cannot stand in
     for what the traffic would have cost.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
 
     provider, _, model_name = candidate.model.partition("/")
     try:

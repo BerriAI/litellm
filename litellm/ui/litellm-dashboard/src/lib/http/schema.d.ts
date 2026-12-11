@@ -1272,12 +1272,104 @@ export interface paths {
         };
         /**
          * List Artifacts
-         * @description A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows.
+         * @description A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
+         *     ``next_offset`` is the ``offset`` to ask for it with.
          */
         get: operations["list_artifacts_artifact_list_get"];
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/effective": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Effective Sharing Limit
+         * @description The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
+         *     and the level it comes from. Proxy admins only.
+         */
+        get: operations["effective_sharing_limit_artifact_sharing_limit_effective_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/gateway": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Gateway Sharing Limit
+         * @description Set the widest audience artifact pages may be shared with on this gateway. Proxy admins only.
+         */
+        put: operations["set_gateway_sharing_limit_artifact_sharing_limit_gateway_put"];
+        post?: never;
+        /**
+         * Clear Gateway Sharing Limit
+         * @description Remove the gateway's sharing limit. Proxy admins only.
+         */
+        delete: operations["clear_gateway_sharing_limit_artifact_sharing_limit_gateway_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Sharing Limits
+         * @description A page of the sharing limits admins set, the most recently changed first. Proxy admins only.
+         */
+        get: operations["list_sharing_limits_artifact_sharing_limit_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/{level}/{target_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Sharing Limit
+         * @description Set an exception to the inherited sharing limit for one organization, team, user, or artifact. It can
+         *     widen or narrow what that scope would inherit. Proxy admins only.
+         */
+        put: operations["set_sharing_limit_artifact_sharing_limit__level___target_id__put"];
+        post?: never;
+        /**
+         * Clear Sharing Limit
+         * @description Remove an exception, so the organization, team, user, or artifact inherits its limit again. Proxy admins
+         *     only.
+         */
+        delete: operations["clear_sharing_limit_artifact_sharing_limit__level___target_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -17213,7 +17305,7 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
         delete?: never;
@@ -20694,6 +20786,29 @@ export interface paths {
          *     Accepts image files (PNG, JPG, JPEG, SVG) and stores them for use in the UI.
          */
         post: operations["upload_logo_upload_logo_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/upload/ui_theme_asset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Ui Theme Asset
+         * @description Upload a logo or favicon image for the admin UI into the S3 bucket configured for logging.
+         *
+         *     Returns a reference to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+         *     Requires the enable_ui_theme_image_uploads UI setting and the s3_v2 logging callback.
+         */
+        post: operations["upload_ui_theme_asset_upload_ui_theme_asset_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -29855,17 +29970,30 @@ export interface components {
         };
         /**
          * Artifact
-         * @description ``team_id`` and ``shared_with`` are filled only for someone who may change the sharing.
+         * @description ``team_id``, ``shared_with``, ``max_audience`` and ``organization_id`` are filled only for someone who may
+         *     change the sharing. ``max_audience`` is the widest audience an admin's limit allows this artifact, and None
+         *     where no admin set one. ``organization_id`` is the organization an ``org`` share would reach.
          */
         Artifact: {
             /** Artifact Id */
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
+            /** Max Audience */
+            max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
+            /** Organization Id */
+            organization_id?: string | null;
             /** Owner User Email */
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -29886,6 +30014,8 @@ export interface components {
             artifacts: components["schemas"]["Artifact"][];
             /** Has More */
             has_more: boolean;
+            /** Next Offset */
+            next_offset?: number | null;
         };
         /** ArtifactRecipient */
         ArtifactRecipient: {
@@ -29903,10 +30033,23 @@ export interface components {
             visibility?: components["schemas"]["ArtifactVisibility"] | null;
         };
         /**
+         * ArtifactSource
+         * @description What was published, as written. ``format`` names the viewer that renders it.
+         */
+        ArtifactSource: {
+            /** Content */
+            content: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "html" | "markdown";
+        };
+        /**
          * ArtifactVisibility
          * @enum {string}
          */
-        ArtifactVisibility: "private" | "team" | "everyone" | "public";
+        ArtifactVisibility: "private" | "team" | "org" | "everyone" | "public";
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -31332,6 +31475,11 @@ export interface components {
             metadata?: string | null;
             /** Version */
             version?: string | null;
+        };
+        /** Body_upload_ui_theme_asset_upload_ui_theme_asset_post */
+        Body_upload_ui_theme_asset_upload_ui_theme_asset_post: {
+            /** File */
+            file: string;
         };
         /** Body_video_create_character_v1_videos_characters_post */
         Body_video_create_character_v1_videos_characters_post: {
@@ -36307,6 +36455,14 @@ export interface components {
             /** Tag */
             tag: string;
         };
+        /** DirectShare */
+        DirectShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "direct";
+        };
         /** DiscoverAgentRequest */
         DiscoverAgentRequest: {
             /**
@@ -36504,6 +36660,26 @@ export interface components {
             enabled: boolean;
             /** Source */
             source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
+        };
+        /**
+         * EffectiveLimit
+         * @description The widest audience a page may be shared with and the level whose limit decided it, None where no admin
+         *     set one. ``limits`` are the ones set for the page, most specific first, of which the first applies.
+         */
+        EffectiveLimit: {
+            /** Level */
+            level: ("gateway" | "organization" | "team" | "user" | "artifact") | null;
+            /** Limits */
+            limits: components["schemas"]["StoredLimit"][];
+            /**
+             * Max Audience
+             * @enum {string}
+             */
+            max_audience: "none" | "users" | "team" | "org" | "everyone" | "public";
+            /** Organization Id */
+            organization_id: string | null;
+            /** Target Id */
+            target_id: string | null;
         };
         /**
          * EmailEvent
@@ -38124,6 +38300,17 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -38144,7 +38331,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL
              */
             url: string;
             /**
@@ -45311,14 +45498,26 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
-            /** Html */
-            html: string;
+            /** Content Hash */
+            content_hash: string;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
+            /** Max Audience */
+            max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
+            /** Organization Id */
+            organization_id?: string | null;
             /** Owner User Email */
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
+            source: components["schemas"]["ArtifactSource"];
             /** Team Id */
             team_id: string | null;
             /** Title */
@@ -51540,6 +51739,21 @@ export interface components {
             /** Turn Count */
             turn_count: number;
         };
+        /** SharingLimitList */
+        SharingLimitList: {
+            /** Has More */
+            has_more: boolean;
+            /** Limits */
+            limits: components["schemas"]["StoredLimit"][];
+        };
+        /** SharingLimitUpdate */
+        SharingLimitUpdate: {
+            /**
+             * Max Audience
+             * @enum {string}
+             */
+            max_audience: "none" | "users" | "team" | "org" | "everyone" | "public";
+        };
         /**
          * ShellCall
          * @description A tool representing a request to execute one or more shell commands.
@@ -52820,6 +53034,25 @@ export interface components {
             user_ids: string[];
         };
         /**
+         * StoredLimit
+         * @description One limit an admin set. ``target_id`` is None for the gateway's own.
+         */
+        StoredLimit: {
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "gateway" | "organization" | "team" | "user" | "artifact";
+            /** Max Audience */
+            max_audience: string;
+            /** Target Id */
+            target_id: string | null;
+            /** Updated At */
+            updated_at: string | null;
+            /** Updated By */
+            updated_by: string | null;
+        };
+        /**
          * StoredProfileGrantError
          * @enum {string}
          */
@@ -53775,6 +54008,18 @@ export interface components {
             budget_override?: components["schemas"]["Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
+        };
+        /** TeamShare */
+        TeamShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "team";
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
         };
         /** TeamUserSpendResponse */
         TeamUserSpendResponse: {
@@ -55098,6 +55343,12 @@ export interface components {
              * @default false
              */
             supports_similarity_threshold: boolean;
+            /**
+             * Ui Theme Image Uploads Available
+             * @description Whether UI Theme image uploads are enabled and S3 logging is configured to store them
+             * @default false
+             */
+            ui_theme_image_uploads_available: boolean;
             /** Values */
             values: {
                 [key: string]: unknown;
@@ -55112,6 +55363,18 @@ export interface components {
             kind: "text";
             /** Text */
             text: string;
+        };
+        /** UIThemeAssetUploadResponse */
+        UIThemeAssetUploadResponse: {
+            /** Media Type */
+            media_type: string;
+            /**
+             * Reference
+             * @description Value to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+             */
+            reference: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /**
          * UIThemeConfig
@@ -55139,6 +55402,11 @@ export interface components {
          * @description Response model for UI theme settings
          */
         UIThemeSettingsResponse: {
+            /**
+             * Favicon Url Via Proxy
+             * @default false
+             */
+            favicon_url_via_proxy: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -60376,6 +60644,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 search?: string;
+                scope?: "accessible" | "library" | "shared" | "explore" | "manage";
             };
             header?: never;
             path?: never;
@@ -60390,6 +60659,195 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ArtifactListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    effective_sharing_limit_artifact_sharing_limit_effective_get: {
+        parameters: {
+            query?: {
+                artifact_id?: string | null;
+                user_id?: string | null;
+                team_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EffectiveLimit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_gateway_sharing_limit_artifact_sharing_limit_gateway_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharingLimitUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredLimit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_gateway_sharing_limit_artifact_sharing_limit_gateway_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+        };
+    };
+    list_sharing_limits_artifact_sharing_limit_list_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharingLimitList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_sharing_limit_artifact_sharing_limit__level___target_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                level: "organization" | "team" | "user" | "artifact";
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharingLimitUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredLimit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_sharing_limit_artifact_sharing_limit__level___target_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                level: "organization" | "team" | "user" | "artifact";
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -88534,6 +88992,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_ui_theme_asset_upload_ui_theme_asset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_ui_theme_asset_upload_ui_theme_asset_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UIThemeAssetUploadResponse"];
                 };
             };
             /** @description Validation Error */
