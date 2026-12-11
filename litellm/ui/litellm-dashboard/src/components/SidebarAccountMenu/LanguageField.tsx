@@ -65,7 +65,7 @@ export default function LanguageField({
                 <CheckIcon className="size-4" />
               </SelectPrimitive.ItemIndicator>
               {language !== DEFAULT_LANGUAGE && (
-                <span className="ml-auto pl-6 whitespace-nowrap text-muted-foreground">{englishName(language)}</span>
+                <bdi className="ms-auto ps-6 whitespace-nowrap text-muted-foreground">{englishName(language)}</bdi>
               )}
             </SelectPrimitive.Item>
           ))}
