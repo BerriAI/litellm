@@ -1757,10 +1757,25 @@ class Logging(LiteLLMLoggingBaseClass):
             }
         )
 
-    def _record_retry_pre_call(self, additional_args: Mapping[str, object]) -> None:
+    def _stamp_api_call_start_time(self) -> None:
+        if LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL not in self.model_call_details:
+            api_call_start_time: Final = datetime.datetime.now()
+            self.model_call_details["api_call_start_time"] = api_call_start_time
+            self.model_call_details["current_attempt_api_call_start_time"] = api_call_start_time
+            if self.model_call_details.get("first_api_call_start_time") is None:
+                self.model_call_details["first_api_call_start_time"] = api_call_start_time
+
+    def _record_retry_pre_call(self, additional_args: Mapping[str, object], api_key: object = None) -> None:
         parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
         if parsed_body is not None:
             self._pending_retried_request_body = copy.deepcopy(parsed_body)
+        api_base: Final = additional_args.get("api_base")
+        self.record_call_target(
+            str(api_base) if api_base else None,
+            api_key if isinstance(api_key, str) else None,
+            additional_args.get("headers"),
+        )
+        self._stamp_api_call_start_time()
 
     def _enter_retry_request(self) -> bool:
         if not self._has_retry_original_complete_input_dict:
@@ -2316,6 +2331,9 @@ class Logging(LiteLLMLoggingBaseClass):
         Common helper function across the sync + async pre-call function
         """
 
+        self._has_retry_original_complete_input_dict = False
+        self._retry_original_complete_input_dict = None
+        self._pending_retried_request_body = None
         self.model_call_details["input"] = input
         self.model_call_details["api_key"] = api_key
         self.model_call_details["additional_args"] = additional_args
@@ -2342,7 +2360,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # Log the exact input to the LLM API
         try:
             if self._in_retry_request:
-                self._record_retry_pre_call(_REQUEST_MAPPING.validate_python(additional_args))
+                self._record_retry_pre_call(_REQUEST_MAPPING.validate_python(additional_args), api_key=api_key)
                 return
             self._pre_call(
                 input=input,
@@ -2413,18 +2431,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
             # A proxy-gate failure (auth, rate limit, client disconnect) fires pre_call for its callbacks
             # without any provider handoff, so it must not stamp the handoff instants.
-            if LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL not in self.model_call_details:
-                api_call_start_time: Final = datetime.datetime.now()
-                self.model_call_details["api_call_start_time"] = api_call_start_time
-                self.model_call_details["current_attempt_api_call_start_time"] = api_call_start_time
-                # Set-once first provider-handoff instant. api_call_start_time
-                # is overwritten on every retry, so it can't measure one-time
-                # preprocessing; pinning the first attempt excludes retry loops
-                # + backoff. Logging object only — must NOT go into
-                # litellm_params["metadata"] (caller request metadata, typed
-                # Dict[str, str], echoed downstream; a datetime breaks it).
-                if self.model_call_details.get("first_api_call_start_time") is None:
-                    self.model_call_details["first_api_call_start_time"] = api_call_start_time
+            self._stamp_api_call_start_time()
             # Input Integration Logging -> If you want to log the fact that an attempt to call the model was made
             _run_callbacks_sync(
                 Hook.provider_request_sent,

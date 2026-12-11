@@ -69,8 +69,7 @@ def _header_error_type(error: BaseLLMException) -> str | None:
         return None
     for key, value in headers.items():
         if key.lower() == "x-amzn-errortype" and isinstance(value, str):
-            error_type = value.split(":", 1)[0].strip()
-            return error_type or None
+            return value.split(":", 1)[0].strip() or None
     return None
 
 

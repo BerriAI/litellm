@@ -3,6 +3,7 @@ import json
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import count
 from typing import Final
 
 import pytest
@@ -652,31 +653,37 @@ def test_retry_preserves_original_request_without_copying_pre_call_headers_into_
         "Authorization": "sigv4-placeholder",
         "X-Amz-Security-Token": "session-placeholder",
     }
-    calls = 0
+    attempt_counter: Final = count(1)
 
     def _run(fallback: NativeOutputFallback | None) -> ModelResponse:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        if next(attempt_counter) == 1:
             logging_obj.pre_call(
                 input=[{"role": "user", "content": "hello"}],
                 api_key="",
-                additional_args={"complete_input_dict": original_body, "headers": pre_call_headers},
+                additional_args={
+                    "complete_input_dict": original_body,
+                    "headers": pre_call_headers,
+                    "api_base": "https://bedrock-runtime.us-east-1.amazonaws.com/model/claude/converse-stream",
+                },
             )
             raise _GRAMMAR_REJECTION
         logging_obj.pre_call(
             input=[{"role": "user", "content": "hello"}],
             api_key="",
-            additional_args={"complete_input_dict": retried_body, "headers": pre_call_headers},
+            additional_args={
+                "complete_input_dict": retried_body,
+                "headers": pre_call_headers,
+                "api_base": "https://bedrock-runtime.us-east-1.amazonaws.com/model/claude/converse",
+            },
         )
-        response = ModelResponse(id="answer-2")
+        attempt_response: Final = ModelResponse(id="answer-2")
         logging_obj.post_call(
             input=[{"role": "user", "content": "hello"}],
             api_key="",
-            original_response=response,
+            original_response=attempt_response,
             additional_args={"complete_input_dict": retried_body},
         )
-        return response
+        return attempt_response
 
     def _attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
         if not asynchronous:
@@ -772,3 +779,88 @@ def test_bedrock_amzn_errortype_header_populates_recovered_error_type() -> None:
     recorded: Final = logging_obj.recovered_provider_errors
     assert recorded is not None and len(recorded) == 1
     assert recorded[0]["error_type"] == "ValidationException"
+
+
+def test_retry_pre_call_refreshes_attempt_target_and_start_time() -> None:
+    logging_obj: Final = _new_logging_obj()
+    initial_start: Final = datetime(2025, 1, 1, 0, 0, 0)
+    stream_url: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/model/claude/converse-stream"
+    converse_url: Final = "https://bedrock-runtime.us-east-1.amazonaws.com/model/claude/converse"
+    attempt_counter: Final = count(1)
+
+    def _attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        if next(attempt_counter) == 1:
+            logging_obj.pre_call(
+                input=[{"role": "user", "content": "hello"}],
+                api_key="",
+                additional_args={"complete_input_dict": {"stream": True}, "api_base": stream_url},
+            )
+            logging_obj.model_call_details["first_api_call_start_time"] = initial_start
+            logging_obj.model_call_details["api_call_start_time"] = initial_start
+            logging_obj.model_call_details["current_attempt_api_call_start_time"] = initial_start
+            raise _STREAM_PERMISSION_DENIAL
+        logging_obj.pre_call(
+            input=[{"role": "user", "content": "hello"}],
+            api_key="",
+            additional_args={"complete_input_dict": {"stream": False}, "api_base": converse_url},
+        )
+        return ModelResponse(id="answer-2")
+
+    response: Final = _resolve(
+        call_with_native_output_fallback(
+            _attempt,
+            None,
+            _MODEL,
+            buffered_stream_fallback=lambda: _BUFFERED_NATIVE_STREAM,
+            logging_obj=logging_obj,
+        )
+    )
+    assert isinstance(response, ModelResponse) and response.id == "answer-2"
+    assert logging_obj.model_call_details["litellm_params"]["api_base"] == converse_url
+    assert logging_obj.model_call_details["first_api_call_start_time"] == initial_start
+    assert logging_obj.model_call_details["api_call_start_time"] != initial_start
+    assert logging_obj.model_call_details["current_attempt_api_call_start_time"] == (
+        logging_obj.model_call_details["api_call_start_time"]
+    )
+
+
+def test_outer_pre_call_after_failed_fallback_clears_stale_retry_state() -> None:
+    logging_obj: Final = _new_logging_obj()
+    unrecoverable: Final = BedrockError(status_code=400, message='{"message": "Invalid model parameter"}')
+    first_outer_body: Final[dict[str, object]] = {"messages": [{"role": "user", "content": "first"}], "strict": True}
+    failed_retry_body: Final[dict[str, object]] = {"messages": [{"role": "user", "content": "first"}], "strict": False}
+    second_outer_body: Final[dict[str, object]] = {"messages": [{"role": "user", "content": "second"}]}
+
+    bedrock: Final = _LoggingScriptedBedrock(
+        errors=(_GRAMMAR_REJECTION, unrecoverable),
+        asynchronous=False,
+        logging_obj=logging_obj,
+        serialize_body=False,
+        bodies=(first_outer_body, failed_retry_body),
+    )
+
+    with pytest.raises(BedrockError):
+        _resolve(
+            call_with_native_output_fallback(
+                bedrock,
+                None,
+                _MODEL,
+                strict_tools_fallback=lambda: _STRICT_FALLBACK,
+                logging_obj=logging_obj,
+            )
+        )
+
+    logging_obj.pre_call(
+        input=[{"role": "user", "content": "second"}],
+        api_key="",
+        additional_args={"complete_input_dict": second_outer_body},
+    )
+    outer_response: Final = ModelResponse(id="outer-2")
+    logging_obj.post_call(
+        input=[{"role": "user", "content": "second"}],
+        api_key="",
+        original_response=outer_response,
+        additional_args={"complete_input_dict": second_outer_body},
+    )
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == second_outer_body
+    assert "retried_request_body" not in logging_obj.model_call_details
