@@ -21,6 +21,7 @@ _REPORT: Final = (
     "    'providers': sorted({name.split('.')[2] for name in sys.modules if name.startswith('litellm.llms.')}),\n"
     "    'integrations': sorted(name for name in sys.modules if name.startswith('litellm.integrations.')),\n"
     "    'router': 'litellm.router' in sys.modules,\n"
+    "    'utils': 'litellm.utils' in sys.modules,\n"
     "    'proxy': sorted(name for name in sys.modules if name.startswith('litellm.proxy.')),\n"
     "}))\n"
 )
@@ -60,6 +61,16 @@ def test_bare_import_loads_no_provider_no_integration_and_no_router() -> None:
     assert report["router"] is False
     assert report["proxy"] == []
     assert isinstance(report["modules"], int) and report["modules"] <= 40
+
+
+def test_adopting_a_refreshed_cost_map_before_any_call_does_not_load_utils() -> None:
+    report: Final = _loaded_by(
+        "import litellm\n"
+        "from litellm.litellm_core_utils.get_model_cost_map import adopt_model_cost_map\n"
+        "assert adopt_model_cost_map(dict(litellm.model_cost)) > 0\n"
+    )
+    assert report["utils"] is False
+    assert report["providers"] == []
 
 
 @pytest.mark.parametrize(
