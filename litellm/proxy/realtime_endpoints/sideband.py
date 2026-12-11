@@ -203,20 +203,27 @@ async def _joined_session(
     return client
 
 
+@dataclass(frozen=True, slots=True)
+class _GaveUp:
+    last_refusal: str
+
+
 async def _rejoined(
     path: str,
     start: SidebandSession,
     metered_seconds: float,
     delays: Sequence[float],
     own_refusals_left: int = _SIDEBAND_MAX_OWN_REFUSALS,
-) -> _JoinedSession | None:
+    last_refusal: str = "no rejoin was tried",
+) -> _JoinedSession | _GaveUp | None:
     """Try to rejoin the call after each delay, until one try joins, the provider says the call is gone, or none are left.
 
-    A try the proxy refuses itself never asks the provider whether the call is still running, and a call that
-    ended looks the same as one that dropped. So only `own_refusals_left` such tries are made.
+    None means the provider said the call is gone. A try the proxy refuses itself never asks the provider whether
+    the call is still running, and a call that ended looks the same as one that dropped. So only
+    `own_refusals_left` such tries are made.
     """
     if not delays or own_refusals_left <= 0:
-        return None
+        return _GaveUp(last_refusal=last_refusal)
     await asyncio.sleep(delays[0])
     attempt: Final = await _joined_session(
         path, start, metered_seconds, SIDEBAND_ATTACH_TIMEOUT_SECONDS, _SIDEBAND_WIND_DOWN_SECONDS
@@ -226,12 +233,27 @@ async def _rejoined(
     if attempt.call_gone:
         return None
     return await _rejoined(
-        path, start, metered_seconds, delays[1:], own_refusals_left - (1 if attempt.refused_by_proxy else 0)
+        path,
+        start,
+        metered_seconds,
+        delays[1:],
+        own_refusals_left - (1 if attempt.refused_by_proxy else 0),
+        attempt.refusal or last_refusal,
+    )
+
+
+def _warn_gave_up(call_id: str, path: str, why: str) -> None:
+    verbose_proxy_logger.warning(
+        "The proxy's sideband stopped rejoining %s on %s, so the call is not metered if it is still running: %s",
+        call_id,
+        path,
+        why,
     )
 
 
 async def _stay_joined(
     path: str,
+    call_id: str,
     start: SidebandSession,
     joined: _JoinedSession,
     metered_seconds: float,
@@ -247,12 +269,19 @@ async def _stay_joined(
     reports a running total for the whole call.
     """
     _ = await asyncio.wait({joined.task})
-    if joined.client.session_ended or rejoins_left <= 0:
+    if joined.client.session_ended:
+        return
+    if rejoins_left <= 0:
+        _warn_gave_up(call_id, path, f"it dropped again after {_SIDEBAND_MAX_REJOINS} rejoins")
         return
     now_metered_seconds: Final = metered_seconds + joined.client.billed_seconds
-    rejoined: Final = await _rejoined(path, start, now_metered_seconds, rejoin_delays)
-    if rejoined is not None:
-        await _stay_joined(path, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
+    match await _rejoined(path, start, now_metered_seconds, rejoin_delays):
+        case _JoinedSession() as rejoined:
+            await _stay_joined(path, call_id, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
+        case _GaveUp(last_refusal=last_refusal):
+            _warn_gave_up(call_id, path, last_refusal)
+        case None:
+            return
 
 
 async def join_sideband(
@@ -278,7 +307,7 @@ async def join_sideband(
         )
         return False
     supervisor: Final = asyncio.create_task(
-        _stay_joined(path, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
+        _stay_joined(path, call_id, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
     )
     _SIDEBAND_SUPERVISORS.add(supervisor)
     supervisor.add_done_callback(_SIDEBAND_SUPERVISORS.discard)

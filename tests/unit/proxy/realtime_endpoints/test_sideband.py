@@ -259,3 +259,68 @@ async def test_a_sideband_that_joins_logs_no_warning(
         assert await join_sideband("/v1/realtime", "rtc_abc123", _session, rejoin_delays=()) is True
 
     assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def _background_work_done() -> None:
+    _, pending = await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()}, timeout=1)
+    assert not pending, "the sideband kept rejoining the call"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sessions", "reason"),
+    [
+        ((_DROPPED, _NOT_ADMITTED, _NOT_ADMITTED, _UNREACHABLE, _UNREACHABLE, _UNREACHABLE), "Cannot connect to host"),
+        ((_DROPPED, _UNREACHABLE, _NOT_ADMITTED, _NOT_ADMITTED, _NOT_ADMITTED), "Rate limit exceeded"),
+        ((_DROPPED, _UNREACHABLE, _REFUSED), None),
+        ((_DROPPED, _DROPPED, _CLOSED_BY_PROVIDER), None),
+    ],
+    ids=["no-rejoin-joined-by-the-last-delay", "the-proxy-refused-three-rejoins", "call-gone", "session-closed"],
+)
+async def test_a_sideband_that_stops_rejoining_a_call_that_may_still_run_logs_the_call_and_why(
+    sessions: tuple[tuple[str, ...], ...],
+    reason: str | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    remaining: Final = iter(sessions)
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        for frame in next(remaining):
+            await client.send_text(frame)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        assert await join_sideband("/v1/realtime", "rtc_abc123", _session, rejoin_delays=(0, 0, 0, 0, 0)) is True
+        await _background_work_done()
+
+    assert next(remaining, None) is None
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == (
+        []
+        if reason is None
+        else [
+            "The proxy's sideband stopped rejoining rtc_abc123 on /v1/realtime, "
+            f"so the call is not metered if it is still running: {reason}"
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_that_keeps_dropping_stops_rejoining_and_logs_how_often_it_rejoined(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    opened: Final[list[str]] = []
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        opened.append(client.url.path)
+        await client.send_text(_DROPPED[0])
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        assert await join_sideband("/v1/live/sessions", "sess_test", _session, rejoin_delays=(0,)) is True
+        await _background_work_done()
+
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == [
+        "The proxy's sideband stopped rejoining sess_test on /v1/live/sessions, "
+        f"so the call is not metered if it is still running: it dropped again after {len(opened) - 1} rejoins"
+    ]

@@ -1,5 +1,6 @@
 import json
-from typing import cast
+import logging
+from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -84,3 +85,32 @@ async def test_async_realtime_unexpected_error_sends_error_event_then_internal_c
     assert event["error"]["message"] == "Internal server error"
     assert "connection reset" not in dummy_websocket.sent[0]
     assert dummy_websocket.closed and dummy_websocket.closed[0] == (1011, "Internal server error")
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_that_cannot_reach_azure_logs_the_call_it_was_joining(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm._logging import verbose_proxy_logger
+    from litellm.llms.azure.realtime.handler import AzureOpenAIRealtime
+
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    with patch("websockets.connect", side_effect=OSError("connection reset")), caplog.at_level(
+        logging.ERROR, logger=verbose_proxy_logger.name
+    ):
+        await AzureOpenAIRealtime().async_realtime(  # pyright: ignore[reportUnknownMemberType]  # same as above
+            model="gpt-realtime",
+            websocket=_RecordingClientWebSocket(),
+            logging_obj=MagicMock(),
+            api_base="https://example.openai.azure.com",
+            api_key="bad-key",
+            api_version="2025-08-28",
+            query_params={"call_id": "rtc_abc123"},
+        )
+
+    errors: Final = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == [
+        "Error in AzureOpenAIRealtime.async_realtime for call_id=rtc_abc123"
+    ]
+    assert errors[0].exc_info is not None and "connection reset" in str(errors[0].exc_info[1])
