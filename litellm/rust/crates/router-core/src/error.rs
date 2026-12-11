@@ -519,6 +519,16 @@ impl AttemptError {
         self.class_names().contains(&name)
     }
 
+    /// A LiteLLM proxy's 404 for a model the caller may not use. It says nothing about the
+    /// deployment, so the router handles it as the 403 that proxy answered before.
+    pub fn is_proxy_model_access_denial(&self) -> bool {
+        self.status == Some(404)
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_proxy_model_access_denial)
+    }
+
     pub fn is_retried_refusal(&self) -> bool {
         self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
     }

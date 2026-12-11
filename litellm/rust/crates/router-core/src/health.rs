@@ -10,7 +10,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use litellm_standard_logging::is_proxy_model_access_denial;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -85,20 +84,12 @@ pub fn should_retry_status(status: u16) -> bool {
 }
 
 /// `_is_cooldown_required`: a 4xx cools down only for 429, 401, 402, 404 and 408, every other
-/// status does, and a connection error, an empty status or a LiteLLM proxy's model-access 404
-/// never does.
+/// status does, and a connection error or an empty status never does.
 pub fn is_cooldown_required(failure: &AttemptError) -> bool {
     if failure.kind == FailureKind::ApiConnection || failure.status_absent {
         return false;
     }
     match failure.cooldown_status() {
-        404 if failure
-            .detail
-            .as_deref()
-            .is_some_and(is_proxy_model_access_denial) =>
-        {
-            false
-        }
         status @ 400..500 => matches!(status, 429 | 401 | 402 | 408 | 404),
         _ => true,
     }
@@ -290,7 +281,8 @@ fn skips_cooldown_logic(
         FailureKind::Declined
             | FailureKind::CallerCredentialAuthentication
             | FailureKind::CallerCredentialRateLimit
-    ) || failure.caller_scoped;
+    ) || failure.caller_scoped
+        || failure.is_proxy_model_access_denial();
     let policy = deployment.model_info.allowed_fails_policy.as_ref();
     let status_cools =
         is_cooldown_required(failure) || deployment_allowed_fails(policy, failure).is_some();
@@ -715,12 +707,17 @@ mod tests {
     )]
     fn a_404_cools_down_unless_a_litellm_proxy_denied_the_model(
         #[case] detail: &str,
-        #[case] expected: bool,
+        #[case] cools: bool,
     ) {
-        assert_eq!(
-            is_cooldown_required(&AttemptError::from_provider(404, detail, None)),
-            expected
-        );
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        let failure = AttemptError::from_provider(404, detail, None);
+        let rule = cooldown_rule(&defaults(), &deployment, AMONG_OTHERS, &failure, MINUTE);
+        let expected = if cools {
+            ratio(404, false)
+        } else {
+            CooldownRule::Never
+        };
+        assert_eq!(rule, expected);
     }
 
     /// An exception with no `status_code` is Python's status `""`, which no rule cools down.
@@ -900,6 +897,18 @@ mod tests {
         failure
     }
 
+    fn proxy_model_denial() -> AttemptError {
+        AttemptError::from_provider(
+            404,
+            r#"{"error":{"type":"not_found_error","litellm_error_type":"team_model_access_denied"}}"#,
+            None,
+        )
+    }
+
+    fn provider_not_found() -> AttemptError {
+        AttemptError::from_provider(404, r#"{"error":{"type":"not_found_error"}}"#, None)
+    }
+
     fn allowed_fails(allowed: u32) -> RouterDynamicConfig {
         RouterDynamicConfig {
             allowed_fails: Some(allowed),
@@ -1044,6 +1053,18 @@ mod tests {
     )]
     #[case::a_failure_of_the_callers_own_credential(
         defaults(), serde_json::json!({}), AMONG_OTHERS, caller_scoped(), CooldownRule::Never
+    )]
+    #[case::a_proxy_model_denial_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_proxy_model_denial_under_a_router_not_found_policy(
+        router(serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), RouterDynamicConfig::default()),
+        serde_json::json!({}), AMONG_OTHERS, proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_provider_404_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        provider_not_found(), counter(0.0, Some("NotFoundError"), default_window())
     )]
     #[case::cooldowns_are_off(
         router(serde_json::json!({"disable_cooldowns": true}), RouterDynamicConfig::default()),

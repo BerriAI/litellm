@@ -25,13 +25,13 @@ pub fn resolve_retry_policy<'a>(
 
 impl RetryPolicy {
     /// `get_num_retries_from_retry_policy`: `DefaultRetries` for an `UnsupportedEndpointError` or a
-    /// `DocumentFetchError`; else `NotFoundErrorRetries` for any 404 answer, then the most specific
-    /// exception class the policy names, then `DefaultRetries`.
+    /// `DocumentFetchError`; else `NotFoundErrorRetries` for any 404 answer but a LiteLLM proxy's
+    /// model denial, then the most specific exception class the policy names, then `DefaultRetries`.
     pub fn retries_for(&self, failure: &AttemptError) -> Option<u32> {
         if failure.is_retried_refusal() {
             return self.DefaultRetries;
         }
-        let not_found = (failure.status == Some(404))
+        let not_found = (failure.status == Some(404) && !failure.is_proxy_model_access_denial())
             .then_some(self.NotFoundErrorRetries)
             .flatten();
         not_found
@@ -81,6 +81,9 @@ pub fn should_retry(failure: &AttemptError, ctx: RetryContext) -> bool {
     }
     if failure.is_a("ContentPolicyViolationError") && ctx.has_content_policy_fallbacks {
         return false;
+    }
+    if failure.is_proxy_model_access_denial() {
+        return ctx.all > 1 && ctx.healthy > 0;
     }
     if let Some(status) = failure.status
         && !should_retry_status(status)
@@ -250,6 +253,7 @@ mod tests {
     #[case::own_field(failure(FailureKind::InternalServer, Some(500), &[]), Some(4))]
     #[case::default(failure(FailureKind::BadGateway, Some(502), &[]), Some(7))]
     #[case::not_found_status(failure(FailureKind::Other, Some(404), &["APIError"]), Some(1))]
+    #[case::a_proxy_model_denial(proxy_model_denial(), Some(7))]
     #[case::unsupported_endpoint(
         failure(FailureKind::Declined, Some(400), &["UnsupportedEndpointError", "BadRequestError"]),
         Some(7)
@@ -293,6 +297,14 @@ mod tests {
 
     fn server_error() -> AttemptError {
         AttemptError::new(FailureKind::InternalServer, Some(500))
+    }
+
+    fn proxy_model_denial() -> AttemptError {
+        AttemptError::from_provider(
+            404,
+            r#"{"error":{"type":"not_found_error","litellm_error_type":"key_model_access_denied"}}"#,
+            None,
+        )
     }
 
     fn bad_request() -> AttemptError {
@@ -488,6 +500,27 @@ mod tests {
         assert_eq!(
             should_retry(&AttemptError::new(kind, status), ctx),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::with_a_healthy_sibling(1, 2)]
+    #[case::alone(1, 1)]
+    #[case::with_nothing_healthy(0, 2)]
+    fn a_proxy_model_denial_retries_like_the_403_that_proxy_answered_before(
+        #[case] healthy: usize,
+        #[case] all: usize,
+    ) {
+        let ctx = RetryContext {
+            healthy,
+            untried: healthy,
+            all,
+            ..RetryContext::default()
+        };
+        let before = AttemptError::new(FailureKind::PermissionDenied, Some(403));
+        assert_eq!(
+            should_retry(&proxy_model_denial(), ctx),
+            should_retry(&before, ctx)
         );
     }
 

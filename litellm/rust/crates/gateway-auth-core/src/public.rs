@@ -40,7 +40,7 @@ pub enum PublicDenial {
     Http { status: u16, detail: String },
     /// The 401 for a token that is not a virtual key, which log routing tells apart by its origin.
     InvalidVirtualKey { status: u16, detail: String },
-    /// `ModelAccessDeniedHTTPException(internal_message, status_code, detail)`
+    /// `ModelAccessDeniedHTTPException(internal_message, status_code, detail, error_type)`
     ModelAccess {
         status: u16,
         detail: String,
