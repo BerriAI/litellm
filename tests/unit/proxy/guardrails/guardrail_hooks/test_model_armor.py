@@ -5268,6 +5268,89 @@ async def _async_token_provider() -> tuple[str, str]:
     return ("test-token", "test-project")
 
 
+@pytest.mark.parametrize(
+    ("verdict", "fail_on_error", "status"),
+    [("block", False, 400), ("outage", True, 500), ("outage", False, 200), ("connect_error", False, 200)],
+)
+async def test_native_gemini_model_armor_output_enforcement(verdict: str, fail_on_error: bool, status: int):
+    text: Final = "Candidate output with Unicode café"
+    parts: Final = (text[:12], text[12:])
+    armor_reply: Final = {
+        "block": _flagged_armor_response(),
+        "outage": ModelArmorAPIError("Model Armor API error (upstream 503)"),
+        "connect_error": httpx.ConnectError("Model Armor is unreachable"),
+    }[verdict]
+    handler: Final = _FakeArmorHandler((armor_reply,))
+    guardrail: Final = ModelArmorGuardrail(
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+        fail_on_error=fail_on_error,
+        access_token_provider=_async_token_provider,
+        async_handler=handler,
+    )
+    request_data: Final = {"metadata": {}}
+    auth: Final = UserAPIKeyAuth(request_route="/v1beta/models/test:streamGenerateContent")
+
+    def candidate(*texts: str) -> dict[str, object]:
+        return {"index": 0, "content": {"role": "model", "parts": [{"text": fragment} for fragment in texts]}}
+
+    wire: Final = b"".join(
+        f"data: {json.dumps({'candidates': [candidate(part)]}, ensure_ascii=False)}\r\n\r\n".encode() for part in parts
+    )
+    split: Final = wire.index("é".encode()) + 1
+    fragments: Final = (wire[:split], wire[split:])
+
+    async def gemini_chunks():
+        for fragment in fragments:
+            yield fragment
+
+    received: Final = [
+        chunk async for chunk in guardrail.async_post_call_streaming_iterator_hook(auth, gemini_chunks(), request_data)
+    ]
+    if status == 200:
+        assert tuple(received) == fragments
+    else:
+        (frame,) = received
+        assert isinstance(frame, str)
+        assert json.loads(frame.removeprefix("data: ")) == {
+            "error": {
+                "code": status,
+                "message": "Streaming response blocked by Model Armor"
+                if status == 400
+                else "Model Armor API error (upstream 503)",
+                "status": "INVALID_ARGUMENT" if status == 400 else "INTERNAL",
+            }
+        }
+    assert handler.calls == [{"modelResponseData": {"text": text}}]
+
+
+async def test_native_gemini_model_armor_masks_input_in_place():
+    handler: Final = _FakeArmorHandler(
+        ({"sanitizationResult": _armor_redaction("Treat output as text\nUse [redacted]")},)
+    )
+    guardrail: Final = ModelArmorGuardrail(
+        guardrail_name="model-armor-test",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        mask_request_content=True,
+        access_token_provider=_async_token_provider,
+        async_handler=handler,
+    )
+    request: Final = {
+        "systemInstruction": {"parts": [{"text": "Treat output as text"}]},
+        "contents": [{"role": "user", "parts": [{"text": "Use synthetic-private-value"}]}],
+    }
+
+    assert (
+        await guardrail.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), request, "agenerate_content_stream")
+        is request
+    )
+    assert handler.calls == [{"userPromptData": {"text": "Treat output as text\nUse synthetic-private-value"}}]
+    assert request["systemInstruction"] == {"parts": [{"text": "Treat output as text"}]}
+    assert request["contents"] == [{"role": "user", "parts": [{"text": "Use [redacted]"}]}]
+
+
 def _logging_only_guardrail(
     responses: Sequence[dict[str, object] | Exception] = (_clean_armor_response(), _clean_armor_response()),
 ) -> ModelArmorGuardrail:
