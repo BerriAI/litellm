@@ -90878,13 +90878,13 @@
         "supports_reasoning": true,
         "source": "https://api.openinfer.ai/v1/models"
     },
-    "mallard/thinkingmachines/inkling-2-mini": {
-        "max_tokens": 262144,
-        "max_input_tokens": 262144,
+    "mallard/qwen/qwen4-35b-a3b": {
+        "max_tokens": 1048576,
+        "max_input_tokens": 1048576,
         "max_output_tokens": 65536,
-        "input_cost_per_token": 4.0104e-08,
-        "cache_read_input_token_cost": 1.3368e-08,
-        "output_cost_per_token": 2.6736e-07,
+        "input_cost_per_token": 3.8871e-08,
+        "cache_read_input_token_cost": 1.2957e-08,
+        "output_cost_per_token": 2.5914e-07,
         "litellm_provider": "mallard",
         "mode": "chat",
         "supports_function_calling": true,

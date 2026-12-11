@@ -3789,7 +3789,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "mallard/thinkingmachines/inkling-2-mini"
+    "default_model_placeholder": "mallard/qwen/qwen4-35b-a3b"
   },
   {
     "provider": "REKA",
