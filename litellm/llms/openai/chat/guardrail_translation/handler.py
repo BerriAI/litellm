@@ -407,6 +407,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                         elif isinstance(image_url, str):
                             images_to_check.append(image_url)
 
+        reasoning_content: Final = message.get("reasoning_content", None)
+        if isinstance(reasoning_content, str):
+            texts_to_check.append(reasoning_content)
+            text_task_mappings.append((msg_idx, "reasoning_content"))
+
         # Extract tool calls (typically in assistant messages)
         tool_calls: Final = message.get("tool_calls", None) if tool_calls_in_scope else None
         if tool_calls is not None and isinstance(tool_calls, list):
@@ -430,6 +435,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         for task_idx, guardrail_response in enumerate(responses):
             mapping = task_mappings[task_idx]
             msg_idx = cast(int, mapping[0])
+            if mapping[1] == "reasoning_content":
+                message = messages[msg_idx]
+                message["reasoning_content"] = guardrail_response
+                continue
             content_idx_optional = cast(int | None, mapping[1])
 
             # Handle content
