@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import itertools
 import json
 import re
@@ -38,6 +39,8 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
@@ -56,6 +59,7 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
+    UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -104,7 +108,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -131,6 +135,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
 from litellm.types.semantic_cache import (
@@ -193,6 +198,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str
 
 
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
+_STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
     {"cookie", "proxy-authorization", "x-amz-security-token"}
 )
@@ -577,6 +583,11 @@ LITELLM_METADATA_ROUTES: Final = (
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"
 
+
+def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
+    return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
+
+
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
     "_router_weights",
@@ -636,6 +647,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "client_side_timeout",
     # Recomputed from the TTFT request field so clients cannot forge a cooldown exemption.
     "client_side_stream_ttft_timeout",
+    "keepalive_timeout",
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
@@ -2624,7 +2636,10 @@ class LiteLLMProxyRequestSetup:
         key_tags: Final = (user_api_key_dict.metadata or MappingProxyType({})).get("tags") or ()  # pyright: ignore[reportUnknownMemberType]  # key metadata is an untyped dict
         team_tags: Final = (user_api_key_dict.team_metadata or {}).get("tags") or ()
         project_tags: Final = (user_api_key_dict.project_metadata or {}).get("tags") or ()
-        return tuple(dict.fromkeys((*key_tags, *team_tags, *project_tags)))
+        inherited: Final = _OBJECT_LIST_ADAPTER.validate_python(
+            [*dict.fromkeys((*key_tags, *team_tags, *project_tags))]
+        )
+        return tuple(tag for tag in inherited if isinstance(tag, str) and not is_system_tag(tag))
 
     @staticmethod
     def caller_metadata(value: object) -> dict[str, object]:
@@ -2676,6 +2691,34 @@ class LiteLLMProxyRequestSetup:
                     else {}
                 ),
             }
+        )
+
+    @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str:
+        """The caller's exact-cache partition, or ``EXACT_CACHE_NO_PARTITION`` for a caller with no key or user."""
+        team: Final = user_api_key_dict.team_id or user_api_key_dict.mcp_passthrough_team_id
+        if scope == ExactCacheScope.TEAM and team and team != UI_SESSION_TOKEN_TEAM_ID:
+            return _exact_cache_partition_digest((scope.value, team))
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        if not (api_key or user_api_key_dict.user_id or user_api_key_dict.user_email):
+            return EXACT_CACHE_NO_PARTITION
+        return _exact_cache_partition_digest(
+            (
+                ExactCacheScope.KEY.value,
+                user_api_key_dict.org_id,
+                team,
+                api_key,
+                user_api_key_dict.user_id,
+                user_api_key_dict.user_email,
+            )
+        )
+
+    @staticmethod
+    def get_configured_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, proxy_config: object) -> str:
+        """The partition for ``user_api_key_dict`` under the proxy's ``exact_cache_scope``; read it before header mappings."""
+        configured: Final[object] = getattr(proxy_config, "exact_cache_scope", None)
+        return LiteLLMProxyRequestSetup.get_exact_cache_partition(
+            user_api_key_dict, configured if isinstance(configured, ExactCacheScope) else ExactCacheScope.KEY
         )
 
     @staticmethod
@@ -3114,8 +3157,11 @@ class LiteLLMProxyRequestSetup:
         if not key_metadata:
             return
 
-        key_tags: Final = key_metadata.get("tags")
-        if not key_tags or not isinstance(key_tags, list):
+        raw_key_tags: Final = key_metadata.get("tags")
+        if not isinstance(raw_key_tags, list):
+            return
+        key_tags: Final = [tag for tag in _OBJECT_LIST_ADAPTER.validate_python(raw_key_tags) if not is_system_tag(tag)]
+        if not key_tags:
             return
 
         _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
@@ -3172,6 +3218,51 @@ class LiteLLMProxyRequestSetup:
         metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=existing_tags if isinstance(existing_tags, list) else None,
             tags_to_add=client_tags,
+        )
+
+    @staticmethod
+    async def apply_ai_tool_budget_tags_pre_auth(
+        request: Request,
+        request_data: dict[str, object],  # mutable-ok: auth's request body, which the tag budget gate reads
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: "PrismaClient | None",
+        user_api_key_cache: "UserApiKeyCache",
+    ) -> None:
+        from litellm.proxy.auth.auth_checks import get_tag_objects_batch
+
+        candidates: Final = ai_tool_budget_tags(
+            request.headers.get("user-agent") if "headers" in request.scope else None,
+            user_api_key_dict.team_id,
+            user_api_key_dict.user_id,
+        )
+        if not candidates or prisma_client is None:
+            return
+        configured: Final = await get_tag_objects_batch(
+            tag_names=candidates, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        tags: Final = tuple(tag for tag in candidates if tag in configured)
+        request.state.litellm_ai_tool_budget_tags = tags  # rebind-ok: add_litellm_data_to_request re-adds these
+        if tags:
+            if not isinstance(getattr(request.state, "litellm_baggage_client_metadata_tags", None), bool):
+                client_metadata: Final = request_data.get("metadata")
+                request.state.litellm_baggage_client_metadata_tags = (  # rebind-ok: request input flag
+                    isinstance(client_metadata, dict) and "tags" in client_metadata
+                )
+            LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
+                normalized_metadata_slot(request_data, get_metadata_variable_name_from_kwargs(request_data)), tags
+            )
+
+    @staticmethod
+    def add_ai_tool_budget_tags(
+        metadata: MutableMapping[str, object],  # mutable-ok: the trusted metadata slot the spend path reads
+        tags: Sequence[str],
+    ) -> None:
+        existing_tags: Final = metadata.get("tags")
+        metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(  # rebind-ok: matches the other tag merges
+            request_tags=_OBJECT_LIST_ADAPTER.validate_python(existing_tags)
+            if isinstance(existing_tags, list)
+            else None,
+            tags_to_add=list(tags),
         )
 
 
@@ -3450,8 +3541,13 @@ async def add_litellm_data_to_request(
         )
 
     # Header mappings can overwrite user_id below; the key/JWT identity is the only
-    # one allowed to load per-user provider credentials.
+    # one allowed to load per-user provider credentials or choose the cache partition.
     authenticated_user_id: Final = user_api_key_dict.user_id
+    exact_cache_partition: Final = (
+        None
+        if litellm.cache is None
+        else LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(user_api_key_dict, proxy_config)
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -3626,6 +3722,10 @@ async def add_litellm_data_to_request(
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
     )
+    if exact_cache_partition is not None:
+        data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            exact_cache_partition
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:
@@ -3789,6 +3889,11 @@ async def add_litellm_data_to_request(
         "dict[str, object]", data[_metadata_variable_name]
     )
     _strip_system_tags(trusted_metadata)
+    ai_tool_tags: Final[object] = getattr(request.state, "litellm_ai_tool_budget_tags", ())
+    if ai_tool_tags:
+        LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
+            trusted_metadata, _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags)
+        )
 
     data.update(
         {

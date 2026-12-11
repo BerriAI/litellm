@@ -576,6 +576,8 @@ REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY: Final = "litellm_daily_tag_spend_update
 REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY: Final = "litellm_window_spend_update_buffer"
 REDIS_TOOL_DISCOVERY_BUFFER_KEY: Final = "litellm_tool_discovery_buffer"
 MAX_REDIS_BUFFER_DEQUEUE_COUNT: Final = get_env_int("MAX_REDIS_BUFFER_DEQUEUE_COUNT", 100)
+REDIS_TRANSACTION_BUFFER_TTL_SECONDS: Final = get_env_int("REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 24 * 60 * 60)
+REDIS_TRANSACTION_BUFFER_MAX_LEN: Final = get_env_int("REDIS_TRANSACTION_BUFFER_MAX_LEN", 10000)
 REDIS_SPEND_LOGS_BUFFER_KEY: Final = "litellm_spend_logs_buffer"
 REDIS_SPEND_LOGS_BUFFER_MAX_ROWS: Final = 100000
 REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT: Final = 1000
@@ -1809,6 +1811,7 @@ OPENAI_FINISH_REASONS: Final = [
 ]
 HUMANLOOP_PROMPT_CACHE_TTL_SECONDS: Final = get_env_int("HUMANLOOP_PROMPT_CACHE_TTL_SECONDS", 60)  # 1 minute
 RESPONSE_FORMAT_TOOL_NAME = "json_tool_call"  # default tool name used when converting response format to tool call
+JSON_MODE_PREAMBLE_TEXT_KEY: Final = "json_mode_preamble_text"
 RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION: Final = (
     "When you are ready to answer, call this tool with your final answer as its input. Do not reply in plain text."
 )
@@ -1839,6 +1842,7 @@ REDACTED_HEADER_VALUE: Final = "***REDACTED***"
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
 CONSUMED_REQUEST_TAGS_METADATA_KEY: Final = "_consumed_request_tags"
+SYSTEM_TAG_PREFIXES: Final = ("litellm:", "LITELLM_AI_TOOL:")
 ROUTING_REQUEST_TAGS_METADATA_KEY: Final = "_routing_request_tags"
 BAGGAGE_MAPPED_TAGS_METADATA_KEY: Final = "_baggage_mapped_tags"
 VECTOR_STORE_CALLER_METADATA_KWARG: Final = "litellm_vector_store_caller_metadata"
@@ -1850,6 +1854,7 @@ RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
 UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
+UNPOLLED_BATCH_STATUSES: Final[tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
@@ -2013,6 +2018,9 @@ LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS: Final = get_env_int(
     "LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS", 600
 )  # 10 minutes default — caps the deadlock window if a pod crashes mid-rotation
 UI_SESSION_TOKEN_TEAM_ID: Final = "litellm-dashboard"
+EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
+# Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
+EXACT_CACHE_NO_PARTITION: Final = ""
 LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_ENABLED = os.getenv("LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_ENABLED", "false")
 LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS: Final = get_env_int(
     "LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS", 86400

@@ -6,11 +6,11 @@ from fastapi.testclient import TestClient
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.artifacts import service
+from litellm.proxy.artifacts import limits, service
 from litellm.proxy.artifacts.endpoints import router
 from litellm.proxy.artifacts.service import Artifact, PublishRequest, Refused, Viewer
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma
+from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma, published_minutes_apart
 
 OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a"}), key_team_id="team-a")
 PAGE = "<script>document.title = document.cookie</script><p>report</p>"
@@ -40,7 +40,7 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 async def _publish(prisma: SimpleNamespace, **fields: object) -> Artifact:
-    request = PublishRequest.model_validate({"html": PAGE, "title": "Report", **fields})
+    request = PublishRequest.model_validate({"format": "html", "content": PAGE, "title": "Report", **fields})
     published = await service.publish(prisma, db_settings(), OWNER, request)
     assert not isinstance(published, Refused), published.reason
     return published
@@ -56,14 +56,51 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
     gateway.sign_in("out")
     denied, missing = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/no-such-artifact")
 
-    assert (as_owner.status_code, as_owner.json()["html"], as_owner.json()["can_edit"]) == (200, PAGE, True)
+    assert (as_owner.status_code, as_owner.json()["source"]["content"], as_owner.json()["can_edit"]) == (
+        200,
+        PAGE,
+        True,
+    )
+    assert (
+        as_owner.json()["owner_user_email"],
+        as_owner.json()["allow_public_links"],
+        as_owner.json()["allow_sharing_with_everyone"],
+    ) == ("owner@example.com", False, True)
     assert as_owner.headers["cache-control"] == "private, no-store"
-    assert (as_teammate.status_code, as_teammate.json()["html"], as_teammate.json()["can_edit"]) == (200, PAGE, False)
+    assert (as_teammate.status_code, as_teammate.json()["source"]["content"], as_teammate.json()["can_edit"]) == (
+        200,
+        PAGE,
+        False,
+    )
+    assert (
+        as_teammate.json()["owner_user_email"],
+        as_teammate.json()["allow_public_links"],
+        as_teammate.json()["allow_sharing_with_everyone"],
+    ) == ("owner@example.com", False, False)
     assert (
         (denied.status_code, denied.json())
         == (missing.status_code, missing.json())
         == (404, {"detail": "Artifact not found"})
     )
+
+
+@pytest.mark.asyncio
+async def test_manage_requires_an_admin_and_private_artifacts_stay_out_of_the_admins_personal_views(gateway):
+    private = await _publish(gateway.prisma, title="Private draft")
+    public = await _publish(gateway.prisma, title="Gateway exhibit", visibility="everyone")
+    gateway.sign_in("out")
+    assert gateway.get("/artifact/list", params={"scope": "manage"}).status_code == 403
+
+    gateway.sign_in("root")
+
+    def ids(scope: str) -> set[str]:
+        response = gateway.get("/artifact/list", params={"scope": scope})
+        assert response.status_code == 200
+        return {entry["artifact_id"] for entry in response.json()["artifacts"]}
+
+    assert ids("library") == set()
+    assert ids("explore") == {public.artifact_id}
+    assert ids("manage") == {private.artifact_id, public.artifact_id}
 
 
 @pytest.mark.asyncio
@@ -156,10 +193,21 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
 
     malformed = gateway.get("/public/artifact", params={"artifact_id": "a\x00b\nforged log line"})
 
-    assert (opened.status_code, opened.json()["html"], opened.json()["shared_with"], opened.json()["can_edit"]) == (
+    assert (
+        opened.status_code,
+        opened.json()["source"]["content"],
+        opened.json()["shared_with"],
+        opened.json()["can_edit"],
+        opened.json()["owner_user_email"],
+        opened.json()["allow_public_links"],
+        opened.json()["allow_sharing_with_everyone"],
+    ) == (
         200,
         PAGE,
         [],
+        False,
+        "owner@example.com",
+        False,
         False,
     )
     assert opened.json()["team_id"] is None
@@ -187,9 +235,8 @@ async def test_a_key_with_no_user_is_turned_away(gateway):
 @pytest.mark.parametrize(
     "off",
     [
-        {},
-        {"artifact_settings": {}},
         {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
+        {"artifact_settings": {"storage_backend": "s3"}},
         {"artifacts_enabled": True, "artifact_settings": {"storage_backend": "s3"}},
     ],
 )
@@ -217,3 +264,204 @@ async def test_a_page_that_cannot_be_read_from_storage_answers_502_without_the_s
     response = gateway.get(f"/artifact/{published.artifact_id}")
 
     assert (response.status_code, response.json()) == (502, {"detail": "The stored page could not be read"})
+
+
+LIMIT_ROUTES = (
+    ("get", "/artifact/sharing_limit/list"),
+    ("get", "/artifact/sharing_limit/effective?user_id=owner"),
+    ("put", "/artifact/sharing_limit/gateway"),
+    ("delete", "/artifact/sharing_limit/gateway"),
+    ("put", "/artifact/sharing_limit/team/team-a"),
+    ("delete", "/artifact/sharing_limit/team/team-a"),
+)
+
+
+def _call(gateway: TestClient, method: str, path: str):
+    return gateway.request(method, path, json={"max_audience": "none"} if method == "put" else None)
+
+
+def test_a_limit_over_the_cap_is_refused_and_the_limits_already_set_are_kept(gateway, monkeypatch):
+    monkeypatch.setattr(limits, "MAX_SHARING_LIMITS", 1)
+    gateway.sign_in("root")
+    gateway.put("/artifact/sharing_limit/gateway", json={"max_audience": "users"})
+
+    one_too_many = gateway.put("/artifact/sharing_limit/team/team-a", json={"max_audience": "org"})
+
+    assert (one_too_many.status_code, one_too_many.json()["detail"]) == (
+        400,
+        "At most 500 sharing limits can be set. Remove one that is no longer needed.",
+    )
+    assert [limit["level"] for limit in gateway.get("/artifact/sharing_limit/list").json()["limits"]] == ["gateway"]
+
+
+def test_a_proxy_admin_sets_reads_and_clears_sharing_limits(gateway):
+    gateway.sign_in("root")
+
+    set_for_gateway = gateway.put("/artifact/sharing_limit/gateway", json={"max_audience": "users"})
+    set_for_team = gateway.put("/artifact/sharing_limit/team/team-a", json={"max_audience": "org"})
+    changed = gateway.put("/artifact/sharing_limit/team/team-a", json={"max_audience": "everyone"})
+    listed = gateway.get("/artifact/sharing_limit/list")
+    excepted = gateway.get("/artifact/sharing_limit/effective", params={"user_id": "owner", "team_id": "team-a"})
+    cleared = gateway.delete("/artifact/sharing_limit/team/team-a")
+    cleared_again = gateway.delete("/artifact/sharing_limit/team/team-a")
+    inherited = gateway.get("/artifact/sharing_limit/effective", params={"user_id": "owner", "team_id": "team-a"})
+
+    assert (set_for_gateway.status_code, set_for_gateway.json()) == (
+        200,
+        {
+            "level": "gateway",
+            "target_id": None,
+            "max_audience": "users",
+            "updated_by": "root",
+            "updated_at": set_for_gateway.json()["updated_at"],
+        },
+    )
+    assert [
+        (r.status_code, r.json()["level"], r.json()["target_id"], r.json()["max_audience"])
+        for r in (set_for_team, changed)
+    ] == [
+        (200, "team", "team-a", "org"),
+        (200, "team", "team-a", "everyone"),
+    ]
+    assert listed.headers["cache-control"] == "private, no-store"
+    assert (
+        sorted((limit["level"], limit["target_id"], limit["max_audience"]) for limit in listed.json()["limits"]),
+        listed.json()["has_more"],
+    ) == ([("gateway", None, "users"), ("team", "team-a", "everyone")], False)
+    assert (excepted.json()["max_audience"], excepted.json()["level"], excepted.json()["target_id"]) == (
+        "everyone",
+        "team",
+        "team-a",
+    )
+    assert [limit["level"] for limit in excepted.json()["limits"]] == ["team", "gateway"]
+    assert (cleared.status_code, cleared.json()) == (200, {"level": "team", "target_id": "team-a"})
+    assert (cleared_again.status_code, cleared_again.json()) == (404, {"detail": "No sharing limit is set there"})
+    assert (inherited.json()["max_audience"], inherited.json()["level"], inherited.json()["target_id"]) == (
+        "users",
+        "gateway",
+        None,
+    )
+
+
+@pytest.mark.parametrize("who", ["owner", "mate", "no user"])
+@pytest.mark.parametrize(("method", "path"), LIMIT_ROUTES)
+def test_only_a_proxy_admin_reaches_the_sharing_limit_routes(gateway, who, method, path):
+    gateway.sign_in("root")
+    gateway.put("/artifact/sharing_limit/team/team-a", json={"max_audience": "org"})
+    gateway.sign_in(who)
+
+    refused = _call(gateway, method, path)
+
+    gateway.sign_in("root")
+    assert (refused.status_code, refused.json()) == (
+        403,
+        {"detail": "Only a proxy admin can read or change artifact sharing limits"},
+    )
+    assert [
+        (limit["level"], limit["max_audience"])
+        for limit in gateway.get("/artifact/sharing_limit/list").json()["limits"]
+    ] == [("team", "org")]
+
+
+@pytest.mark.parametrize(("method", "path"), LIMIT_ROUTES)
+def test_the_sharing_limit_routes_are_not_there_while_artifacts_are_off(gateway, monkeypatch, method, path):
+    gateway.sign_in("root")
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+
+    assert _call(gateway, method, path).status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "status", "says"),
+    [
+        (
+            "/artifact/sharing_limit/team/no-such-team",
+            {"max_audience": "org"},
+            404,
+            "No team with the id 'no-such-team'",
+        ),
+        ("/artifact/sharing_limit/user/some/one", {"max_audience": "org"}, 404, "No user with the id 'some/one'"),
+        ("/artifact/sharing_limit/artifact/not-an-artifact", {"max_audience": "org"}, 404, "No artifact with the id"),
+        ("/artifact/sharing_limit/team/team-a", {"max_audience": "galaxy"}, 422, None),
+        ("/artifact/sharing_limit/team/team-a", {"max_audience": "org", "team_id": "team-b"}, 422, None),
+        ("/artifact/sharing_limit/team/team-a", {}, 422, None),
+        ("/artifact/sharing_limit/key/some-key", {"max_audience": "org"}, 422, None),
+        ("/artifact/sharing_limit/gateway/extra", {"max_audience": "org"}, 422, None),
+    ],
+)
+def test_a_limit_that_names_nothing_real_or_no_real_audience_is_refused_and_not_stored(
+    gateway, path, body, status, says
+):
+    gateway.sign_in("root")
+
+    refused = gateway.put(path, json=body)
+
+    assert refused.status_code == status
+    assert says is None or refused.json()["detail"].startswith(says)
+    assert gateway.get("/artifact/sharing_limit/list").json() == {"limits": [], "has_more": False}
+
+
+@pytest.mark.asyncio
+async def test_a_limit_set_over_the_api_decides_what_the_owner_may_choose_and_who_can_open_the_page(gateway):
+    published = await _publish(gateway.prisma, visibility="everyone")
+    gateway.sign_in("root")
+    limited = gateway.put(f"/artifact/sharing_limit/artifact/{published.artifact_id}", json={"max_audience": "users"})
+    for_the_page = gateway.get("/artifact/sharing_limit/effective", params={"artifact_id": published.artifact_id})
+    unknown = gateway.get("/artifact/sharing_limit/effective", params={"artifact_id": "no-such-artifact"})
+    neither = gateway.get("/artifact/sharing_limit/effective")
+
+    gateway.sign_in("out")
+    paused, listed = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/list")
+    gateway.sign_in("owner")
+    as_owner = gateway.get(f"/artifact/{published.artifact_id}")
+    wider = gateway.patch(f"/artifact/{published.artifact_id}", json={"visibility": "team"})
+
+    assert (limited.status_code, for_the_page.json()["max_audience"], for_the_page.json()["level"]) == (
+        200,
+        "users",
+        "artifact",
+    )
+    assert (unknown.status_code, neither.status_code) == (404, 400)
+    assert (paused.status_code, listed.json()["artifacts"], listed.json()["next_offset"]) == (404, [], None)
+    assert (as_owner.status_code, as_owner.json()["max_audience"], as_owner.json()["allow_sharing_with_everyone"]) == (
+        200,
+        "users",
+        False,
+    )
+    assert (wider.status_code, wider.json()) == (
+        400,
+        {"detail": "An admin allows this page to be shared with invited people only. The limit is set for this page."},
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_list_route_hands_back_the_offset_of_the_next_page(gateway, monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 1)
+    older = await _publish(gateway.prisma, title="older")
+    newer = await _publish(gateway.prisma, title="newer")
+    published_minutes_apart(gateway.prisma, older.artifact_id, newer.artifact_id)
+
+    first = gateway.get("/artifact/list").json()
+    second = gateway.get("/artifact/list", params={"offset": first["next_offset"]}).json()
+
+    assert [
+        ([a["title"] for a in page["artifacts"]], page["has_more"], page["next_offset"]) for page in (first, second)
+    ] == [
+        (["newer"], True, 1),
+        (["older"], False, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("put", "/artifact/sharing_limit/team/team%00a"),
+        ("delete", "/artifact/sharing_limit/user/" + "u" * 257),
+        ("get", "/artifact/sharing_limit/effective?user_id=own%00er"),
+        ("get", "/artifact/sharing_limit/effective?user_id=owner&team_id=" + "t" * 257),
+    ],
+)
+def test_an_id_the_database_could_not_hold_is_refused_before_it_is_looked_up(gateway, method, path):
+    gateway.sign_in("root")
+
+    assert _call(gateway, method, path).status_code == 422

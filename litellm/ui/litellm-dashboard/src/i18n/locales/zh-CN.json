@@ -1945,6 +1945,24 @@
     }
   },
   "artifacts": {
+    "browse": {
+      "library": "资料库",
+      "explore": "探索",
+      "manage": "管理全部作品",
+      "allLibrary": "我的资料库",
+      "shared": "与我共享",
+      "sharedDirect": "直接与您共享",
+      "via": "通过 {{team}} 共享",
+      "search": "搜索探索页",
+      "audience": "与此网关上的所有人共享的作品。",
+      "open": "打开作品",
+      "searchExplore": "在探索页搜索此标题",
+      "adminOnly": "只有网关管理员可以管理全部作品。",
+      "empty": "探索页暂无作品",
+      "emptyHint": "与网关所有人共享的作品将显示在这里。",
+      "noMatches": "没有匹配的作品",
+      "previewUnavailable": "预览不可用"
+    },
     "view": {
       "title": "制品",
       "intro": "你的智能体通过网关发布的页面。你可以看到自己的制品以及与你共享的制品（管理员可查看全部）。",
@@ -1968,20 +1986,22 @@
       },
       "off": {
         "title": "此网关未开启制品",
-        "description": "网关管理员在代理配置的 general_settings 下将 artifacts_enabled 设为 true 即可开启。"
+        "description": "网关管理员可在代理配置的 general_settings 下将 artifacts_enabled 设为 true（或移除 artifacts_enabled: false）以开启。"
       },
       "loadFailed": "无法加载制品"
     },
     "visibility": {
       "private": "私有",
       "team": "团队",
+      "org": "组织",
       "everyone": "此网关上的所有人",
       "public": "公开链接"
     },
     "visibilityHelp": {
       "private": "只有你和你邀请的人可以打开。",
       "team": "制品所属团队的成员可以打开。",
-      "everyone": "此网关的每位已登录用户都可以打开它，不限团队或组织。",
+      "org": "制品所属组织中已登录且拥有链接的成员可以打开。",
+      "everyone": "已登录此网关的所有人都可以在探索页找到并打开此作品。",
       "public": "任何拥有链接的人无需登录即可打开。"
     },
     "table": {
@@ -2008,6 +2028,14 @@
         "actions": "操作"
       }
     },
+    "reader": {
+      "outline": "大纲",
+      "linkSelection": "链接到所选文本",
+      "copied": "段落链接已复制",
+      "address": "请从地址栏复制段落链接。",
+      "stale": "此文档在创建段落链接后已更改。",
+      "author": "由 {{owner}} 发布"
+    },
     "viewer": {
       "loading": "正在加载制品…",
       "notice": "此页面由用户 {{owner}} 通过此网关发布，并非网关本身提供。切勿在此页面输入密码或 API 密钥。",
@@ -2024,6 +2052,7 @@
       "invite": "邀请成员",
       "invitePlaceholder": "按邮箱或用户 ID 搜索",
       "inviteHelp": "无论可见性如何都可以打开此制品的网关用户。移除所有人即可撤销全部邀请。",
+      "inviteOff": "管理员已关闭此制品的共享。您可以移除已邀请的人，但无法邀请新的人。",
       "inviteEmpty": "没有匹配的用户",
       "inviteLoading": "正在加载用户…",
       "inviteClear": "移除所有邀请",
@@ -6044,7 +6073,7 @@
       "selectedCount_other": "已选择 {{count}} 个页面",
       "notSet": "未设置（所有页面可见）",
       "defaultHint": "默认向内部用户显示所有有权访问的页面。选择指定页面可进一步限制可见范围。",
-      "adminOnlyNote": "这里只列出内部用户有权访问的页面。管理员专用页面无法通过此设置向内部用户开放。",
+      "adminOnlyNote": "这里只列出此设置可以为非管理员用户显示或隐藏的页面。“组织”和“内部用户”页面只会对组织管理员显示。其他管理员专用页面无法通过此设置开放。",
       "configure": "配置页面可见性",
       "save": "保存页面可见性设置",
       "reset": "恢复默认（所有页面）"
@@ -21008,6 +21037,10 @@
       "streamTimeout": {
         "label": "流式超时时间（秒）",
         "placeholder": "输入流式超时时间"
+      },
+      "keepaliveTimeout": {
+        "label": "长连接保活超时时间（秒）",
+        "placeholder": "输入上游长连接保活超时时间"
       },
       "modelAccessGroups": {
         "label": "模型访问组",

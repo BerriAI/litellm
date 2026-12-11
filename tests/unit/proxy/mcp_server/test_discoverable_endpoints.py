@@ -15433,6 +15433,7 @@ async def test_saved_refresh_metadata_is_bound_to_the_callers_stored_grant(
         (["api://app/tools.read", "tools.read"], None, _WORKING_GRANT, "tools.write", "tools.read tools.write"),
         (["tools.read,tools.list"], None, _WORKING_GRANT, "tools.read", "tools.read,tools.list tools.read"),
         (["tools.read,api://app/tools.write"], None, _WORKING_GRANT, "tools.read", "tools.read"),
+        (["user:read,write"], None, _WORKING_GRANT, "tools.read", "user:read,write tools.read"),
         (["tools.read"], None, _INVALIDATED_GRANT, "tools.write", "tools.read tools.write"),
         (_OVERSIZED_GRANT, None, _INVALIDATED_GRANT, "tools.read", "tools.read"),
         (_OVERSIZED_GRANT, ["tools.write"], _INVALIDATED_GRANT, "tools.read", "tools.write tools.read"),
@@ -15478,6 +15479,7 @@ async def test_managed_authorize_retains_the_previous_grant_unless_wildcard_or_d
                 "admin",
                 "logs_read_data",
                 "dashboards_read",
+                "user:read,write",
                 *_OVERSIZED_GRANT,
             ],
         }
@@ -16842,3 +16844,194 @@ async def test_no_moyai_is_connected_without_a_database(monkeypatch: pytest.Monk
     monkeypatch.setattr(proxy_server, "prisma_client", None)
 
     assert await _connected_moyai_url() is None
+
+
+@pytest.mark.asyncio
+async def test_oversized_oauth_state_descope_without_redis_warns_with_config_options(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    request: Final = _token_request({})
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        selected_scope, cookie = await endpoints._store_oauth_state(
+            request,
+            "relay-handle",
+            (_OVERSIZED_GRANT, "metrics_read"),
+            lambda scope: endpoints.encode_state_with_base_url(
+                base_url="http://127.0.0.1:9/cb",
+                original_state="client-state",
+                client_redirect_uri="http://127.0.0.1:9/cb",
+                managed_scope=scope,
+            ),
+        )
+
+    assert selected_scope == "metrics_read"
+    assert not cookie.startswith(endpoints._OAUTH_STATE_REDIS_COOKIE_PREFIX)
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "narrowed requested scopes" in msg
+        and "general_settings.coordination_redis" in msg
+        and "litellm_settings.cache" in msg
+        and "REDIS_*" in msg
+        for msg in warnings
+    ), warnings
+
+
+def test_refusing_oversized_oauth_cookie_warns_to_configure_redis(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    request: Final = _token_request({})
+    oversized_state: Final = endpoints.encode_state_with_base_url(
+        base_url="http://127.0.0.1:9/cb",
+        original_state="client-state",
+        client_redirect_uri="http://127.0.0.1:9/cb",
+        managed_scope=_OVERSIZED_GRANT,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(HTTPException) as exc_info:
+        endpoints._refuse_a_cookie_the_browser_drops(request, "relay-handle", oversized_state, "srv-oversized")
+
+    assert exc_info.value.status_code == 400
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "refusing to authorize server srv-oversized" in msg
+        and "configure Redis" in msg
+        and "general_settings.coordination_redis" in msg
+        and "litellm_settings.cache" in msg
+        and "REDIS_*" in msg
+        for msg in warnings
+    ), warnings
+
+
+@pytest.mark.asyncio
+async def test_small_oauth_state_without_redis_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    request: Final = _token_request({})
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        await endpoints._store_oauth_state(
+            request,
+            "relay-handle",
+            ("metrics_read",),
+            lambda scope: endpoints.encode_state_with_base_url(
+                base_url="http://127.0.0.1:9/cb",
+                original_state="client-state",
+                client_redirect_uri="http://127.0.0.1:9/cb",
+                managed_scope=scope,
+            ),
+        )
+
+    assert not any("narrowed requested scopes" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_oversized_oauth_state_stored_in_redis_logs_info(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    redis: Final = _InMemoryAsyncRedis()
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    request: Final = _token_request({})
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+        _, cookie = await endpoints._store_oauth_state(
+            request,
+            "relay-handle",
+            (_OVERSIZED_GRANT,),
+            lambda scope: endpoints.encode_state_with_base_url(
+                base_url="http://127.0.0.1:9/cb",
+                original_state="client-state",
+                client_redirect_uri="http://127.0.0.1:9/cb",
+                managed_scope=scope,
+            ),
+        )
+
+    assert cookie.startswith(endpoints._OAUTH_STATE_REDIS_COOKIE_PREFIX)
+    infos: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(
+        "stored" in msg
+        and "sealed state in Redis" in msg
+        and f"ttl={endpoints._OAUTH_STATE_COOKIE_TTL_SECONDS}s" in msg
+        for msg in infos
+    ), infos
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("managed_scope", "expect_warning"),
+    [
+        (" ".join(f"scope_{i:03d}_read_write" for i in range(400)), True),
+        ("metrics_read", False),
+    ],
+)
+async def test_callback_warns_only_when_redirect_url_exceeds_8kb_without_logging_code(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    managed_scope: str,
+    expect_warning: bool,
+) -> None:
+    import logging
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    handle: Final = "relay-handle-callback-log"
+    encoded_state: Final = endpoints.encode_state_with_base_url(
+        base_url="http://127.0.0.1:9/cb",
+        original_state="client-state-log",
+        client_redirect_uri="http://127.0.0.1:9/cb",
+        mcp_server_id="srv-log",
+        managed_scope=managed_scope,
+    )
+    request: Final = MagicMock(spec=Request)
+    request.base_url = "https://proxy.example.com/"
+    request.headers = {}
+    request.cookies = {endpoints._oauth_state_cookie_name(handle): encoded_state}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        response: Final = await endpoints.callback(
+            request=request,
+            code="fake-upstream-code",
+            state=handle,
+        )
+
+    assert response.status_code == 302
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    matching: Final = [msg for msg in warnings if "mcp oauth callback: redirect URL is" in msg]
+    if expect_warning:
+        assert len(matching) == 1, warnings
+        assert f"({len(managed_scope.split())} scopes)" in matching[0]
+        assert f"exceeding {endpoints._CALLBACK_REDIRECT_URL_WARN_BYTES} bytes" in matching[0]
+        assert "fake-upstream-code" not in matching[0]
+        assert endpoints._MANAGED_AUTH_CODE_PREFIX not in matching[0]
+    else:
+        assert matching == [], warnings

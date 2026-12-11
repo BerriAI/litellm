@@ -1979,6 +1979,24 @@
     }
   },
   "artifacts": {
+    "browse": {
+      "library": "Library",
+      "explore": "Explore",
+      "manage": "Manage all artifacts",
+      "allLibrary": "My library",
+      "shared": "Shared with me",
+      "sharedDirect": "Shared with you",
+      "via": "Via {{team}}",
+      "search": "Search Explore",
+      "audience": "Shared with everyone on this gateway.",
+      "open": "Open artifact",
+      "searchExplore": "Search Explore for this title",
+      "adminOnly": "Only gateway admins can manage all artifacts.",
+      "empty": "Nothing in Explore yet",
+      "emptyHint": "Artifacts shared with everyone on this gateway appear here.",
+      "noMatches": "No matching artifacts",
+      "previewUnavailable": "Preview unavailable"
+    },
     "view": {
       "title": "Artifacts",
       "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
@@ -2002,20 +2020,22 @@
       },
       "off": {
         "title": "Artifacts are off on this gateway",
-        "description": "A gateway admin turns them on by setting artifacts_enabled to true under general_settings in the proxy config."
+        "description": "A gateway admin can turn them on by setting artifacts_enabled to true (or removing artifacts_enabled: false) under general_settings in the proxy config."
       },
       "loadFailed": "Could not load artifacts"
     },
     "visibility": {
       "private": "Private",
       "team": "Team",
+      "org": "Organization",
       "everyone": "Everyone on this gateway",
       "public": "Public link"
     },
     "visibilityHelp": {
       "private": "Only you and the people you invite can open it.",
       "team": "Members of the artifact's team can open it.",
-      "everyone": "Every signed-in user of this gateway can open it, in any team or organization.",
+      "org": "Signed-in members of the artifact's organization who have the link can open it.",
+      "everyone": "Everyone signed in to this gateway can find it in Explore and open it.",
       "public": "Anyone with the link can open it, without signing in."
     },
     "table": {
@@ -2042,6 +2062,14 @@
         "actions": "Actions"
       }
     },
+    "reader": {
+      "outline": "Outline",
+      "linkSelection": "Link to selection",
+      "copied": "Passage link copied",
+      "address": "Copy the passage link from the address bar.",
+      "stale": "The document has changed since this passage was linked.",
+      "author": "Published by {{owner}}"
+    },
     "viewer": {
       "loading": "Loading artifact…",
       "notice": "Published through this gateway by user {{owner}}, not by the gateway itself. Never enter a password or an API key on this page.",
@@ -2058,6 +2086,7 @@
       "invite": "Invite people",
       "invitePlaceholder": "Search by email or user ID",
       "inviteHelp": "Gateway users who can open this artifact whatever its visibility. Remove everyone to withdraw all invites.",
+      "inviteOff": "An admin has turned sharing off for this artifact. You can remove people, and nobody new can be invited.",
       "inviteEmpty": "No matching users",
       "inviteLoading": "Loading users…",
       "inviteClear": "Remove all invites",
@@ -3238,7 +3267,8 @@
         "keyIdPlaceholder": "Enter Key ID…",
         "status": "Status",
         "statusPlaceholder": "All statuses"
-      }
+      },
+      "openKeyRowLabel": "Open key {{name}}"
     }
   },
   "regenerateKeyModal": {
@@ -3926,7 +3956,8 @@
         "noModels": "No models",
         "blocked": "Blocked",
         "active": "Active"
-      }
+      },
+      "openProjectRowLabel": "Open project {{name}}"
     },
     "detail": {
       "loading": "Loading",
@@ -3983,7 +4014,8 @@
         "created": "Created",
         "lastActive": "Last Active",
         "never": "Never"
-      }
+      },
+      "openKeyRowLabel": "Open key {{name}}"
     },
     "form": {
       "basicInformation": "Basic Information",
@@ -4988,7 +5020,8 @@
       },
       "loading": "Loading workflow runs…",
       "empty": "No workflow runs yet",
-      "searchPlaceholder": "Search runs…"
+      "searchPlaceholder": "Search runs…",
+      "openRunRowLabel": "Open workflow run {{id}}"
     },
     "filters": {
       "title": "Filters",
@@ -6078,7 +6111,7 @@
       "selectedCount_other": "{{count}} pages selected",
       "notSet": "Not set (all pages visible)",
       "defaultHint": "By default, all pages are visible to internal users. Select specific pages to restrict visibility.",
-      "adminOnlyNote": "Note: Only pages accessible to internal user roles are shown here. Admin-only pages are excluded as they cannot be made visible to internal users regardless of this setting.",
+      "adminOnlyNote": "Note: Only pages this setting can show or hide for non-admin users are listed here. Organizations and Internal Users only ever appear for organization admins. Other admin-only pages are excluded because this setting cannot make them visible.",
       "configure": "Configure Page Visibility",
       "save": "Save Page Visibility Settings",
       "reset": "Reset to Default (All Pages)"
@@ -8199,7 +8232,8 @@
         "noMatchTitle": "No matching models",
         "noMatchBody": "Adjust the search or filters to see more models.",
         "emptyTitle": "No models available",
-        "emptyBody": "Models made public by the proxy admin will appear here."
+        "emptyBody": "Models made public by the proxy admin will appear here.",
+        "openRowLabel": "Open model {{name}}"
       },
       "agents": {
         "title": "Available Agents",
@@ -8211,7 +8245,8 @@
         "loading": "Loading agents…",
         "noMatchTitle": "No matching agents",
         "noMatchBody": "Adjust the search or skill filter to see more agents.",
-        "showing": "Showing {{shown}} of {{total}} agents"
+        "showing": "Showing {{shown}} of {{total}} agents",
+        "openRowLabel": "Open agent {{name}}"
       },
       "mcp": {
         "title": "Available MCP Servers",
@@ -8223,7 +8258,8 @@
         "loading": "Loading MCP servers…",
         "noMatchTitle": "No matching MCP servers",
         "noMatchBody": "Adjust the search or transport filter to see more servers.",
-        "showing": "Showing {{shown}} of {{total}} MCP servers"
+        "showing": "Showing {{shown}} of {{total}} MCP servers",
+        "openRowLabel": "Open MCP server {{name}}"
       },
       "modelDialog": {
         "fallbackTitle": "Model Details",
@@ -13284,7 +13320,8 @@
         "formula": "guardrail + guardrail + … = guardrail cost",
         "explanation": "Each guardrail's cost is its units per counter × that counter's per-unit price from the cost map. Open a guardrail for its per-counter math."
       },
-      "unpricedTooltip": "{{summary}}: these units have no known price and are left out of the cost"
+      "unpricedTooltip": "{{summary}}: these units have no known price and are left out of the cost",
+      "openGuardrailRowLabel": "Open guardrail {{name}}"
     },
     "detail": {
       "loading": "Loading",
@@ -15835,7 +15872,10 @@
         "loading": "Loading request logs…",
         "searchPlaceholder": "Search logs by ID…",
         "filtersTitle": "Filters",
-        "filtersDescription": "Narrow down request logs"
+        "filtersDescription": "Narrow down request logs",
+        "openSessionRowLabel": "Open session {{id}}",
+        "openRequestRowLabel": "Open request {{id}}",
+        "openRequestRowLabelNoId": "Open request"
       },
       "filters": {
         "search": "Search",
@@ -15963,7 +16003,8 @@
         "action": "Action",
         "allActions": "All Actions",
         "table": "Table",
-        "allTables": "All Tables"
+        "allTables": "All Tables",
+        "openRowLabel": "Open audit log {{action}} {{objectId}}"
       },
       "columns": {
         "timestamp": "Timestamp",
@@ -21145,6 +21186,10 @@
       "streamTimeout": {
         "label": "Stream Timeout (seconds)",
         "placeholder": "Enter stream timeout"
+      },
+      "keepaliveTimeout": {
+        "label": "Keep-Alive Timeout (seconds)",
+        "placeholder": "Enter upstream keep-alive timeout"
       },
       "modelAccessGroups": {
         "label": "Model Access Groups",

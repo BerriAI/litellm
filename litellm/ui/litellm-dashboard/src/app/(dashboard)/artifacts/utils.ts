@@ -1,13 +1,26 @@
 import { uiHref } from "@/utils/uiHref";
 
-import type { ArtifactVisibility } from "./api";
+import type { Artifact, ArtifactVisibility } from "./api";
 
 export const ARTIFACT_VISIBILITIES = [
   "private",
   "team",
+  "org",
   "everyone",
   "public",
 ] as const satisfies readonly ArtifactVisibility[];
+
+type ArtifactAudience = NonNullable<Artifact["max_audience"]>;
+
+const AUDIENCES = ["none", "users", "team", "org", "everyone", "public"] as const satisfies readonly ArtifactAudience[];
+
+const AUDIENCE_NEEDED: Record<ArtifactVisibility, ArtifactAudience> = {
+  private: "none",
+  team: "team",
+  org: "org",
+  everyone: "everyone",
+  public: "public",
+};
 
 export const artifactViewerHref = (artifactId: string): string =>
   `${uiHref("artifact")}?id=${encodeURIComponent(artifactId)}`;
@@ -16,17 +29,29 @@ interface SharingAllowed {
   publicLinks: boolean;
   everyone: boolean;
   team: boolean;
+  org?: boolean;
+  /** The widest audience an admin's limit allows this artifact. Absent or null when no limit is set. */
+  maxAudience?: ArtifactAudience | null;
 }
 
 export const selectableVisibilities = (allowed: SharingAllowed, current: ArtifactVisibility): ArtifactVisibility[] => {
   const offered: Record<ArtifactVisibility, boolean> = {
     private: true,
     team: allowed.team,
+    org: allowed.org ?? false,
     everyone: allowed.everyone,
     public: allowed.publicLinks,
   };
-  return ARTIFACT_VISIBILITIES.filter((visibility) => visibility === current || offered[visibility]);
+  const withinLimit = (visibility: ArtifactVisibility): boolean =>
+    allowed.maxAudience == null ||
+    AUDIENCES.indexOf(AUDIENCE_NEEDED[visibility]) <= AUDIENCES.indexOf(allowed.maxAudience);
+  return ARTIFACT_VISIBILITIES.filter(
+    (visibility) => visibility === current || (offered[visibility] && withinLimit(visibility)),
+  );
 };
+
+/** Whether new people can be invited. A limit of none still lets the people already invited be removed. */
+export const allowsNewInvites = (maxAudience?: ArtifactAudience | null): boolean => maxAudience !== "none";
 
 const FRAME_POLICY = [
   "default-src 'none'",

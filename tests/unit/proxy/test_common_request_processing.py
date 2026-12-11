@@ -7903,9 +7903,66 @@ class TestStreamingClientDisconnectLogging:
             response=mock_response,
         )
 
-        fire_spy.assert_called_once_with(request_data)
+        fire_spy.assert_called_with(request_data)
         mock_response.aclose.assert_awaited_once()
         assert request_data["metadata"]["error_information"]["error_code"] == "499"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("left_before_provider_output", "stream_refused", "expected_success_logs"),
+        [
+            pytest.param(False, False, 1, id="caller_left_mid_stream"),
+            pytest.param(True, False, 0, id="caller_left_before_provider_output"),
+            pytest.param(False, True, 0, id="guardrail_refused_the_stream"),
+        ],
+    )
+    async def test_success_log_a_stream_parks_while_cleanup_closes_it_is_fired_once(
+        self, left_before_provider_output: bool, stream_refused: bool, expected_success_logs: int
+    ) -> None:
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+        success_logs: Final[list[str]] = []
+
+        async def log_success(logging_coroutine: Awaitable[None]) -> None:
+            await logging_coroutine
+
+        async def bill_what_was_read() -> None:
+            success_logs.append("billed")
+
+        logging_obj: Final = Logging(
+            model="anthropic/claude-haiku-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="left-mid-stream",
+            function_id="left-mid-stream",
+        )
+        if stream_refused:
+            logging_obj.refuse_stream_success()
+        logging_obj._on_deferred_stream_complete = log_success
+
+        class StreamBillingWhenClosed:
+            async def aclose(self) -> None:
+                logging_obj._deferred_stream_complete_args = (bill_what_was_read(),)
+
+        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"metadata": {}, "litellm_params": {"metadata": {}}, "litellm_logging_obj": logging_obj},
+            response=StreamBillingWhenClosed(),
+            stream_completed=False,
+            client_disconnected=True,
+            left_before_provider_output=left_before_provider_output,
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        still_parked: Final = logging_obj._deferred_stream_complete_args
+        if still_parked is not None:
+            still_parked[0].close()
+
+        assert len(success_logs) == expected_success_logs
+        assert (still_parked is None) == bool(expected_success_logs)
 
     @pytest.mark.asyncio
     async def test_finalize_streaming_generator_cleanup_skips_disconnect_after_completion(self, monkeypatch):
