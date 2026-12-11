@@ -77051,6 +77051,24 @@
             "video"
         ]
     },
+    "xai/grok-tts": {
+        "input_cost_per_character": 1.5e-05,
+        "litellm_provider": "xai",
+        "metadata": {
+            "calculation": "$15.00 per 1M input characters = $0.000015 per character"
+        },
+        "mode": "audio_speech",
+        "source": "https://docs.grok.com/developers/models",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "audio"
+        ]
+    },
     "xai/grok-voice-transcribe-1.0": {
         "deprecation_date": "2026-10-02",
         "deprecation_source": "https://docs.x.ai/docs/release-notes",
