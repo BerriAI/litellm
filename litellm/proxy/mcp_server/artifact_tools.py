@@ -3,7 +3,7 @@ is false (or no database is connected), and always acting as the authenticated c
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, TypeAlias, get_args
 from urllib.parse import quote
 
 from mcp.types import CallToolResult, TextContent, Tool
@@ -53,10 +53,11 @@ _TARGET_SCHEMA: Final = {
 }
 
 _PUBLISH_DESCRIPTION: Final = (
-    "Publish a self-contained HTML page and get a shareable link to it. Use this when the user asks for an "
-    "artifact, or for a report, dashboard, diagram, prototype or other visual result they want to open in a "
-    "browser or share. The page must be one complete HTML document with its CSS and JavaScript inline, and it "
-    "cannot load scripts, styles, fonts or images from other sites, call a backend or link out to other sites. "
+    "Publish a Markdown document or HTML page and return its shareable browser link. Give it a title and pass "
+    "the full file contents in content with its format. Use markdown for reports, notes, and guides. "
+    "The LiteLLM reader renders headings, lists, tables, and code, with a section outline and links to selected text. "
+    "Use html for custom layouts, dashboards, or interactive prototypes, with CSS and JavaScript inline. "
+    "Artifacts cannot load external resources, call a backend, or navigate to another site. "
     "To change a page you published before, pass its artifact_id so the link stays the same. A page is private "
     "to the caller unless visibility or share_with says otherwise. Give every page a short, specific title."
 )
@@ -109,7 +110,16 @@ _ARTIFACT_TOOLS: Final = (
             "type": "object",
             "properties": {
                 _TARGET: _TARGET_SCHEMA,
-                "html": {"type": "string", "description": "The complete HTML document."},
+                "format": {
+                    "type": "string",
+                    "enum": list(get_args(service.ArtifactFormat)),
+                    "description": "What content is written in.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full file contents, preserving newlines and indentation. An html file carries "
+                    "its CSS and JavaScript inline.",
+                },
                 "title": {"type": "string", "description": "Short, specific title."},
                 "artifact_id": {"type": "string", "description": "Update this existing artifact in place."},
                 "visibility": _VISIBILITY_SCHEMA,
@@ -120,7 +130,7 @@ _ARTIFACT_TOOLS: Final = (
                     "list. To add or remove people by email address, call litellm_share_artifact.",
                 },
             },
-            "required": [_TARGET, "html", "title"],
+            "required": [_TARGET, "format", "content", "title"],
         },
     ),
     Tool(
@@ -291,7 +301,7 @@ def configured_artifacts_server() -> BuiltinArtifactsServer | None:
         mcp_info={
             "server_name": ARTIFACTS_MCP_NAME,
             "display_name": "LiteLLM Artifacts",
-            "description": "Publish, list, and delete interactive HTML artifact pages hosted on this LiteLLM gateway.",
+            "description": "Publish and share HTML pages and Markdown documents hosted on this LiteLLM gateway.",
         },
     )
 
@@ -434,10 +444,10 @@ def _invalid(name: str, error: ValidationError) -> CallToolResult:
 
 
 def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
-    """The page is stored as the artifact, so the log entry and every logging callback keep its size, not up to
-    3 MB of HTML on each publish."""
-    html: Final = arguments.get("html")
-    return {**arguments, "html": f"<{len(html)} characters>"} if isinstance(html, str) else arguments
+    return {
+        key: f"<{len(value)} characters>" if key == "content" and isinstance(value, str) else value
+        for key, value in arguments.items()
+    }
 
 
 async def _run(

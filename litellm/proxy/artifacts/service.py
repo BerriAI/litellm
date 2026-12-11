@@ -1,4 +1,4 @@
-"""Artifacts: HTML pages an agent publishes through the gateway's MCP tools and people open in the dashboard.
+"""Artifacts: HTML pages and Markdown documents an agent publishes through the gateway's MCP tools and people open in the dashboard.
 
 Three rules keep this small. A key is its user, as everywhere else on the gateway, so whoever holds a user's key
 can do what that user can. The database removes an artifact with its owner and an invite with its invited user,
@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
+from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -98,23 +99,37 @@ class Refused:
 NOT_FOUND: Final = Refused(ARTIFACT_NOT_FOUND)
 
 
-class PublishRequest(BaseModel):
+ArtifactFormat: TypeAlias = Literal["html", "markdown"]
+
+
+class ArtifactSource(BaseModel):
+    """What was published, as written. ``format`` names the viewer that renders it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    format: ArtifactFormat
+    content: str
+
+
+class PublishRequest(ArtifactSource):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
-    html: str = Field(min_length=1, max_length=MAX_ARTIFACT_BYTES)
+    content: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=MAX_ARTIFACT_BYTES)]
     title: str = Field(min_length=1, max_length=200)
     artifact_id: str | None = None
     visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
-    @field_validator("html")
+    @field_validator("content")
     @classmethod
-    def _storable(cls, html: str) -> str:
-        if "\x00" in html:
+    def _storable(cls, content: str) -> str:
+        if not content.strip():
+            raise ValueError("the page is blank")
+        if "\x00" in content:
             raise ValueError("the page contains a NUL character")
-        if len(html.encode()) > MAX_ARTIFACT_BYTES:
+        if len(content.encode()) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"the page is larger than {MAX_ARTIFACT_BYTES} bytes")
-        return html
+        return content
 
 
 class ArtifactSharingUpdate(BaseModel):
@@ -154,7 +169,8 @@ class Artifact(BaseModel):
 
 
 class OpenedArtifact(Artifact):
-    html: str
+    source: ArtifactSource
+    content_hash: str
     allow_public_links: bool = False
     allow_sharing_with_everyone: bool = False
 
@@ -377,17 +393,18 @@ def _storage_holding(storage_url: str, settings: ArtifactSettings) -> BaseFileSt
 
 
 async def _stored(
-    settings: ArtifactSettings, artifact_id: str, html: str, *, replacing: bool
+    settings: ArtifactSettings, artifact_id: str, source: ArtifactSource, *, replacing: bool
 ) -> Mapping[str, object] | Refused:
-    """What to write so the artifact holds this page: its page row in Postgres, or where it went in object
-    storage. ``replacing`` clears the page row an earlier version left."""
+    """What to write so the artifact holds this source: its format on the row, and its content in the page row in
+    Postgres or in object storage. ``replacing`` clears the page row an earlier version left."""
     cleared: Final[Mapping[str, object]] = {"deleteMany": {}} if replacing else {}
     if settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME:
-        return {"storage_url": None, "pages": {**cleared, "create": [{"html": html}]}}
+        page: Final = {"content": source.content}
+        return {"format": source.format, "storage_url": None, "pages": {**cleared, "create": [page]}}
     try:
         storage_url: Final = await _object_storage(settings).upload_file(
-            html.encode(),
-            f"{artifact_id}.html",
+            source.content.encode(),
+            f"{artifact_id}.{source.format}",
             _STORED_CONTENT_TYPE,
             path_prefix="artifacts" if settings.storage_backend == "azure_storage" else artifact_id,
             file_naming_strategy="uuid",
@@ -395,7 +412,7 @@ async def _stored(
     except Exception as error:  # noqa: BLE001  # whatever the storage raised may name buckets or accounts
         verbose_proxy_logger.exception("Could not store artifact %s: %s", artifact_id, error)
         return Refused("The page could not be stored. Ask the gateway admin to check artifact storage.")
-    return {"storage_url": storage_url, **({"pages": cleared} if replacing else {})}
+    return {"format": source.format, "storage_url": storage_url, **({"pages": cleared} if replacing else {})}
 
 
 async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
@@ -835,7 +852,7 @@ async def prepare_publish(
     )
 
     async def save() -> Artifact | Refused:
-        stored: Final = await _stored(settings, artifact_id, request.html, replacing=existing is not None)
+        stored: Final = await _stored(settings, artifact_id, request, replacing=existing is not None)
         if isinstance(stored, Refused):
             return stored
         fields: Final = {
@@ -996,19 +1013,25 @@ async def _visible_page(
     return (current, sharing) if current is not None and can_view(current, viewer, sharing) else None
 
 
-async def _open_revision(
-    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
-) -> OpenedArtifact:
-    html: Final = (
-        "".join(page.html for page in row.pages or ())
+async def _source(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings) -> ArtifactSource:
+    content: Final = (
+        "".join(page.content for page in row.pages or ())
         if row.storage_url is None
         else (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
     )
+    return ArtifactSource.model_validate({"format": row.format, "content": content})
+
+
+async def _open_revision(
+    row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
+) -> OpenedArtifact:
+    source: Final = await _source(row, settings)
     artifact: Final = _as_artifact(row, viewer, sharing)
     return OpenedArtifact.model_validate(
         {
             **artifact.model_dump(),
-            "html": html,
+            "source": source,
+            "content_hash": sha256(source.content.encode()).hexdigest(),
             "allow_public_links": sharing.opens_public_links if artifact.can_edit else False,
             "allow_sharing_with_everyone": sharing.opens_to_everyone if artifact.can_edit else False,
         }

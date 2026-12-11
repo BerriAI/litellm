@@ -2044,6 +2044,14 @@
         "actions": "Actions"
       }
     },
+    "reader": {
+      "outline": "Outline",
+      "linkSelection": "Link to selection",
+      "copied": "Passage link copied",
+      "address": "Copy the passage link from the address bar.",
+      "stale": "The document has changed since this passage was linked.",
+      "author": "Published by {{owner}}"
+    },
     "viewer": {
       "loading": "Loading artifact…",
       "notice": "Published through this gateway by user {{owner}}, not by the gateway itself. Never enter a password or an API key on this page.",
