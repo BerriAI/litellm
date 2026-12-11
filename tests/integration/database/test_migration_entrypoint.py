@@ -14,7 +14,7 @@ import pytest
 import yaml
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
-from integration._support.mcp import paginated_mcp_peer
+from integration._support.mcp import ARTIFACT_TOOL_NAMES, paginated_mcp_peer
 from integration._support.process import owned_proxy
 from psycopg import sql
 from psycopg.rows import dict_row
@@ -103,7 +103,7 @@ def test_migration_entrypoint_upgrades_an_older_schema_so_the_proxy_serves_mcp_t
         ) as upgraded:
             tools: Final = upgraded.request("GET", "/mcp-rest/tools/list")
             assert tools.status_code == 200, tools.text
-            assert tools.json()["tools"] == [], tools.text
+            assert sorted(tool["name"] for tool in tools.json()["tools"]) == sorted(ARTIFACT_TOOL_NAMES), tools.text
 
 
 def catalog_query_count(database_url: str, where_pattern: str = "%") -> int:

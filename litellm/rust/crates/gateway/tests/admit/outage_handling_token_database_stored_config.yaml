@@ -1,0 +1,24 @@
+# With store_model_in_db on and a database the gateway cannot sign in to, boot reads no stored
+# config, so Python answers every request even with allow_requests_on_db_unavailable on.
+stored: unread
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    store_model_in_db: true
+    supported_db_objects: [models]
+    allow_requests_on_db_unavailable: true
+  environment_variables:
+    IAM_TOKEN_DB_AUTH: "true"
+
+requests:
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: db_config_not_loaded
+    over: store_model_in_db

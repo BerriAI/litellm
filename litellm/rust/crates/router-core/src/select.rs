@@ -676,7 +676,8 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         if !resolution.kind.is_single() {
-            healthy = crate::routing_plugins::narrow(healthy, plugin_models.as_deref())?;
+            healthy =
+                crate::routing_plugins::narrow(healthy, plugin_models.as_deref(), resolution.kind)?;
         }
 
         // `_without_declared_text_only_deployments`: an image request skips the deployments that

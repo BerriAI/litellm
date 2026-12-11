@@ -9,7 +9,7 @@ from litellm.constants import (
     RUNWAYML_IMAGE_SIZE_TO_RATIO,
     RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM,
 )
-from litellm.cost.shared.utils import resolve_image_model_info
+from litellm.cost.shared.image_token_cost import resolve_image_model_info
 from litellm.types.utils import ImageResponse, ModelInfo
 from litellm.utils import provider_matched_runtime_model_cost_registrations
 

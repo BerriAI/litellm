@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Literal, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
+import meteorjson
 import pytest
 from fastapi import HTTPException
 from fastapi import Request as Request_http_parsing
@@ -193,11 +193,11 @@ async def test_read_request_body_marks_body_received_once_with_its_size(monkeypa
         events.append((name, dict(attributes)))
 
     monkeypatch.setattr(http_parsing_utils, "phase_event", record)
-    body: Final = orjson.dumps({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "x" * 4096}]})
+    body: Final = meteorjson.dumps({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "x" * 4096}]})
     request: Final = _starlette_request(body, "application/json")
 
-    assert await read_request_body(request) == orjson.loads(body)
-    assert await read_request_body(request) == orjson.loads(body)
+    assert await read_request_body(request) == meteorjson.loads(body)
+    assert await read_request_body(request) == meteorjson.loads(body)
 
     assert events == [("litellm.request.body_received", {"litellm.request.body_bytes": len(body)})]
 
@@ -230,7 +230,7 @@ async def test_read_raw_json_body_returns_the_bytes_the_parsed_body_came_from():
     body = b'{"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]}'
     request = _starlette_request(body, "application/json")
 
-    assert await read_request_body(request) == orjson.loads(body)
+    assert await read_request_body(request) == meteorjson.loads(body)
     assert await read_raw_json_body(request) == body
 
 
@@ -302,7 +302,7 @@ async def test_request_body_caching():
     mock_request = MagicMock()
     test_data = {"key": "value"}
     # Use AsyncMock for the body method
-    mock_request.body = AsyncMock(return_value=orjson.dumps(test_data))
+    mock_request.body = AsyncMock(return_value=meteorjson.dumps(test_data))
     mock_request.headers = {"content-type": "application/json"}
     mock_request.scope = {}
 
@@ -599,7 +599,7 @@ async def test_circular_reference_handling():
         "messages": [{"role": "user", "content": "Hello"}],
     }
 
-    mock_request.body = AsyncMock(return_value=orjson.dumps(initial_body))
+    mock_request.body = AsyncMock(return_value=meteorjson.dumps(initial_body))
     mock_request.headers = {"content-type": "application/json"}
     mock_request.scope = {}
 
@@ -725,7 +725,7 @@ async def test_surrogate_repair_skipped_above_size_limit(monkeypatch):
     the repair must be skipped and the existing 400 raised immediately, while bodies
     at or below the limit still get repaired.
 
-    `NaN` is rejected by orjson and accepted by the json fallback, so a body containing
+    `NaN` is rejected by meteorjson and accepted by the json fallback, so a body containing
     it is only salvaged when the repair path runs.
     """
     import litellm.proxy.common_utils.http_parsing_utils as http_parsing_utils
@@ -764,7 +764,7 @@ async def test_surrogate_repair_skipped_above_size_limit(monkeypatch):
 )
 async def test_lone_surrogate_escape_is_rejected_with_400(content: bytes):
     """
-    orjson rejects a lone surrogate escape, and the json fallback accepts it, so the
+    meteorjson rejects a lone surrogate escape, and the json fallback accepts it, so the
     parsed body used to carry a code point no provider request can UTF-8 encode. That
     surfaced as a 500 from the provider handler instead of a 400 for the bad input.
     """
@@ -795,7 +795,7 @@ _LONG_DIGIT_BODIES: Final = (
     ),
     pytest.param(
         b'{"enum":[18446744073709551615,-9223372036854775808,9007199254740993,1234567890123456789]}',
-        id="integers-orjson-keeps",
+        id="integers-meteorjson-keeps",
     ),
     pytest.param(
         b'{"float":1.2345678901234568e22,"decimal":12345678901234567890123.0,"exponent":12345678901234567890e0,'
@@ -822,7 +822,7 @@ _LONG_DIGIT_BODIES: Final = (
 @pytest.mark.parametrize("content_type", ["application/json", "application/x-protobuf"])
 @pytest.mark.parametrize("body", _LONG_DIGIT_BODIES)
 async def test_json_numbers_keep_the_digits_and_type_the_client_sent(body: bytes, content_type: str):
-    """orjson reads an integer beyond 64 bits as a float, so the provider used to get a rounded schema bound."""
+    """meteorjson reads an integer beyond 64 bits as a float, so the provider used to get a rounded schema bound."""
     request = _starlette_request(body, content_type)
 
     parsed = await read_request_body(request)
@@ -864,7 +864,7 @@ async def test_escape_heavy_body_with_a_long_digit_run_parses_in_memory_proporti
 
 @pytest.mark.asyncio
 async def test_model_rewrite_keeps_large_integers_for_every_later_body_reader():
-    """orjson cannot serialize an integer beyond 64 bits, so re-encoding the body for an aliased model must not fail."""
+    """meteorjson cannot serialize an integer beyond 64 bits, so re-encoding the body for an aliased model must not fail."""
     request = _starlette_request(
         b'{"model":"alias","maximum":12345678901234567890123,"text":"caf\xc3\xa9"}', "application/json"
     )
@@ -1156,7 +1156,7 @@ async def test_request_body_with_html_script_tags():
         }
 
         mock_request = MagicMock()
-        mock_request.body = AsyncMock(return_value=orjson.dumps(test_payload))
+        mock_request.body = AsyncMock(return_value=meteorjson.dumps(test_payload))
         mock_request.headers = {"content-type": "application/json"}
         mock_request.scope = {}
 
@@ -1330,7 +1330,7 @@ class TestReadRequestBodyNonCanonicalContentType:
         payload = {"user_config": {"model_list": []}, "model": "x"}
 
         mock_request = MagicMock()
-        mock_request.body = AsyncMock(return_value=orjson.dumps(payload))
+        mock_request.body = AsyncMock(return_value=meteorjson.dumps(payload))
         mock_request.form = AsyncMock(return_value=FormData({}))
         mock_request.headers = {"content-type": content_type}
         mock_request.scope = {}
@@ -1414,7 +1414,7 @@ class TestGetRequestBody:
         payload = {"k": "v"}
         mock_request = MagicMock()
         mock_request.method = "POST"
-        mock_request.body = AsyncMock(return_value=orjson.dumps(payload))
+        mock_request.body = AsyncMock(return_value=meteorjson.dumps(payload))
         mock_request.headers = {"content-type": "application/json; charset=utf-8"}
         mock_request.scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions"}
 

@@ -60,6 +60,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
+    decode_streamed_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -4171,7 +4172,7 @@ async def make_call(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
-        exception_string: Final = str(await e.response.aread())
+        exception_string: Final = decode_streamed_error_body(await e.response.aread())
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
         raise VertexAIError(
             status_code=e.response.status_code,

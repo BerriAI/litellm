@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
@@ -15,6 +16,7 @@ from fastapi import Request
 from prometheus_client import CollectorRegistry, Counter
 
 from litellm.integrations.lens import exporter as exporter_module
+from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.exporter import (
     MAX_BUFFER_EVENTS,
     MAX_EVENT_BYTES,
@@ -640,3 +642,208 @@ async def test_a_rejecting_store_is_logged_as_an_error_naming_lens(caplog: pytes
     failures: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert len(failures) == 1
     assert "lens" in failures[0] and "HTTP 500" in failures[0]
+
+
+_QUOTED_CONTENT: Final = (
+    b"private-provider-error",
+    b"private-tool-argument",
+    b"private-tool-result",
+    b"private-template-input",
+    b"private-search-query",
+    b"private-search-result",
+    b"private-routing-keyword",
+    b"private-routing-crux",
+    b"private-routing-signal",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "keeps_content"),
+    (
+        (CollectionSettings(mode="everyone", message_content=True), True),
+        (CollectionSettings(mode="everyone", message_content=False), False),
+        (CollectionSettings(mode="everyone"), False),
+    ),
+    ids=("capture-on", "capture-off", "capture-never-set"),
+)
+async def test_request_records_leave_out_quoted_conversation_content_while_message_capture_is_off(
+    saved: CollectionSettings,
+    keeps_content: bool,
+    lens_collection: Callable[..., CollectionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(saved)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_failure_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-with-tool-calls",
+                    "call_type": "acompletion",
+                    "status": "failure",
+                    "error_str": "private-provider-error",
+                    "metadata": {
+                        "mcp_tool_call_metadata": {
+                            "name": "ticket-search",
+                            "arguments": {"query": "private-tool-argument"},
+                            "result": "private-tool-result",
+                        },
+                        "prompt_management_metadata": {
+                            "prompt_id": "support-reply",
+                            "prompt_variables": {"customer_message": "private-template-input"},
+                            "prompt_integration": "dotprompt",
+                        },
+                        "vector_store_request_metadata": [
+                            {
+                                "vector_store_id": "handbook-store",
+                                "query": "private-search-query",
+                                "vector_store_search_response": {"data": ["private-search-result"]},
+                            }
+                        ],
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                            "classifier_crux": "private-routing-crux",
+                            "signals": ["private-routing-signal"],
+                        },
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert exporter.rows_written == 1
+    assert b"ticket-search" in body and b"handbook-store" in body and b"support-reply" in body
+    assert b"routed-model-name" in body
+    assert tuple(text in body for text in _QUOTED_CONTENT) == (keeps_content,) * len(_QUOTED_CONTENT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lens_settings", "capture_env", "keeps_content"),
+    (
+        ({"turn_off_message_logging": True}, None, False),
+        ({"message_logging": False}, None, False),
+        ({}, "false", False),
+        ({}, "NO_CONTENT", False),
+        ({}, "SPAN_ONLY", True),
+        ({}, None, True),
+    ),
+    ids=(
+        "lens-setting-off",
+        "lens-message-logging-off",
+        "environment-false",
+        "environment-no-content",
+        "environment-on",
+        "nothing-set",
+    ),
+)
+async def test_a_gateway_with_no_database_leaves_quoted_content_out_of_request_records_when_its_config_turns_capture_off(
+    lens_settings: dict[str, object],
+    capture_env: str | None,
+    keeps_content: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", None, raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callback_settings", {"lens": lens_settings})
+    if capture_env is None:
+        monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    else:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture_env)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {
+                    "id": "record-without-a-database",
+                    "call_type": "acompletion",
+                    "metadata": {
+                        "routing_decision": {
+                            "routed_model": "routed-model-name",
+                            "matched_keyword": "private-routing-keyword",
+                        }
+                    },
+                },
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    body: Final = b"".join(sent)
+    assert (exporter.rows_written, b"routed-model-name" in body, b"private-routing-keyword" in body) == (
+        1,
+        True,
+        keeps_content,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved", "rows"),
+    (
+        (CollectionSettings(), 0),
+        (CollectionSettings(message_content=True), 0),
+        (CollectionSettings(mode="everyone"), 1),
+        (None, 1),
+    ),
+    ids=("no-saved-default", "capture-saved-without-a-default", "default-saved", "no-database-to-save-one"),
+)
+async def test_a_gateway_that_can_save_a_collection_default_sends_no_request_record_before_one_is_saved(
+    saved: CollectionSettings | None,
+    rows: int,
+    lens_collection: Callable[..., CollectionState],
+) -> None:
+    if saved is not None:
+        lens_collection(saved)
+    sent: Final[list[bytes]] = []
+
+    def accept(export_request: httpx.Request) -> httpx.Response:
+        sent.append(export_request.content)
+        return httpx.Response(204)
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client)
+        exporter.start()
+        await exporter.async_log_success_event(
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key")}},
+                "standard_logging_object": {"id": "request-before-a-default", "call_type": "acompletion"},
+            },
+            None,
+            at,
+            at,
+        )
+        await exporter.aclose()
+
+    assert (exporter.rows_written, b"request-before-a-default" in b"".join(sent)) == (rows, rows == 1)

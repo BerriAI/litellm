@@ -172,10 +172,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
-  const budgetTool = usageView === "team" && urlParams.client_team ? urlParams.budget_tool : null;
-  const activeClient = budgetTool ?? selectedClient;
 
-  const { pageRef, remember: rememberUsageContext } = useUsagePanelContext(activeClient !== null);
+  const { pageRef, remember: rememberUsageContext } = useUsagePanelContext(selectedClient !== null);
 
   const [showCredentialBanner, setShowCredentialBanner] = useState(true);
   const [topKeysLimit, setTopKeysLimit] = useState<number>(5);
@@ -282,7 +280,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     errorMessage: aggregatedError,
     reload: reloadAggregated,
   } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.user.aggregated(dailyActivityRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.user.aggregated({ ...(dailyActivityRequest as DailyActivityRequest), signal }),
     enabled: dailyActivityRequest !== null && !reconciliationSelected,
     deps: [accessToken, startTime, endTime, effectiveUserId],
   });
@@ -297,7 +295,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     [accessToken, startTime, endTime],
   );
   const { data: tagDailyRaw, loading: tagDailyLoading } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.tag.aggregated(tagDailyRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.tag.aggregated({ ...(tagDailyRequest as DailyActivityRequest), signal }),
     enabled: tagDailyRequest !== null && needsAgentSummary,
     deps: [accessToken, startTime, endTime, needsAgentSummary],
   });
@@ -469,12 +467,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     [dailyActivityRequest],
   );
   const fetchKeyDetail = useCallback(
-    (apiKey: string) =>
-      dailyActivityRequest === null
-        ? Promise.resolve(undefined)
-        : ENTITY_API.user
-            .aggregated({ ...dailyActivityRequest, apiKey, apiKeyLimit: 1 })
-            .then((response) => keyDetailFromResponse(response, apiKey, teams)),
+    async (apiKey: string, signal: AbortSignal) => {
+      if (dailyActivityRequest === null) return undefined;
+      const detailRequest = { ...dailyActivityRequest, apiKey, apiKeyLimit: 1, signal };
+      const response = await ENTITY_API.user.aggregated(detailRequest);
+      return keyDetailFromResponse(response, apiKey, teams);
+    },
     [dailyActivityRequest, teams],
   );
 
@@ -960,9 +958,9 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
           </div>
         </div>
 
-        {activeClient && accessSettled && (
+        {selectedClient && accessSettled && (
           <ClientUsagePanel
-            client={activeClient}
+            client={selectedClient}
             userId={clientUserId}
             canChooseUser={clientScope.canChooseGlobalUser && clientTeamId === null}
             teamId={clientTeamId}
@@ -972,17 +970,9 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
             defaultScopeLabel={
               isAdmin ? t("usage.pageView.clientScope.allUsers") : t("usage.pageView.clientScope.myUsage")
             }
-            onTeamChange={(teamId) =>
-              void setUrlParams(
-                { client_team: teamId, client_user: "", ...(budgetTool && teamId ? { team: [teamId] } : {}) },
-                { scroll: false },
-              )
-            }
+            onTeamChange={(teamId) => void setUrlParams({ client_team: teamId, client_user: "" }, { scroll: false })}
             onUserChange={(userId) => void setUrlParams({ client_user: userId ?? "" }, { scroll: false })}
             onClose={() => void setUrlParams(clientPanelPatch(null), { scroll: false })}
-            onClearFilters={
-              budgetTool ? () => void setUrlParams(usageViewPatch(DEFAULT_USAGE_VIEW), { scroll: false }) : undefined
-            }
             accessToken={accessToken}
             startTime={clientStartTime}
             endTime={clientEndTime}
