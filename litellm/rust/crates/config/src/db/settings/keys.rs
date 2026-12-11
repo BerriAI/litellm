@@ -152,6 +152,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "transcribe_media_buckets",
     "trusted_proxy_ranges",
     "ui_access_mode",
+    "ui_login_allowed_origins",
     "use_azure_key_vault",
     "use_google_kms",
     "use_spend_logs_ledger",

@@ -11,10 +11,12 @@ import secrets
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast
+from urllib.parse import urlparse
 
 import jwt
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, status
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -30,8 +32,11 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.login_throttle import LoginAttempt, LoginThrottle
+from litellm.proxy.auth.network import ip_in_networks, parse_trusted_proxy_ranges
 from litellm.proxy.auth.password_policy import is_breach_check_enabled, is_password_breached
+from litellm.proxy.auth.trusted_proxy_utils import TRUSTED_PROXY_RANGES_KEY
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.management_endpoints.internal_user_endpoints import user_update
 from litellm.proxy.management_endpoints.key_management_endpoints import (
@@ -42,6 +47,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
 )
 from litellm.proxy.utils import (
     PrismaClient,
+    get_proxy_base_url,
     get_server_root_path,
     hash_password,
     run_off_loop_if_fips,
@@ -61,7 +67,142 @@ if TYPE_CHECKING:
 
 BREACH_RECHECK_INTERVAL: Final = timedelta(hours=24)
 PASSWORD_RESET_ALLOWED_ROUTES: Final = ("/user/password/change", "/session/logout", "/management/v1/users/me")
+_JSON_MEDIA_TYPE: Final = "application/json"
 PASSWORD_SESSION_METADATA: Final = MappingProxyType({"login_method": "username_password"})
+
+_Origin: TypeAlias = tuple[str, str, int]
+_OBJECT_TUPLE: Final = TypeAdapter[tuple[object, ...]](tuple[object, ...])
+
+
+def _media_type(content_type: str | None) -> str:
+    return (content_type or "").partition(";")[0].strip().lower()
+
+
+def _normalize_origin(url: str, *, strict_origin: bool = False) -> _Origin | None:
+    candidate: Final = url.strip()
+    if not candidate:
+        return None
+    try:
+        parsed: Final = urlparse(candidate)
+        port: Final = parsed.port
+    except ValueError:
+        return None
+    scheme: Final = parsed.scheme.lower()
+    hostname: Final = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or not hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if strict_origin and any((parsed.path, parsed.params, parsed.query, parsed.fragment)):
+        return None
+    resolved_port: Final = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, hostname, resolved_port)
+
+
+def _has_explicit_port(host: str) -> bool:
+    if host.startswith("["):
+        return "]:" in host
+    return ":" in host
+
+
+def _is_trusted_proxy_peer(request: Request, general_settings: Mapping[str, object]) -> bool:
+    direct_ip: Final = request.client.host if request.client else None
+    if direct_ip is None:
+        return False
+    trusted_networks: Final = parse_trusted_proxy_ranges(
+        general_settings.get(TRUSTED_PROXY_RANGES_KEY),
+        setting_name=TRUSTED_PROXY_RANGES_KEY,
+    )
+    if ip_in_networks(direct_ip, trusted_networks):
+        return True
+    return IPAddressUtils.is_request_from_trusted_proxy(request, general_settings=general_settings)
+
+
+def _trusted_proxy_origin(request: Request, general_settings: Mapping[str, object]) -> _Origin | None:
+    if not _is_trusted_proxy_peer(request, general_settings):
+        return None
+    headers: Final = request.headers
+    forwarded_proto: Final = headers.get("x-forwarded-proto", "").partition(",")[0].strip().lower()
+    scheme: Final = forwarded_proto if forwarded_proto in {"http", "https"} else request.url.scheme.lower()
+    forwarded_host: Final = headers.get("x-forwarded-host", "").partition(",")[0].strip()
+    host: Final = forwarded_host or headers.get("host", "").strip() or request.url.netloc
+    forwarded_port: Final = headers.get("x-forwarded-port", "").partition(",")[0].strip()
+    netloc: Final = f"{host}:{forwarded_port}" if forwarded_port and not _has_explicit_port(host) else host
+    return _normalize_origin(f"{scheme}://{netloc}", strict_origin=True)
+
+
+def _public_proxy_origin(request: Request, general_settings: Mapping[str, object]) -> _Origin | None:
+    configured_base_url: Final = get_proxy_base_url()
+    if configured_base_url:
+        configured_origin: Final = _normalize_origin(configured_base_url)
+        if configured_origin is not None:
+            return configured_origin
+    forwarded_origin: Final = _trusted_proxy_origin(request, general_settings)
+    if forwarded_origin is not None:
+        return forwarded_origin
+    return _normalize_origin(str(request.base_url))
+
+
+def _allowed_login_origins(request: Request, general_settings: Mapping[str, object]) -> frozenset[_Origin]:
+    control_plane_url: Final = general_settings.get("control_plane_url")
+    configured_origins: Final = general_settings.get("ui_login_allowed_origins")
+    configured_entries: Final[tuple[object, ...]] = (
+        _OBJECT_TUPLE.validate_python(configured_origins) if isinstance(configured_origins, (list, tuple, set)) else ()
+    )
+    extra_entries: Final[tuple[object, ...]] = (
+        *((control_plane_url,) if isinstance(control_plane_url, str) else ()),
+        *configured_entries,
+    )
+    proxy_origin: Final = _public_proxy_origin(request, general_settings)
+    return frozenset(
+        origin
+        for origin in (
+            proxy_origin,
+            *(_normalize_origin(entry) for entry in extra_entries if isinstance(entry, str)),
+        )
+        if origin is not None
+    )
+
+
+def _is_disallowed_sign_in_origin(request: Request, general_settings: Mapping[str, object]) -> bool:
+    headers: Final = request.headers
+    origin_header: Final = headers.get("origin")
+    if origin_header is not None:
+        parsed_origin: Final = _normalize_origin(origin_header, strict_origin=True)
+        if parsed_origin is None:
+            return True
+        return parsed_origin not in _allowed_login_origins(request, general_settings)
+    fetch_site_raw: Final = headers.get("sec-fetch-site")
+    has_fetch_metadata: Final = (
+        fetch_site_raw is not None
+        or headers.get("sec-fetch-mode") is not None
+        or headers.get("sec-fetch-dest") is not None
+    )
+    if not has_fetch_metadata:
+        return False
+    return (fetch_site_raw or "").strip().lower() != "same-origin"
+
+
+def reject_cross_site_sign_in(
+    request: Request,
+    *,
+    json_body: bool,
+    general_settings: Mapping[str, object],
+) -> None:
+    if _is_disallowed_sign_in_origin(request, general_settings):
+        raise ProxyException(
+            message="Sign-in was submitted from an untrusted origin. Open this proxy's login page and sign in there.",
+            type=ProxyErrorTypes.auth_error,
+            param="origin",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+    if json_body and _media_type(request.headers.get("content-type")) != _JSON_MEDIA_TYPE:
+        raise ProxyException(
+            message="Sign-in requests to this endpoint require Content-Type: application/json.",
+            type=ProxyErrorTypes.auth_error,
+            param="content-type",
+            code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        )
 
 
 def _breach_recheck_due(last_breach_check_at: datetime | None) -> bool:
