@@ -241,6 +241,10 @@ HOSTILE_HEADERS: Final[dict[str, str]] = {{
     "WWW-Authenticate": "Bearer realm=recorder",
     "x-recorder-safe": "kept",
 }}
+NON_STRING_HEADERS: Final[dict[str, dict[object, object]]] = {{
+    "values": {{"x-recorder-count": 3, "x-recorder-flag": True}},
+    "name": {{7: "numbered"}},
+}}
 
 
 def _record(stage, data, call_type):
@@ -287,12 +291,14 @@ class HookRecorder(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         response: object,
         request_headers: dict[str, str] | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[object, object]:
         hostile: Final = "x-recorder-hostile" in (request_headers or {{}})
+        non_string: Final = NON_STRING_HEADERS.get((request_headers or {{}}).get("x-recorder-non-string", ""), {{}})
         return {{
             "x-recorder-response": "absent" if response is None else "present",
             "x-recorder-model": str(data.get("model")),
             **(HOSTILE_HEADERS if hostile else {{}}),
+            **non_string,
         }}
 
 
@@ -803,6 +809,53 @@ def test_rest_tool_call_drops_unsafe_callback_headers_on_success_and_on_a_reject
     assert rejected.json()["detail"]["error"] == "missing_parameter", rejected.text
     _assert_unsafe_callback_headers_dropped(succeeded)
     _assert_unsafe_callback_headers_dropped(rejected)
+
+
+def _added_and_unknown_server_calls(
+    gateway: Gateway, key: str, identity: str, alias: str, headers: Mapping[str, str]
+) -> tuple[httpx.Response, httpx.Response]:
+    added: Final = call_tool(gateway, key, identity, f"{alias}-add", {"a": 2, "b": 3}, headers=headers)
+    unknown_server: Final = gateway.client.post(
+        "/mcp-rest/tools/call",
+        headers={"x-litellm-api-key": key, **headers},
+        json={"server_id": "no-such-server", "name": "no-such-server-add", "arguments": {"a": 2, "b": 3}},
+    )
+    return added, unknown_server
+
+
+def _recorder_headers(response: httpx.Response) -> dict[str, str]:
+    return {name: value for name, value in response.headers.items() if name.startswith("x-recorder-")}
+
+
+@pytest.mark.parametrize(
+    ("non_string", "sent"),
+    [
+        pytest.param("values", {"x-recorder-count": "3", "x-recorder-flag": "True"}, id="int_and_bool_values"),
+        pytest.param("name", {}, id="non_string_name"),
+    ],
+)
+def test_rest_tool_call_sends_non_string_callback_header_values_as_strings_and_drops_non_string_names(
+    hooks_rig: HooksRig, non_string: str, sent: dict[str, str]
+) -> None:
+    with mcp_peer() as peer, hooks_rig.gateway.scenario() as scenario:
+        alias: Final = "hdrtyped" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        plain: Final = _added_and_unknown_server_calls(hooks_rig.gateway, key, identity, alias, {})
+        typed: Final = _added_and_unknown_server_calls(
+            hooks_rig.gateway, key, identity, alias, {"x-recorder-non-string": non_string}
+        )
+        assert len(tool_calls(peer.drain())) == 2
+    assert (plain[0].status_code, [item["text"] for item in plain[0].json()["content"]]) == (200, ["5"]), plain[0].text
+    assert plain[1].status_code >= 400, plain[1].text
+    expected_recorder_headers: Final = (
+        {"x-recorder-response": "present", "x-recorder-model": f"MCP: {alias}-add", **sent},
+        {"x-recorder-response": "absent", "x-recorder-model": "MCP: no-such-server-add", **sent},
+    )
+    for typed_response, plain_response, expected in zip(typed, plain, expected_recorder_headers, strict=True):
+        assert typed_response.status_code == plain_response.status_code, typed_response.text
+        assert typed_response.json() == plain_response.json(), typed_response.text
+        assert _recorder_headers(typed_response) == expected, typed_response.headers
 
 
 def _unauthorized_upstream(params: Mapping[str, object]) -> Reply:

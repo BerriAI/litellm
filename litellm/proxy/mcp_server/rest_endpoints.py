@@ -1,7 +1,7 @@
 import asyncio
 import importlib
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -241,6 +241,16 @@ def _known_connection_error_message(exc: BaseException, url: str | None, timeout
             "Check that the endpoint supports MCP initialization and tool listing, and check the upstream server logs."
         )
     return None
+
+
+def _relayable_callback_headers(returned: Iterable[tuple[object, object]]) -> Mapping[str, str]:
+    return sendable_headers(
+        {
+            name: value
+            for name, value in returned
+            if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+        }
+    )
 
 
 if MCP_AVAILABLE:
@@ -1425,13 +1435,7 @@ if MCP_AVAILABLE:
                 response=result,
                 request_headers=dict(request.headers),
             )
-            return sendable_headers(
-                {
-                    name: value
-                    for name, value in headers.items()
-                    if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS and isinstance(value, str)  # pyright: ignore[reportUnnecessaryIsInstance]  # callbacks return any value
-                }
-            )
+            return _relayable_callback_headers(headers.items())
 
         try:
             result: Final = await _call_tool_rest(request, user_api_key_dict, processor)

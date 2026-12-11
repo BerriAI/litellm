@@ -5438,20 +5438,22 @@ async def test_failed_rest_tool_call_gives_the_headers_callback_the_request_data
 
 
 @pytest.mark.parametrize(
-    "dropped",
+    ("returned", "sent"),
     [
-        {"content-length": "from-callback"},
-        {"X-Frame-Options": "from-callback"},
-        {"x-callback-count": 5},
-        {"x-callback-label": "中文"},
-        {"x-callback-€": "named"},
-        {"x-callback-split": "a\r\nSet-Cookie: injected=1"},
+        pytest.param({"content-length": "from-callback"}, {}, id="content-length"),
+        pytest.param({"X-Frame-Options": "from-callback"}, {}, id="X-Frame-Options"),
+        pytest.param({"x-callback-label": "中文"}, {}, id="non_latin1_value"),
+        pytest.param({"x-callback-€": "named"}, {}, id="non_token_name"),
+        pytest.param({"x-callback-split": "a\r\nSet-Cookie: injected=1"}, {}, id="crlf_value"),
+        pytest.param({7: "numbered"}, {}, id="non_string_name"),
+        pytest.param(
+            {"x-retry-count": 3, "x-flag": True}, {"x-retry-count": "3", "x-flag": "True"}, id="int_and_bool_values"
+        ),
     ],
-    ids=["content-length", "X-Frame-Options", "non_string_value", "non_latin1_value", "non_token_name", "crlf_value"],
 )
 @pytest.mark.parametrize("succeeds", [True, False], ids=["success", "failure"])
-async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_headers(
-    monkeypatch: pytest.MonkeyPatch, dropped: dict[str, object], succeeds: bool
+async def test_rest_tool_call_sends_callback_response_header_values_as_strings_and_drops_unsendable_ones(
+    monkeypatch: pytest.MonkeyPatch, returned: dict[object, object], sent: dict[str, str], succeeds: bool
 ) -> None:
     from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
@@ -5462,8 +5464,8 @@ async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_hea
             user_api_key_dict: UserAPIKeyAuth,
             response: object,
             request_headers: dict[str, str] | None = None,
-        ) -> dict[str, object]:
-            return {**dropped, "x-callback-trace": "café-1"}
+        ) -> dict[object, object]:
+            return {**returned, "x-callback-trace": "café-1"}
 
     async def echo() -> str:
         return "filtered-result"
@@ -5495,7 +5497,7 @@ async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_hea
     try:
         if succeeds:
             assert [item.text for item in (await call).content] == ["filtered-result"]
-            assert dict(response.headers) == {**Response().headers, "x-callback-trace": "café-1"}
+            assert dict(response.headers) == {**Response().headers, **sent, "x-callback-trace": "café-1"}
         else:
             with pytest.raises(HTTPException) as error:
                 await call
@@ -5503,7 +5505,7 @@ async def test_rest_tool_call_drops_unsafe_and_unencodable_callback_response_hea
                 400,
                 "missing_parameter",
             )
-            assert error.value.headers == {"x-callback-trace": "café-1"}
+            assert error.value.headers == {**sent, "x-callback-trace": "café-1"}
     finally:
         global_mcp_tool_registry.unregister_tools_with_prefix("filtered-")
 
