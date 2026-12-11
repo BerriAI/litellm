@@ -6515,6 +6515,52 @@ class TestSemanticKeywordTierRules:
         )
         assert concurrent_fake.utterance_embedding_count(route_utterance) == baseline_builds
 
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_caller_does_not_duplicate_routelayer_build(self, basic_config):
+        """A caller arriving while the first is cancelled mid-build must reuse it, not duplicate it."""
+        import threading
+
+        class BlockingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self):
+                super().__init__()
+                self.started = threading.Event()
+                self.release = threading.Event()
+
+            def embedding(self, input, model, **kwargs):
+                self.started.set()
+                self.release.wait(timeout=5)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router = BlockingEmbeddingRouter()
+        config = {
+            **basic_config,
+            "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+            "semantic_keyword_matching": True,
+            "embedding_model": "fake-embed",
+            "match_threshold": 0.5,
+        }
+        router = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config=config,
+        )
+
+        first_call = asyncio.ensure_future(router._semantic_tier_override("roll out my k8s cluster", {}))
+        while not fake_router.started.is_set():
+            await asyncio.sleep(0.01)
+        first_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_call
+
+        second_call = asyncio.ensure_future(router._semantic_tier_override("roll out my k8s cluster", {}))
+        await asyncio.sleep(0.01)
+        fake_router.release.set()
+        result = await second_call
+
+        assert result == "REASONING"
+        assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
     @pytest.mark.asyncio
     async def test_below_threshold_falls_back_to_scoring(self, basic_config):
         """When no route clears the threshold, scoring decides the tier."""
