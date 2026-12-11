@@ -23,7 +23,7 @@ import httpx
 import tiktoken
 from pydantic import BaseModel, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
-from typing_extensions import ParamSpec, TypeVar
+from typing_extensions import ParamSpec, TypeVar, override
 
 import litellm
 from litellm import verbose_logger
@@ -637,7 +637,7 @@ _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
-def _max_input_tokens(model: str) -> int | None:
+def max_input_tokens(model: str) -> int | None:
     try:
         limit: Final = litellm.get_model_info(model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
@@ -647,7 +647,7 @@ def _max_input_tokens(model: str) -> int | None:
 
 def _media_file_tokens(data: str, models: Sequence[str]) -> int:
     text_estimate: Final = len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
-    ceilings: Final = tuple(map(_max_input_tokens, models))
+    ceilings: Final = tuple(map(max_input_tokens, models))
     known_ceilings: Final = tuple(ceiling for ceiling in ceilings if ceiling is not None)
     if not known_ceilings or len(known_ceilings) != len(ceilings):
         return text_estimate
@@ -1974,6 +1974,8 @@ _PDF_FONT_WORK: Final = 256
 _PDF_FORM_DRAW_WORK: Final = 128
 _PDF_PAGE_WORK: Final = 640
 _PDF_CONTENT_STREAM_WORK: Final = 8
+_PDF_UNJOINED_CONTENT_WORK: Final = 128
+_PDF_SCAN_BYTES_PER_WORK: Final = 64
 _PDF_TOKEN_WORK: Final = 2
 _PDF_TOKEN_CLASSES: Final = bytes(
     ord(" ") if byte in b"\t\n\x0c\r " else ord("(") if byte in b"()<>[]{}/%" else ord("a") for byte in range(256)
@@ -2308,6 +2310,8 @@ _PDF_CONTENT_TOKEN: Final = re.compile(
 def _pdf_xobjects_read(resources: Mapping[str, object]) -> Mapping[str, object] | None:
     try:
         return _pdf_dictionary(_pdf_value(resources, "/XObject"))
+    except PdfCountBudgetExceeded:
+        raise
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
         return None
 
@@ -2316,6 +2320,8 @@ def _pdf_form(xobjects: Mapping[str, object], name: str) -> Mapping[str, object]
     """The form XObject pypdf reads text from for a `Do` of `name`, or None where it reads none."""
     try:
         form: Final = _pdf_dictionary(_pdf_value(xobjects, name))
+    except PdfCountBudgetExceeded:
+        raise
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
         return None
     if form is None or "/Subtype" not in form or _pdf_value(form, "/Subtype") == "/Image":
@@ -2351,6 +2357,8 @@ def _pdf_form_draws(form: Mapping[str, object]) -> Iterator[Mapping[str, object]
     try:
         resources: Final = _pdf_resources(form)
         content: Final = _pdf_stream_bytes(form) if resources else b""
+    except PdfCountBudgetExceeded:
+        raise
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
         return
     yield from _pdf_drawn_forms(content, resources)
@@ -2366,18 +2374,29 @@ def _pdf_nested_draws(forms: tuple[Mapping[str, object], ...], _: None) -> tuple
     return tuple(islice(chain.from_iterable(map(_pdf_form_draws, forms)), _pdf_draws_affordable()))
 
 
-def _pdf_content_streams(page: _PdfPage) -> int:
+def _pdf_contents_work(page: _PdfPage) -> Iterator[int]:
+    """The work pypdf does to join `page`'s content at each read: little for each stream or null it joins, and more for
+    anything else, which pypdf warns about every time."""
+    from pypdf.generic import (
+        NullObject,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
+        StreamObject,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
+    )
+
     page_dictionary: Final = _pdf_dictionary(page)
     contents: Final = _pdf_value(page_dictionary, "/Contents") if page_dictionary is not None else None
-    streams: Final = as_object_list(contents)
-    return len(streams) if streams is not None else int(contents is not None)
+    elements: Final = as_object_list(contents)
+    if elements is None:
+        yield _PDF_CONTENT_STREAM_WORK if contents is not None else 0
+        return
+    joined: Final = (isinstance(_pdf_object(element), (NullObject, StreamObject)) for element in elements)
+    yield from (_PDF_CONTENT_STREAM_WORK if quiet else _PDF_UNJOINED_CONTENT_WORK for quiet in joined)
 
 
 def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
     """The work pypdf does to read `page`'s text: every stream its content joins, charged before any is read, since
     pypdf joins them again at each read, then its fonts and content, then every form it draws, level by level. A page
     without resources has no text, so only its content is read, by the raster image check."""
-    yield _pdf_content_streams(page) * _PDF_CONTENT_STREAM_WORK
+    yield from _pdf_contents_work(page)
     resources: Final = _pdf_resources(page)
     content: Final = _pdf_page_content(page)
     if not resources:
@@ -2421,6 +2440,20 @@ def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
         return None
 
 
+class _PdfFileBytes(io.BytesIO):
+    """An inline PDF's bytes, charging a whole-file scan each time pypdf takes a view of all of them, as it does to
+    measure the file and to look for every object its cross-reference table does not place."""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self._scan_work: Final = len(data) // _PDF_SCAN_BYTES_PER_WORK + 1
+
+    @override
+    def getbuffer(self) -> memoryview:
+        _charge_pdf_work((self._scan_work,))
+        return super().getbuffer()
+
+
 def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     if not data_url.startswith(PDF_DATA_URL_PREFIX) or data_url.startswith(
         TRUNCATED_BASE64_MARKER, len(PDF_DATA_URL_PREFIX)
@@ -2433,7 +2466,7 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
         return None
     return _pdf_or_none(
         lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
-            _PdfReader, PdfReader(io.BytesIO(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])))
+            _PdfReader, PdfReader(_PdfFileBytes(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])))
         )
     )
 
@@ -2777,23 +2810,27 @@ def _count_file_tokens(
     )
 
 
-def count_file_tokens(
+def count_pdf_file_tokens(
     model: str,
     file_value: Mapping[str, object],
     custom_tokenizer: SelectTokenizerResponse | None = None,
-    use_default_image_token_count: bool = False,
     *,
     media_models: Sequence[str] = (),
-) -> int:
-    """`token_counter`'s count for a chat `file` block whose `file` is `file_value`, without the message around it,
-    with a page OpenAI reads as an image priced at the worst of `media_models`' image policies."""
-    return _count_file_tokens(
-        file_value,
-        _get_count_function(model, custom_tokenizer),
-        use_default_image_token_count,
-        pdf_page_pricing(model),
-        media_models=media_models,
+) -> int | None:
+    """`token_counter`'s count for a chat `file` block whose `file` is `file_value` and holds an inline PDF, without
+    the message around it, with a page OpenAI reads as an image priced at the worst of `media_models`' image policies,
+    or None where the PDF cannot be read, which `token_counter` prices like one image."""
+    count_function: Final = _get_count_function(model, custom_tokenizer)
+    filename: Final = file_value.get("filename")
+    file_data: Final = file_value.get("file_data")
+    pdf_tokens: Final = (
+        _count_inline_pdf_tokens(file_data, count_function, pdf_page_pricing(model), media_models)
+        if isinstance(file_data, str)
+        else None
     )
+    if pdf_tokens is None:
+        return None
+    return pdf_tokens + (count_function(filename) if isinstance(filename, str) and filename else 0)
 
 
 _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(

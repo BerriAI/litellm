@@ -11,7 +11,7 @@ import threading
 import time
 import wave
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Mapping, Set
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import partial
 from itertools import chain
@@ -3807,6 +3807,35 @@ def test_each_stream_a_page_content_joins_adds_to_the_pdf_work_it_needs():
 
     assert _least_pdf_work_that_counts(many_streams) > _least_pdf_work_that_counts(one_stream)
     assert _pdf_cost("", many_streams) == _pdf_cost("", one_stream)
+
+
+def _pdf_joining(entries: Sequence[str], extra_bytes: int = 0) -> str:
+    empty_stream: Final = b"<< /Length 0 >>\nstream\n\nendstream"
+    unread_stream: Final = f"<< /Length {extra_bytes} >>\nstream\n".encode() + b"%" * extra_bytes + b"\nendstream"
+    return _pdf_base64(
+        (_REVENUE_LINE,), xobjects=(empty_stream, unread_stream), contents=f"[4 0 R {' '.join(entries)}]"
+    )
+
+
+def test_each_entry_a_page_content_cannot_join_needs_more_pdf_work_than_a_stream_it_joins():
+    streams: Final = _pdf_joining(("6 0 R",) * 20)
+    numbers: Final = _pdf_joining(("0",) * 20)
+    nulls: Final = _pdf_joining(("null",) * 20)
+
+    assert _least_pdf_work_that_counts(numbers) > _least_pdf_work_that_counts(streams)
+    assert _least_pdf_work_that_counts(nulls) <= _least_pdf_work_that_counts(streams)
+    assert _pdf_cost("", numbers) == _pdf_cost("", streams) == _pdf_cost("", nulls)
+
+
+def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_the_file():
+    looked_up: Final = tuple(f"{100 + entry} 0 R" for entry in range(20))
+
+    def lookup_work(extra_bytes: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_joining(looked_up, extra_bytes)) - _least_pdf_work_that_counts(
+            _pdf_joining(("6 0 R",) * 20, extra_bytes)
+        )
+
+    assert lookup_work(100_000) > lookup_work(0) + 10_000
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)

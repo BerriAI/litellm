@@ -48,10 +48,11 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_me
 from litellm.litellm_core_utils.token_counter import (
     PdfCountBudgetExceeded,
     calculate_img_tokens,
-    count_file_tokens,
+    count_pdf_file_tokens,
     deployment_openai_model,
     estimate_image_tokens,
     is_openai_model,
+    max_input_tokens,
     messages_contain_input_audio_content_blocks,
     pdf_count_budget,
     pdf_page_pricing,
@@ -590,12 +591,17 @@ def _input_tokens_for_model(
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
         if "input" in request_body:
-            return _count_responses_input_tokens(
-                model=model,
-                value=billable_input_since_newest_compaction(request_body.get("input")),
-                served_models=served_models,
-                counting=counting,
-            )
+            value: Final = billable_input_since_newest_compaction(request_body.get("input"))
+            try:
+                return _count_responses_input_tokens(
+                    model=model, value=value, served_models=served_models, counting=counting
+                )
+            except PdfCountBudgetExceeded:
+                as_text: Final = _count_text_tokens(model=model, text=value, custom_tokenizer=tokenizer)
+                window: Final = max_input_tokens(model)
+                if window is not None and as_text > window:
+                    return as_text
+                raise
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(
                 model=model, text=request_body.get("query"), custom_tokenizer=tokenizer
@@ -625,17 +631,22 @@ def _count_responses_input_tokens(model: str, value: object, served_models: Sequ
         if _is_input_image(part) and not _inline_pdf(part)
     )
     pdf_tokens: Final = sum(
-        count_file_tokens(
-            model=model,
-            file_value=pdf,
-            custom_tokenizer=counting.custom_tokenizer,
-            use_default_image_token_count=counting.use_default_image_token_count,
-            media_models=(model, *served_models),
-        )
-        for pdf in map(_inline_pdf, parts)
-        if pdf
+        _inline_pdf_tokens(model, pdf, served_models, counting) for pdf in map(_inline_pdf, parts) if pdf
     )
     return text_tokens + image_tokens + pdf_tokens
+
+
+def _inline_pdf_tokens(model: str, pdf: Mapping[str, object], served_models: Sequence[str], counting: _Counting) -> int:
+    """The inline PDF's count, or the PDF counted as text where its pages cannot be read, as a Responses hold counted
+    every PDF before it read them, so an unreadable one never holds less than that."""
+    counted: Final = count_pdf_file_tokens(
+        model=model, file_value=pdf, custom_tokenizer=counting.custom_tokenizer, media_models=(model, *served_models)
+    )
+    return (
+        counted
+        if counted is not None
+        else _count_text_tokens(model=model, text=pdf, custom_tokenizer=counting.custom_tokenizer)
+    )
 
 
 def _input_image_tokens(part: Mapping[str, object], models: Sequence[str], counting: _Counting) -> int:

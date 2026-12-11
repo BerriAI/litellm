@@ -11,6 +11,7 @@ import struct
 import wave
 from collections.abc import Callable, Mapping
 from functools import partial
+from random import Random
 from types import MappingProxyType
 from typing import Final
 
@@ -18,7 +19,7 @@ import pytest
 
 import litellm
 from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, OPENAI_PDF_PAGE_RENDER_DPI, PDF_DATA_URL_PREFIX
-from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens
+from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens, max_input_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
@@ -687,6 +688,35 @@ def test_the_pdf_work_limit_covers_every_pdf_in_a_request_together(model: str) -
     one: Final = _least_pdf_work_that_counts(_counted_within(_chat_pdf(pdf), model))
 
     assert _least_pdf_work_that_counts(_counted_within(five_pdfs, model)) == 5 * one
+
+
+def test_a_responses_pdf_whose_pages_cannot_be_read_holds_at_least_its_text() -> None:
+    unreadable_bytes: Final = b"%PDF-1.4\n" + bytes(range(256)) * 16
+    unreadable: Final = f"{PDF_DATA_URL_PREFIX}{base64.b64encode(unreadable_bytes).decode()}"
+
+    held: Final = count_input_tokens_for_model(request_body=_responses_pdf(unreadable), model=CL100K_MODEL)
+
+    assert held is not None
+    assert held >= _count_text_tokens(model=CL100K_MODEL, text=unreadable)
+
+
+def _pdf_with_extra_bytes(extra_bytes: int) -> str:
+    extra: Final = Random(0).randbytes(extra_bytes)
+    return f"{PDF_DATA_URL_PREFIX}{pdf_base64(('Cover page.',), xobjects=(_stream('', extra),))}"
+
+
+def test_a_responses_pdf_past_the_pdf_work_limit_counts_as_text_once_that_text_is_past_the_window() -> None:
+    window: Final = max_input_tokens(CL100K_MODEL)
+    assert window is not None
+    within_window: Final = _responses_pdf(_pdf_with_extra_bytes(0))
+    past_window: Final = _responses_pdf(_pdf_with_extra_bytes(4 * window))
+
+    def as_text(body: dict[str, object]) -> int:
+        return _count_text_tokens(model=CL100K_MODEL, text=body["input"])
+
+    assert as_text(within_window) <= window < as_text(past_window)
+    assert _counted_within(past_window, CL100K_MODEL)(1) == as_text(past_window)
+    assert _counted_within(within_window, CL100K_MODEL)(1) is None
 
 
 _FIRST_OBJECT_AFTER_ONE_PAGE: Final = 6
