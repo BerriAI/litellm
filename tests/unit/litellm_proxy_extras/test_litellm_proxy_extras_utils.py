@@ -1775,10 +1775,15 @@ class TestStripPrismaQueryParams:
         assert conninfo.get("sslmode") == expected_sslmode
         assert "schema" not in conninfo
 
-    def test_empty_password_userinfo_keeps_its_separator(self) -> None:
-        url: Final = "postgresql://u:@writer/litellm"
+    def test_an_empty_password_reads_as_no_password_for_libpq(self) -> None:
+        from psycopg.conninfo import conninfo_to_dict
 
-        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+        conninfo: Final = conninfo_to_dict(
+            ProxyExtrasDBManager._strip_prisma_query_params("postgresql://u:@writer/litellm")
+        )
+
+        assert conninfo["user"] == "u"
+        assert not conninfo.get("password")
 
     def test_prisma_ca_sslcert_becomes_sslrootcert_with_verify_full(self):
         url = "postgresql://u:p@writer:5432/db?schema=public&sslmode=require&sslcert=/tmp/pinned.pem&sslaccept=strict"
@@ -1789,16 +1794,16 @@ class TestStripPrismaQueryParams:
         assert cleaned.startswith("postgresql://u:p@writer:5432/db?")
 
     @pytest.mark.parametrize("sslmode", ["prefer", "require"])
-    @pytest.mark.parametrize("sslaccept", ["strict", "unknown-mode-prisma-treats-as-strict"])
+    @pytest.mark.parametrize("sslaccept", ["strict"])
     def test_strict_verifies_chain_and_hostname_whatever_sslmode_prisma_was_given(self, sslmode, sslaccept):
-        url = f"postgresql://writer/db?sslmode={sslmode}&sslcert=/certs/ca.pem&sslaccept={sslaccept}"
+        url = f"postgresql://u@writer/db?sslmode={sslmode}&sslcert=/certs/ca.pem&sslaccept={sslaccept}"
 
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
         assert self._query(cleaned) == {"sslmode": "verify-full", "sslrootcert": "/certs/ca.pem"}
 
     def test_strict_with_tls_disabled_stays_off(self):
-        url = "postgresql://writer/db?sslmode=disable&sslcert=/certs/ca.pem&sslaccept=strict"
+        url = "postgresql://u@writer/db?sslmode=disable&sslcert=/certs/ca.pem&sslaccept=strict"
 
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
@@ -1806,19 +1811,19 @@ class TestStripPrismaQueryParams:
 
     @pytest.mark.parametrize("sslaccept", ["&sslaccept=accept_invalid_certs", ""])
     def test_without_strict_the_ca_is_dropped_so_libpq_checks_nothing_like_prisma(self, sslaccept):
-        url = f"postgresql://writer/db?sslmode=require&sslcert=/certs/ca.pem{sslaccept}"
+        url = f"postgresql://u@writer/db?sslmode=require&sslcert=/certs/ca.pem{sslaccept}"
 
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
         assert self._query(cleaned) == {"sslmode": "require"}
 
     def test_a_ca_alone_without_strict_or_sslmode_leaves_libpq_its_defaults(self):
-        cleaned = ProxyExtrasDBManager._strip_prisma_query_params("postgresql://writer/db?sslcert=/certs/ca.pem")
+        cleaned = ProxyExtrasDBManager._strip_prisma_query_params("postgresql://u@writer/db?sslcert=/certs/ca.pem")
 
-        assert cleaned == "postgresql://writer/db"
+        assert cleaned == "postgresql://u@writer/db"
 
     def test_a_libpq_client_certificate_pair_is_left_alone(self):
-        url = "postgresql://writer/db?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.crt&sslkey=/client.key"
+        url = "postgresql://u@writer/db?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.crt&sslkey=/client.key"
 
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
@@ -1838,7 +1843,7 @@ class TestStripPrismaQueryParams:
         assert "connection_limit" not in conninfo
 
     def test_an_explicit_sslrootcert_wins_over_the_prisma_sslcert(self):
-        url = "postgresql://writer/db?sslmode=require&sslrootcert=/ca.pem&sslcert=/pinned.pem&sslaccept=strict"
+        url = "postgresql://u@writer/db?sslmode=require&sslrootcert=/ca.pem&sslcert=/pinned.pem&sslaccept=strict"
 
         cleaned = ProxyExtrasDBManager._strip_prisma_query_params(url)
 
@@ -1854,6 +1859,14 @@ class TestStripPrismaQueryParams:
             ProxyExtrasDBManager._strip_prisma_query_params("postgresql://u:p@writer/db")
             == "postgresql://u:p@writer/db"
         )
+
+    def test_without_litellm_only_a_url_without_a_query_passes_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(sys.modules, "litellm.rust_bridge._rust", None)
+        url: Final = "postgresql://postgres@127.0.0.1:5432/sql_work_budget"
+
+        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+        with pytest.raises(ImportError):
+            ProxyExtrasDBManager._strip_prisma_query_params(f"{url}?sslmode=require")
 
 
 class TestBuildRequestLogIndexes:

@@ -124,11 +124,17 @@ impl Requested {
 
 impl Settled {
     pub(crate) fn ssl(self) -> (SslMode, Option<PathBuf>) {
-        match self.0 {
-            Tls::Off => (SslMode::Disable, None),
-            Tls::IfOffered => (SslMode::Prefer, None),
-            Tls::Required(None) => (SslMode::Require, None),
-            Tls::Required(Some(Verify { check, roots })) => (check.into(), roots.file()),
+        self.0.ssl()
+    }
+}
+
+impl Tls {
+    pub(crate) fn ssl(self) -> (SslMode, Option<PathBuf>) {
+        match self {
+            Self::Off => (SslMode::Disable, None),
+            Self::IfOffered => (SslMode::Prefer, None),
+            Self::Required(None) => (SslMode::Require, None),
+            Self::Required(Some(Verify { check, roots })) => (check.into(), roots.file()),
         }
     }
 }
