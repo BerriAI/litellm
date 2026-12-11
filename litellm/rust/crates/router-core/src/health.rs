@@ -700,6 +700,18 @@ mod tests {
         r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#,
         false
     )]
+    #[case::a_proxy_model_denial_another_proxy_relayed(
+        r#"AnthropicException - {"type":"error","error":{"type":"not_found_error","message":"litellm.NotFoundError: AnthropicException - {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"litellm_error_type\":\"customer_model_access_denied\"}}"}}"#,
+        false
+    )]
+    #[case::a_proxy_model_denial_two_proxies_relayed(
+        r#"{"error":{"message":"{\"error\":{\"message\":\"{\\\"error\\\":{\\\"litellm_error_type\\\":\\\"team_model_access_denied\\\"}}\"}}"}}"#,
+        false
+    )]
+    #[case::another_proxy_error_relayed(
+        r#"{"error":{"message":"{\"error\":{\"litellm_error_type\":\"not_found_error\"}}"}}"#,
+        true
+    )]
     #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#, true)]
     #[case::a_provider_not_found(
         r#"{"error": {"type": "not_found_error", "message": "model: claude-x"}}"#,

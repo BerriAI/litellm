@@ -120,7 +120,7 @@ _PROXY_ERROR_TYPE_MAP: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-_PROXY_ERROR_TYPE_FIELD: Final = re.compile(r'"litellm_error_type"\s*:\s*"(\w+)"')
+_PROXY_ERROR_TYPE_FIELD: Final = re.compile(r'\\*"litellm_error_type\\*"\s*:\s*\\*"(\w+)\\*"')
 
 
 def is_proxy_model_access_denial(text: str) -> bool:

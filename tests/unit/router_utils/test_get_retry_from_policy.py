@@ -1,4 +1,5 @@
 import json
+from functools import reduce
 from types import MappingProxyType
 from typing import Final
 
@@ -161,8 +162,8 @@ _PROXY_MODEL_DENIAL_TYPES: Final = (
 )
 
 
-def _messages_route_404(litellm_error_type: str) -> litellm.NotFoundError:
-    body: Final = json.dumps(
+def _denial_body(litellm_error_type: str) -> str:
+    return json.dumps(
         {
             "type": "error",
             "error": {
@@ -172,6 +173,19 @@ def _messages_route_404(litellm_error_type: str) -> litellm.NotFoundError:
             },
         }
     )
+
+
+def _relayed_by_another_proxy(body: str) -> str:
+    return json.dumps(
+        {
+            "type": "error",
+            "error": {"type": "not_found_error", "message": f"litellm.NotFoundError: AnthropicException - {body}"},
+        }
+    )
+
+
+def _messages_route_404(litellm_error_type: str, hops: int = 0) -> litellm.NotFoundError:
+    body: Final = reduce(lambda inner, _: _relayed_by_another_proxy(inner), range(hops), _denial_body(litellm_error_type))
     return litellm.NotFoundError(message=body, llm_provider="anthropic", model="claude-opus-5-5")
 
 
@@ -189,11 +203,27 @@ def test_a_proxy_model_denial_404_gets_the_retries_its_old_403_got(litellm_error
     assert get_num_retries_from_retry_policy(exception=old_403, retry_policy=policy) == 1
 
 
-@pytest.mark.parametrize("litellm_error_type", ("not_found_error", "team_member_permission_error"))
-def test_a_404_carrying_another_litellm_error_type_keeps_not_found_retries(litellm_error_type: str) -> None:
+@pytest.mark.parametrize("hops", (1, 2))
+def test_a_proxy_model_denial_404_relayed_by_other_proxies_gets_the_retries_its_old_403_got(hops: int) -> None:
     policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
 
-    assert get_num_retries_from_retry_policy(exception=_messages_route_404(litellm_error_type), retry_policy=policy) == 4
+    assert (
+        get_num_retries_from_retry_policy(
+            exception=_messages_route_404("customer_model_access_denied", hops), retry_policy=policy
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("hops", (0, 1, 2))
+@pytest.mark.parametrize("litellm_error_type", ("not_found_error", "team_member_permission_error"))
+def test_a_404_carrying_another_litellm_error_type_keeps_not_found_retries(litellm_error_type: str, hops: int) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+
+    assert (
+        get_num_retries_from_retry_policy(exception=_messages_route_404(litellm_error_type, hops), retry_policy=policy)
+        == 4
+    )
 
 
 def test_not_found_retries_leaves_a_plain_400_alone():

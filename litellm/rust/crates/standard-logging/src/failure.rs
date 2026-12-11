@@ -409,10 +409,12 @@ fn by_proxy_type(proxy_type: &str) -> Option<NormalizedError> {
 }
 
 static PROXY_ERROR_TYPE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#""litellm_error_type"\s*:\s*"(\w+)""#).expect("the error type pattern compiles")
+    Regex::new(r#"\\*"litellm_error_type\\*"\s*:\s*\\*"(\w+)\\*""#)
+        .expect("the error type pattern compiles")
 });
 
-/// `is_proxy_model_access_denial`: `text` carries a LiteLLM proxy's model-access denial.
+/// `is_proxy_model_access_denial`: `text` carries a LiteLLM proxy's model-access denial, also when
+/// another proxy relayed it inside its own message, escaping the quotes once per hop.
 pub fn is_proxy_model_access_denial(text: &str) -> bool {
     PROXY_ERROR_TYPE_FIELD
         .captures(text)
