@@ -203,7 +203,6 @@ from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     logged_content_fingerprint,
-    logged_response_without_prompt_derived_fields,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
     redact_message_input_output_from_custom_logger,
@@ -4367,9 +4366,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 
-    async def success_payload_so_far(self) -> StandardLoggingPayload | None:
+    async def success_payload_so_far(self) -> Mapping[str, object] | None:
         """The payload of the stream's queued success log, priced like that log prices it, on a copy in a worker
-        thread so nothing waits on the log and the response is not parsed again on the event loop."""
+        thread so nothing waits on the log and the response is not parsed again on the event loop. Its messages and
+        response text are redacted when a logging-only guardrail would mask that log, since it has not run yet."""
         from litellm.litellm_core_utils.token_counter import offload_token_count
 
         source: Final = self._stream_success_source
@@ -4392,12 +4392,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _payload_priced_like_its_stream_success(
         self, source: StreamSuccessSource, logs_get_masked: bool
-    ) -> StandardLoggingPayload | None:
+    ) -> Mapping[str, object] | None:
         payload: Final = self._payload_so_far(self._logged_stream_success(source))
-        logged_response: Final = None if payload is None else payload["response"]
-        if payload is None or not logs_get_masked or not isinstance(logged_response, dict):
+        if payload is None or not logs_get_masked:
             return payload
-        return {**payload, "response": logged_response_without_prompt_derived_fields(logged_response)}
+        return redacted_standard_logging_payload(payload)
 
     def _logged_stream_success(self, source: StreamSuccessSource) -> object:
         try:

@@ -41,7 +41,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
 )
 from litellm.router import Router
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
@@ -6748,25 +6748,20 @@ _STREAMS_ECHOING_THEIR_PROMPT: Final = (
 _EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE: Final = (("messages", "response"), (_BRIDGED_PROMPT, "555-0187"))
 
 _MESSAGE_LOGGING_OFF: Final = (
-    pytest.param(MappingProxyType({}), True, (), *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE, id="globally"),
+    pytest.param(MappingProxyType({}), True, *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE, id="globally"),
     pytest.param(
         MappingProxyType(
             {"turn_off_message_logging": "true", TRUSTED_CALLBACK_VARS_FIELD: {"turn_off_message_logging": "true"}}
         ),
         False,
-        (),
         *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE,
         id="per-key",
     ),
     pytest.param(
         MappingProxyType({"turn_off_message_logging": True}),
         False,
-        (),
         *_EVERY_LOGGED_FIELD_HIDES_THE_EXCHANGE,
         id="per-request",
-    ),
-    pytest.param(
-        MappingProxyType({}), False, ("mask-logs",), ("response",), (_BRIDGED_PROMPT,), id="logging-only-masking-guardrail"
     ),
 )
 
@@ -6774,7 +6769,7 @@ _MESSAGE_LOGGING_OFF: Final = (
 @pytest.mark.asyncio
 @pytest.mark.parametrize(_STREAM_ROUTE_FIELDS, _STREAMS_ECHOING_THEIR_PROMPT)
 @pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
-@pytest.mark.parametrize(("request_kwargs", "globally_off", "guardrails", "redacted", "hidden"), _MESSAGE_LOGGING_OFF)
+@pytest.mark.parametrize(("request_kwargs", "globally_off", "redacted", "hidden"), _MESSAGE_LOGGING_OFF)
 async def test_a_stream_a_callback_crashes_after_redacts_its_failure_payload_like_its_success_payload(
     monkeypatch: pytest.MonkeyPatch,
     request_route: str,
@@ -6786,12 +6781,10 @@ async def test_a_stream_a_callback_crashes_after_redacts_its_failure_payload_lik
     success_logged_first: bool,
     request_kwargs: Mapping[str, object],
     globally_off: bool,
-    guardrails: tuple[str, ...],
     redacted: tuple[str, ...],
     hidden: tuple[str, ...],
 ) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", globally_off)
-    masking: Final = tuple(_MaskingLoggedPromptsInPlace(success_log_held=False) for _ in guardrails)
     failure_payload, success_payload = await _payloads_of_a_stream_a_callback_crashed_after(
         monkeypatch,
         request_route,
@@ -6801,8 +6794,6 @@ async def test_a_stream_a_callback_crashes_after_redacts_its_failure_payload_lik
         served,
         held,
         success_logged_first,
-        hooks=masking,
-        loggers=masking,
         request_kwargs=request_kwargs,
     )
 
@@ -6812,6 +6803,101 @@ async def test_a_stream_a_callback_crashes_after_redacts_its_failure_payload_lik
     assert _as_logged_whenever_parsed(failure_payload["response"]) == _as_logged_whenever_parsed(
         success_payload["response"]
     )
+
+
+_MASKED_IN_LOGS: Final = MappingProxyType({_BRIDGED_PROMPT: "<PROMPT>", "555-0187": "<PHONE_NUMBER>"})
+_LOGGED_ITEMS: Final = TypeAdapter(list[object])
+
+
+def _masked_copy(logged: object) -> object:
+    match logged:
+        case str():
+            return functools.reduce(lambda text, masked: text.replace(*masked), _MASKED_IN_LOGS.items(), logged)
+        case BaseModel():
+            fields: Final = _LOGGED_FIELDS.validate_python({**vars(logged), **(logged.model_extra or {})})
+            return logged.model_copy(update={field: _masked_copy(value) for field, value in fields.items()})
+        case Mapping():
+            return {key: _masked_copy(value) for key, value in _LOGGED_FIELDS.validate_python(logged).items()}
+        case list() | tuple():
+            return [_masked_copy(item) for item in _LOGGED_ITEMS.validate_python(logged)]
+        case _:
+            return logged
+
+
+class _MaskingTheLoggedExchangeIntoCopies(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-logs", event_hook=GuardrailEventHooks.logging_only, default_on=True)
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        logged_exchange: Final = ("messages", "standard_logging_object", "async_complete_streaming_response")
+        masked: Final = {key: _masked_copy(kwargs[key]) for key in logged_exchange if key in kwargs}
+        return {**kwargs, **masked}, _masked_copy(result)
+
+
+_BILLED_AND_ROUTED: Final = (*_BILLED, "model", "custom_llm_provider")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_STREAM_ROUTE_FIELDS, _STREAMS_ECHOING_THEIR_PROMPT)
+@pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
+@pytest.mark.parametrize(
+    ("guardrail", "masked", "hidden"),
+    (
+        pytest.param(
+            functools.partial(_MaskingLoggedPromptsInPlace, success_log_held=False),
+            ("response",),
+            (_BRIDGED_PROMPT,),
+            id="masking-the-prompt-in-place",
+        ),
+        pytest.param(
+            _MaskingTheLoggedExchangeIntoCopies,
+            ("messages", "response"),
+            tuple(_MASKED_IN_LOGS),
+            id="masking-the-prompt-and-reply-into-copies",
+        ),
+    ),
+)
+async def test_a_stream_a_callback_crashes_after_hides_what_a_logging_only_guardrail_masks_from_its_failure_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    request_route: str,
+    call_type: str,
+    model: str,
+    provider: str,
+    served: Callable[[Logging], AsyncIterator[object]],
+    held: _SuccessLogHold,
+    success_logged_first: bool,
+    guardrail: Callable[[], CustomGuardrail],
+    masked: tuple[str, ...],
+    hidden: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    masking: Final = guardrail()
+    failure_payload, success_payload = await _payloads_of_a_stream_a_callback_crashed_after(
+        monkeypatch,
+        request_route,
+        call_type,
+        model,
+        provider,
+        served,
+        held,
+        success_logged_first,
+        hooks=(masking,),
+        loggers=(masking,),
+    )
+
+    shown: Final = {
+        logged_as: json.dumps({key: payload[key] for key in masked}, default=str)
+        for logged_as, payload in (("success", success_payload), ("failure", failure_payload))
+    }
+    assert {logged_as: [text for text in hidden if text in logged] for logged_as, logged in shown.items()} == {
+        "success": [],
+        "failure": [],
+    }
+    assert {key: failure_payload[key] for key in _BILLED_AND_ROUTED} == {
+        key: success_payload[key] for key in _BILLED_AND_ROUTED
+    }
 
 
 def _served_cached_chat(logging_obj: Logging) -> AsyncIterator[object]:

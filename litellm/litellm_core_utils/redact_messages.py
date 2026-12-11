@@ -713,27 +713,18 @@ def _without_own_prompt_derived_fields(item: object) -> object:
     return logged_copy
 
 
-def _choices_without_prompt_derived_fields(response: object) -> Mapping[str, object]:
-    logged_choices: Final = [
-        _without_own_prompt_derived_fields(choice) for choice in stream_item_items(response, "choices")
-    ]
-    return {"choices": logged_choices} if logged_choices else {}
-
-
-def logged_response_without_prompt_derived_fields(
-    response: Mapping[str, object],
-) -> dict[str, object]:  # mutable-ok: the standard logging payload stores its response as a plain dict
-    return {**_mapping_without_prompt_derived_fields(response), **_choices_without_prompt_derived_fields(response)}
-
-
 def _without_prompt_derived_fields(response: object) -> object:
     if not _carries_prompt_derived_fields(response):
         return response
+    logged_choices: Final = [
+        _without_own_prompt_derived_fields(choice) for choice in stream_item_items(response, "choices")
+    ]
+    choices_update: Final = {"choices": logged_choices} if logged_choices else {}
     if (mapping := _as_mapping(response)) is not None:
-        return logged_response_without_prompt_derived_fields(mapping)
+        return {**_mapping_without_prompt_derived_fields(mapping), **choices_update}
     if not isinstance(response, BaseModel):
         return response
-    logged_copy: Final = response.model_copy(update=_choices_without_prompt_derived_fields(response))
+    logged_copy: Final = response.model_copy(update=choices_update)
     _drop_prompt_derived_fields(logged_copy)
     return logged_copy
 
