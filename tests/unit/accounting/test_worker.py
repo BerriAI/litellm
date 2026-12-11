@@ -171,6 +171,7 @@ async def test_delivery_charges_the_creating_key_despite_an_orphaned_maintenance
 class _LedgerWhoseRetryClaimTimesOut:
     pending_count: int
     cleanups: int = 0
+    cleanup_times_out: bool = False
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
@@ -182,6 +183,8 @@ class _LedgerWhoseRetryClaimTimesOut:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
+        if self.cleanup_times_out:
+            raise TimeoutError("cleanup did not answer either")
         self.cleanups += query.startswith('DELETE FROM "LiteLLM_SpendLogDelivery"')
         return 0
 
@@ -204,6 +207,16 @@ async def test_a_flush_whose_retry_claim_times_out_still_cleans_up_applied_rows_
         )
 
     assert (ledger.cleanups, instruments.pending.collect()[0].samples[0].value) == (1, 4_800_000)
+
+
+@pytest.mark.asyncio
+async def test_a_flush_whose_retry_claim_and_cleanup_both_time_out_raises_the_claim_error() -> None:
+    with pytest.raises(OSError, match="retry claim did not answer"):
+        await flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            _database_over(_LedgerWhoseRetryClaimTimesOut(pending_count=1, cleanup_times_out=True)),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
 
 
 class _CustomerLedger:

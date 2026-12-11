@@ -140,7 +140,10 @@ async def flush_accounting_deliveries(
     try:
         await drain()
     except Exception:
-        await _clean_up_and_report(writer, repository, proxy_logging_obj, batch_size, started)
+        try:
+            await _clean_up_and_report(writer, repository, proxy_logging_obj, batch_size, started)
+        except Exception:  # noqa: BLE001  # the caller must see the drain error, not the maintenance one
+            verbose_proxy_logger.exception("Accounting delivery cleanup and backlog report failed after a failed drain")
         raise
     await _clean_up_and_report(writer, repository, proxy_logging_obj, batch_size, started)
 
