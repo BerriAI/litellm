@@ -245,19 +245,27 @@ def _rolled_up(team: str, requests: int) -> dict[str, JsonValue]:
     )[0]
 
 
+def _prompt() -> str:
+    return f"spend per user {uuid.uuid4().hex}"
+
+
+def _delete_spend_logs_once_logged(team: str, requests: int) -> None:
+    eventually(lambda: read_rows(LOGGED, (team,)), lambda rows: rows[0]["logged"] == requests, seconds=70)
+    write_rows(DELETE_SPEND_LOGS_OF_TEAM, (team,))
+    assert read_rows(LOGGED, (team,)) == [{"logged": 0}]
+
+
 def test_spend_per_user_is_read_from_the_daily_rollup_once_the_spend_logs_are_gone(gateway: Gateway) -> None:
     with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
         model: Final = _priced_model(scenario, wire.url)
         team: Final = scenario.team(models=[model])
         heavy: Final = _member(scenario, team)
         light: Final = _member(scenario, team)
-        gateway.chat(model, key=heavy.key)
-        gateway.chat(model, key=heavy.key)
-        gateway.chat(model, key=light.key)
+        gateway.chat(model, key=heavy.key, text=_prompt())
+        gateway.chat(model, key=heavy.key, text=_prompt())
+        gateway.chat(model, key=light.key, text=_prompt())
         rolled_up: Final = _rolled_up(team, 3)
-        eventually(lambda: read_rows(LOGGED, (team,)), lambda rows: rows[0]["logged"] == 3, seconds=70)
-        write_rows(DELETE_SPEND_LOGS_OF_TEAM, (team,))
-        assert read_rows(LOGGED, (team,)) == [{"logged": 0}]
+        _delete_spend_logs_once_logged(team, 3)
         rows: Final = _reported(_spend_by_user(gateway, (team,), *_around_today()))
     assert rows == [pytest.approx(_served(team, heavy, 2)), pytest.approx(_served(team, light, 1))]
     assert sum(float(str(row["spend"])) for row in rows) == pytest.approx(rolled_up["spend"])
@@ -402,7 +410,8 @@ def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: P
             scenario.cleanups.callback(scenario.delete_user, twice)
             scenario.cleanups.callback(scenario.delete_user, once)
             for subject in (twice, twice, once):
-                candidate.chat(model, key=_jwt_of(private_key, subject, team))
+                candidate.chat(model, key=_jwt_of(private_key, subject, team), text=_prompt())
             _rolled_up(team, 3)
+            _delete_spend_logs_once_logged(team, 3)
             rows: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
     assert {str(row["user_id"]): row["api_requests"] for row in rows} == {twice: 2, once: 1}
