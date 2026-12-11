@@ -10092,6 +10092,51 @@ class TestPreRoutingStrategyRegistryLifecycle:
         hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
         assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
 
+    def test_rpm_only_adaptive_upsert_brings_back_feedback_another_router_dropped(self):
+        import litellm as litellm_module
+        from litellm.router_api import ChangeSet
+        from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        candidates: Final = (
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        )
+        router: Final = litellm.Router(
+            model_list=[
+                *candidates,
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/adaptive_router",
+                        "adaptive_router_config": {"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                    },
+                    "model_info": {"id": "smart-router-id"},
+                    "rpm": 100,
+                },
+            ],
+        )
+        _ = litellm.Router(model_list=[*candidates], ignore_invalid_deployments=True)
+
+        router.apply(
+            ChangeSet(
+                upsert=[
+                    Deployment(
+                        model_name="smart-router",
+                        litellm_params=LiteLLM_Params(
+                            model="auto_router/adaptive_router",
+                            adaptive_router_config={"available_models": ["gpt-4o", "gpt-4o-mini"]},
+                        ),
+                        model_info=ModelInfo(id="smart-router-id"),
+                        rpm=200,
+                    )
+                ]
+            )
+        )
+
+        hooks: Final = litellm_module.logging_callback_manager.get_custom_loggers_for_type(AdaptiveRouterPostCallHook)
+        assert [hook.adaptive_router.router_name for hook in hooks] == ["smart-router"]
+
 
 def test_model_info_is_active_for_environment_matrix(monkeypatch):
     """The model-write endpoints consult this predicate to tell a deliberately

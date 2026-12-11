@@ -358,9 +358,11 @@ class PreRoutingStrategies:
                     self._register_new_adaptive_router(marker)
             for model_name, companion in self._adaptive_companions(frozenset(_slots_of(_registrations(self.adaptive)))):
                 self.adaptive[model_name] = [*self.adaptive.get(model_name, []), companion]
-        finally:
+        except BaseException:
             if _registered_strategies(self.adaptive) != registered_before:
                 self._sync_adaptive_router_hooks()
+            raise
+        self._sync_adaptive_router_hooks()
 
     def finalize(self) -> None:
         """``_finalize_adaptive_router_if_configured`` for ``set_model_list``: an adaptive router for
