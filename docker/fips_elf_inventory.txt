@@ -59,6 +59,7 @@
 /app/.venv/lib/python3.13/site-packages/lxml/objectify.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/lxml/sax.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/markupsafe/_speedups.cpython-313-ARCH-linux-gnu.so
+/app/.venv/lib/python3.13/site-packages/meteorjson/meteorjson.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/ml_dtypes/_ml_dtypes_ext.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/multidict/_multidict.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/nacl/_sodium.abi3.so
