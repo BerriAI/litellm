@@ -15,6 +15,8 @@ import { markdownSections } from "./markdownSections";
 import { passageFragment, passageRange, revealSection } from "./passage";
 import styles from "./reader.module.css";
 
+const passageHighlight = styles.passage;
+
 const components: Components = {
   table: ({ children }) => (
     <div className={styles.tableScroll}>
@@ -84,7 +86,7 @@ export function MarkdownReader({
       if (!body) return;
       setSelection(undefined);
       setStale(false);
-      window.CSS?.highlights?.delete("artifact-passage");
+      window.CSS?.highlights?.delete(passageHighlight);
       const hash = window.location.hash;
       const range = passageRange(body, hash, fingerprint);
       if (range === "stale") {
@@ -96,7 +98,7 @@ export function MarkdownReader({
         if (!first) return;
         for (const section of sections) if (range.intersectsNode(section)) revealSection(section);
         if (window.CSS?.highlights && typeof Highlight !== "undefined") {
-          CSS.highlights.set("artifact-passage", new Highlight(range));
+          CSS.highlights.set(passageHighlight, new Highlight(range));
         } else {
           const selected = window.getSelection();
           selected?.removeAllRanges();
@@ -149,7 +151,7 @@ export function MarkdownReader({
       window.removeEventListener("hashchange", openTarget);
       window.removeEventListener("scroll", onScroll);
       document.removeEventListener("selectionchange", updateSelection);
-      window.CSS?.highlights?.delete("artifact-passage");
+      window.CSS?.highlights?.delete(passageHighlight);
     };
   }, [source, fingerprint]);
 

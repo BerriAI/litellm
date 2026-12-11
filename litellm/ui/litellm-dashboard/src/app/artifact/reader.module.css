@@ -210,8 +210,11 @@
   border-radius: 6px;
   font-size: 13px;
 }
-.reader ::highlight(artifact-passage) {
-  background: color-mix(in srgb, var(--ring) 48%, transparent);
+:global(.dark) .reader {
+  --passage-color: var(--foreground);
+}
+.reader ::highlight(passage) {
+  background-color: color-mix(in srgb, var(--passage-color, #0117be) 32%, transparent);
   color: var(--foreground);
 }
 @media (max-width: 760px) {
