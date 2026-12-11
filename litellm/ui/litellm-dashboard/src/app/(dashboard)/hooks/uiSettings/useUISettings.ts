@@ -31,7 +31,12 @@ type UISettings = {
  * cached copy stale; a screen that stays mounted and focused never refetches on its own,
  * so a caller that needs to notice a change also has to poll.
  */
-export const useUISettings = (options?: { staleTime?: number; refetchInterval?: number; enabled?: boolean }) => {
+export const useUISettings = (options?: {
+  staleTime?: number;
+  refetchInterval?: number;
+  enabled?: boolean;
+  retryOnMount?: boolean;
+}) => {
   const proxyBaseUrl = getProxyBaseUrl();
   const queryOptions = {
     queryKey: [...uiSettingsKeys.list({}), proxyBaseUrl],
@@ -40,6 +45,7 @@ export const useUISettings = (options?: { staleTime?: number; refetchInterval?: 
     gcTime: 60 * 60 * 1000, // 1 hour - keep in cache for 1 hour
     refetchInterval: options?.refetchInterval,
     enabled: options?.enabled,
+    retryOnMount: options?.retryOnMount,
   };
   return useQuery<UISettings>(queryOptions);
 };
