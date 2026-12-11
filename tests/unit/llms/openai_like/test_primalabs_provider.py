@@ -13,6 +13,7 @@ from litellm.llms.openai_like.dynamic_config import create_config_class
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
 PRIMALABS_BASE_URL = "https://api.primalabs.ai/v1"
+TEST_API_KEY: Final = "primalabs-test-key"
 REPO_ROOT = Path(__file__).resolve().parents[4]
 PRIMALABS_MODELS = (
     "primalabs-ai/DeepSeek-V4.1-Flash-1017",
@@ -44,7 +45,7 @@ def test_primalabs_provider_entry():
 def test_primalabs_complete_url_appends_endpoint():
     url = _get_config().get_complete_url(
         api_base=PRIMALABS_BASE_URL,
-        api_key="test-key",
+        api_key=TEST_API_KEY,
         model="primalabs/primalabs-ai/Kimi-K3.1-Pro",
         optional_params={},
         litellm_params={},
@@ -95,13 +96,13 @@ async def test_primalabs_anthropic_messages_request_reaches_primalabs_messages_n
             model="primalabs/primalabs-ai/Kimi-K3.1-Pro",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
-            api_key="primalabs-test-key",
+            api_key=TEST_API_KEY,
         )
 
     request: Final = route.calls.last.request
     body: Final = json.loads(request.content)
     assert route.call_count == 1
-    assert request.headers["authorization"] == "Bearer primalabs-test-key"
+    assert request.headers["authorization"] == f"Bearer {TEST_API_KEY}"
     assert body["model"] == "primalabs-ai/Kimi-K3.1-Pro"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert response["content"][0]["text"] == "Hello from PrimaLabs"
@@ -129,7 +130,7 @@ def test_primalabs_completion_is_charged_at_the_cost_map_rates(model: str):
         response: Final = litellm.completion(
             model=f"primalabs/{model}",
             messages=[{"role": "user", "content": "hello"}],
-            api_key="primalabs-test-key",
+            api_key=TEST_API_KEY,
         )
 
     rates: Final = litellm.model_cost[f"primalabs/{model}"]
