@@ -23,12 +23,16 @@ def package_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
     root.mkdir()
     (root / "light.py").write_text("class Light: ...\n")
     (root / "heavy.py").write_text("class Heavy: ...\n")
+    (root / "about.py").write_text("__version__ = '1.2.3'\n")
+    (root / "bound.py").write_text("from . import setting\nbound_setting = setting\n")
     (root / "__init__.py").write_text(
         "import builtins\n"
         "builtins.deferred_fixture_runs = getattr(builtins, 'deferred_fixture_runs', 0) + 1\n"
         "from .light import Light\n"
         "from .heavy import Heavy as Renamed\n"
+        "from .about import __version__\n"
         "setting = 'default'\n"
+        "from .bound import bound_setting\n"
         "__all__ = ['Light', 'Renamed', 'setting']\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -82,6 +86,33 @@ def test_assigning_a_package_attribute_before_the_init_ran_survives_the_init() -
 
     assert _init_runs() == 1
     assert package.setting == "mine"
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_assigning_none_before_the_init_ran_survives_the_init() -> None:
+    package: Final = importlib.import_module(_PACKAGE)
+
+    package.setting = None
+
+    assert package.Light is importlib.import_module(f"{_PACKAGE}.light").Light
+    assert package.bound_setting == "default"
+    assert package.setting is None
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_a_reexported_dunder_name_is_readable_without_running_the_init() -> None:
+    package: Final = importlib.import_module(_PACKAGE)
+
+    assert package.__version__ == "1.2.3"
+    assert _init_runs() == 0
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_a_name_reexported_from_a_module_that_reads_the_package_runs_the_init() -> None:
+    package: Final = importlib.import_module(_PACKAGE)
+
+    assert package.bound_setting == "default"
+    assert package.setting == "default"
 
 
 @pytest.mark.usefixtures("package_dir")

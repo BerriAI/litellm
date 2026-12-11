@@ -16,10 +16,13 @@ from functools import cached_property
 from importlib.abc import InspectLoader, Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder
 from types import ModuleType
-from typing import Final, override
+from typing import Final
+
+from typing_extensions import override
 
 _LOCK: Final = threading.RLock()
 _PENDING_KEY: Final = "__deferred_init__"
+_NEEDS_INIT: Final = object()
 _DISABLED: Final = os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes", "on")
 
 
@@ -60,17 +63,23 @@ class _DeferredPackage(ModuleType):
             if type(self) is _DeferredPackage:
                 self.__class__ = ModuleType  # pyright: ignore[reportAttributeAccessIssue]  # a module may swap class
 
+    def _reexported(self, origin: tuple[str, str]) -> object:
+        """Returns `_NEEDS_INIT` when the module the name comes from itself reads names off the package."""
+        try:
+            return getattr(importlib.import_module(f"{self.__name__}.{origin[0]}"), origin[1])
+        except ImportError:
+            return _NEEDS_INIT
+
     def __getattr__(self, name: str) -> object:
         qualified: Final = f"{self.__name__}.{name}"
         if not name.startswith("__") and PathFinder.find_spec(qualified, self.__path__) is not None:
             return importlib.import_module(qualified)
-        if name.startswith("__") and name != "__all__":
-            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
         with _LOCK:
             pending: Final = self._pending()
             origin: Final = None if pending is None or name == "__all__" else pending.reexports.get(name)
-        if origin is not None:
-            value: Final[object] = getattr(importlib.import_module(f"{self.__name__}.{origin[0]}"), origin[1])
+        if origin is None and name.startswith("__") and name != "__all__":
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+        if origin is not None and (value := self._reexported(origin)) is not _NEEDS_INIT:
             return self.__dict__.setdefault(name, value)
         self._run_init()
         if name not in self.__dict__:
@@ -80,7 +89,7 @@ class _DeferredPackage(ModuleType):
 
     @override
     def __setattr__(self, name: str, value: object) -> None:
-        if not name.startswith("__") and sys.modules.get(f"{self.__name__}.{name}") is not value:
+        if not name.startswith("__") and sys.modules.get(f"{self.__name__}.{name}", _NEEDS_INIT) is not value:
             self._run_init()
         ModuleType.__setattr__(self, name, value)
 
