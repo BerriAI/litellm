@@ -2748,6 +2748,18 @@ async def run_hook_subscribers(
     _ = kwargs_after(raise_v2_abort(result))
 
 
+def _charged_end_user(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    return None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id
+
+
+def _charged_failure_costs(
+    request_data: Mapping[str, object], original_exception: Exception, user_api_key_dict: UserAPIKeyAuth
+) -> tuple[float, ...]:
+    from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
+    return tuple(row.cost for row in charged_failure_rows(request_data, original_exception, user_api_key_dict))
+
+
 class ProxyLogging:
     """
     Logging/Custom Handlers for proxy.
@@ -4998,6 +5010,11 @@ class ProxyLogging:
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
+        charged_costs_to_alert: Final = (
+            _charged_failure_costs(_REQUEST_FIELDS.validate_python(request_data), original_exception, user_api_key_dict)
+            if self._alerts_customer_spend(user_api_key_dict)
+            else ()
+        )
         redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
 
         callbacks: Final = litellm.callbacks
@@ -5007,6 +5024,7 @@ class ProxyLogging:
                 await self._post_call_failure_one(
                     run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
                 )
+            self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
             return run.transformed
         await run_hook_subscribers(
             hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
@@ -5024,7 +5042,28 @@ class ProxyLogging:
             on_abort=partial(_keep_v2_abort, run),
             call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
         )
+        self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
         return run.transformed
+
+    def _alerts_customer_spend(self, user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return (
+            "webhook" in (self.slack_alerting_instance.alerting or ())
+            and _charged_end_user(user_api_key_dict) is not None
+        )
+
+    def _alert_charged_failure_spend(self, user_api_key_dict: UserAPIKeyAuth, charged_costs: Sequence[float]) -> None:
+        for charged_cost in charged_costs:
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.slack_alerting_instance.customer_spend_alert(
+                    token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                    key_alias=user_api_key_dict.key_alias,
+                    end_user_id=_charged_end_user(user_api_key_dict),
+                    response_cost=charged_cost,
+                    max_budget=user_api_key_dict.end_user_max_budget,
+                ),
+                task_name="customer spend alert",
+            )
 
     async def _post_call_failure_one(
         self,

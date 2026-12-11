@@ -858,7 +858,7 @@ async def test_failure_counters_keep_logged_deployment_attribution(
             "aimage_generation", litellm.Usage(prompt_tokens=15, total_tokens=15), 0.0, None, None, id="estimated_prompt"
         ),
         pytest.param(
-            "acompletion", litellm.Usage(prompt_tokens=8, total_tokens=8), 0.25, None, None, id="cut_chat_stream"
+            "acompletion", litellm.Usage(prompt_tokens=8, total_tokens=8), 0.25, 0.25, 8.0, id="cut_chat_stream"
         ),
     ),
 )
@@ -891,6 +891,242 @@ async def test_failure_hook_counts_the_spend_of_a_billed_image_failure_once(
         assert [sample.value for sample in spend] == ([] if expected_spend is None else [expected_spend])
         assert [sample.value for sample in tokens] == ([] if expected_tokens is None else [expected_tokens])
         assert all(sample.labels["model"] == "image-model" for sample in (*spend, *tokens))
+    finally:
+        _clear_prometheus_registry()
+
+
+_BILLED_COUNTERS: Final = (
+    "litellm_spend_metric_total",
+    "litellm_total_tokens_metric_total",
+    "litellm_input_tokens_metric_total",
+    "litellm_output_tokens_metric_total",
+)
+
+
+def _billed_counter_values() -> dict[str, list[tuple[str, float]]]:
+    return {
+        metric_name: sorted((sample.labels["model_id"], sample.value) for sample in _collected_samples(metric_name))
+        for metric_name in _BILLED_COUNTERS
+    }
+
+
+def _completed_chat_failure(metadata: dict[str, JsonValue] | None = None, **logged: JsonValue) -> dict[str, object]:
+    return {
+        "model": "chat-group",
+        "metadata": metadata or {},
+        "call_type": "acompletion",
+        "standard_logging_object": {
+            "model": "openai/gpt-test",
+            "model_group": "chat-group",
+            "model_id": "dep-chat",
+            "custom_llm_provider": "openai",
+            "status": "failure",
+            "cost_finalized": True,
+            "response_cost": 0.4,
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            **logged,
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "expected"),
+    (
+        pytest.param(
+            _completed_chat_failure(),
+            {
+                "litellm_spend_metric_total": [("dep-chat", 0.4)],
+                "litellm_total_tokens_metric_total": [("dep-chat", 15.0)],
+                "litellm_input_tokens_metric_total": [("dep-chat", 10.0)],
+                "litellm_output_tokens_metric_total": [("dep-chat", 5.0)],
+            },
+            id="completed_cost",
+        ),
+        pytest.param(
+            _completed_chat_failure(
+                {"standard_logging_guardrail_information": [{"guardrail_name": "priced", "guardrail_cost": 0.3}]},
+                cost_finalized=False,
+                response_cost=0.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+            ),
+            {
+                "litellm_spend_metric_total": [("dep-chat", 0.3)],
+                "litellm_total_tokens_metric_total": [("dep-chat", 0.0)],
+                "litellm_input_tokens_metric_total": [("dep-chat", 0.0)],
+                "litellm_output_tokens_metric_total": [("dep-chat", 0.0)],
+            },
+            id="guardrail_cost_only",
+        ),
+        pytest.param(
+            {
+                **_completed_chat_failure(cost_finalized=False, response_cost=0.0),
+                "response_cost": 0.25,
+                "combined_usage_object": litellm.Usage(prompt_tokens=8, completion_tokens=3, total_tokens=11),
+            },
+            {
+                "litellm_spend_metric_total": [("dep-chat", 0.25)],
+                "litellm_total_tokens_metric_total": [("dep-chat", 11.0)],
+                "litellm_input_tokens_metric_total": [("dep-chat", 8.0)],
+                "litellm_output_tokens_metric_total": [("dep-chat", 3.0)],
+            },
+            id="recovered_stream_cost",
+        ),
+        pytest.param(
+            _completed_chat_failure(response_cost=0.0),
+            {metric_name: [] for metric_name in _BILLED_COUNTERS},
+            id="charged_nothing",
+        ),
+        pytest.param(
+            _completed_chat_failure(status="success"),
+            {metric_name: [] for metric_name in _BILLED_COUNTERS},
+            id="already_counted_as_a_success",
+        ),
+    ),
+)
+async def test_failure_hook_counts_the_spend_and_tokens_a_failure_was_charged_once(
+    request_data: dict[str, object], expected: dict[str, list[tuple[str, float]]]
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=dict(request_data),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _billed_counter_values() == expected
+        assert {sample.labels["model"] for sample in _collected_samples("litellm_spend_metric_total")} <= {"gpt-test"}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_attempt_cost", "expected"),
+    (
+        pytest.param(
+            0.5,
+            {
+                "litellm_spend_metric_total": [("dep-a", 0.25), ("dep-chat", 0.5)],
+                "litellm_total_tokens_metric_total": [("dep-a", 24.0), ("dep-chat", 24.0)],
+                "litellm_input_tokens_metric_total": [("dep-a", 24.0), ("dep-chat", 24.0)],
+                "litellm_output_tokens_metric_total": [("dep-a", 0.0), ("dep-chat", 0.0)],
+            },
+            id="every_attempt_billed",
+        ),
+        pytest.param(
+            0.0,
+            {
+                "litellm_spend_metric_total": [("dep-a", 0.25)],
+                "litellm_total_tokens_metric_total": [("dep-a", 24.0)],
+                "litellm_input_tokens_metric_total": [("dep-a", 24.0)],
+                "litellm_output_tokens_metric_total": [("dep-a", 0.0)],
+            },
+            id="final_attempt_charged_nothing",
+        ),
+    ),
+)
+async def test_failure_hook_counts_each_billed_fallback_attempt_under_its_own_deployment(
+    final_attempt_cost: float, expected: dict[str, list[tuple[str, float]]]
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    usage: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data={
+                **_completed_chat_failure(cost_finalized=False, response_cost=0.0),
+                "combined_usage_object": usage,
+                "response_cost": final_attempt_cost,
+                "billed_failed_attempts": (
+                    BilledFailedAttempt(attempted_retries=0, deployment_id="dep-a", usage=usage, response_cost=0.25),
+                ),
+            },
+            original_exception=litellm.Timeout("Request timed out.", model="gpt-test", llm_provider="openai"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _billed_counter_values() == expected
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_failure_hook_counts_no_spend_when_spend_updates_are_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", True)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_completed_chat_failure(),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert _billed_counter_values() == {metric_name: [] for metric_name in _BILLED_COUNTERS}
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("prometheus_end_user_tracking", "expected_end_user"), ((False, "None"), (True, "end-user-1")))
+async def test_failure_spend_carries_the_end_user_label_a_success_would(
+    monkeypatch: pytest.MonkeyPatch, prometheus_end_user_tracking: bool, expected_end_user: str
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr(litellm, "enable_end_user_cost_tracking_prometheus_only", prometheus_end_user_tracking)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=_completed_chat_failure(),
+            original_exception=Exception("post_call guardrail blocked the response"),
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token", end_user_id="end-user-1"),
+        )
+        spend: Final = _collected_samples("litellm_spend_metric_total")
+        assert [(sample.labels.get("end_user"), sample.value) for sample in spend] == [(expected_end_user, 0.4)]
+    finally:
+        _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_writer_ran_first", (True, False))
+async def test_failure_spend_count_does_not_depend_on_the_failure_writer_running_first(
+    failure_writer_ran_first: bool,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    request_data: Final = _completed_chat_failure()
+    user_api_key_dict: Final = UserAPIKeyAuth(token="metric-test-token", user_id="u1", team_id="t1")
+    blocked: Final = Exception("post_call guardrail blocked the response")
+    _clear_prometheus_registry()
+    try:
+        hooks: Final = (ProxyDBLogger(), PrometheusLogger())
+        with patch(
+            "litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter.update_database", new_callable=AsyncMock
+        ) as charged_rows:
+            for hook in hooks if failure_writer_ran_first else reversed(hooks):
+                await hook.async_post_call_failure_hook(
+                    request_data=request_data, original_exception=blocked, user_api_key_dict=user_api_key_dict
+                )
+        assert [call.kwargs["response_cost"] for call in charged_rows.call_args_list] == [0.4]
+        assert _billed_counter_values()["litellm_spend_metric_total"] == [("dep-chat", 0.4)]
     finally:
         _clear_prometheus_registry()
 

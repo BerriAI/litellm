@@ -4993,6 +4993,54 @@ async def test_a_billed_responses_failure_on_a_customer_bound_key_writes_a_spend
     )
 
 
+def _customer_bound_stream_failure(app_margin: float | None) -> dict[str, object]:
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+
+    return {
+        "model": "gpt-5.6",
+        "metadata": {"trace": "t-1"},
+        "litellm_metadata": {
+            CUSTOMER_USAGE_METADATA_KEY: CustomerUsageAttribution(customer_org_id="org-1").model_dump_json(),
+            "user_api_key_customer_hierarchy": {
+                "customer_org_id": "org-1",
+                "app_id": "app-1",
+                "app_customer_margin": app_margin,
+            },
+        },
+        "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+        "response_cost": 1.0,
+        "standard_logging_object": {"response_cost": 1.0, "cost_breakdown": {"total_cost": 1.0}, "metadata": {}},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("app_margin", "billed"), [(None, 1.02), (0.05, 1.05)])
+async def test_charged_failure_rows_report_the_surcharged_cost_and_tokens_the_failure_writer_charged(
+    app_margin: float | None, billed: float
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock(return_value=False)
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="hashed-key", request_route="/v1/responses")
+    stream_broke: Final = Exception("stream broke mid-flight")
+    with patch.dict(litellm.cost_margin_config, {"customer": 0.02}, clear=True):
+        charged: Final = charged_failure_rows(
+            _customer_bound_stream_failure(app_margin), stream_broke, user_api_key_dict
+        )
+        await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+            request_data=_customer_bound_stream_failure(app_margin),
+            original_exception=stream_broke,
+            user_api_key_dict=user_api_key_dict,
+        )
+
+    written_cost: Final = writer.update_database.call_args.kwargs["response_cost"]
+    assert written_cost == pytest.approx(billed)
+    assert [(row.cost, row.prompt_tokens, row.completion_tokens, row.total_tokens) for row in charged] == [
+        (pytest.approx(written_cost), 30, 40, 70)
+    ]
+
+
 def test_a_billed_failure_is_surcharged_from_the_binding_the_proxy_stamped_beside_litellm_params() -> None:
     from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
     from litellm.proxy.hooks.proxy_track_cost_callback import _failure_row_with_customer_surcharge
