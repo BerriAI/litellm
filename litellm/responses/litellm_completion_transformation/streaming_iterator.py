@@ -79,6 +79,7 @@ from litellm.types.llms.openai import (
     ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponseInputParam,
+    ResponsePartAddedEvent,
     ResponsesAPIOptionalRequestParams,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -1377,9 +1378,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "id": self._cached_reasoning_item_id,
                             "type": "reasoning",
                             "status": "in_progress",
-                            "summary": None,
+                            "summary": [],
                         }
                     ),
+                )
+            )
+            self._pending_response_events.append(
+                ResponsePartAddedEvent(
+                    type=ResponsesAPIStreamEvents.RESPONSE_PART_ADDED,
+                    item_id=self._cached_reasoning_item_id,
+                    output_index=self._reasoning_index(),
+                    summary_index=0,
+                    part={"type": "summary_text", "text": ""},
                 )
             )
             return
@@ -1654,6 +1664,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
                 item_id=self._cached_reasoning_item_id,
                 output_index=self._reasoning_index(),
+                summary_index=0,
                 delta=reasoning_content,
             )
 
