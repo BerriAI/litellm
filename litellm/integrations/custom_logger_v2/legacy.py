@@ -373,6 +373,7 @@ def _clear_subscribers() -> None:
 def _cache_subscribers(key: tuple[object, ...], subscribers: HookSubscribers, callbacks: Sequence[object]) -> None:
     if len(_SUBSCRIBERS) >= SUBSCRIBERS_CACHE_SIZE:
         _clear_subscribers()
+    _evict_subscribers(key)
     _SUBSCRIBERS[key] = _CachedSubscribers(
         subscribers=subscribers,
         pinned=tuple(item for item in callbacks if _pinned(item)),
