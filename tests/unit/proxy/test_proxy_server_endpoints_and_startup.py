@@ -6277,8 +6277,8 @@ async def test_model_info_v1_oci_secrets_not_leaked():
 
 def test_model_info_v1_list_skips_fastapi_jsonable_encoder(monkeypatch):
     """
-    /model/info serializes its multi-megabyte listing itself with orjson. FastAPI must not
-    re-walk the payload through `jsonable_encoder`, while values orjson cannot encode natively
+    /model/info serializes its multi-megabyte listing itself with meteorjson. FastAPI must not
+    re-walk the payload through `jsonable_encoder`, while values meteorjson cannot encode natively
     still come out as JSON.
     """
     created_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
