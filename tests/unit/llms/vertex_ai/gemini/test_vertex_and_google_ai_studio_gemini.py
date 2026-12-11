@@ -12594,41 +12594,24 @@ def test_gemini_image_size_limit_exceeded(monkeypatch):
     This validates that the 50MB default limit prevents downloading very large images
     that could cause memory issues and pod crashes.
 
-    The image fetch is mocked (mirroring the LargeImageClient pattern in
-    tests/unit/litellm_core_utils/test_image_handling.py) so the test
-    deterministically exercises the size-limit rejection path without any
-    external network dependency.
+    The image fetch is mocked so the test deterministically exercises the
+    size-limit rejection path without any external network dependency.
     """
     from httpx import Request, Response
 
     from litellm.litellm_core_utils.prompt_templates import image_handling
 
-    class LargeImageClient:
-        """Returns a response whose Content-Length exceeds the 50MB limit."""
-
-        def get(self, url, follow_redirects=True):
-            size_bytes = int(100 * 1024 * 1024)  # 100MB > 50MB default limit
-            return Response(
-                status_code=200,
-                headers={
-                    "Content-Type": "image/jpeg",
-                    "Content-Length": str(size_bytes),
-                },
-                # Empty body: the Content-Length header check in
-                # _process_image_response rejects the image before the body
-                # is ever streamed, so there's no need to allocate 100MB.
-                content=b"",
-                request=Request("GET", url),
-            )
-
-    # Bypass SSRF validation (which would resolve DNS / hit the network) and
-    # route straight to our mocked client.
+    monkeypatch.setattr(image_handling, "MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 1 / 1024)
     monkeypatch.setattr(
         image_handling,
         "safe_get",
-        lambda client, url, **kw: client.get(url, follow_redirects=True),
+        lambda client, url, **kw: Response(
+            status_code=200,
+            headers={"Content-Type": "image/jpeg"},
+            content=b"x" * 1025,
+            request=Request("GET", url),
+        ),
     )
-    monkeypatch.setattr(litellm, "module_level_client", LargeImageClient())
 
     messages = [
         {
