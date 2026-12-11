@@ -17922,6 +17922,54 @@ class TestAnthropicMessagesStreamErrorFrame:
         assert body["type"] == "error"
         assert "upstream stopped sending" in body["error"]["message"]
 
+    _MESSAGE_STOP_FRAME: Final = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    _POLICY_REFUSAL: Final = "Violated content safety policy"
+
+    @pytest.mark.parametrize(
+        "relayed",
+        [(_CONTENT_DELTA_FRAME,), (_CONTENT_DELTA_FRAME, _MESSAGE_STOP_FRAME)],
+        ids=["mid_stream", "after_the_last_chunk"],
+    )
+    async def test_a_refusal_raised_after_output_reaches_the_anthropic_sdk_as_an_error_event(
+        self, relayed: tuple[bytes, ...]
+    ) -> None:
+        refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
+        stream: Final = self._sse_generator_cut_after(relayed, refusal)
+        wire: Final = b"".join([self._as_bytes(chunk) async for chunk in stream])
+
+        event_line, data_line, *_ = self._error_frame_after(wire, b"".join(relayed)).split(b"\n")
+        assert event_line == b"event: error"
+        frame_error: Final = json.loads(data_line.removeprefix(b"data: "))["error"]
+        assert (frame_error["type"], frame_error["message"]) == ("invalid_request_error", self._POLICY_REFUSAL)
+
+        def serve(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=wire)
+
+        client: Final = anthropic.Anthropic(
+            api_key="sk-test",
+            base_url="http://proxy.test",
+            http_client=httpx.Client(transport=httpx.MockTransport(serve)),
+            max_retries=0,
+        )
+        with pytest.raises(anthropic.APIStatusError) as raised:
+            for _ in client.messages.create(
+                model="claude-sonnet-4-5", max_tokens=16, messages=[{"role": "user", "content": "count"}], stream=True
+            ):
+                pass
+        body: Final = raised.value.body
+        assert isinstance(body, dict)
+        assert body["error"]["message"] == self._POLICY_REFUSAL
+
+    async def test_a_refusal_raised_after_only_keepalive_pings_still_answers_with_its_status(self) -> None:
+        refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
+        stream: Final = self._sse_generator_cut_after((self._PING,), refusal)
+
+        assert await stream.__anext__() == self._PING
+        with pytest.raises(HTTPException) as raised:
+            await stream.__anext__()
+
+        assert raised.value is refusal
+
 
 class TestStreamingContainerOwnershipRecordedBeforeDone:
     """Regression for LIT-8612: the OpenAI SDK closes the connection at

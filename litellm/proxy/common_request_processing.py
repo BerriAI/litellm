@@ -6178,6 +6178,7 @@ class ProxyBaseLLMRequestProcessing:
         flush_tail: Callable[[], bytes] | None = None,
         seal_open_frame: Callable[[bytes], str] | None = None,
         answer_status: Callable[[Exception], Exception] | None = None,
+        serialize_refusal_after_output: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Shared streaming data generator: runs proxy iterator hook, per-chunk hook,
@@ -6318,17 +6319,21 @@ class ProxyBaseLLMRequestProcessing:
                 failure,
             )
 
-            if isinstance(failure, HTTPException):
+            if isinstance(failure, HTTPException) and not (serialize_refusal_after_output and delivered_chunk):
                 if failure is e:
                     raise
                 raise failure from e
             stream_error_status: Final = error_status_code(failure, status.HTTP_500_INTERNAL_SERVER_ERROR)
-            proxy_exception: Final = ProxyException(
-                message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
-                type=openai_error_type(failure, stream_error_status),
-                param=openai_error_param(failure),
-                code=stream_error_status,
-                provider_specific_fields=relayed_provider_specific_fields(failure),
+            proxy_exception: Final = (
+                proxy_exception_from_http_exception(failure, {})
+                if isinstance(failure, HTTPException)
+                else ProxyException(
+                    message=redact_internal_details_from_client_message(getattr(failure, "message", str(failure))),
+                    type=openai_error_type(failure, stream_error_status),
+                    param=openai_error_param(failure),
+                    code=stream_error_status,
+                    provider_specific_fields=relayed_provider_specific_fields(failure),
+                )
             )
             stream_completed = True
             error_frame: Final = serialize_error(proxy_exception)
@@ -6403,6 +6408,7 @@ class ProxyBaseLLMRequestProcessing:
             flush_tail=None if restamper is None else restamper.flush,
             seal_open_frame=seal_open_sse_frame,
             answer_status=with_answered_status,
+            serialize_refusal_after_output=True,
         )
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)

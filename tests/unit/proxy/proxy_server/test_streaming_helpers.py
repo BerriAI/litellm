@@ -2517,6 +2517,37 @@ async def test_responses_stream_keeps_tool_deltas_and_only_emits_a_valid_termina
 
 
 @pytest.mark.asyncio
+async def test_responses_stream_refused_after_completed_sends_the_refusal_as_an_error_event() -> None:
+    refusal_message: Final = "Violated content safety policy"
+    response: Final = ResponsesAPIResponse(id="resp_refused", created_at=1, model="gpt-6-astra", output=[])
+    created: Final = ResponseCreatedEvent.model_validate(
+        {"type": "response.created", "sequence_number": 0, "response": response}
+    )
+    completed: Final = ResponseCompletedEvent.model_validate(
+        {"type": "response.completed", "sequence_number": 1, "response": response}
+    )
+
+    async def upstream() -> AsyncIterator[BaseModel]:
+        yield created
+        yield completed
+        raise HTTPException(status_code=400, detail={"error": refusal_message})
+
+    frames: Final = [
+        frame.decode() if isinstance(frame, bytes) else frame
+        async for frame in select_data_generator(
+            response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+        )
+    ]
+
+    assert [frame.split("\n", 1)[0] for frame in frames[-2:]] == ["event: response.completed", "event: error"]
+    error_event: Final = json.loads(frames[-1].split("data: ", 1)[1])
+    assert error_event["type"] == "error"
+    assert error_event["message"] == refusal_message
+    assert error_event["code"] == "invalid_request_error"
+    assert error_event["sequence_number"] == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw_sse_stream", [False, True])
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize(
