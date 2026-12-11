@@ -48,17 +48,28 @@ pub(crate) async fn decode(
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Result<Claims, Error> {
+    decode_with_audience(host, token, settings, now, None).await
+}
+
+pub(crate) async fn decode_with_audience(
+    host: &impl AuthHost,
+    token: &Token,
+    settings: &JwtSettings,
+    now: Timestamp,
+    audience_override: Option<&[String]>,
+) -> Result<Claims, Error> {
     if !settings.config.oidc_userinfo_enabled {
-        return verify::verify(host, token, settings, now).await;
+        return verify::verify_with_audience(host, token, settings, now, audience_override).await;
     }
-    if !token.is_jwt() {
+    if audience_override.is_none() && !token.is_jwt() {
         let userinfo = oidc_userinfo(host, token, settings).await?;
         return Ok(Claims(match userinfo {
             Value::Object(claims) => claims,
             _ => Map::new(),
         }));
     }
-    let Claims(verified) = verify::verify(host, token, settings, now).await?;
+    let Claims(verified) =
+        verify::verify_with_audience(host, token, settings, now, audience_override).await?;
     let userinfo =
         Error::absent_unless_declined(oidc_userinfo(host, token, settings).await.map(Some))?;
     Ok(Claims(match userinfo {
@@ -340,5 +351,31 @@ mod tests {
             "an unverified token was accepted: {claims:?}"
         );
         assert_eq!(userinfo_fetches(&host), 0);
+    }
+
+    #[tokio::test]
+    async fn decode_with_audience_rejects_opaque_token_even_when_userinfo_enabled() {
+        let settings = jwt_settings(true, Some(USERINFO));
+        let host = ScriptedHost {
+            userinfo: Some(json!({"sub": "u1"})),
+            ..ScriptedHost::default()
+        };
+        let override_aud = vec!["api://att-billing-mcp".to_owned()];
+
+        let denial = decode_with_audience(
+            &host,
+            &Token::new("opaque-token"),
+            &settings,
+            Timestamp::UNIX_EPOCH,
+            Some(&override_aud),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            denial,
+            Error::Jwt(crate::JwtDenial::Verify(VerifyDenial::Malformed(_)))
+        ));
+        assert!(host.calls().is_empty());
     }
 }

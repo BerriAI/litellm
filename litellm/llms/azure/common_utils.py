@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import httpx
+from aiohttp import ClientSession
 from openai import DEFAULT_TIMEOUT, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
@@ -17,11 +18,11 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.litellm_core_utils.core_helpers import SupportsGet, str_param
+from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, str_param
 from litellm.litellm_core_utils.credential_rejection import credential_rejection_in
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError, normalize_keepalive_timeout
 from litellm.llms.openai.common_utils import BaseOpenAILLM, OpenAIAsyncHTTPClient, OpenAIHTTPClient
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -816,6 +817,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             f"|azure_password={hashlib.sha256(_azure_password.encode()).hexdigest() if isinstance(_azure_password, str) else None}"
             f"|azure_scope={_lp.get('azure_scope')}"
         )
+        client_initialization_params["keepalive_timeout"] = normalize_keepalive_timeout(_lp.get("keepalive_timeout"))
         if client is not None:
             if (
                 api_version is not None
@@ -1000,7 +1002,13 @@ class BaseAzureLLM(BaseOpenAILLM):
         }
         # init http client + SSL Verification settings
         if is_async is True:
-            azure_client_params["http_client"] = self._get_async_http_client()
+            lp_map: Final = as_str_mapping(litellm_params)  # pyright: ignore[reportUnknownArgumentType]  # initialize_azure_openai_client takes untyped dict
+            shared_session_val: Final[object] = lp_map.get("shared_session") if lp_map is not None else None
+            keepalive_val: Final[object] = lp_map.get("keepalive_timeout") if lp_map is not None else None
+            azure_client_params["http_client"] = self._get_async_http_client(
+                shared_session=shared_session_val if isinstance(shared_session_val, ClientSession) else None,
+                keepalive_timeout=normalize_keepalive_timeout(keepalive_val),
+            )
         else:
             azure_client_params["http_client"] = self._get_sync_http_client()
 

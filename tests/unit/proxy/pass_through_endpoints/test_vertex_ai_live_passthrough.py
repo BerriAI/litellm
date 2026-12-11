@@ -8,15 +8,17 @@ from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
-import litellm
 import pytest
 import respx
 from fastapi import Request, Response
 from starlette.types import Message
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_proxy_route
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
     FORWARDED_LIVE_AUDIO_KWARG,
     LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY,
@@ -29,8 +31,6 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_p
     VertexAILivePassthroughLoggingHandler,
     live_audio_of_client_frame,
 )
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_proxy_route
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
 from litellm.types.utils import (
     CostBreakdown,
@@ -329,7 +329,7 @@ class TestVertexAILivePassthroughLoggingHandler:
         messages: list[dict[str, object]],
         model: str,
     ) -> float:
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse
 
         usage = cls._session_usage(handler, mock_logging_obj, messages, model)
@@ -653,7 +653,7 @@ class TestVertexAILivePassthroughLoggingHandler:
         so this stays correct as prices move, and it is asserted exactly, so dropping a
         modality and double-charging one both fail.
         """
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse
         from litellm.utils import get_model_info
 

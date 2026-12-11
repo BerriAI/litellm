@@ -54,7 +54,7 @@ export default function ResourceActivity({ scope, id, activity }: ResourceActivi
         }
       : null;
   const { data, loading, failed, errorMessage, reload } = useAggregatedDailyActivity({
-    fetch: () => dailyActivityAggregatedCall(entity, request as DailyActivityRequest),
+    fetch: (signal) => dailyActivityAggregatedCall(entity, { ...(request as DailyActivityRequest), signal }),
     enabled: request !== null,
     deps: [accessToken, scope, id, entityId, dateValue.from, dateValue.to],
   });

@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import traceback
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, Headers
 
 from litellm.redis.stores.auth_cache import AuthObject
 import litellm
@@ -1580,6 +1581,16 @@ class TestBedrockLLMProxyRoute:
         ] == []
 
     @BEDROCK_PROXY_ROUTES
+    def test_invoke_sends_a_utf8_x_pass_header_upstream_byte_for_byte(
+        self, monkeypatch: pytest.MonkeyPatch, httpx_transport: None, path_model: str, uses_router: bool
+    ) -> None:
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch, path_model, uses_router, {"x-pass-X-Label": "café ☕".encode()}
+        )
+
+        assert (b"x-label", "café ☕".encode()) in {(name.lower(), value) for name, value in sent.headers.raw}
+
+    @BEDROCK_PROXY_ROUTES
     @pytest.mark.parametrize("caller_trace", [None, "DISABLED", "enabled"])
     def test_invoke_sends_the_caller_guardrail_trace_exactly_as_sent(
         self,
@@ -2008,7 +2019,7 @@ class _RequestDataCaptureGuardrail(CustomGuardrail):
 
 
 def _bedrock_invoke_through_proxy(
-    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str]
+    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str | bytes]
 ) -> tuple[httpx.Request, dict[str, object]]:
     from litellm.proxy import proxy_server
 
@@ -7149,6 +7160,30 @@ class TestTranscribeProxyRoute:
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_header", [None, "Content-Type"])
+async def test_vertex_http_uses_first_repeated_header_value_and_drops_proxy_header(monkeypatch, configured_header):
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_vertex_ai_allowed_incoming_headers
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header})
+    request = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"anthropic-beta", b"first"),
+                (b"content-type", b"application/json"),
+                (b"anthropic-beta", b"second"),
+                (b"content-type", b"text/plain"),
+            ],
+        }
+    )
+
+    expected = {"anthropic-beta": "first"}
+    if configured_header is None:
+        expected["content-type"] = "application/json"
+    assert await get_vertex_ai_allowed_incoming_headers(request) == expected
+
+
 class TestVertexAILiveWebsocketPassthrough:
     def _websocket(self):
         from starlette.websockets import WebSocketState
@@ -7487,12 +7522,12 @@ class TestVertexAILiveWebsocketPassthrough:
         monkeypatch.setattr(passthrough_module.passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
         self._clear_vertex_env(monkeypatch)
 
-    async def _open_live(self, query: Mapping[str, str]):
+    async def _open_live(self, query: Mapping[str, str], *, websocket=None):
         from litellm.proxy.pass_through_endpoints import (
             llm_passthrough_endpoints as passthrough_module,
         )
 
-        websocket = self._websocket()
+        websocket = self._websocket() if websocket is None else websocket
         ensure_token = AsyncMock(
             side_effect=lambda credentials, project_id, custom_llm_provider: ("token-abc", project_id or "proj-env")
         )
@@ -7507,6 +7542,34 @@ class TestVertexAILiveWebsocketPassthrough:
                 **query,
             )
         return websocket, ensure_token, ws_passthrough
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_iap", [False, True], ids=["non-iap", "iap"])
+    async def test_vertex_live_only_forwards_first_values_and_filters_iap_credentials(self, monkeypatch, with_iap):
+        self._use_default_vertex_config(monkeypatch, {}, vertex_location="europe-west4")
+        key = uuid.uuid4().hex
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", key)
+        websocket = self._websocket()
+        websocket.state.iap_authenticated = with_iap
+        websocket.headers = Headers(
+            raw=[
+                (b"x-goog-api-key", b"provider-key"),
+                (b"x-goog-request-reason", b"first"),
+                (b"x-goog-api-key", key.encode()),
+                (b"x-goog-request-reason", b"second"),
+                (b"x-goog-api-key", b"other-provider-key"),
+            ]
+        )
+
+        _, _, ws_passthrough = await self._open_live({}, websocket=websocket)
+
+        headers = ws_passthrough.await_args.kwargs["custom_headers"]
+        if with_iap:
+            assert "x-goog-api-key" not in headers
+        else:
+            assert headers["x-goog-api-key"] == "provider-key"
+        assert headers["x-goog-request-reason"] == "first"
+        assert headers["Authorization"].startswith("Bearer ")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -8712,6 +8775,36 @@ class TestRouterModelRelayUpstreamContract:
 
         return RecordingRouter()
 
+    @pytest.mark.parametrize(
+        ("route", "endpoint", "model"),
+        [
+            pytest.param(vllm_proxy_route, "/chat/completions", "router-model", id="vllm"),
+            pytest.param(azure_proxy_route, "openai/deployments/gpt-5/chat/completions", "gpt-5", id="azure"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_relay_hands_the_router_the_header_text_the_client_sent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        route: Callable[..., Awaitable[object]],
+        endpoint: str,
+        model: str,
+    ) -> None:
+        router: Final = MagicMock()
+        router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
+        self._install_router(monkeypatch, router, {"model": model, "messages": [{"role": "user", "content": "hi"}]})
+        request: Final = self._request("application/json")
+        request.headers = {"content-type": "application/json", "x-pass-x-label": "café ☕".encode().decode("latin-1")}
+
+        await route(
+            endpoint=endpoint,
+            request=request,
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+        assert router.allm_passthrough_route.await_args.kwargs["request_headers"]["x-pass-x-label"] == "café ☕"
+
     @pytest.mark.asyncio
     async def test_azure_relay_keeps_the_json_body_when_the_content_type_carries_a_charset(self, monkeypatch):
         body = {"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]}
@@ -9170,16 +9263,22 @@ _BEDROCK_COUNT_BODY: Final = MappingProxyType(
 
 
 def _bedrock_count_deployment(
-    model_name: str, model: str, model_info: Mapping[str, object], tags: Sequence[str] = ()
+    model_name: str,
+    model: str,
+    model_info: Mapping[str, object],
+    tags: Sequence[str] = (),
+    endpoint_params: Mapping[str, str] = MappingProxyType({}),
+    aws_region_name: str | None = "us-east-1",
 ) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {
             "model": model,
-            "aws_region_name": "us-east-1",
+            **({"aws_region_name": aws_region_name} if aws_region_name is not None else {}),
             "aws_access_key_id": "AKIATESTACCESSKEY",
             "aws_secret_access_key": "test-secret",
             **({"tags": list(tags)} if tags else {}),
+            **endpoint_params,
         },
         "model_info": dict(model_info),
     }
@@ -9868,6 +9967,235 @@ async def test_bedrock_native_count_tokens_with_a_region_only_model_answers_the_
             "status_code": exc_info.value.status_code,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_model", ("bedrock/mantle/anthropic.claude-opus-5-5", "bedrock_mantle/anthropic.claude-opus-5-5")
+)
+async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_the_mantle_count_path(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    deployment_model: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    respx_mock.post(host="bedrock-mantle.us-east-1.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert [str(call.request.url) for call in respx_mock.calls] == [
+        "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
+    ]
+    assert token_count_log_lines()[-1]["model_used"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "aws_region_name", "counted_region"),
+    (
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", None, "us-west-2"),
+        ("bedrock_mantle/us-west-2/anthropic.claude-haiku-4-5", None, "us-west-2"),
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", "eu-west-1", "eu-west-1"),
+    ),
+)
+async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_in_the_region_its_config_names(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+    aws_region_name: str | None,
+    counted_region: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    respx_mock.post(host=f"bedrock-mantle.{counted_region}.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}, aws_region_name=aws_region_name
+            ),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert [str(call.request.url) for call in respx_mock.calls] == [
+        f"https://bedrock-mantle.{counted_region}.api.aws/anthropic/v1/messages/count_tokens"
+    ]
+    assert json.loads(respx_mock.calls[0].request.content)["model"] == "anthropic.claude-haiku-4-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "aws_region_name"),
+    (
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", None),
+        ("bedrock/mantle/anthropic.claude-haiku-4-5", "us-west-2"),
+    ),
+)
+async def test_bedrock_native_count_tokens_signs_a_mantle_count_for_the_region_of_the_host_it_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+    aws_region_name: str | None,
+) -> None:
+    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://bedrock-mantle.eu-west-1.api.aws/v1")
+    respx_mock.post(host="bedrock-mantle.eu-west-1.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}, aws_region_name=aws_region_name
+            ),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert len(respx_mock.calls) == 1
+    assert "/eu-west-1/bedrock/aws4_request" in respx_mock.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b"))
+async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_on_the_runtime_count_path(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
+        ),
+    )
+
+    assert result == {"input_tokens": 12}
+    assert [call.request.url.host for call in respx_mock.calls] == ["bedrock-runtime.us-east-1.amazonaws.com"]
+
+
+_MANTLE_COUNT_DEPLOYMENT: Final = _bedrock_count_deployment(
+    _BEDROCK_COUNT_ALIAS, "bedrock/mantle/anthropic.claude-opus-5-5", {"id": "mantle-deployment"}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("malformed_fields", "problem"),
+    (
+        ({"messages": ["hi"]}, "messages.0: Input should be a valid dictionary"),
+        ({"messages": []}, "messages parameter is required"),
+        ({"messages": [{"role": "user", "content": "hi"}], "tools": "search"}, "tools: Input should be a valid list"),
+    ),
+)
+async def test_bedrock_native_count_tokens_refuses_a_malformed_mantle_count_as_the_callers_400(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    malformed_fields: Mapping[str, object],
+    problem: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            request_body={"model": _BEDROCK_COUNT_ALIAS, **malformed_fields},
+            model_list=(_MANTLE_COUNT_DEPLOYMENT,),
+        )
+
+    assert (exc_info.value.status_code, exc_info.value.detail) == (400, {"error": problem})
+    assert respx_mock.calls.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_sends_a_mantle_count_without_messages_where_main_did(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            request_body={"model": _BEDROCK_COUNT_ALIAS, "system": "You are terse."},
+            model_list=(_MANTLE_COUNT_DEPLOYMENT,),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert [call.request.url.host for call in respx_mock.calls] == ["bedrock-runtime.us-east-1.amazonaws.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_param", ("api_base", "aws_bedrock_runtime_endpoint"))
+async def test_bedrock_native_count_tokens_keeps_a_mantle_deployment_pinned_to_its_own_endpoint_off_the_public_host(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    endpoint_param: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    private_host: Final = "vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com"
+    respx_mock.post(host=private_host, path__regex=r"/count-tokens$").mock(
+        return_value=httpx.Response(404, json={"message": "Not Found"})
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            model_list=(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS,
+                    "bedrock/mantle/anthropic.claude-opus-5-5",
+                    {"id": "mantle-deployment"},
+                    endpoint_params={endpoint_param: f"https://{private_host}"},
+                ),
+            ),
+        )
+
+    assert exc_info.value.status_code == 404
+    assert [call.request.url.host for call in respx_mock.calls] == [private_host]
 
 
 class _AzureGroupRouter:

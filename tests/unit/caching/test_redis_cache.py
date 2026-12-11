@@ -6,6 +6,7 @@ import types
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -297,7 +298,7 @@ async def test_async_register_script_namespaces_keys(namespace, raw_keys, expect
         result = await script(keys=raw_keys, args=[60])
 
     assert result == "ok"
-    registered_script.assert_awaited_once_with(keys=tuple(expected_keys), args=[60], client=None)
+    registered_script.assert_awaited_once_with(keys=tuple(expected_keys), args=[60], client=mock_redis_instance)
 
 
 # LIT-3298: rate limits tripped at ~40M instead of 80M. async_register_script
@@ -309,42 +310,44 @@ async def test_async_register_script_namespaces_keys(namespace, raw_keys, expect
 # lazily against the calling loop's client and cached per loop.
 
 
+def _script_client() -> MagicMock:
+    client: Final = MagicMock()
+    client.register_script = MagicMock(return_value=AsyncMock(return_value="ok"))
+    return client
+
+
 @pytest.mark.parametrize("namespace", [None, "litellm_sandbox"])
 def test_async_register_script_binds_per_event_loop(namespace, monkeypatch):
     monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
-    redis_cache = RedisCache(namespace=namespace)
+    redis_cache: Final = RedisCache(namespace=namespace)
+    unique_script: Final = "return 'lit3298'"
 
-    clients_built = []
+    # Two loops kept alive at once so their ids can't be recycled into one
+    # cache key. The buggy version reuses the first loop's bound object.
+    loop_a: Final = asyncio.new_event_loop()
+    loop_b: Final = asyncio.new_event_loop()
+    clients_by_loop: Final = MappingProxyType({loop_a: _script_client(), loop_b: _script_client()})
 
-    def make_client():
-        client = MagicMock()
-        client.register_script = MagicMock(return_value=AsyncMock(return_value="ok"))
-        clients_built.append(client)
-        return client
+    try:
+        with patch.object(
+            redis_cache,
+            "init_async_client",
+            side_effect=lambda: clients_by_loop[asyncio.get_running_loop()],
+        ) as init_async_client:
+            script: Final = redis_cache.async_register_script(unique_script)
 
-    unique_script = "return 'lit3298'"
+            # Registration is deferred: no client is touched until the script runs.
+            init_async_client.assert_not_called()
 
-    with patch.object(redis_cache, "init_async_client", side_effect=make_client):
-        script = redis_cache.async_register_script(unique_script)
-
-        # Registration is deferred: no client is touched until the script runs.
-        assert clients_built == []
-
-        # Two loops kept alive at once so their ids can't be recycled into one
-        # cache key. The buggy version reuses the first loop's bound object.
-        loop_a = asyncio.new_event_loop()
-        loop_b = asyncio.new_event_loop()
-        try:
-            result_a = loop_a.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
-            result_b = loop_b.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
-        finally:
-            loop_a.close()
-            loop_b.close()
+            result_a: Final = loop_a.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
+            result_b: Final = loop_b.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
+    finally:
+        loop_a.close()
+        loop_b.close()
 
     assert result_a == "ok"
     assert result_b == "ok"
-    assert len(clients_built) == 2
-    for client in clients_built:
+    for client in clients_by_loop.values():
         client.register_script.assert_called_once_with(unique_script)
 
 
@@ -375,8 +378,8 @@ async def test_async_register_script_not_shared_across_namespaces(monkeypatch, r
         result_b = await script_b(keys=["k"], args=[])
 
     assert (result_a, result_b) == ("a", "b")
-    reg_a.assert_awaited_once_with(keys=("ns_a:k",), args=[], client=None)
-    reg_b.assert_awaited_once_with(keys=("ns_b:k",), args=[], client=None)
+    reg_a.assert_awaited_once_with(keys=("ns_a:k",), args=[], client=client_a)
+    reg_b.assert_awaited_once_with(keys=("ns_b:k",), args=[], client=client_b)
 
 
 @pytest.mark.asyncio
@@ -1189,8 +1192,9 @@ def test_prometheus_services_logger_starts_from_the_breakers_already_built(monke
     monkeypatch.setattr(litellm, "service_callback", ["prometheus_system"])
     gc.collect()
     ServiceLogging()
-    assert REGISTRY.get_sample_value("litellm_redis_circuit_breaker_state", {"state": "closed"}) == (
-        redis_breaker_state_counts()["closed"]
+    assert (
+        REGISTRY.get_sample_value("litellm_redis_circuit_breaker_state", {"state": "closed"})
+        == (redis_breaker_state_counts()["closed"])
     )
 
 
@@ -1701,15 +1705,20 @@ class _ListPipeline:
     def ltrim(self, key: str, start: int, end: int) -> None:
         self.queued.append(("ltrim", key, str(start), str(end)))
 
+    def expire(self, key: str, ttl: int) -> None:
+        self.queued.append(("expire", key, str(ttl)))
+
     async def execute(self) -> list[object]:
         results: list[object] = []
         for op in self.queued:
             if op[0] == "rpush":
                 self.rows.extend(op[2:])
                 results.append(len(self.rows))
-            else:
+            elif op[0] == "ltrim":
                 start = int(op[2])
                 del self.rows[: max(len(self.rows) + start, 0) if start < 0 else start]
+                results.append(True)
+            else:
                 results.append(True)
         return results
 
@@ -1730,6 +1739,56 @@ async def test_async_rpush_and_trim_runs_push_and_trim_in_one_transaction(monkey
     assert pushed_len == 4
     assert rows == ["b", "c", "d"]
     assert pipe.queued == [("rpush", "ns:buf", "c", "d"), ("ltrim", "ns:buf", "-3", "-1")]
+
+
+@pytest.mark.asyncio
+async def test_async_rpush_and_trim_sets_ttl_in_same_transaction(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    rows = ["a", "b"]
+    pipe = _ListPipeline(rows)
+    client = MagicMock()
+    client.pipeline = MagicMock(return_value=pipe)
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        pushed_len = await redis_cache.async_rpush_and_trim(key="buf", values=["c", "d"], max_len=3, ttl=3600)
+
+    client.pipeline.assert_called_once_with(transaction=True)
+    assert pushed_len == 4
+    assert rows == ["b", "c", "d"]
+    assert pipe.queued == [
+        ("rpush", "ns:buf", "c", "d"),
+        ("ltrim", "ns:buf", "-3", "-1"),
+        ("expire", "ns:buf", "3600"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_rpush_pipeline_applies_max_len_and_ttl_and_returns_pre_trim_lengths(monkeypatch, redis_no_ping):
+    from litellm.types.caching import RedisPipelineRpushOperation
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+    rows = ["old-1", "old-2"]
+    pipe = _ListPipeline(rows)
+    client = MagicMock()
+    client.pipeline = MagicMock(return_value=pipe)
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        lengths = await redis_cache.async_rpush_pipeline(
+            rpush_list=[
+                RedisPipelineRpushOperation(key="buf_a", values=["new-1", "new-2"], max_len=3, ttl=7200),
+                RedisPipelineRpushOperation(key="buf_b", values=["only-1"]),
+            ]
+        )
+
+    assert lengths == [4, 4]
+    assert pipe.queued == [
+        ("rpush", "ns:buf_a", "new-1", "new-2"),
+        ("ltrim", "ns:buf_a", "-3", "-1"),
+        ("expire", "ns:buf_a", "7200"),
+        ("rpush", "ns:buf_b", "only-1"),
+    ]
 
 
 def test_call_stack_info_skips_generic_cache_facade_frames():
@@ -1841,3 +1900,90 @@ async def test_async_set_cache_pipeline_does_not_format_cached_values_for_loggin
 
     assert _FormatCountingStr.format_calls == 0
     assert pipe.sets == [("k1", '"embedding"', timedelta(seconds=60))]
+
+
+@pytest.mark.asyncio
+async def test_async_rpush_and_trim_falls_back_to_cluster_pipeline(monkeypatch, redis_no_ping):
+    from redis.exceptions import RedisClusterException
+
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache()
+    commands: list[tuple[str, tuple[object, ...]]] = []
+
+    class _ClusterPipeline:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def rpush(self, key: str, *values: object):
+            commands.append(("rpush", (key, *values)))
+            return self
+
+        def ltrim(self, key: str, start: int, end: int):
+            commands.append(("ltrim", (key, start, end)))
+            return self
+
+        def expire(self, key: str, ttl: int):
+            commands.append(("expire", (key, ttl)))
+            return self
+
+        async def execute(self) -> list[object]:
+            return [4, True, True]
+
+    cluster_client = MagicMock()
+    transaction_args: list[bool] = []
+
+    def _pipeline(transaction: bool = True):
+        transaction_args.append(transaction)
+        if transaction:
+            raise RedisClusterException("Cluster does not support transactions")
+        return _ClusterPipeline()
+
+    cluster_client.pipeline = _pipeline
+
+    with patch.object(redis_cache, "init_async_client", return_value=cluster_client):
+        result = await redis_cache.async_rpush_and_trim(key="buf", values=("v1",), max_len=3, ttl=3600)
+
+    assert result == 4
+    assert transaction_args == [True, False]
+    assert commands == [("rpush", ("buf", "v1")), ("ltrim", ("buf", -3, -1)), ("expire", ("buf", 3600))]
+
+
+@pytest.mark.asyncio
+async def test_async_llen_and_pipeline_return_list_lengths(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns")
+
+    class _LlenPipeline:
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def llen(self, key: str):
+            self.keys.append(key)
+            return self
+
+        async def execute(self) -> list[object]:
+            return [0, 5]
+
+    pipe = _LlenPipeline()
+    client = MagicMock()
+    client.llen = AsyncMock(return_value=7)
+    client.pipeline = MagicMock(return_value=pipe)
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        single = await redis_cache.async_llen(key="k1")
+        batched = await redis_cache.async_llen_pipeline(["k1", "k2"])
+
+    assert single == 7
+    client.llen.assert_awaited_once_with("ns:k1")
+    assert batched == (0, 5)
+    assert pipe.keys == ["ns:k1", "ns:k2"]
+

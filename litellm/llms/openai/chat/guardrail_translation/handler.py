@@ -44,6 +44,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    MessageTextSlot,
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
@@ -54,6 +55,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     list_field,
     merge_guardrailed_scoped_messages,
     merge_returned_tools_into_request_tools,
+    message_speech_styles,
     openai_tool_name,
     role_out_of_guardrail_scope,
     scoped_structured_message_indices,
@@ -62,6 +64,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_items,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
+    with_speech_style,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -75,6 +78,8 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
+    ChatCompletionTokenLogprob,
+    ChoiceLogprobs,
     Choices,
     Delta,
     GenericGuardrailAPIInputs,
@@ -145,7 +150,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[ChatCompletionToolParam]] = []
-        text_task_mappings: Final[list[tuple[int, int | None]]] = []
+        text_task_mappings: Final[list[MessageTextSlot]] = []
         tool_call_task_mappings: Final[list[tuple[int, int]]] = []
 
         # Step 1: Extract all text content, images, and tool calls
@@ -346,7 +351,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         texts_to_check: list[str],
         images_to_check: list[str],
         tool_calls_to_check: list[ChatCompletionToolParam],
-        text_task_mappings: list[tuple[int, int | None]],
+        text_task_mappings: list[MessageTextSlot],
         tool_call_task_mappings: list[tuple[int, int]],
         skip_system_message: bool = False,
         skip_tool_message: bool = False,
@@ -377,6 +382,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 text_task_mappings.append((msg_idx, None))
 
             elif isinstance(content, list):
+                for content_idx, style in message_speech_styles(message):
+                    texts_to_check.append(style)
+                    text_task_mappings.append((msg_idx, content_idx, "style"))
+
                 # List content (e.g., multimodal with text and images)
                 for content_idx, content_item in enumerate(content):
                     # Extract text
@@ -408,7 +417,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         self,
         messages: list[dict[str, object]],
         responses: list[str],
-        task_mappings: list[tuple[int, int | None]],
+        task_mappings: list[MessageTextSlot],
     ) -> None:
         """
         Apply guardrail responses back to input message text content.
@@ -428,6 +437,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
                 messages[msg_idx]["content"] = guardrail_response
+
+            elif isinstance(content, list) and len(mapping) == 3:
+                content[mapping[1]]["speech_metadata"] = with_speech_style(
+                    messages[msg_idx], mapping[1], guardrail_response
+                )
 
             elif isinstance(content, list) and content_idx_optional is not None:
                 # Replace specific text item in list content
@@ -591,6 +605,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     guardrailed_tool_calls=guardrailed_tool_calls[len(tool_calls_to_check) :],
                     task_mappings=tuple(mapping for mapping, _ in server_tool_call_tasks),
                 )
+
+            for choice in response.choices:
+                if getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = _without_alternative_tokens(choice.logprobs)
 
         verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
 
@@ -1142,6 +1160,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             choice = cast(Choices, response.choices[choice_idx])
 
+            if (
+                getattr(choice, "logprobs", None) is not None
+                and _mapped_text(choice, content_idx_optional) != guardrail_response
+            ):
+                choice.logprobs = None
+
             if content_idx_optional == _REFUSAL_CONTENT_POSITION:
                 _write_choice_refusal(choice, guardrail_response)
                 continue
@@ -1371,8 +1395,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # Iterate through all responses and update content, matching each chunk's
         # choice by its index field: on n>1 streams a chunk usually carries one
         # choice at list position 0 whose index names the logical choice.
+        rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
         for response in responses:
             for choice in response.choices:
+                if choice.index in rewritten_choice_indices and getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = None
                 if isinstance(choice, litellm.StreamingChoices):
                     content = choice.delta.content
                 elif isinstance(choice, litellm.Choices):
@@ -1533,6 +1560,35 @@ def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
         or (isinstance(body.tool_calls, list) and len(body.tool_calls) > 0)
         or bool(anthropic_server_tool_call_params(body))
     )
+
+
+def _mapped_text(choice: Choices, content_idx: int | None) -> object:
+    if content_idx == _REFUSAL_CONTENT_POSITION:
+        return choice_refusal(choice)
+    content: Final = choice.message.content
+    if isinstance(content, list) and content_idx is not None:
+        item: Final[object] = content[content_idx]
+        return stream_item_field(item, "text")
+    return content
+
+
+def _without_alternative_tokens(logprobs: object) -> ChoiceLogprobs | None:
+    if not isinstance(logprobs, ChoiceLogprobs) or (logprobs.content is None and logprobs.refusal is None):
+        return None
+    return ChoiceLogprobs.model_validate(
+        {
+            "content": _selected_tokens_only(logprobs.content),
+            "refusal": _selected_tokens_only(logprobs.refusal),
+        }
+    )
+
+
+def _selected_tokens_only(
+    tokens: Sequence[ChatCompletionTokenLogprob] | None,
+) -> tuple[ChatCompletionTokenLogprob, ...] | None:
+    if tokens is None:
+        return None
+    return tuple(token.model_copy(update={"top_logprobs": []}) for token in tokens)
 
 
 def _write_choice_refusal(choice: Choices | StreamingChoices, refusal: str) -> None:
