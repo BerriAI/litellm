@@ -1,9 +1,46 @@
+import json
+import os
+import time
+import uuid
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Final
+
+import httpx
+import jwt
 import pytest
+import yaml
+from cryptography.hazmat.primitives.asymmetric import rsa
+from pydantic import JsonValue
 
+from litellm.constants import PTU_SENTINEL_API_KEY
+from litellm.proxy._types import LiteLLM_UserTable
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from tests.integration._support.actors import Actor
-
-pytestmark = pytest.mark.asyncio(loop_scope="session")
-
+from tests.integration._support.client import (
+    Gateway,
+    Scenario,
+    eventually,
+    list_value,
+    object_value,
+    string_value,
+)
+from tests.integration._support.daily_activity import (
+    DAY,
+    SPEND_LOGS_TABLE,
+    TEAM_SPEND,
+    DailyRow,
+    insert_daily_rows,
+    key_no_key_table_holds,
+    locked_table,
+    seeded_row,
+)
+from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.openai_wire import answering_model_discovery, chat_reply
+from tests.integration._support.process import owned_proxy
+from tests.integration._support.wire import Reply, Request, wire_server
 
 # GET /team/spend/by_user shares the team-scope resolver with
 # /team/daily/activity, so the membership matrix must hold here too. team_ids
@@ -38,6 +75,7 @@ _CASES = [
 _DATES = "start_date=2024-01-01&end_date=2024-12-31"
 
 
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize(
     "actor,team,expected_status",
     [(a, t, s) for (_id, a, t, s) in _CASES],
@@ -56,3 +94,332 @@ async def test_team_spend_by_user_matrix(actor: Actor, team: str, expected_statu
         body = resp.json()
         assert (body["start_date"], body["end_date"]) == ("2024-01-01", "2024-12-31")
         assert all(row["team_id"] == team_id for row in body["results"])
+
+
+INPUT_RATE: Final = 0.001
+OUTPUT_RATE: Final = 0.002
+PROMPT_TOKENS_OF_A_REPLY: Final = 5
+COMPLETION_TOKENS_OF_A_REPLY: Final = 3
+SPEND_OF_A_REQUEST: Final = PROMPT_TOKENS_OF_A_REPLY * INPUT_RATE + COMPLETION_TOKENS_OF_A_REPLY * OUTPUT_RATE
+SPEND_OF_A_SEEDED_ROW: Final = 0.25
+PROMPT_TOKENS_OF_A_SEEDED_ROW: Final = 10
+COMPLETION_TOKENS_OF_A_SEEDED_ROW: Final = 5
+JWT_KEY_ID: Final = "integration-team-spend-by-user"
+REPORTED: Final = (
+    "team_id",
+    "user_id",
+    "user_email",
+    "user_alias",
+    "spend",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "api_requests",
+    "successful_requests",
+    "failed_requests",
+)
+ROLLED_UP: Final = (
+    "SELECT COALESCE(SUM(api_requests), 0)::int AS requests, COALESCE(SUM(spend), 0)::float AS spend "
+    'FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
+)
+LOGGED: Final = 'SELECT COUNT(*)::int AS logged FROM "LiteLLM_SpendLogs" WHERE team_id = %s'
+KEYS_ROLLED_UP: Final = 'SELECT DISTINCT api_key FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
+DELETE_SPEND_LOGS_OF_TEAM: Final = 'DELETE FROM "LiteLLM_SpendLogs" WHERE team_id = %s'
+DELETE_ROLLUP_OF_TEAM: Final = 'DELETE FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
+
+
+@dataclass(frozen=True, slots=True)
+class Member:
+    user: str
+    email: str
+    key: str
+
+    @property
+    def stored_key(self) -> str:
+        return sha256(self.key.encode()).hexdigest()
+
+
+def _answer(_request: Request) -> Reply:
+    return chat_reply(f"chatcmpl-{uuid.uuid4().hex}", "gpt-4o-mini", "ok", stream=False)
+
+
+def _priced_model(scenario: Scenario, provider_url: str) -> str:
+    return scenario.model(
+        api_base=f"{provider_url}/v1",
+        input_cost_per_token=INPUT_RATE,
+        output_cost_per_token=OUTPUT_RATE,
+        num_retries=0,
+    )
+
+
+def _user_in(scenario: Scenario, team: str, role: str = "user") -> tuple[str, str]:
+    email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+    user: Final = scenario.user(user_role="internal_user", user_email=email)
+    scenario.gateway.post("/team/member_add", {"team_id": team, "member": {"role": role, "user_id": user}})
+    return user, email
+
+
+def _member(scenario: Scenario, team: str, role: str = "user") -> Member:
+    user, email = _user_in(scenario, team, role)
+    return Member(user, email, scenario.key(user_id=user, team_id=team))
+
+
+def _team_with_rollup_rows(scenario: Scenario, rows_of_team: int) -> tuple[str, tuple[DailyRow, ...]]:
+    team: Final = scenario.team()
+    scenario.cleanups.callback(write_rows, DELETE_ROLLUP_OF_TEAM, (team,))
+    return team, tuple(
+        replace(seeded_row(TEAM_SPEND, "team_id", team, "", DAY), model=f"seeded-model-{index}")
+        for index in range(rows_of_team)
+    )
+
+
+def _around_today() -> tuple[str, str]:
+    today: Final = datetime.now(UTC).date()
+    return str(today - timedelta(days=1)), str(today + timedelta(days=1))
+
+
+def _spend_by_user(
+    gateway: Gateway, teams: tuple[str, ...], start: str, end: str, *, key: str | None = None
+) -> httpx.Response:
+    return gateway.request(
+        "GET",
+        "/team/spend/by_user",
+        params={"team_ids": ",".join(teams), "start_date": start, "end_date": end},
+        key=key,
+    )
+
+
+def _reported(response: httpx.Response) -> list[dict[str, JsonValue]]:
+    assert response.status_code == 200, response.text
+    results: Final = list_value(object_value(response.json())["results"])
+    return [{name: object_value(row)[name] for name in REPORTED} for row in results]
+
+
+def _row(
+    team: str, user: str, email: str | None, *, spend: float, prompt: int, completion: int, requests: int
+) -> dict[str, JsonValue]:
+    return {
+        "team_id": team,
+        "user_id": user,
+        "user_email": email,
+        "user_alias": None,
+        "spend": spend,
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "api_requests": requests,
+        "successful_requests": requests,
+        "failed_requests": 0,
+    }
+
+
+def _served(team: str, member: Member, requests: int) -> dict[str, JsonValue]:
+    return _row(
+        team,
+        member.user,
+        member.email,
+        spend=SPEND_OF_A_REQUEST * requests,
+        prompt=PROMPT_TOKENS_OF_A_REPLY * requests,
+        completion=COMPLETION_TOKENS_OF_A_REPLY * requests,
+        requests=requests,
+    )
+
+
+def _seeded(team: str, user: str, email: str | None, rows: int) -> dict[str, JsonValue]:
+    return _row(
+        team,
+        user,
+        email,
+        spend=SPEND_OF_A_SEEDED_ROW * rows,
+        prompt=PROMPT_TOKENS_OF_A_SEEDED_ROW * rows,
+        completion=COMPLETION_TOKENS_OF_A_SEEDED_ROW * rows,
+        requests=rows,
+    )
+
+
+def _rolled_up(team: str, requests: int) -> dict[str, JsonValue]:
+    return eventually(
+        lambda: read_rows(ROLLED_UP, (team,)),
+        lambda rows: rows[0]["requests"] == requests,
+        seconds=70,
+    )[0]
+
+
+def _prompt() -> str:
+    return f"spend per user {uuid.uuid4().hex}"
+
+
+def _delete_spend_logs_once_logged(team: str, requests: int) -> None:
+    eventually(lambda: read_rows(LOGGED, (team,)), lambda rows: rows[0]["logged"] == requests, seconds=70)
+    write_rows(DELETE_SPEND_LOGS_OF_TEAM, (team,))
+    assert read_rows(LOGGED, (team,)) == [{"logged": 0}]
+
+
+def test_spend_per_user_is_read_from_the_daily_rollup_once_the_spend_logs_are_gone(gateway: Gateway) -> None:
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        heavy: Final = _member(scenario, team)
+        light: Final = _member(scenario, team)
+        gateway.chat(model, key=heavy.key, text=_prompt())
+        gateway.chat(model, key=heavy.key, text=_prompt())
+        gateway.chat(model, key=light.key, text=_prompt())
+        rolled_up: Final = _rolled_up(team, 3)
+        _delete_spend_logs_once_logged(team, 3)
+        rows: Final = _reported(_spend_by_user(gateway, (team,), *_around_today()))
+    assert rows == [pytest.approx(_served(team, heavy, 2)), pytest.approx(_served(team, light, 1))]
+    assert sum(float(str(row["spend"])) for row in rows) == pytest.approx(rolled_up["spend"])
+    assert sum(int(str(row["api_requests"])) for row in rows) == rolled_up["requests"]
+
+
+def test_spend_per_user_answers_while_the_spend_logs_table_is_locked(gateway: Gateway, scenario: Scenario) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    member: Final = _member(scenario, team)
+    insert_daily_rows((seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, DAY),))
+    with locked_table(SPEND_LOGS_TABLE):
+        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(team, member.user, member.email, 1))]
+
+
+def test_spend_per_user_counts_only_the_days_inside_the_requested_range(gateway: Gateway, scenario: Scenario) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    member: Final = _member(scenario, team)
+    insert_daily_rows(
+        tuple(
+            seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, day)
+            for day in ("2026-02-02", "2026-02-03", "2026-02-04", "2026-02-05")
+        )
+    )
+    rows: Final = _reported(_spend_by_user(gateway, (team,), "2026-02-03", "2026-02-04"))
+    assert rows == [pytest.approx(_seeded(team, member.user, member.email, 2))]
+
+
+def test_spend_per_user_reports_only_the_requested_team(gateway: Gateway, scenario: Scenario) -> None:
+    requested, keyless_of_requested = _team_with_rollup_rows(scenario, 1)
+    _, keyless_of_another_team = _team_with_rollup_rows(scenario, 1)
+    insert_daily_rows((*keyless_of_requested, *keyless_of_another_team))
+    rows: Final = _reported(_spend_by_user(gateway, (requested,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(requested, "", None, 1))]
+
+
+def test_cli_session_spend_is_reported_under_the_user_of_the_session(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        member: Final = _member(scenario, team)
+        session: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+            user_info=LiteLLM_UserTable(user_id=member.user, user_role="internal_user", teams=[team], models=[]),
+            team_id=team,
+            team_alias="cli-team",
+        )
+        gateway.chat(model, key=session)
+        _rolled_up(team, 1)
+        assert read_rows(KEYS_ROLLED_UP, (team,)) == [{"api_key": f"cli-session-{member.user}"}]
+        rows: Final = _reported(_spend_by_user(gateway, (team,), *_around_today()))
+    assert rows == [pytest.approx(_served(team, member, 1))]
+
+
+def test_rows_without_a_key_owner_fold_into_one_unattributed_row_per_team(gateway: Gateway, scenario: Scenario) -> None:
+    first, keyless_of_first = _team_with_rollup_rows(scenario, 2)
+    second, keyless_of_second = _team_with_rollup_rows(scenario, 1)
+    ownerless_key: Final = sha256(scenario.key(team_id=first).encode()).hexdigest()
+    insert_daily_rows(
+        (
+            *keyless_of_first,
+            *keyless_of_second,
+            seeded_row(TEAM_SPEND, "team_id", first, ownerless_key, DAY),
+            seeded_row(TEAM_SPEND, "team_id", first, key_no_key_table_holds(), DAY),
+            seeded_row(TEAM_SPEND, "team_id", first, PTU_SENTINEL_API_KEY, DAY),
+        )
+    )
+    rows: Final = _reported(_spend_by_user(gateway, (first, second), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(first, "", None, 4)), pytest.approx(_seeded(second, "", None, 1))]
+
+
+def test_spend_of_a_deleted_key_stays_under_its_owner(gateway: Gateway) -> None:
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        user, email = _user_in(scenario, team)
+        key: Final = string_value(gateway.post("/key/generate", {"user_id": user, "team_id": team})["key"])
+        try:
+            gateway.chat(model, key=key)
+            _rolled_up(team, 1)
+        finally:
+            scenario.delete_key(key)
+        rows: Final = _reported(_spend_by_user(gateway, (team,), *_around_today()))
+    assert rows == [pytest.approx(_served(team, Member(user, email, key), 1))]
+
+
+def test_plain_member_reads_only_their_own_row_and_a_team_admin_reads_every_row(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team, keyless = _team_with_rollup_rows(scenario, 1)
+    admin: Final = _member(scenario, team, role="admin")
+    member: Final = _member(scenario, team)
+    teammate: Final = _member(scenario, team)
+    insert_daily_rows(
+        (
+            *keyless,
+            seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, DAY),
+            seeded_row(TEAM_SPEND, "team_id", team, teammate.stored_key, DAY),
+        )
+    )
+    own: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY, key=member.key))
+    every: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY, key=admin.key))
+    assert own == [pytest.approx(_seeded(team, member.user, member.email, 1))]
+    assert sorted(every, key=lambda row: str(row["user_id"])) == [
+        pytest.approx(expected)
+        for expected in sorted(
+            (
+                _seeded(team, "", None, 1),
+                _seeded(team, member.user, member.email, 1),
+                _seeded(team, teammate.user, teammate.email, 1),
+            ),
+            key=lambda row: str(row["user_id"]),
+        )
+    ]
+
+
+def _jwt_of(private_key: rsa.RSAPrivateKey, subject: str, team: str) -> str:
+    return jwt.encode(
+        {"sub": subject, "team_id": team, "iat": int(time.time()), "exp": int(time.time()) + 300},
+        private_key,
+        algorithm="RS256",
+        headers={"kid": JWT_KEY_ID},
+    )
+
+
+@pytest.mark.shares_worker_state
+def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwks_body: Final = json.dumps({"keys": [{**public_jwk, "kid": JWT_KEY_ID}]}).encode()
+    shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config: Final = {
+        **shipped,
+        "general_settings": {
+            **shipped["general_settings"],
+            "enable_jwt_auth": True,
+            "litellm_jwtauth": {"user_id_jwt_field": "sub", "user_id_upsert": True, "team_id_jwt_field": "team_id"},
+        },
+    }
+    path: Final = tmp_path / "jwt_team_spend_by_user.yaml"
+    path.write_text(yaml.safe_dump(config))
+    twice: Final = f"integration-jwt-{uuid.uuid4().hex}"
+    once: Final = f"integration-jwt-{uuid.uuid4().hex}"
+    with wire_server(lambda _request: Reply(body=jwks_body)) as jwks, gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        with owned_proxy(gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": jwks.url}, config=path) as candidate:
+            model: Final = scenario.model()
+            scenario.cleanups.callback(scenario.delete_user, twice)
+            scenario.cleanups.callback(scenario.delete_user, once)
+            for subject in (twice, twice, once):
+                candidate.chat(model, key=_jwt_of(private_key, subject, team), text=_prompt())
+            _rolled_up(team, 3)
+            _delete_spend_logs_once_logged(team, 3)
+            rows: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
+    assert {str(row["user_id"]): row["api_requests"] for row in rows} == {twice: 2, once: 1}
