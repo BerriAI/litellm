@@ -8,6 +8,7 @@ import asyncio
 import base64
 import json
 import sys
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
@@ -357,6 +358,8 @@ class ZoomAIVoiceAgentBackend:
 
     Zoom refuses every event until it accepts a session.update, so client events wait here until it has.
     Zoom answers an update without naming it, so a later update waits for that answer to know what it builds on.
+    Zoom's errors name no event either, so when other events went before an update, an error is settled by
+    deleting an item that cannot exist: Zoom answers in order, so that delete's error comes after the update's answer.
     """
 
     def __init__(
@@ -377,8 +380,12 @@ class ZoomAIVoiceAgentBackend:
         self._sent_settings = _DEFAULT_SESSION_SETTINGS
         self._awaiting_answer = False
         self._awaiting_default_answer = False
+        self._answer_may_follow_other_errors = False
+        self._forwarded_since_last_update = False
+        self._fence: str | None = None
         self._zoom_refused_default_session = False
         self._speech_resample_state: _RatecvState | None = None
+        self._speech_odd_byte = b""
 
     async def __aenter__(self) -> "ZoomAIVoiceAgentBackend":
         await self._backend.__aenter__()
@@ -415,7 +422,8 @@ class ZoomAIVoiceAgentBackend:
                 await self._forward(message)
 
     def _must_wait(self, message: _HeldMessage) -> bool:
-        return self._awaiting_answer and (not self._session_accepted or isinstance(message, _HonoredSessionUpdate))
+        update_unsettled: Final = self._awaiting_answer or self._fence is not None
+        return update_unsettled and (not self._session_accepted or isinstance(message, _HonoredSessionUpdate))
 
     def _needs_default_session(self, message: _HeldMessage) -> bool:
         return (
@@ -430,8 +438,10 @@ class ZoomAIVoiceAgentBackend:
             case _HonoredSessionUpdate(event=event, session=session):
                 await self._send_session_update(event, session, default=False)
             case _ClientMessage(event={"type": "response.create", "response": _} as event) if self._drop_params:
+                self._forwarded_since_last_update = True
                 await self._backend.send(_json(without(event, "response")))
             case _ClientMessage(raw=raw):
+                self._forwarded_since_last_update = True
                 await self._backend.send(raw)
 
     async def _send_session_update(
@@ -454,12 +464,28 @@ class ZoomAIVoiceAgentBackend:
         self._sent_settings = settings
         self._awaiting_answer = True
         self._awaiting_default_answer = default
+        self._answer_may_follow_other_errors = self._forwarded_since_last_update
+        self._forwarded_since_last_update = False
         await self._backend.send(_json(zoom_event))
+
+    async def _send_fence(self) -> None:
+        async with self._forward_lock:
+            fence: Final = f"litellm_fence_{uuid.uuid4().hex}"
+            self._fence = fence
+            self._forwarded_since_last_update = False
+            await self._backend.send(_json({"type": "conversation.item.delete", "item_id": fence}))
+
+    def _zoom_refused_the_update(self) -> None:
+        self._zoom_refused_default_session = self._zoom_refused_default_session or self._awaiting_default_answer
+        self._awaiting_answer = False
 
     def _speech_at_ga_rate(self, zoom_delta: str) -> str:
         import audioop
 
-        pcm: Final = base64.b64decode(zoom_delta)
+        received: Final = self._speech_odd_byte + base64.b64decode(zoom_delta)
+        whole_samples: Final = len(received) - len(received) % 2
+        pcm: Final = received[:whole_samples]
+        self._speech_odd_byte = received[whole_samples:]
         native: Final = pcm if sys.byteorder == "little" else audioop.byteswap(pcm, 2)
         resampled, self._speech_resample_state = audioop.ratecv(
             native, 2, 1, _ZOOM_OUTPUT_RATE, _GA_PCM_RATE, self._speech_resample_state
@@ -468,7 +494,11 @@ class ZoomAIVoiceAgentBackend:
         return base64.b64encode(wire).decode("ascii")
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
-        message: Final = await self._backend.recv(decode=decode)
+        while (message := await self._client_message(await self._backend.recv(decode=decode))) is None:
+            continue
+        return message
+
+    async def _client_message(self, message: str | bytes) -> str | bytes | None:
         event: Final = loads_json_object(message)
         if event is None:
             return message
@@ -479,10 +509,18 @@ class ZoomAIVoiceAgentBackend:
                 self._accepted_settings = self._sent_settings
                 self._awaiting_answer = False
                 await self._forward_held()
-            case {"type": "error"} if self._awaiting_answer:
-                self._zoom_refused_default_session = self._zoom_refused_default_session or self._awaiting_default_answer
-                self._awaiting_answer = False
+            case {"type": "error", "error": {"message": str(text)}} if self._fence is not None and self._fence in text:
+                self._fence = None
+                if self._awaiting_answer:
+                    self._zoom_refused_the_update()
                 await self._forward_held()
+                return None
+            case {"type": "error"} if self._awaiting_answer and self._fence is None:
+                if self._answer_may_follow_other_errors:
+                    await self._send_fence()
+                else:
+                    self._zoom_refused_the_update()
+                    await self._forward_held()
             case {"type": "response.output_audio.delta", "delta": str(zoom_delta)}:
                 return _json({**ga_event, "delta": self._speech_at_ga_rate(zoom_delta)})
             case _:

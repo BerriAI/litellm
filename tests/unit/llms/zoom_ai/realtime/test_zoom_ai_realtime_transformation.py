@@ -2,7 +2,7 @@ import base64
 import json
 import math
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Final
 
@@ -29,6 +29,9 @@ _SESSION_UPDATED: Final = json.dumps({"type": "session.updated", "session": {"id
 _REFUSED_VOICE: Final = json.dumps(
     {"type": "error", "error": {"type": "invalid_request_error", "message": "unsupported voice 'bob'"}}
 )
+_NO_ACTIVE_RESPONSE: Final = json.dumps(
+    {"type": "error", "error": {"type": "invalid_request_error", "message": "No active response to cancel"}}
+)
 _ITEM: Final = {
     "type": "conversation.item.create",
     "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
@@ -49,7 +52,7 @@ _ZOOM_SESSION_CREATED: Final = {
 
 
 class _FakeZoomSocket:
-    def __init__(self, *server_messages: str | bytes) -> None:
+    def __init__(self, *server_messages: str | bytes | Callable[[Sequence[str | bytes]], str]) -> None:
         self.sent: list[str | bytes] = []  # mutable-ok: records what the backend sends
         self._server_messages: Final = iter(server_messages)
 
@@ -65,13 +68,26 @@ class _FakeZoomSocket:
         self.sent.append(message)
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
-        return next(self._server_messages)
+        message: Final = next(self._server_messages)
+        return message(self.sent) if callable(message) else message
 
     async def close(self) -> None:
         return None
 
     def sent_events(self) -> list[object]:  # mutable-ok: decoded copy for assertions
         return [_JSON.validate_json(message) for message in self.sent]
+
+
+def _zoom_error_for_the_unknown_item_deleted_last(sent: Sequence[str | bytes]) -> str:
+    deletes: Final = [event for event in map(_JSON.validate_json, sent) if _is_item_delete(event)]
+    item_id: Final = deletes[-1]["item_id"]
+    return json.dumps(
+        {"type": "error", "error": {"type": "invalid_request_error", "message": f"unknown conversation item: '{item_id}'"}}
+    )
+
+
+def _is_item_delete(event: object) -> bool:
+    return isinstance(event, dict) and event.get("type") == "conversation.item.delete"
 
 
 async def _send_all(backend: ZoomAIVoiceAgentBackend, *events: Mapping[str, object]) -> None:
@@ -495,10 +511,49 @@ async def test_an_update_zoom_refuses_leaves_the_audio_rate_and_output_as_zoom_l
 
 
 @pytest.mark.asyncio
-async def test_an_error_for_another_event_leaves_the_update_zoom_then_accepts_in_force() -> None:
+@pytest.mark.parametrize(
+    ("answer_to_the_text_only_update", "speak_of_the_next_update", "errors_the_client_hears"),
+    (
+        (_SESSION_UPDATED, None, ["No active response to cancel"]),
+        (_REFUSED_VOICE, {}, ["No active response to cancel", "unsupported voice 'bob'"]),
+    ),
+)
+async def test_an_error_for_an_event_sent_before_an_update_never_decides_what_the_next_update_builds_on(
+    answer_to_the_text_only_update: str, speak_of_the_next_update: object, errors_the_client_hears: list[str]
+) -> None:
     zoom: Final = _FakeZoomSocket(
         _SESSION_UPDATED,
-        json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "No active response"}}),
+        _NO_ACTIVE_RESPONSE,
+        answer_to_the_text_only_update,
+        _zoom_error_for_the_unknown_item_deleted_last,
+        _SESSION_UPDATED,
+    )
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_each_and_read_zoom_answer(backend, {"type": "session.update", "session": {"instructions": "Be brief."}})
+    await _send_all(
+        backend,
+        {"type": "response.cancel"},
+        {"type": "session.update", "session": {"output_modalities": ["text"], "audio": {"output": {"voice": "bob"}}}},
+        {"type": "session.update", "session": {"instructions": "One word."}},
+    )
+    heard: Final = [_JSON.validate_json(await backend.recv()) for _ in range(3)]
+
+    assert [event["error"]["message"] for event in heard if event["type"] == "error"] == errors_the_client_hears
+    assert heard[-1]["type"] == "session.updated"
+    assert zoom.sent_events()[-1] == {
+        "type": "session.update",
+        "session": {"listen": _LISTEN_24K, "think": {"instructions": "One word."}, "speak": speak_of_the_next_update},
+    }
+
+
+@pytest.mark.asyncio
+async def test_updates_queued_behind_an_unsettled_error_each_build_on_the_one_before() -> None:
+    zoom: Final = _FakeZoomSocket(
+        _SESSION_UPDATED,
+        _NO_ACTIVE_RESPONSE,
+        _SESSION_UPDATED,
+        _zoom_error_for_the_unknown_item_deleted_last,
         _SESSION_UPDATED,
         _SESSION_UPDATED,
     )
@@ -506,13 +561,21 @@ async def test_an_error_for_another_event_leaves_the_update_zoom_then_accepts_in
 
     await _send_each_and_read_zoom_answer(backend, {"type": "session.update", "session": {"instructions": "Be brief."}})
     await _send_all(
-        backend, {"type": "response.cancel"}, {"type": "session.update", "session": {"output_modalities": ["text"]}}
+        backend,
+        {"type": "response.cancel"},
+        {"type": "session.update", "session": {"output_modalities": ["text"]}},
+        {"type": "session.update", "session": {"output_modalities": ["audio"]}},
+        {"type": "session.update", "session": {"instructions": "One word."}},
     )
-    await backend.recv()
-    await backend.recv()
-    await _send_each_and_read_zoom_answer(backend, {"type": "session.update", "session": {"instructions": "One word."}})
+    for _ in range(4):
+        await backend.recv()
 
-    assert [event.get("session", {}).get("speak", "-") for event in zoom.sent_events()] == [{}, "-", None, None]
+    assert [event["session"]["speak"] for event in zoom.sent_events() if event["type"] == "session.update"] == [
+        {},
+        None,
+        {},
+        {},
+    ]
 
 
 @pytest.mark.asyncio
@@ -570,13 +633,19 @@ def _samples(delta: object) -> tuple[int, ...]:
 
 
 @pytest.mark.asyncio
-async def test_zoom_speech_reaches_the_client_at_the_ga_24_khz_rate_without_a_seam_between_deltas() -> None:
+@pytest.mark.parametrize("split_at_byte", (3300, 3301))
+async def test_zoom_speech_reaches_the_client_at_the_ga_24_khz_rate_without_a_seam_between_deltas(
+    split_at_byte: int,
+) -> None:
     tone: Final = tuple(round(10000 * math.sin(2 * math.pi * 500 * index / 16000)) for index in range(3200))
+    pcm: Final = base64.b64decode(_pcm16(tone))
     backend: Final = ZoomAIVoiceAgentBackend(
         _FakeZoomSocket(
             *(
-                json.dumps({"type": "response.output_audio.delta", "item_id": "item_1", "delta": _pcm16(chunk)})
-                for chunk in (tone[:1650], tone[1650:])
+                json.dumps(
+                    {"type": "response.output_audio.delta", "item_id": "item_1", "delta": base64.b64encode(chunk).decode()}
+                )
+                for chunk in (pcm[:split_at_byte], pcm[split_at_byte:])
             )
         )
     )
