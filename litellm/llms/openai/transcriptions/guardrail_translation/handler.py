@@ -382,14 +382,21 @@ def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned:
     return 2 * kept >= min(len(originals), len(returned))
 
 
+def _places_every_word(originals: tuple[str, ...], returned: tuple[str, ...]) -> bool:
+    return _letters_and_digits(_aligned_texts(originals, returned)) == _letters_and_digits(returned)
+
+
 def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
     if len(returned_texts) != 1:
         return 0
-    returned: Final = Counter(_tokens(returned_texts[0]))
+    returned: Final = _tokens(returned_texts[0])
+    returned_counts: Final = Counter(returned)
     sent: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
-    overlaps: Final = tuple((tokens & returned).total() for tokens in sent)
+    overlaps: Final = tuple((tokens & returned_counts).total() for tokens in sent)
     best: Final = max(range(len(overlaps)), key=overlaps.__getitem__)
-    return best if overlaps[best] >= _SOURCE_AGREEMENT * sent[best].total() else 0
+    if best == 0 or overlaps[best] < _SOURCE_AGREEMENT * sent[best].total():
+        return 0
+    return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
 
 
 def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:

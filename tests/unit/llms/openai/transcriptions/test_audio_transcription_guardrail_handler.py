@@ -809,6 +809,36 @@ class TestPIIMaskingScenario:
         assert [word["word"] for word in result.words] == ["", "", ""]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, spoken, refusal",
+        [
+            ("This transcript was withheld.", ("This", "transcript", "was", "withheld"), "This transcript was withheld by policy."),
+            ("Call me back.", ("Call", "me", "back"), "Policy blocked this, call back"),
+            ("Call me back.", ("Call", "me", "back"), "Blocked: call me back"),
+        ],
+    )
+    async def test_a_one_text_refusal_closer_to_the_word_list_than_to_the_text_comes_back_as_the_text(
+        self, text: str, spoken: tuple[str, ...], refusal: str
+    ):
+        class ReplaceWithRefusal(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [refusal]}
+
+        response = TranscriptionResponse(
+            text=text,
+            segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": f" {text}"}],
+            words=[{"word": word, "start": index * 0.5, "end": index * 0.5 + 0.5} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, ReplaceWithRefusal(guardrail_name="passthrough_refusal")
+        )
+
+        assert result.text == refusal
+
+    @pytest.mark.asyncio
     async def test_entries_emptied_by_a_mask_carry_no_stray_spaces_or_punctuation(self):
         class FirstTextOnlyFullNameMask(CustomGuardrail):
             async def apply_guardrail(
