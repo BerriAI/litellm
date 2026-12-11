@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints import endpoints as agent_endpoints
+from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     RestrictedAgentAccess,
 )
@@ -547,18 +548,23 @@ class TestAgentRBACInternalUser:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("registry_managed", "stored", "expected"),
+    ("config_defined", "registry_managed", "stored", "expected"),
     [
-        pytest.param(False, {"identity_managed": True, "enabled": False}, "stored", id="stored-row-wins"),
-        pytest.param(False, None, "registered", id="config-only-agent"),
-        pytest.param(True, None, "none", id="managed-agent-gone-from-db"),
-        pytest.param(False, RuntimeError("db down"), "none", id="policy-unavailable"),
+        pytest.param(False, False, {"identity_managed": True, "enabled": False}, "stored", id="stored-row-wins"),
+        pytest.param(True, False, None, "registered", id="config-only-agent"),
+        pytest.param(False, False, None, "none", id="db-agent-deleted-on-another-worker"),
+        pytest.param(False, True, None, "none", id="managed-agent-gone-from-db"),
+        pytest.param(True, False, RuntimeError("db down"), "none", id="policy-unavailable"),
     ],
 )
 async def test_detail_fallback_judges_the_stored_agent_state(
-    registry_managed: bool, stored: dict[str, object] | Exception | None, expected: str
+    config_defined: bool, registry_managed: bool, stored: dict[str, object] | Exception | None, expected: str
 ) -> None:
-    registered: Final = _sample_agent_response().model_copy(update={"identity_managed": registry_managed})
+    registry: Final = AgentRegistry()
+    if config_defined:
+        registry.load_agents_from_config((_sample_agent_config(),))
+    cached: Final = registry.get_agent_list()[0] if config_defined else _sample_agent_response()
+    registered: Final = cached.model_copy(update={"identity_managed": registry_managed})
     row: Final = (
         MagicMock(model_dump=MagicMock(return_value={**_sample_agent_response().model_dump(), **stored}))
         if isinstance(stored, dict)
@@ -569,7 +575,7 @@ async def test_detail_fallback_judges_the_stored_agent_state(
         mock_prisma.db.litellm_agentstable.find_unique = (
             AsyncMock(side_effect=row) if isinstance(row, Exception) else AsyncMock(return_value=row)
         )
-        judged: Final = await agent_endpoints._stored_agent_state(registered)  # pyright: ignore[reportPrivateUsage]  # the route has no seam for its DB read
+        judged: Final = await agent_endpoints._stored_agent_state(registered, registry)  # pyright: ignore[reportPrivateUsage]  # the route has no seam for its DB read
 
     match expected:
         case "stored":

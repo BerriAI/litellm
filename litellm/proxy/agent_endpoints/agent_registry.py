@@ -559,6 +559,9 @@ class AgentRegistry:
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
 
+    def is_config_agent(self, agent_id: str) -> bool:
+        return agent_id in self.config_agent_legacy_ids.values()
+
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.

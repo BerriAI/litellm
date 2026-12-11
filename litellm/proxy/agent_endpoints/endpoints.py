@@ -38,6 +38,7 @@ from litellm.proxy.a2a.agent_card import (
 )
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
+    AgentRegistry,
     parse_agent_kill_switch,
     parse_agent_litellm_params,
     redact_sensitive_agent_litellm_params,
@@ -769,13 +770,13 @@ async def create_agent(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-async def _stored_agent_state(registered: AgentResponse) -> tuple[AgentResponse, ...]:
+async def _stored_agent_state(registered: AgentResponse, registry: AgentRegistry) -> tuple[AgentResponse, ...]:
     from litellm.proxy.proxy_server import prisma_client
 
     stored: Final = await AgentIdentityStore.from_client(prisma_client).agent(registered.agent_id)
     if isinstance(stored, AgentResponse):
         return (stored,)
-    if stored is None and not registered.identity_managed:
+    if stored is None and not registered.identity_managed and registry.is_config_agent(registered.agent_id):
         return (registered,)
     return ()
 
@@ -812,7 +813,11 @@ async def get_agent_by_id(
             agent_id=agent_id, user_api_key_auth=user_api_key_dict
         ) or (
             registered_agent is not None
-            and bool(await accessible_agents(user_api_key_dict, all_agents=await _stored_agent_state(registered_agent)))
+            and bool(
+                await accessible_agents(
+                    user_api_key_dict, all_agents=await _stored_agent_state(registered_agent, AGENT_REGISTRY)
+                )
+            )
         )
         if not is_allowed:
             raise HTTPException(
