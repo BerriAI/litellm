@@ -6,8 +6,8 @@
 # Python: a model group, its fallbacks' included, with a deployment the cost map does not price.
 # Thinking and the web search server tool are priced in Rust, but a body offering web search to a
 # deployment whose row has no search price goes to Python, since the route leaves a call that
-# searched there unpriced. A key without a budget is charged nothing either way, so its calls stay
-# Rust.
+# searched there unpriced. A key without a budget goes there for such a search too, so its call
+# still gets a spend log row.
 config:
   model_list:
     - model_name: claude-haiku-5-5
@@ -178,9 +178,18 @@ requests:
     expect: rust
 
   - name: a key without a budget asking for web search from a model without a search price
-    headers: {authorization: Bearer sk-plain}
+    headers: &plain_key {authorization: Bearer sk-plain}
     body: {model: haiku-without-a-search-price, max_tokens: 16, messages: [], tools: [{type: web_search_20250305, name: web_search}]}
-    expect: rust
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-haiku-4-5-20251001
+
+  - name: a streamed search without a budget can fall back to an unpriced deployment
+    headers: *plain_key
+    body: {model: haiku-then-unpriced, max_tokens: 16, messages: [], stream: true, tools: [{type: web_search_20250305, name: web_search}]}
+    expect: python
+    reason: model
+    over: unpriced model_list.litellm_params.model anthropic/claude-unlisted-9
 
   - name: a key without a budget asking for the web search server tool
     headers: {authorization: Bearer sk-plain}

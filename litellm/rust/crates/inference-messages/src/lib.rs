@@ -21,6 +21,7 @@ use futures_util::FutureExt;
 use litellm_auth::AuthServices;
 use litellm_host::interceptors::Interceptors;
 use litellm_inference::context::CallContext;
+use litellm_inference::outbound::ExchangeObserver;
 use litellm_inference::provider::resolve_llm_provider;
 use litellm_llms_types::recognized::Recognized;
 use litellm_secrets::source::SecretSource;
@@ -47,7 +48,7 @@ pub use types::{
     MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
     VertexShaping, litellm_params, messages_body,
 };
-pub use usage::{Unpriced, detect_unpriced};
+pub use usage::{Unpriced, detect_unpriced, searches};
 pub use workload_identity::WorkloadIdentity;
 
 #[derive(Clone)]
@@ -63,6 +64,7 @@ pub struct MessagesRoute {
     safeguards: Option<Arc<dyn Safeguards>>,
     host_responder: Option<Arc<dyn HostResponder>>,
     pricing: Option<Arc<dyn Pricing>>,
+    exchanges: Option<Arc<dyn ExchangeObserver>>,
     host_services: MessagesHostServices,
 }
 
@@ -84,6 +86,7 @@ impl MessagesRoute {
             safeguards: None,
             host_responder: None,
             pricing: None,
+            exchanges: None,
             host_services: MessagesHostServices::default(),
         }
     }
@@ -144,6 +147,15 @@ impl MessagesRoute {
     pub fn with_pricing(self, pricing: Arc<dyn Pricing>) -> Self {
         Self {
             pricing: Some(pricing),
+            ..self
+        }
+    }
+
+    /// Tells `exchanges` how long each HTTP exchange the route makes with a provider took.
+    #[must_use]
+    pub fn with_exchange_observer(self, exchanges: Arc<dyn ExchangeObserver>) -> Self {
+        Self {
+            exchanges: Some(exchanges),
             ..self
         }
     }
