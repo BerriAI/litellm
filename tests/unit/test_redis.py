@@ -15,6 +15,7 @@ import pytest
 import redis
 import redis.asyncio as async_redis
 from redis.asyncio.connection import AbstractConnection
+from redis.connection import parse_url
 from redis.credentials import CredentialProvider
 from redis.exceptions import AuthenticationError, RedisClusterException, RedisError
 
@@ -3779,6 +3780,19 @@ def test_password_refresh_takes_the_user_from_the_url_query_and_removes_it_from_
 
     assert credentials == ("cache-user", secret)
     assert redis_kwargs["url"] == "redis://redis-host:6379/2?socket_timeout=3"
+
+
+def test_password_refresh_takes_the_url_query_credentials_redis_py_would_connect_with(
+    clean_redis_environment: None, password_read_every_connection: None
+) -> None:
+    first, second = "-".join(("first", "value")), "-".join(("second", "value"))
+    url = f"redis://redis-host:6379/0?username=first-user&password={first}&username=second-user&password={second}"
+    with patch.dict(os.environ, {"CACHE_URL": url}):
+        provider = merge_redis_kwargs({"url": "os.environ/CACHE_URL", "password_refresh": True})["credential_provider"]
+        credentials = provider.get_credentials()
+
+    redis_py_reads = parse_url(url)
+    assert credentials == (redis_py_reads["username"], redis_py_reads["password"])
 
 
 def test_password_refresh_leaves_a_password_held_in_the_url_query_fixed(clean_redis_environment: None) -> None:

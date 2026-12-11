@@ -90,7 +90,7 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
             self.always_read_secret_manager = always_read_secret_manager or False
 
     def forget_cached_secret(self, secret_name: str) -> None:
-        self.cache.delete_cache(secret_name)
+        self._invalidate_secret_cache(secret_name)
 
     def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None:
         """

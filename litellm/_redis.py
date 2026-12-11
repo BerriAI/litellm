@@ -12,11 +12,11 @@ import json
 
 # s/o [@Frank Colson](https://www.linkedin.com/in/frank-colson-422b9b183/) for this redis implementation
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache, reduce
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import redis
 import redis.asyncio as async_redis
@@ -630,11 +630,17 @@ def _url_credentials(merged: Mapping[str, object]) -> tuple[str | None, str | No
     if url is None:
         return None, None
     parts: Final = urlsplit(url)
-    query: Final = dict(parse_qsl(parts.query))
+    query: Final = parse_qs(parts.query)
     return (
-        (unquote(parts.username) if parts.username else None) or query.get("username") or None,
-        (unquote(parts.password) if parts.password else None) or query.get("password") or None,
+        (unquote(parts.username) if parts.username else None) or _first_query_value(query, "username"),
+        (unquote(parts.password) if parts.password else None) or _first_query_value(query, "password"),
     )
+
+
+def _first_query_value(query: Mapping[str, Sequence[str]], name: str) -> str | None:
+    """The first value of a query setting the url repeats, the one redis-py connects with."""
+    values: Final = query.get(name)
+    return values[0] if values else None
 
 
 def _url_without_query_credentials(url: str) -> str:
