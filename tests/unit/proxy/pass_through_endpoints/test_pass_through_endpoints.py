@@ -13720,6 +13720,13 @@ def test_pass_through_metadata_drops_reserved_tags_and_keeps_the_verified_ai_too
     assert result == {"tags": ["LITELLM_REGION_EU", "mine", "LITELLM_AI_TOOL:claude-code:team:platform"]}
 
 
+@pytest.mark.parametrize("tags", ["env:prod", {"env": "prod"}])
+def test_pass_through_metadata_leaves_a_client_tags_value_that_is_not_a_list_as_sent(mock_request, tags):
+    result = _update_metadata_with_tags_in_header(request=mock_request(headers={}), metadata={"tags": tags})
+
+    assert result == {"tags": tags}
+
+
 def test_get_response_headers_filters_excluded_custom_headers():
     """
     Regression test:

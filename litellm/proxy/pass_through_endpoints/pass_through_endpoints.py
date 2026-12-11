@@ -2734,13 +2734,17 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
 
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
     merged_metadata: Final = _METADATA_ADAPTER.validate_python(metadata)
-    trusted_tags: Final = (
-        *(tag for tag in _OBJECT_LIST.validate_python(merged_metadata.get("tags") or []) if not is_system_tag(tag)),
-        *_OBJECT_LIST.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else []),
-    )
+    merged_tags: Final = merged_metadata.get("tags")
+    verified_tags: Final = _OBJECT_LIST.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else [])
     restored_metadata: Final[dict[str, object]] = (  # mutable-ok: legacy enrichment writes this dict
-        {**merged_metadata, "tags": list(trusted_tags)}
-        if trusted_tags or "tags" in merged_metadata
+        {
+            **merged_metadata,
+            "tags": [
+                *(tag for tag in _OBJECT_LIST.validate_python(merged_tags or []) if not is_system_tag(tag)),
+                *verified_tags,
+            ],
+        }
+        if isinstance(merged_tags, list) or (merged_tags is None and verified_tags)
         else merged_metadata
     )
     request_data: Final[dict[str, object]] = {  # mutable-ok: legacy enrichment writes this wrapper
