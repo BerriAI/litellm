@@ -4,6 +4,7 @@ import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls 
 import type { ParseKeys } from "i18next";
 import { CircleHelp, Plug, Search, Server } from "lucide-react";
 import Link from "next/link";
+import { uiHref } from "@/utils/uiHref";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -19,6 +20,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { parseAsString, useQueryState } from "nuqs";
 import React, { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -32,7 +34,9 @@ import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
 import MCPConnect from "./mcp_connect";
+import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
 import MCPServerCard from "./MCPServerCard";
+import { serverTitle } from "@/components/mcp_tools/MCPServerIdentity";
 import { useMcpStdioEnabled } from "./StdioAvailability";
 import { MCPServerView } from "./mcp_server_view";
 import type {
@@ -47,11 +51,9 @@ import MCPToolSearchSettings from "@/components/Settings/AdminSettings/MCPToolSe
 import MCPNetworkSettings from "./MCPNetworkSettings";
 import MCPDiscovery from "./mcp_discovery";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
-import { uiHref } from "@/utils/uiHref";
-import { cn } from "@/lib/cva.config";
 import UserEnvVarsModal from "./UserEnvVarsModal";
 import { listMCPUserEnvVarStatus } from "@/components/networking";
-import { type McpServerSortKey, useMcpServersUrlState } from "./useMcpServersUrlState";
+import { type McpPageTab, type McpServerSortKey, useMcpServersUrlState } from "./useMcpServersUrlState";
 
 const SORT_OPTIONS: { value: McpServerSortKey; labelKey: ParseKeys }[] = [
   { value: "created_desc", labelKey: "mcpServers.servers.sort.options.createdDesc" },
@@ -68,8 +70,8 @@ const HEALTH_RANK: Record<string, number> = {
 };
 
 const compareByName = (a: MCPServer, b: MCPServer): number => {
-  const nameA = (a.server_name || a.alias || a.server_id).toLowerCase();
-  const nameB = (b.server_name || b.alias || b.server_id).toLowerCase();
+  const nameA = serverTitle(a).toLowerCase();
+  const nameB = serverTitle(b).toLowerCase();
   return nameA.localeCompare(nameB) || a.server_id.localeCompare(b.server_id);
 };
 
@@ -164,6 +166,17 @@ const roleAccess = (role: string | null) => ({
   canViewLiveConnections: role !== null && isProxyAdminTierRole(role),
 });
 
+const TAB_LABELS: Record<McpPageTab, ParseKeys> = {
+  servers: "mcpServers.servers.tabs.allServers",
+  connect: "mcpServers.servers.tabs.connect",
+  toolsets: "mcpServers.servers.tabs.toolsets",
+  submitted: "mcpServers.servers.tabs.submitted",
+  connections: "mcpServers.servers.tabs.liveConnections",
+  "semantic-filter": "mcpServers.servers.tabs.semanticFilter",
+  "tool-search": "mcpServers.servers.tabs.toolSearch",
+  "network-settings": "mcpServers.servers.tabs.networkSettings",
+};
+
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
   const { data: mcpServers, isLoading: isLoadingServers, refetch } = useMCPServers();
@@ -194,6 +207,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
 
   const { isAdmin, canViewLiveConnections } = roleAccess(userRole);
   const {
+    visibleTabs,
     tab,
     setTab,
     team: selectedTeam,
@@ -215,7 +229,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   const [serverIdToDelete, setServerToDelete] = useState<string | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isModalVisible, setModalVisible] = useState(false);
+  const [preset, setPreset] = useQueryState("preset", parseAsString);
   const [isDiscoveryVisible, setDiscoveryVisible] = useState(false);
+  const closeDiscovery = () => {
+    setDiscoveryVisible(false);
+    void setPreset(null);
+  };
   const [isImportVisible, setImportVisible] = useState(false);
   const [prefillData, setPrefillData] = useState<DiscoverableMCPServer | null>(null);
   const [isDeletingServer, setIsDeletingServer] = useState(false);
@@ -224,6 +243,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   const isInternalUser = userRole === "Internal User";
 
   const stdioEnabled = useMcpStdioEnabled();
+  const { data: toolsets } = useMCPToolsets();
 
   // Single bulk fetch of this user's per-server env-var status. Drives the
   // red "N user fields missing" footer on each card with no per-row request.
@@ -317,13 +337,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   const displayedServers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const matches = q
-      ? filteredServers.filter((s) => {
-          const name = (s.server_name || "").toLowerCase();
-          const alias = (s.alias || "").toLowerCase();
-          const url = (s.url || "").toLowerCase();
-          const id = s.server_id.toLowerCase();
-          return [name, alias, url, id].some((value) => value.includes(q));
-        })
+      ? filteredServers.filter((server) =>
+          [serverTitle(server), server.server_name, server.alias, server.url, server.server_id].some((value) =>
+            value?.toLowerCase().includes(q),
+          ),
+        )
       : filteredServers;
     return [...matches].sort((a, b) => compareServers(a, b, sortKey));
   }, [filteredServers, searchQuery, sortKey]);
@@ -362,9 +380,22 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   // Find the server to delete from the servers list
   const serverToDelete = mcpServers?.find((server) => server.server_id === serverIdToDelete);
 
-  const handleCreateSuccess = () => {
+  const backToDiscovery = () => {
     setModalVisible(false);
-    refetch();
+    setPrefillData(null);
+    setDiscoveryVisible(true);
+  };
+
+  const openSetup = (server: DiscoverableMCPServer | null) => {
+    setPrefillData(server);
+    closeDiscovery();
+    setModalVisible(true);
+  };
+
+  const handleCreateSuccess = async (created: MCPServer) => {
+    setModalVisible(false);
+    await refetch();
+    if (isAdmin && created?.server_id) openServer(created.server_id);
   };
 
   const handleBack = React.useCallback(() => {
@@ -397,11 +428,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           existingServers={mcpServers}
           prefillData={prefillData}
           stdioEnabled={stdioEnabled}
-          onBackToDiscovery={() => {
-            setModalVisible(false);
-            setPrefillData(null);
-            setDiscoveryVisible(true);
-          }}
+          onBackToDiscovery={backToDiscovery}
         />
         <PageHeader>
           <PageHeaderTitle>
@@ -411,7 +438,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           </PageHeaderTitle>
           <PageHeaderDescription>{t("mcpServers.servers.header.subtitle")}</PageHeaderDescription>
           <PageHeaderControls className="flex-wrap">
-            <Link href={uiHref("connect")} className={cn(buttonVariants({ variant: "outline" }), "shrink-0")}>
+            <Link href={uiHref("connect")} className={buttonVariants({ variant: "outline" })}>
               <Plug />
               {t("mcpServers.servers.header.myConnections")}
             </Link>
@@ -425,16 +452,22 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                 </Button>
               </>
             ) : (
-              <Button
-                className="shrink-0"
-                onClick={() => {
-                  setPrefillData(null);
-                  setModalVisible(true);
-                }}
-                variant="secondary"
-              >
-                {t("mcpServers.servers.header.submitServer")}
-              </Button>
+              <>
+                <Button variant="outline" onClick={() => setTab("connect")}>
+                  <Plug />
+                  {t("mcpServers.agentSetup.connectClient")}
+                </Button>
+                <Button
+                  className="shrink-0"
+                  onClick={() => {
+                    setPrefillData(null);
+                    setModalVisible(true);
+                  }}
+                  variant="secondary"
+                >
+                  {t("mcpServers.servers.header.submitServer")}
+                </Button>
+              </>
             )}
           </PageHeaderControls>
         </PageHeader>
@@ -445,55 +478,20 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onImported={() => refetch()}
         />
         <MCPDiscovery
-          isVisible={isDiscoveryVisible}
-          onClose={() => setDiscoveryVisible(false)}
-          onSelectServer={(server: DiscoverableMCPServer) => {
-            setPrefillData(server);
-            setDiscoveryVisible(false);
-            setModalVisible(true);
-          }}
-          onCustomServer={() => {
-            setPrefillData(null);
-            setDiscoveryVisible(false);
-            setModalVisible(true);
-          }}
+          isVisible={isAdmin && (isDiscoveryVisible || preset !== null)}
+          initialQuery={preset ?? ""}
+          onClose={closeDiscovery}
+          onSelectServer={openSetup}
+          onCustomServer={() => openSetup(null)}
           accessToken={accessToken}
         />
         <Tabs value={tab} onValueChange={setTab} className="w-full gap-6">
           <TabsList variant="line" className="h-auto w-full justify-start overflow-x-auto rounded-none border-b p-0">
-            <TabsTrigger value="servers" className="flex-none rounded-none px-4 py-2">
-              {t("mcpServers.servers.tabs.allServers")}
-            </TabsTrigger>
-            <TabsTrigger value="toolsets" className="flex-none rounded-none px-4 py-2">
-              {t("mcpServers.servers.tabs.toolsets")}
-            </TabsTrigger>
-            <TabsTrigger value="connect" className="flex-none rounded-none px-4 py-2">
-              {t("mcpServers.servers.tabs.connect")}
-            </TabsTrigger>
-            {isAdmin && (
-              <>
-                <TabsTrigger value="semantic-filter" className="flex-none rounded-none px-4 py-2">
-                  {t("mcpServers.servers.tabs.semanticFilter")}
-                </TabsTrigger>
-
-                <TabsTrigger value="tool-search" className="flex-none rounded-none px-4 py-2">
-                  {t("mcpServers.servers.tabs.toolSearch")}
-                </TabsTrigger>
-
-                <TabsTrigger value="network-settings" className="flex-none rounded-none px-4 py-2">
-                  {t("mcpServers.servers.tabs.networkSettings")}
-                </TabsTrigger>
-
-                <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
-                  {t("mcpServers.servers.tabs.submitted")}
-                </TabsTrigger>
-              </>
-            )}
-            {canViewLiveConnections && (
-              <TabsTrigger value="connections" className="flex-none rounded-none px-4 py-2">
-                {t("mcpServers.servers.tabs.liveConnections")}
+            {visibleTabs.map((id) => (
+              <TabsTrigger key={id} value={id} className="flex-none rounded-none px-3 py-2">
+                {t(TAB_LABELS[id])}
               </TabsTrigger>
-            )}
+            ))}
           </TabsList>
           <TabsContent value="servers" keepMounted>
             {selectedServer ? (
@@ -513,73 +511,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               />
             ) : (
               <div className="w-full h-full">
-                <div className="w-full">
-                  <div className="flex flex-col space-y-4">
-                    <div className="flex items-center gap-6 rounded-lg border border-border bg-card px-4 py-3">
-                      <div className="flex items-center gap-2">
-                        <p className="text-sm font-medium whitespace-nowrap text-muted-foreground">
-                          {t("mcpServers.servers.filters.team.label")}
-                        </p>
-                        <Select
-                          items={teamSelectItems}
-                          value={selectedTeam}
-                          onValueChange={(v: string | null) => setTeam(v)}
-                        >
-                          <SelectTrigger className="w-55" aria-label={t("mcpServers.servers.filters.team.label")}>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="all">{teamSelectItems.all}</SelectItem>
-                            <SelectItem value="personal">{t("mcpServers.servers.filters.team.personal")}</SelectItem>
-                            {uniqueTeams.map((team) => (
-                              <SelectItem key={team.team_id} value={team.team_id}>
-                                {team.team_alias || team.team_id}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                      <div className="h-6 w-px bg-border" />
-                      <div className="flex items-center gap-2">
-                        <p className="flex items-center text-sm font-medium whitespace-nowrap text-muted-foreground">
-                          {t("mcpServers.servers.filters.accessGroup.label")}
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={
-                                <CircleHelp
-                                  className="ml-1 size-3.5 text-muted-foreground"
-                                  aria-label={t("mcpServers.servers.filters.accessGroup.helpLabel")}
-                                />
-                              }
-                            />
-                            <TooltipContent>{t("mcpServers.servers.filters.accessGroup.help")}</TooltipContent>
-                          </Tooltip>
-                        </p>
-                        <Select
-                          items={accessGroupSelectItems}
-                          value={selectedMcpAccessGroup}
-                          onValueChange={(v: string | null) => setAccessGroup(v)}
-                        >
-                          <SelectTrigger
-                            className="w-55"
-                            aria-label={t("mcpServers.servers.filters.accessGroup.label")}
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="all">{t("mcpServers.servers.filters.accessGroup.all")}</SelectItem>
-                            {uniqueMcpAccessGroups.map((group) => (
-                              <SelectItem key={group} value={group}>
-                                {group}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                <div className="mt-4 flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                   <InputGroup className="max-w-80">
                     <InputGroupAddon>
                       <Search className="size-4 text-muted-foreground" />
@@ -592,10 +524,68 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                   </InputGroup>
                   <div className="flex items-center gap-2">
                     <p className="text-sm font-medium whitespace-nowrap text-muted-foreground">
+                      {t("mcpServers.servers.filters.team.label")}
+                    </p>
+                    <Select
+                      items={teamSelectItems}
+                      value={selectedTeam}
+                      onValueChange={(v: string | null) => setTeam(v)}
+                    >
+                      <SelectTrigger className="w-40" aria-label={t("mcpServers.servers.filters.team.label")}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">{teamSelectItems.all}</SelectItem>
+                        <SelectItem value="personal">{t("mcpServers.servers.filters.team.personal")}</SelectItem>
+                        {uniqueTeams.map((team) => (
+                          <SelectItem key={team.team_id} value={team.team_id}>
+                            {team.team_alias || team.team_id}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <p className="flex items-center text-sm font-medium whitespace-nowrap text-muted-foreground">
+                      {t("mcpServers.servers.filters.accessGroup.label")}
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <CircleHelp
+                              className="ml-1 size-3.5 text-muted-foreground"
+                              aria-label={t("mcpServers.servers.filters.accessGroup.helpLabel")}
+                            />
+                          }
+                        />
+                        <TooltipContent>{t("mcpServers.servers.filters.accessGroup.help")}</TooltipContent>
+                      </Tooltip>
+                    </p>
+                    <Select
+                      items={accessGroupSelectItems}
+                      value={selectedMcpAccessGroup}
+                      onValueChange={(v: string | null) => setAccessGroup(v)}
+                    >
+                      <SelectTrigger className="w-40" aria-label={t("mcpServers.servers.filters.accessGroup.label")}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">{t("mcpServers.servers.filters.accessGroup.all")}</SelectItem>
+                        {uniqueMcpAccessGroups.map((group) => (
+                          <SelectItem key={group} value={group}>
+                            {group}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm font-medium whitespace-nowrap text-muted-foreground">
                       {t("mcpServers.servers.sort.label")}
                     </p>
                     <Select items={sortOptions} value={sortKey} onValueChange={(v: string | null) => setSort(v)}>
-                      <SelectTrigger className="w-55">
+                      <SelectTrigger className="w-40">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -661,19 +651,33 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
           </TabsContent>
           <TabsContent value="connect" keepMounted>
-            <MCPConnect accessToken={accessToken} />
+            <MCPConnect accessToken={accessToken} toolsets={toolsets} />
           </TabsContent>
           {isAdmin && (
             <>
-              <TabsContent value="semantic-filter" keepMounted>
+              <TabsContent
+                aria-label={t("mcpServers.servers.tabs.semanticFilter")}
+                value="semantic-filter"
+                className="max-w-4xl"
+                keepMounted
+              >
                 <MCPSemanticFilterSettings accessToken={accessToken} />
               </TabsContent>
 
-              <TabsContent value="tool-search" keepMounted>
+              <TabsContent
+                aria-label={t("mcpServers.servers.tabs.toolSearch")}
+                value="tool-search"
+                className="max-w-4xl"
+                keepMounted
+              >
                 <MCPToolSearchSettings accessToken={accessToken} />
               </TabsContent>
 
-              <TabsContent value="network-settings" keepMounted>
+              <TabsContent
+                aria-label={t("mcpServers.servers.tabs.networkSettings")}
+                value="network-settings"
+                keepMounted
+              >
                 <MCPNetworkSettings accessToken={accessToken} />
               </TabsContent>
 

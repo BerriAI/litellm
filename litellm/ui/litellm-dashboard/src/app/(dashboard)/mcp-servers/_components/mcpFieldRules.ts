@@ -38,11 +38,15 @@ const toTags = (value: unknown): string[] =>
     (entry): entry is string => typeof entry === "string" && entry !== "",
   );
 
-export const tagsControl = (control: MountedFieldControlProps, t: TFunction = i18n.t.bind(i18n)) => {
+export const tagsControl = (
+  control: MountedFieldControlProps,
+  t: TFunction = i18n.t.bind(i18n),
+  suggestions: readonly string[] = [],
+) => {
   const value = toTags(control.value);
   return {
     id: control.id,
-    options: [...new Set(value)].map((tag) => ({ label: tag, value: tag })),
+    options: [...new Set([...value, ...suggestions])].map((tag) => ({ label: tag, value: tag })),
     value,
     onValueChange: control.onChange,
     emptyText: t("mcpServers.fieldRules.tagsControl.emptyText"),

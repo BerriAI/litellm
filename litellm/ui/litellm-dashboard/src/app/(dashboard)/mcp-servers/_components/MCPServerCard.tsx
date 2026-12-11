@@ -14,7 +14,7 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/cva.config";
 import { AUTH_TYPE, MCP_REACHABLE_DESCRIPTION, type MCPServer } from "@/components/mcp_tools/types";
-import { Logo } from "@/components/molecules/logo/Logo";
+import { MCPServerDescription, MCPServerIcon, serverTitle } from "@/components/mcp_tools/MCPServerIdentity";
 import { getMaskedAndFullUrl, getMCPNetworkAccess } from "./utils";
 import { STDIO_DISABLED_MESSAGE_KEY } from "./StdioAvailability";
 
@@ -59,10 +59,9 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
-  const alias = server.alias || server.server_name || "";
-  const name = server.server_name || alias || server.server_id;
-  // Logo is sourced exclusively from the admin-set `mcp_info.logo_url`.
-  const candidateLogo = server.mcp_info?.logo_url ?? undefined;
+  const name = serverTitle(server);
+  const alias = server.alias || server.server_name;
+  const showAlias = alias && alias.toLowerCase() !== name.toLowerCase();
   const transport = server.transport || "http";
   const displayTransport = server.spec_path && transport !== "stdio" ? "openapi" : transport;
   const authType = server.auth_type || "none";
@@ -89,23 +88,16 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
   const url = server.url || "";
   const { maskedUrl } = url ? getMaskedAndFullUrl(url) : { maskedUrl: "" };
 
-  // Transport-adapted identifier shown under the title. Every transport has
-  // something useful here, which keeps the tag row vertically aligned across
-  // cards in the grid (stdio cards no longer "snap up" because they lack a URL).
   let subtitle = "";
-  let subtitleTooltip = "";
   if (transport === "stdio") {
     const parts = [server.command, ...(server.args ?? [])].filter(
       (p): p is string => typeof p === "string" && p.length > 0,
     );
     subtitle = parts.join(" ");
-    subtitleTooltip = subtitle;
   } else if (server.spec_path) {
     subtitle = server.spec_path;
-    subtitleTooltip = server.spec_path;
   } else if (url) {
     subtitle = maskedUrl;
-    subtitleTooltip = url;
   }
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -126,6 +118,7 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
     <TooltipProvider>
       <div
         role="button"
+        aria-label={name}
         tabIndex={0}
         onClick={onClick}
         onKeyDown={handleKeyDown}
@@ -135,20 +128,14 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
         )}
       >
         <div className="flex items-start gap-3">
-          {candidateLogo ? (
-            <Logo src={candidateLogo} label={name} className="h-10 w-10 shrink-0 rounded-sm object-contain" />
-          ) : (
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-sm bg-muted font-semibold text-muted-foreground">
-              {(name || "?").slice(0, 2).toUpperCase()}
-            </div>
-          )}
+          <MCPServerIcon server={server} className="size-9 shrink-0 rounded-sm object-contain text-muted-foreground" />
           <div className="min-w-0 flex-1">
             <div className="block w-full truncate text-left font-semibold" title={name}>
               {name}
             </div>
             <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
-              {alias && <span className="truncate">{alias}</span>}
-              {alias && <span>·</span>}
+              {showAlias && <span className="truncate">{alias}</span>}
+              {showAlias && <span>·</span>}
               <Tooltip>
                 <TooltipTrigger
                   render={<span className="font-mono text-primary">{server.server_id.slice(0, 7)}</span>}
@@ -203,16 +190,12 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
           )}
         </div>
 
-        {subtitle ? (
-          <Tooltip>
-            <TooltipTrigger render={<p className="truncate font-mono text-xs text-muted-foreground">{subtitle}</p>} />
-            <TooltipContent>{subtitleTooltip}</TooltipContent>
-          </Tooltip>
-        ) : (
-          // Defensive placeholder: keep the row even when no identifier is
-          // available so the badge row stays vertically aligned across the grid.
-          <div className="h-[18px]" aria-hidden />
-        )}
+        <div className="space-y-1">
+          <p className="line-clamp-2 text-sm text-muted-foreground empty:hidden">
+            <MCPServerDescription server={server} />
+          </p>
+          {subtitle && <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>}
+        </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <HealthChip
