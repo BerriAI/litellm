@@ -11,8 +11,6 @@ import pytest
 import respx
 
 import litellm
-from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
-from litellm.litellm_core_utils.llm_request_utils import RankedModel
 from litellm.proxy import health_check as hc_module
 from litellm.proxy.health_check import (
     _is_strategy_router_deployment,
@@ -20,6 +18,7 @@ from litellm.proxy.health_check import (
     resolve_health_check_mode,
     update_litellm_params_for_health_check,
 )
+from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 
 @pytest.mark.asyncio
@@ -80,39 +79,32 @@ async def test_update_litellm_params_max_tokens_wildcard():
 
 
 @pytest.mark.asyncio
-async def test_ahealth_check_wildcard_models_respects_max_tokens():
-    """
-    Test that ahealth_check_wildcard_models respects max_tokens if passed,
-    otherwise defaults to 16.
-    """
-    with (
-        patch(
-            "litellm.litellm_core_utils.llm_request_utils.rank_chat_models_from_llm_provider",
-            return_value=(
-                RankedModel(model="gpt-4o-mini", route_rank=0, cost=0.0, is_past_deprecation_date=False),
-            ),
-        ),
-        patch("litellm.acompletion", new_callable=AsyncMock),
-    ):
-        # Test Case 1: No max_tokens passed, should default to 16
-        model_params = {}
-        await HealthCheckHelpers.ahealth_check_wildcard_models(
-            model="openai/*",
-            custom_llm_provider="openai",
-            model_params=model_params,
-            litellm_logging_obj=MagicMock(),
-        )
-        assert model_params["max_tokens"] == 16
+@pytest.mark.parametrize(("model_params", "sent_max_tokens"), (({}, 16), ({"max_tokens": 3}, 3)))
+async def test_ahealth_check_wildcard_models_respects_max_tokens(monkeypatch, model_params, sent_max_tokens):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/gpt-fixture-nano",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-10, "output_cost_per_token": 1e-10},
+    )
+    monkeypatch.setitem(litellm.models_by_provider, "openai", ("openai/gpt-fixture-nano",))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
 
-        # Test Case 2: Custom health_check_max_tokens passed via model_params, should be respected
-        model_params = {"max_tokens": 3}
-        await HealthCheckHelpers.ahealth_check_wildcard_models(
-            model="openai/*",
-            custom_llm_provider="openai",
-            model_params=model_params,
-            litellm_logging_obj=MagicMock(),
+    with respx.mock(assert_all_called=False) as respx_mock:
+        chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+            json={
+                "id": "chatcmpl-health",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-fixture-nano",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
         )
-        assert model_params["max_tokens"] == 3
+        result: Final = await litellm.ahealth_check({"model": "openai/*", "api_key": "test-key", **model_params})
+
+    assert "error" not in result, result
+    assert json.loads(chat_route.calls.last.request.content)["max_tokens"] == sent_max_tokens
 
 
 @pytest.mark.asyncio
@@ -449,6 +441,30 @@ def test_resolve_health_check_mode_unknown_model_returns_none():
     assert resolve_health_check_mode({}, {}) is None
 
 
+@pytest.mark.parametrize(
+    ("supported_endpoints", "expected"),
+    (
+        (["/v1/realtime"], "realtime"),
+        (["/vertex_ai/live", "/v1/realtime"], "realtime"),
+        (["/v1/realtime", "/v1/audio/transcriptions"], "audio_transcription"),
+        ([], "audio_transcription"),
+    ),
+)
+def test_vertex_model_listed_only_on_live_endpoints_gets_the_realtime_probe_by_default(
+    supported_endpoints: list[str], expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "vertex_ai/health-live-asr",
+        {"litellm_provider": "vertex_ai", "mode": "audio_transcription", "supported_endpoints": supported_endpoints},
+    )
+
+    assert resolve_health_check_mode({}, {"model": "vertex_ai/health-live-asr"}) == expected
+    assert resolve_health_check_mode({"mode": "audio_transcription"}, {"model": "vertex_ai/health-live-asr"}) == (
+        "audio_transcription"
+    )
+
+
 def test_bedrock_chat_without_mode_still_injects_max_tokens_and_pins_provider():
     """Regression guard: chat-style Bedrock deployments keep max_tokens and get the provider pin."""
     updated = update_litellm_params_for_health_check(
@@ -564,32 +580,27 @@ def test_native_messages_default_is_scoped_to_mantle_claude(deployment_model):
 
 
 @pytest.mark.asyncio
-async def test_run_model_health_check_probes_mantle_claude_over_messages(monkeypatch):
+async def test_run_model_health_check_probes_mantle_claude_over_messages():
     """The deployment the ticket describes, probed end to end through the proxy's health runner.
 
     Before the fix the probe went to /v1/chat/completions, which Mantle answers with a
     validation_error for Claude ids, so every such deployment showed unhealthy.
     """
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-
-    with respx.mock(assert_all_called=False) as respx_mock:
-        messages_route = respx_mock.post("https://bedrock-mantle.us-east-2.api.aws/anthropic/v1/messages").respond(
-            json=_mantle_anthropic_response()
-        )
-        chat_route = respx_mock.post("https://bedrock-mantle.us-east-2.api.aws/v1/chat/completions").respond(
-            status_code=400, json={"type": "error", "error": {"type": "validation_error"}}
-        )
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body=_mantle_anthropic_response())
         result = await hc_module._run_model_health_check(
-            {"litellm_params": dict(_MANTLE_CLAUDE_DEPLOYMENT_PARAMS), "model_info": {}}
+            {
+                "litellm_params": {**_MANTLE_CLAUDE_DEPLOYMENT_PARAMS, "api_base": server.base_url},
+                "model_info": {},
+            }
         )
 
     assert "error" not in result, result
-    assert chat_route.call_count == 0
-    assert messages_route.call_count == 1
-    sent = messages_route.calls.last.request
+    assert [request.path for request in server.requests] == ["/anthropic/v1/messages"]
+    sent = server.requests[0]
     assert sent.headers["authorization"] == "Bearer test-bearer"
-    body = json.loads(sent.content)
+    body = sent.body
+    assert isinstance(body, dict)
     assert body["model"] == "anthropic.claude-haiku-4-5"
     assert body["max_tokens"] == 16
     assert [message["role"] for message in body["messages"]] == ["user"]

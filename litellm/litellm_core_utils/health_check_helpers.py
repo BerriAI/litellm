@@ -3,16 +3,15 @@ Helper functions for health check calls.
 """
 
 import base64
+import contextlib
 import itertools
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.health_check_utils import create_health_check_response
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.llms.base_llm.ocr.transformation import DocumentType
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.ocr.entrypoints import NATIVE_OCR_HEALTH_CHECK_DOCUMENT
@@ -22,6 +21,8 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.litellm_core_utils.llm_request_utils import RankedModel
     from litellm.types.utils import ImageResponse
+
+_ImageAnswer = TypeVar("_ImageAnswer")
 
 
 # Minimal image for health checks - base64 encoded 512x512 blue circle on a white background PNG
@@ -33,17 +34,27 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 )
 
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
+RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
-WILDCARD_HEALTH_CHECK_MAX_TOKENS: Final = 16  # GPT-5 models require max_output_tokens >= 16
-_WILDCARD_PROBE_TOKEN_CAP_PARAM: Final = MappingProxyType(
-    {"completion": "max_tokens", "responses": "max_output_tokens"}
+WILDCARD_HEALTH_CHECK_MAX_TOKENS: Final = 16
+_WILDCARD_PROBE_COST_MAP_MODES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {"decisions": DECISIONS_MODEL_MODES, "responses": frozenset({"responses", "chat"})}
 )
+_WILDCARD_TOKEN_CAPPED_MODES: Final = frozenset({"completion", "responses"})
+_RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
 EXTRACTION_HEALTH_CHECK_FIELDS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
     {"reachable": MappingProxyType({"type": "text", "instructions": "Any word from the text"})}
 )
-_RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
+
+
+def responses_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = {k: v for k, v in model_params.items() if k not in ("messages", "max_tokens")}
+    max_tokens: Final = model_params.get("max_tokens")
+    if not isinstance(max_tokens, int) or "max_output_tokens" in params:
+        return params
+    return {**params, "max_output_tokens": max(max_tokens, RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS)}
 
 
 def native_health_check_mode(
@@ -53,6 +64,14 @@ def native_health_check_mode(
         from litellm.llms.soniox.common_utils import soniox_health_check_mode
 
         return soniox_health_check_mode(model)
+    if custom_llm_provider == "elevenlabs":
+        from litellm.llms.elevenlabs.common_utils import elevenlabs_health_check_mode
+
+        return elevenlabs_health_check_mode(model)
+    if custom_llm_provider == "vertex_ai":
+        from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+        return VertexAIRealtimeConfig.health_check_mode(model)
     if custom_llm_provider != "bedrock_mantle":
         return None
     from litellm.llms.bedrock_mantle.common_utils import mantle_health_check_mode
@@ -80,7 +99,10 @@ def health_check_handler_mode(mode: str) -> str:
     return "decisions" if is_decisions_model_mode(mode) else mode
 
 
-def health_check_response(response: object) -> Mapping[str, object]:
+def health_check_response(response: object) -> dict[str, object]:
+    from litellm.litellm_core_utils.health_check_utils import create_health_check_response
+    from litellm.litellm_core_utils.hidden_params import get_hidden_params
+
     hidden_params: Final = get_hidden_params(response) or {}
     return create_health_check_response(_RESPONSE_HEADERS.validate_python(hidden_params.get("headers") or {}))
 
@@ -182,23 +204,13 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
     )
 
 
-def _wildcard_served_models_of_mode(wildcard: str, custom_llm_provider: str, handler_mode: str) -> tuple[str, ...]:
+def wildcard_mode_health_check_models(wildcard: str, custom_llm_provider: str, handler_mode: str) -> tuple[str, ...]:
     from litellm.litellm_core_utils.llm_request_utils import rank_models_from_llm_provider
 
-    cost_map_modes: Final = DECISIONS_MODEL_MODES if handler_mode == "decisions" else frozenset({handler_mode})
+    cost_map_modes: Final = _WILDCARD_PROBE_COST_MAP_MODES.get(handler_mode, frozenset({handler_mode}))
     return _wildcard_served_models(
         wildcard, custom_llm_provider, rank_models_from_llm_provider(custom_llm_provider, cost_map_modes)
     )
-
-
-def _with_probe_token_cap(model_params: Mapping[str, object], handler_mode: str) -> dict[str, object]:
-    cap_param: Final = _WILDCARD_PROBE_TOKEN_CAP_PARAM.get(handler_mode)
-    if cap_param is None:
-        return dict(model_params)
-    return {
-        **model_params,
-        cap_param: model_params.get(cap_param, model_params.get("max_tokens", WILDCARD_HEALTH_CHECK_MAX_TOKENS)),
-    }
 
 
 def _optional_text(value: object) -> str | None:
@@ -206,12 +218,10 @@ def _optional_text(value: object) -> str | None:
 
 
 async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]]) -> object:
-    try:
-        return await probes[0]()
-    except Exception:
-        if len(probes) == 1:
-            raise
-    return await _first_answer(probes[1:])
+    for probe in probes[:-1]:
+        with contextlib.suppress(Exception):
+            return await probe()
+    return await probes[-1]()
 
 
 class HealthCheckHelpers:
@@ -219,54 +229,99 @@ class HealthCheckHelpers:
     async def ahealth_check_wildcard_models(
         model: str,
         custom_llm_provider: str,
-        model_params: dict,
+        model_params: dict[str, object],
         litellm_logging_obj: "Logging",
-        mode: str | None = None,
+        mode: str = "chat",
         prompt: str | None = None,
-        input: Sequence[str] | None = None,
-    ) -> Mapping[str, object]:
-        from litellm import acompletion
-
-        handler_mode: Final = health_check_handler_mode(mode or "chat")
-        served_models: Final = (
-            () if handler_mode == "chat" else _wildcard_served_models_of_mode(model, custom_llm_provider, handler_mode)
-        )
-        provider_prefix: Final = f"{custom_llm_provider}/"
-        mode_probes: Final = tuple(
-            handler
-            for served_model in served_models
-            if (
-                handler := HealthCheckHelpers.get_mode_handlers(
-                    model=served_model.removeprefix(provider_prefix),
-                    custom_llm_provider=custom_llm_provider,
-                    model_params={**_with_probe_token_cap(model_params, handler_mode), "model": served_model},
-                    prompt=prompt,
-                    input=None if input is None else list(input),
-                ).get(handler_mode)
+        input: Sequence[object] | None = None,
+    ) -> dict[str, object]:
+        handler_mode: Final = health_check_handler_mode(mode)
+        mode_probes: Final = (
+            ()
+            if handler_mode == "chat"
+            else HealthCheckHelpers._wildcard_mode_probes(
+                wildcard=model,
+                custom_llm_provider=custom_llm_provider,
+                model_params=model_params,
+                handler_mode=handler_mode,
+                prompt=prompt,
+                input=input,
             )
-            is not None
         )
-        if mode_probes:
+        if not mode_probes:
+            await HealthCheckHelpers._ahealth_check_wildcard_chat_models(
+                model, custom_llm_provider, model_params, litellm_logging_obj
+            )
+            return {}
+        try:
             return health_check_response(await _first_answer(mode_probes))
+        except Exception:
+            with contextlib.suppress(Exception):
+                await HealthCheckHelpers._ahealth_check_wildcard_chat_models(
+                    model, custom_llm_provider, model_params, litellm_logging_obj
+                )
+                return {}
+            raise
+
+    @staticmethod
+    async def _ahealth_check_wildcard_chat_models(
+        model: str,
+        custom_llm_provider: str,
+        model_params: Mapping[str, object],
+        litellm_logging_obj: "Logging",
+    ) -> None:
+        from litellm import acompletion
 
         probe_models: Final = wildcard_health_check_models(wildcard=model, custom_llm_provider=custom_llm_provider)
         if len(probe_models) == 0:
             raise Exception(
                 f"Unable to health check wildcard model {model} for provider {custom_llm_provider}: the cost map has "
-                "no chat model for this provider. Set model_info.health_check_model to a model this wildcard serves, "
-                "or model_info.mode to the mode it serves, such as embedding or rerank"
+                "no chat model for this provider. Set model_info.health_check_model to a model this wildcard serves"
             )
-        model_params["model"] = probe_models[0]
-        model_params["litellm_logging_obj"] = litellm_logging_obj
-        model_params["fallbacks"] = list(probe_models[1:]) or None
-        model_params["max_tokens"] = model_params.get("max_tokens", WILDCARD_HEALTH_CHECK_MAX_TOKENS)
-        await acompletion(**model_params)
-        return {}
+        await acompletion(
+            **{
+                **model_params,
+                "model": probe_models[0],
+                "litellm_logging_obj": litellm_logging_obj,
+                "fallbacks": list(probe_models[1:]) or None,
+                "max_tokens": model_params.get("max_tokens", WILDCARD_HEALTH_CHECK_MAX_TOKENS),
+            }
+        )
+
+    @staticmethod
+    def _wildcard_mode_probes(
+        wildcard: str,
+        custom_llm_provider: str,
+        model_params: Mapping[str, object],
+        handler_mode: str,
+        prompt: str | None,
+        input: Sequence[object] | None,
+    ) -> tuple[Callable[[], Awaitable[object]], ...]:
+        provider_prefix: Final = f"{custom_llm_provider}/"
+        probe_params: Final = (
+            {**model_params, "max_tokens": model_params.get("max_tokens", WILDCARD_HEALTH_CHECK_MAX_TOKENS)}
+            if handler_mode in _WILDCARD_TOKEN_CAPPED_MODES
+            else model_params
+        )
+        return tuple(
+            handler
+            for served_model in wildcard_mode_health_check_models(wildcard, custom_llm_provider, handler_mode)
+            if (
+                handler := HealthCheckHelpers.get_mode_handlers(
+                    model=served_model.removeprefix(provider_prefix),
+                    custom_llm_provider=custom_llm_provider,
+                    model_params={**probe_params, "model": served_model},
+                    prompt=prompt,
+                    input=input,
+                ).get(handler_mode)
+            )
+            is not None
+        )
 
     @staticmethod
     def update_model_params_with_health_check_tracking_information(
-        model_params: dict,
-    ) -> dict:
+        model_params: dict[str, object],
+    ) -> dict[str, object]:
         """
         Updates the health check model params with tracking information.
 
@@ -279,7 +334,10 @@ class HealthCheckHelpers:
         from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
         _metadata_variable_name: Final = "litellm_metadata"
-        litellm_metadata: Final = HealthCheckHelpers._get_metadata_for_health_check_call()
+        litellm_metadata: Final[Mapping[str, object]] = {
+            **HealthCheckHelpers._get_metadata_for_health_check_call(),
+            "model_info": TypeAdapter(dict[str, object]).validate_python(model_params).get("model_info") or {},
+        }
         model_params[_metadata_variable_name] = litellm_metadata
         model_params = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
             data=model_params,
@@ -306,9 +364,9 @@ class HealthCheckHelpers:
     @staticmethod
     async def _batch_health_check(
         custom_llm_provider: str,
-        model_params: dict,
+        model_params: dict[str, object],
         filtered_model_params: dict,
-    ) -> dict:
+    ) -> object:
         """
         Health check for batch mode.
 
@@ -334,11 +392,25 @@ class HealthCheckHelpers:
         return await litellm.alist_batches(**{**filtered_model_params, "custom_llm_provider": custom_llm_provider})
 
     @staticmethod
-    async def _image_edit_health_check(edit_request: Callable[[], Awaitable["ImageResponse"]]) -> "ImageResponse":
+    async def _image_generation_health_check(
+        image_request: Callable[[], Awaitable[_ImageAnswer]],
+    ) -> "_ImageAnswer | ImageResponse":
+        import litellm
+        from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
+
+        try:
+            return await image_request()
+        except (ImageRefusalError, UnservedImageError):
+            return litellm.ImageResponse()
+
+    @staticmethod
+    async def _image_edit_health_check(
+        edit_request: Callable[[], Awaitable[_ImageAnswer]],
+    ) -> "_ImageAnswer | ImageResponse":
         import litellm
 
         try:
-            return await edit_request()
+            return await HealthCheckHelpers._image_generation_health_check(edit_request)
         except litellm.BadRequestError as e:
             if isinstance(e, litellm.ContentPolicyViolationError) or "moderation_blocked" in str(e):
                 return litellm.ImageResponse()
@@ -350,7 +422,7 @@ class HealthCheckHelpers:
         custom_llm_provider: str,
         model_params: dict[str, object],
         prompt: str | None = None,
-        input: list[str] | None = None,
+        input: Sequence[object] | None = None,
     ) -> Mapping[str, Callable[[], Awaitable[object]]]:
         """
         Returns a dictionary of mode handlers for health check calls.
@@ -392,8 +464,9 @@ class HealthCheckHelpers:
             ),
             "audio_speech": lambda: litellm.aspeech(
                 **{
+                    "voice": "alloy",
                     **_filter_model_params(model_params=model_params),
-                    **({"voice": "alloy"} if "voice" not in _filter_model_params(model_params=model_params) else {}),
+                    "stream": False,
                 },
                 input=prompt or "test",
             ),
@@ -401,9 +474,11 @@ class HealthCheckHelpers:
                 **_filter_model_params(model_params=model_params),
                 file=get_audio_file_for_health_check(),
             ),
-            "image_generation": lambda: litellm.aimage_generation(
-                **_filter_model_params(model_params=model_params),
-                prompt=prompt,
+            "image_generation": lambda: HealthCheckHelpers._image_generation_health_check(
+                image_request=lambda: litellm.aimage_generation(
+                    **_filter_model_params(model_params=model_params),
+                    prompt=prompt,
+                ),
             ),
             "image_edit": lambda: HealthCheckHelpers._image_edit_health_check(
                 edit_request=lambda: litellm.aimage_edit(
@@ -435,7 +510,7 @@ class HealthCheckHelpers:
                 filtered_model_params=_filter_model_params(model_params=model_params),
             ),
             "responses": lambda: litellm.aresponses(
-                **_filter_model_params(model_params=model_params),
+                **responses_health_check_params(model_params),
                 input=prompt or "test",
             ),
             "anthropic_messages": lambda: litellm.anthropic_messages(

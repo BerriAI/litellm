@@ -4,7 +4,7 @@ import json
 import socket
 import struct
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,15 +23,19 @@ from litellm.litellm_core_utils.health_check_helpers import (
     native_health_check_mode,
     wildcard_health_check_models,
 )
+from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
 from litellm.main import ahealth_check
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.health_check import resolve_health_check_mode, update_litellm_params_for_health_check
 from litellm.types.llms.base import HiddenParams
 from litellm.types.utils import (
     LIST_BATCHES_SUPPORTED_PROVIDERS,
+    AdminApiKeySecretReference,
     TextChoices,
     TextCompletionResponse,
     Usage,
 )
+from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, recording_service
 
 
 def _png_chunks(png: bytes, offset: int = 8) -> tuple[tuple[bytes, bytes], ...]:
@@ -140,6 +144,88 @@ async def test_ahealth_check_image_edit_still_fails_on_non_moderation_errors():
         )
 
     assert "error" in result
+
+
+def _gemini_no_image_answer() -> httpx.Response:
+    return httpx.Response(422, request=httpx.Request("POST", "https://generativelanguage.googleapis.com"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probe_error", "healthy"),
+    (
+        pytest.param(
+            ImageRefusalError(
+                message="Gemini refused to return an image, finishReason=IMAGE_SAFETY",
+                model="gemini-3.1-flash-image",
+                llm_provider="gemini",
+                response=_gemini_no_image_answer(),
+                provider_specific_fields={"finish_reason": "IMAGE_SAFETY"},
+                billed_answer=None,
+            ),
+            True,
+            id="refused",
+        ),
+        pytest.param(
+            litellm.ContentPolicyViolationError(
+                message="content_policy_violation",
+                model="dall-e-3",
+                llm_provider="openai",
+            ),
+            False,
+            id="provider-content-policy-error",
+        ),
+        pytest.param(
+            UnservedImageError(
+                message="Gemini returned no image, finishReason=STOP",
+                model="gemini-3.1-flash-image",
+                llm_provider="gemini",
+                response=_gemini_no_image_answer(),
+                billed_answer=litellm.ImageResponse(),
+            ),
+            True,
+            id="answered-without-an-image",
+        ),
+        pytest.param(
+            litellm.UnprocessableEntityError(
+                message="request body failed validation",
+                model="gemini-3.1-flash-image",
+                llm_provider="gemini",
+                response=_gemini_no_image_answer(),
+            ),
+            False,
+            id="rejected-request",
+        ),
+    ),
+)
+async def test_ahealth_check_image_generation_counts_a_model_answer_without_an_image_as_healthy(
+    probe_error: Exception, healthy: bool
+) -> None:
+    with patch(  # test-quality-ok: the public health-check path has no dependency injection seam
+        "litellm.aimage_generation", new_callable=AsyncMock, side_effect=probe_error
+    ):
+        result = await ahealth_check(
+            {"model": "gemini/gemini-3.1-flash-image", "api_key": "test-key"},
+            mode="image_generation",
+            prompt="test from litellm",
+        )
+
+    assert ("error" not in result) is healthy
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_image_edit_keeps_a_content_policy_block_healthy() -> None:
+    blocked: Final = litellm.ContentPolicyViolationError(
+        message="moderation_blocked",
+        model="gpt-image-1",
+        llm_provider="openai",
+    )
+    with patch(  # test-quality-ok: the public health-check path has no dependency injection seam
+        "litellm.aimage_edit", new_callable=AsyncMock, side_effect=blocked
+    ):
+        result = await ahealth_check({"model": "gpt-image-1", "api_key": "sk-test"}, mode="image_edit")
+
+    assert "error" not in result
 
 
 @pytest.mark.asyncio
@@ -449,6 +535,12 @@ class _FakeWebsocketConnect:
 
     async def __aenter__(self):
         return self
+
+    async def send(self, message):
+        return None
+
+    async def recv(self):
+        return '{"setupComplete": {}}'
 
     async def __aexit__(self, exc_type, exc, tb):
         return False
@@ -809,6 +901,36 @@ def test_native_health_check_mode_routes_mantle_claude_to_messages_and_soniox_re
     assert native_health_check_mode(model=model, custom_llm_provider=custom_llm_provider) == expected
 
 
+@pytest.mark.parametrize(
+    ("requested_model", "model", "expected"),
+    (
+        ("elevenlabs/scribe_v2_realtime", "scribe_v2_realtime", "realtime"),
+        ("elevenlabs/scribe_v2_realtime", "elevenlabs/scribe_v2_realtime", "realtime"),
+        ("elevenlabs/scribe_v9_realtime", "scribe_v9_realtime", "realtime"),
+        ("elevenlabs/scribe_v2", "scribe_v2", "audio_transcription"),
+        ("elevenlabs/eleven_v3", "eleven_v3", "audio_speech"),
+    ),
+)
+def test_elevenlabs_health_checks_use_the_websocket_for_models_the_cost_map_lists_as_realtime(
+    requested_model: str, model: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            "elevenlabs/scribe_v2_realtime": {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime"]},
+            "elevenlabs/scribe_v9_realtime": {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime"]},
+            "elevenlabs/scribe_v2": {"mode": "audio_transcription", "supported_endpoints": ["/v1/audio/transcriptions"]},
+            "elevenlabs/eleven_v3": {"mode": "audio_speech"},
+        },
+    )
+
+    assert (
+        default_health_check_mode(requested_model=requested_model, model=model, custom_llm_provider="elevenlabs")
+        == expected
+    )
+
+
 def test_default_health_check_mode_prefers_the_native_surface_over_the_cost_map(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -854,71 +976,66 @@ def test_default_health_check_mode_falls_back_to_cost_map_then_chat(
     )
 
 
+_MANTLE_CLAUDE_REPLY: Final = MappingProxyType(
+    {
+        "id": "msg_health",
+        "type": "message",
+        "role": "assistant",
+        "model": "anthropic.claude-haiku-4-5",
+        "content": [{"type": "text", "text": "pong"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+)
+
+
+@pytest.fixture
+def mantle_server() -> Iterator[RecordingServer]:
+    """Bedrock Mantle /v1/messages runs in Rust, so the probe is answered by a local server instead of respx."""
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body=dict(_MANTLE_CLAUDE_REPLY))
+        yield server
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode_kwargs", [{}, {"mode": None}], ids=["omitted", "explicit_none"])
 async def test_ahealth_check_probes_mantle_claude_through_messages_without_mode(
-    monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
+    mantle_server: RecordingServer,
     mode_kwargs: dict[str, None],
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    upstream: Final = respx_mock.post("https://bedrock-mantle.us-east-2.api.aws/anthropic/v1/messages").respond(
-        json={
-            "id": "msg_health",
-            "type": "message",
-            "role": "assistant",
-            "model": "anthropic.claude-haiku-4-5",
-            "content": [{"type": "text", "text": "pong"}],
-            "stop_reason": "end_turn",
-            "stop_sequence": None,
-            "usage": {"input_tokens": 3, "output_tokens": 1},
-        }
-    )
-
     result: Final = await ahealth_check(
         {
             "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
             "api_key": "test-bearer",
             "aws_region_name": "us-east-2",
+            "api_base": mantle_server.base_url,
         },
         prompt="test from litellm",
         **mode_kwargs,
     )
 
     assert "error" not in result, result
-    assert upstream.call_count == 1
-    sent: Final = json.loads(upstream.calls.last.request.content)
-    assert sent["model"] == "anthropic.claude-haiku-4-5"
-    assert sent["max_tokens"] == 16
-    assert sent["messages"] == [{"role": "user", "content": "test from litellm"}]
+    assert len(mantle_server.requests) == 1
+    sent: Final = mantle_server.requests[0]
+    assert sent.path == "/anthropic/v1/messages"
+    assert sent.headers["authorization"] == "Bearer test-bearer"
+    assert isinstance(sent.body, dict)
+    assert sent.body["model"] == "anthropic.claude-haiku-4-5"
+    assert sent.body["max_tokens"] == 16
+    assert sent.body["messages"] == [{"role": "user", "content": "test from litellm"}]
 
 
 @pytest.mark.asyncio
 async def test_ahealth_check_anthropic_messages_mode_keeps_caller_supplied_messages(
-    monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
+    mantle_server: RecordingServer,
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    upstream: Final = respx_mock.post("https://bedrock-mantle.us-east-2.api.aws/anthropic/v1/messages").respond(
-        json={
-            "id": "msg_health",
-            "type": "message",
-            "role": "assistant",
-            "model": "anthropic.claude-haiku-4-5",
-            "content": [{"type": "text", "text": "pong"}],
-            "stop_reason": "end_turn",
-            "stop_sequence": None,
-            "usage": {"input_tokens": 3, "output_tokens": 1},
-        }
-    )
-
     result: Final = await ahealth_check(
         {
             "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
             "api_key": "test-bearer",
             "aws_region_name": "us-east-2",
+            "api_base": mantle_server.base_url,
             "messages": [{"role": "user", "content": "operator probe"}],
             "max_tokens": 4,
         },
@@ -927,9 +1044,56 @@ async def test_ahealth_check_anthropic_messages_mode_keeps_caller_supplied_messa
     )
 
     assert "error" not in result, result
-    sent: Final = json.loads(upstream.calls.last.request.content)
-    assert sent["max_tokens"] == 4
-    assert sent["messages"] == [{"role": "user", "content": "operator probe"}]
+    sent: Final = mantle_server.requests[0]
+    assert sent.path == "/anthropic/v1/messages"
+    assert isinstance(sent.body, dict)
+    assert sent.body["max_tokens"] == 4
+    assert sent.body["messages"] == [{"role": "user", "content": "operator probe"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "expected_cap"),
+    (
+        ({"mode": "responses"}, {"max_output_tokens": 16}),
+        ({"mode": "responses", "health_check_max_tokens": 64}, {"max_output_tokens": 64}),
+        ({"mode": "responses", "health_check_max_tokens": 4}, {"max_output_tokens": 16}),
+        ({"mode": "responses", "health_check_params": {"max_output_tokens": 128}}, {"max_output_tokens": 128}),
+        ({"mode": "responses", "health_check_supports_max_tokens": False}, {}),
+    ),
+    ids=["default", "operator_override", "below_provider_minimum", "explicit_max_output_tokens", "cap_disabled"],
+)
+async def test_responses_health_check_sends_the_probe_cap_as_max_output_tokens(
+    model_info: dict[str, object],
+    expected_cap: dict[str, int],
+) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(
+            body={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1700000000,
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "model": "my-responses-model",
+                "output": [],
+                "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1},
+            }
+        )
+        litellm_params: Final[dict[str, object]] = {
+            "model": "openai/my-responses-model",
+            "api_base": f"{server.base_url}/v1",
+            "api_key": "test-key",
+        }
+        result: Final = await ahealth_check(
+            update_litellm_params_for_health_check(model_info, dict(litellm_params)),
+            mode=resolve_health_check_mode(model_info, litellm_params),
+        )
+
+        assert "error" not in result, result
+        assert [(sent.path, sent.body) for sent in server.requests] == [
+            ("/v1/responses", {"model": "my-responses-model", "input": "test", **expected_cap})
+        ]
 
 
 @pytest.mark.asyncio
@@ -947,6 +1111,11 @@ async def test_ahealth_check_without_mode_reports_the_real_failure(
     result: Final = await ahealth_check(model_params, prompt="test from litellm")
 
     assert expected_error in result["error"], result["error"]
+    assert result["error"] == str(result["exception"])
+    assert "Traceback" not in result["error"]
+    assert "stack trace" not in result["error"]
+    assert ahealth_check.__code__.co_filename not in result["error"]
+    assert 'File "' not in result["error"]
     assert "Missing `mode`" not in result["error"]
     assert "raw_request_typed_dict" in result
 
@@ -1782,7 +1951,6 @@ async def test_partial_wildcard_health_check_on_a_provider_without_cost_map_chat
     )
 
     assert "model_info.health_check_model" in response["error"], response["error"]
-    assert "model_info.mode" in response["error"], response["error"]
     assert respx_mock.calls.call_count == 0
 
 
@@ -1885,6 +2053,60 @@ async def test_ahealth_check_probes_extraction_models_through_the_extraction_api
     sent: Final = json.loads(upstream.calls[0].request.content)
     assert sent["state"] == "health check"
     assert sent["fields"]["reachable"]["type"] == "text"
+
+
+
+@pytest.mark.parametrize(
+    ("mode", "model", "upstream_url", "answer"),
+    (
+        (
+            "decisions",
+            "perplexity/pplx-decider-v1-27b",
+            "https://api.perplexity.ai/v1/decisions",
+            {
+                "model": "perplexity/pplx-decider-v1-27b",
+                "answers": {"reachable": {"type": "noul", "noul": 1.0}},
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+            },
+        ),
+        (
+            "extraction",
+            "cloudflare/clairic",
+            "https://api.cloudflare.com/client/v4/accounts/acct-1/ai/run/@cf/cloudflare/clairic",
+            {
+                "result": {
+                    "model": "clairic",
+                    "answers": {"reachable": {"type": "text", "value": "health"}},
+                    "truncated": False,
+                    "usage": {"input_tokens": 20, "output_tokens": 0},
+                },
+                "success": True,
+                "errors": [],
+                "messages": [],
+            },
+        ),
+    ),
+)
+async def test_ahealth_check_sends_the_secret_an_admin_oidc_reference_points_to(
+    mode: str,
+    model: str,
+    upstream_url: str,
+    answer: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
+    monkeypatch.delenv("CLOUDFLARE_API_BASE", raising=False)
+    monkeypatch.setenv("QA_HEALTH_OIDC_KEY", "resolved-health-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(upstream_url).respond(json=answer)
+    reference: Final = AdminApiKeySecretReference("oidc/env/QA_HEALTH_OIDC_KEY", frozenset())
+
+    result: Final = await ahealth_check({"model": model, "api_key": reference}, mode=mode)
+
+    assert "error" not in result, result
+    assert upstream.calls[0].request.headers["authorization"] == "Bearer resolved-health-key"
 
 
 VERTEX_AUTHORIZED_USER: Final = json.dumps(
@@ -1991,6 +2213,80 @@ async def test_wildcard_health_check_with_pinned_provider_calls_a_model_without_
     assert not other_hosts.called
 
 
+HEALTH_CHECK_ROUTES: Final = (
+    pytest.param(
+        "chat",
+        {"model": "openai/missing-model", "api_base": "https://deployment.example/v1"},
+        "https://deployment.example/v1/chat/completions",
+        id="chat",
+    ),
+    pytest.param(
+        "responses",
+        {"model": "anthropic/missing-model", "api_base": "https://deployment.example"},
+        "https://deployment.example/v1/messages",
+        id="responses-bridged-to-chat",
+    ),
+)
+
+
+def _mock_failing_deployment_with_a_healthy_openai_fallback(
+    respx_mock: respx.MockRouter, deployment_url: str
+) -> respx.Route:
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "healthy-fallback",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    return respx_mock.post(deployment_url).mock(
+        return_value=httpx.Response(404, json={"error": {"message": "model unavailable", "type": "not_found"}})
+    )
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize(("mode", "deployment_params", "deployment_url"), HEALTH_CHECK_ROUTES)
+@pytest.mark.asyncio
+async def test_ahealth_check_reports_a_failing_deployment_whatever_the_global_model_fallbacks(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["chat", "responses"],
+    deployment_params: dict[str, str],
+    deployment_url: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_fallbacks", ["openai/healthy-fallback"])
+    deployment: Final = _mock_failing_deployment_with_a_healthy_openai_fallback(respx_mock, deployment_url)
+
+    result: Final = await ahealth_check({**deployment_params, "api_key": "sk-test"}, mode=mode)
+
+    assert "error" in result
+    assert len(deployment.calls) == 1
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_fallbacks", ["openai/healthy-fallback"])
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    deployment: Final = {"model": "anthropic/missing-model", "api_base": "https://deployment.example", "api_key": "sk-test"}
+    _ = _mock_failing_deployment_with_a_healthy_openai_fallback(respx_mock, "https://deployment.example/v1/messages")
+
+    _ = await ahealth_check(deployment, mode="chat")
+    response: Final = await litellm.acompletion(**deployment, messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "ok"
+
+
 def _register_catalog(monkeypatch: pytest.MonkeyPatch, provider: str, rows: Mapping[str, tuple[str, float]]) -> None:
     for model, (mode, cost) in rows.items():
         monkeypatch.setitem(
@@ -1999,10 +2295,17 @@ def _register_catalog(monkeypatch: pytest.MonkeyPatch, provider: str, rows: Mapp
             {"litellm_provider": provider, "mode": mode, "input_cost_per_token": cost, "output_cost_per_token": cost},
         )
     monkeypatch.setitem(litellm.models_by_provider, provider, tuple(rows))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
 
 
-_VOYAGE_EMBEDDINGS_URL: Final = "https://api.voyageai.com/v1/embeddings"
 _OPENAI_EMBEDDINGS_URL: Final = "https://api.openai.com/v1/embeddings"
+_OPENAI_CHAT_URL: Final = "https://api.openai.com/v1/chat/completions"
+_OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
+
+
+def _sent_models(route: respx.Route) -> list[str]:
+    return [json.loads(call.request.content)["model"] for call in route.calls]
 
 
 def _embedding(request: httpx.Request) -> httpx.Response:
@@ -2030,17 +2333,17 @@ async def test_embedding_mode_wildcard_health_check_probes_the_cheapest_served_e
             "voyage/voyage-fixture-lite": ("embedding", 1e-9),
         },
     )
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    upstream: Final = respx_mock.post(_VOYAGE_EMBEDDINGS_URL).mock(side_effect=_embedding)
+    upstream: Final = respx_mock.post("https://api.voyageai.com/v1/embeddings").mock(side_effect=_embedding)
 
     response: Final = await ahealth_check(
         {"model": "voyage/voyage-fixture-*", "api_key": "fake-key"}, mode="embedding", input=["health check"]
     )
 
-    assert [json.loads(call.request.content)["model"] for call in upstream.calls] == ["voyage-fixture-lite"]
-    assert json.loads(upstream.calls.last.request.content)["input"] == ["health check"]
     assert "error" not in response, response
+    assert _sent_models(upstream) == ["voyage-fixture-lite"]
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["input"] == ["health check"]
+    assert "max_tokens" not in sent
 
 
 @pytest.fixture
@@ -2054,13 +2357,13 @@ def openai_embedding_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             "openai/text-embedding-fixture-small": ("embedding", 1e-9),
         },
     )
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
 
 
 def _embedding_without_the_small_model(request: httpx.Request) -> httpx.Response:
     if json.loads(request.content)["model"] == "text-embedding-fixture-small":
-        return httpx.Response(404, json={"error": {"message": "fixture model not found", "type": "invalid_request_error"}})
+        return httpx.Response(
+            404, json={"error": {"message": "fixture model not found", "type": "invalid_request_error"}}
+        )
     return _embedding(request)
 
 
@@ -2075,35 +2378,48 @@ async def test_embedding_mode_wildcard_health_check_falls_back_to_the_next_serve
         {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
     )
 
-    assert [json.loads(call.request.content)["model"] for call in upstream.calls] == [
-        "text-embedding-fixture-small",
-        "text-embedding-fixture-large",
-    ]
     assert "error" not in response, response
+    assert _sent_models(upstream) == ["text-embedding-fixture-small", "text-embedding-fixture-large"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("openai_embedding_catalog")
-async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_model_never_probes_chat(
+async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_model_falls_back_to_the_chat_probe(
     respx_mock: respx.MockRouter,
 ) -> None:
     embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
         401, json={"error": {"message": "fixture bad key", "type": "invalid_request_error", "code": "invalid_api_key"}}
     )
-    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
-        json=dict(CHAT_COMPLETION_BODY)
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(embeddings_route) == ["text-embedding-fixture-small", "text-embedding-fixture-large"]
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_reports_the_embedding_error_when_the_chat_probe_fails_too(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
+        401, json={"error": {"message": "fixture bad key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(
+        401, json={"error": {"message": "fixture chat failure", "type": "invalid_request_error"}}
     )
 
     response: Final = await ahealth_check(
         {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
     )
 
-    assert [json.loads(call.request.content)["model"] for call in embeddings_route.calls] == [
-        "text-embedding-fixture-small",
-        "text-embedding-fixture-large",
-    ]
-    assert chat_route.call_count == 0
     assert "fixture bad key" in response["error"], response["error"]
+    assert "fixture chat failure" not in response["error"], response["error"]
+    assert chat_route.called
 
 
 @pytest.mark.asyncio
@@ -2119,8 +2435,6 @@ async def test_rerank_mode_wildcard_health_check_probes_a_served_rerank_model_on
             "embed-fixture": ("embedding", 1e-10),
         },
     )
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
     upstream: Final = respx_mock.post("https://api.cohere.com/v2/rerank").respond(
         json={
             "id": "rerank-health",
@@ -2133,15 +2447,49 @@ async def test_rerank_mode_wildcard_health_check_probes_a_served_rerank_model_on
         {"model": "cohere/rerank-fixture-*", "api_key": "fake-key"}, mode="rerank", prompt="health check"
     )
 
-    assert [json.loads(call.request.content)["model"] for call in upstream.calls] == ["rerank-fixture-fast"]
-    assert json.loads(upstream.calls.last.request.content)["query"] == "health check"
     assert "error" not in response, response
+    assert _sent_models(upstream) == ["rerank-fixture-fast"]
+    assert json.loads(upstream.calls.last.request.content)["query"] == "health check"
+
+
+@pytest.mark.asyncio
+async def test_decisions_mode_wildcard_health_check_probes_legacy_evaluation_rows_on_the_decisions_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "perplexity",
+        {
+            "perplexity/pplx-decider-fixture-pro": ("decisions", 2e-9),
+            "perplexity/pplx-decider-fixture-lite": ("evaluation", 1e-9),
+            "perplexity/sonar-fixture": ("chat", 1e-10),
+        },
+    )
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(
+        json={
+            "model": "perplexity/pplx-decider-fixture-lite",
+            "answers": {"reachable": {"type": "noul", "noul": 1.0}},
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+    )
+    chat_route: Final = respx_mock.post("https://api.perplexity.ai/chat/completions").respond(
+        json=dict(CHAT_COMPLETION_BODY)
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "perplexity/pplx-decider-fixture-*", "api_key": "fake-key"}, mode="decisions"
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["pplx-decider-fixture-lite"]
+    assert chat_route.call_count == 0
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("wildcard_catalog")
-async def test_embedding_mode_wildcard_health_check_without_a_served_embedding_model_keeps_the_chat_probe(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize("mode", ["embedding", "moderation"])
+async def test_wildcard_health_check_without_a_served_model_of_its_mode_keeps_the_chat_probe(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mode: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -2156,11 +2504,11 @@ async def test_embedding_mode_wildcard_health_check_without_a_served_embedding_m
             "api_base": _DATABRICKS_FIXTURE_API_BASE,
             "messages": [{"role": "user", "content": "What is 1 + 1?"}],
         },
-        mode="embedding",
+        mode=mode,
     )
 
-    assert [json.loads(call.request.content)["model"] for call in upstream.calls] == ["databricks-claude-fixture-a"]
     assert response == {}
+    assert _sent_models(upstream) == ["databricks-claude-fixture-a"]
 
 
 _RESPONSES_API_BODY: Final = MappingProxyType(
@@ -2198,7 +2546,7 @@ _TEXT_COMPLETION_BODY: Final = MappingProxyType(
 @pytest.mark.parametrize(
     ("mode", "url", "body", "token_cap_param"),
     [
-        ("responses", "https://api.openai.com/v1/responses", _RESPONSES_API_BODY, "max_output_tokens"),
+        ("responses", _OPENAI_RESPONSES_URL, _RESPONSES_API_BODY, "max_output_tokens"),
         ("completion", "https://api.openai.com/v1/completions", _TEXT_COMPLETION_BODY, "max_tokens"),
     ],
 )
@@ -2211,11 +2559,28 @@ async def test_text_generating_mode_wildcard_health_check_caps_the_probe_output_
     token_cap_param: str,
 ) -> None:
     _register_catalog(monkeypatch, "openai", {"openai/gpt-fixture-mini": (mode, 1e-9)})
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
     upstream: Final = respx_mock.post(url).respond(json=dict(body))
 
     response: Final = await ahealth_check({"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode=mode)
 
     assert "error" not in response, response
     assert json.loads(upstream.calls.last.request.content)[token_cap_param] == 16
+
+
+@pytest.mark.asyncio
+async def test_responses_mode_wildcard_health_check_probes_a_cheaper_served_chat_model_on_the_responses_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {"openai/gpt-fixture-deep-research": ("responses", 2e-9), "openai/gpt-fixture-nano": ("chat", 1e-9)},
+    )
+    responses_route: Final = respx_mock.post(_OPENAI_RESPONSES_URL).respond(json=dict(_RESPONSES_API_BODY))
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check({"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode="responses")
+
+    assert "error" not in response, response
+    assert _sent_models(responses_route) == ["gpt-fixture-nano"]
+    assert chat_route.call_count == 0

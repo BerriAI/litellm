@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import stat
+import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -12,7 +13,6 @@ from typing import Final
 
 import httpx
 import pytest
-
 from pydantic import SecretStr
 
 from litellm.llms.base_llm.auth.shared_token_store import (
@@ -109,6 +109,46 @@ def test_a_minted_assertion_never_reaches_the_shared_store(tmp_path: Path):
     assert stored_files(tmp_path) == [], "a per-exchange assertion must keep its token off disk"
     assert [request["assertion"] for request in poster.requests] == ["minted-jwt-1", "minted-jwt-2"]
     assert second.access_token.get_secret_value() != first.access_token.get_secret_value()
+
+
+def test_a_google_metadata_assertion_is_exchanged_again_inside_the_mandatory_window(tmp_path: Path):
+    """A Google metadata-server token carries no ``jti``, so Anthropic exchanges it as often as asked. The
+    store used to answer a mandatory refresh with the stored token minted from that same assertion, which
+    was the 20-seconds-left token the refresh existed to replace."""
+    poster = ScriptedPoster(
+        [token_response("sk-ant-oat01-first", expires_in=600), token_response("sk-ant-oat01-second")]
+    )
+    clock = FakeClock()
+    google_ref = "oidc/google/https://api.anthropic.com"
+    engine = store_engine(
+        poster, FileTokenStore(tmp_path), reader={google_ref: "google-id-token"}, clock=clock, wall_clock=clock
+    )
+    spec = make_spec(assertion_ref=google_ref)
+
+    first = minted(engine.get_token(spec))
+    clock.advance(580.0)
+    refreshed = minted(engine.get_token(spec))
+
+    assert refreshed.access_token.get_secret_value() == "sk-ant-oat01-second"
+    assert refreshed.expires_at - clock.now == pytest.approx(3600.0), (first.expires_at, refreshed.expires_at)
+    assert [request.json_body()["assertion"] for request in poster.requests] == ["google-id-token", "google-id-token"]
+    assert stored_files(tmp_path) == [], "a re-exchangeable assertion has no token to share across workers"
+
+
+def test_a_token_file_assertion_still_serves_the_stored_token_inside_the_mandatory_window(tmp_path: Path):
+    """The projected token file is the case the store was built for: with the file unrotated, a second
+    exchange would only be refused as ``jti_reused``, so the stored token keeps serving until it dies."""
+    poster = SingleUsePoster(expires_in=600)
+    clock = FakeClock()
+    store = FileTokenStore(tmp_path)
+    engine = store_engine(poster, store, clock=clock, wall_clock=clock)
+
+    first = minted(engine.get_token(make_spec()))
+    clock.advance(580.0)
+    served = minted(store_engine(poster, store, clock=clock, wall_clock=clock).get_token(make_spec()))
+
+    assert served.access_token.get_secret_value() == first.access_token.get_secret_value()
+    assert len(poster.requests) == 1
 
 
 def test_a_failed_write_leaves_no_staging_file_holding_a_live_token(tmp_path: Path):
@@ -247,6 +287,16 @@ def test_a_group_readable_cache_directory_is_refused_and_the_engine_still_mints(
 
     assert later.access_token.get_secret_value() == "second"
     assert stored_files(loose) == []
+
+
+def test_default_store_is_disabled_when_no_temp_directory_is_usable(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(CACHE_DIR_ENV, raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", _no_temp_directory)
+    assert default_shared_token_store() is None
+
+
+def _no_temp_directory() -> str:
+    raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
 
 
 def test_default_store_follows_the_cache_dir_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
