@@ -38,6 +38,13 @@ _REFUSED_VOICE: Final = json.dumps(
 _NO_ACTIVE_RESPONSE: Final = json.dumps(
     {"type": "error", "error": {"type": "invalid_request_error", "message": "No active response to cancel"}}
 )
+_APPEND: Final = {"type": "input_audio_buffer.append", "audio": "AAAA"}
+_GUARDRAIL_UPDATE: Final = {
+    "type": "session.update",
+    "event_id": "litellm_guardrail_1",
+    "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}}},
+}
+_GATED_TURNS: Final = {"create_response": False, "interrupt_response": True}
 _ITEM: Final = {
     "type": "conversation.item.create",
     "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
@@ -480,19 +487,44 @@ async def test_with_a_spoken_input_guardrail_the_clients_first_update_still_sets
 async def test_a_guardrail_update_ahead_of_audio_goes_in_the_session_zoom_opens_with() -> None:
     zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom)
-    append: Final = {"type": "input_audio_buffer.append", "audio": "AAAA"}
 
-    await _send_all(
-        backend,
+    await _send_all(backend, _GUARDRAIL_UPDATE, _APPEND)
+    await backend.recv()
+
+    assert zoom.sent_events() == [
         {
             "type": "session.update",
-            "event_id": "litellm_guardrail_1",
-            "session": {
-                "type": "realtime",
-                "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
-            },
+            "session": {"listen": {**_LISTEN_24K, "turn_detection": _GATED_TURNS}, "think": {}, "speak": {}},
         },
-        append,
+        _APPEND,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_update_behind_the_session_zoom_opens_with_follows_once_zoom_accepts_it() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_all(backend, _APPEND, _GUARDRAIL_UPDATE)
+    await backend.recv()
+
+    assert zoom.sent_events() == [
+        {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {}}},
+        {
+            "type": "session.update",
+            "session": {"listen": {**_LISTEN_24K, "turn_detection": _GATED_TURNS}, "think": {}, "speak": {}},
+        },
+        _APPEND,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_first_update_with_null_audio_settings_still_opens_zoom_with_the_guardrail_gate() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_all(
+        backend, _GUARDRAIL_UPDATE, {"type": "session.update", "session": {"audio": None, "instructions": "Be brief."}}
     )
     await backend.recv()
 
@@ -500,12 +532,49 @@ async def test_a_guardrail_update_ahead_of_audio_goes_in_the_session_zoom_opens_
         {
             "type": "session.update",
             "session": {
-                "listen": {**_LISTEN_24K, "turn_detection": {"create_response": False, "interrupt_response": True}},
-                "think": {},
+                "listen": {**_LISTEN_24K, "turn_detection": _GATED_TURNS},
+                "think": {"instructions": "Be brief."},
                 "speak": {},
             },
-        },
-        append,
+        }
+    ]
+
+
+_AUTO_RESPONSE_OFF: Final = {"type": "server_vad", "create_response": False}
+
+
+@pytest.mark.parametrize(
+    ("event_id", "session"),
+    [
+        ("litellm_guardrail_2", {"audio": None, "instructions": "Be brief."}),
+        (
+            "litellm_guardrail_2",
+            {"instructions": "Be brief.", "audio": {"input": {"turn_detection": _AUTO_RESPONSE_OFF}}},
+        ),
+        (
+            "litellm_guardrail_2",
+            {"audio": {"input": {"turn_detection": _AUTO_RESPONSE_OFF}, "output": {"voice": "zoom-voice"}}},
+        ),
+        (
+            "litellm_guardrail_2",
+            {"audio": {"input": {"turn_detection": _AUTO_RESPONSE_OFF, "transcription": {"language": "fr"}}}},
+        ),
+        ("litellm_guardrail_2", {"audio": {"input": {"turn_detection": {"create_response": True}}}}),
+        ("client_1", {"audio": {"input": {"turn_detection": _AUTO_RESPONSE_OFF}}}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_update_that_does_more_than_litellms_guardrail_update_goes_to_zoom_as_the_clients_own(
+    event_id: str, session: dict[str, object]
+) -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_all(backend, _GUARDRAIL_UPDATE, {"type": "session.update", "event_id": event_id, "session": session})
+    await backend.recv()
+
+    assert [(sent.get("event_id"), sent["session"]["listen"].get("turn_detection")) for sent in zoom.sent_events()] == [
+        (event_id, _GATED_TURNS)
     ]
 
 

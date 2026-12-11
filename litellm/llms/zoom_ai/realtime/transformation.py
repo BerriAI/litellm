@@ -338,9 +338,27 @@ def _merged_value(base: object, update: object) -> object:
     return update if base_fields is None or update_fields is None else _merged(base_fields, update_fields)
 
 
-def _is_litellm_guardrail_gate(event: Mapping[str, object]) -> bool:
+def _only_turns_auto_response_off(session: Mapping[str, object]) -> bool:
+    audio: Final = _child(session, "audio")
+    audio_input: Final = _child(audio, "input")
+    turn_detection: Final = _child(audio_input, "turn_detection")
+    if audio is None or audio_input is None or turn_detection is None:
+        return False
+    return (
+        turn_detection.get("create_response") is False
+        and session.keys() <= {"type", "audio"}
+        and audio.keys() <= {"input"}
+        and audio_input.keys() <= {"turn_detection"}
+    )
+
+
+def _is_litellm_guardrail_gate(event: Mapping[str, object], session: Mapping[str, object]) -> bool:
     event_id: Final = event.get("event_id")
-    return isinstance(event_id, str) and event_id.startswith(REALTIME_GUARDRAIL_EVENT_ID_PREFIX)
+    return (
+        isinstance(event_id, str)
+        and event_id.startswith(REALTIME_GUARDRAIL_EVENT_ID_PREFIX)
+        and _only_turns_auto_response_off(session)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,8 +368,7 @@ class _ZoomSessionSettings:
 
 
 _DEFAULT_SESSION_SETTINGS: Final = _ZoomSessionSettings(input_format=_GA_PCM_FORMAT, text_only=False)
-_DEFAULT_SESSION_UPDATE: Final = MappingProxyType({"type": "session.update"})
-_NO_SESSION_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_BARE_SESSION_UPDATE: Final = MappingProxyType({"type": "session.update"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,7 +395,8 @@ class ZoomAIVoiceAgentBackend:
     deleting an item that cannot exist: Zoom answers in order, so that delete's error comes after the update's answer.
     Until Zoom accepts a session its errors name no item, so an error then is read as the update's answer.
     Zoom takes listen and reasoning settings only in the first update it accepts, so LiteLLM's guardrail update
-    rides in every update until then rather than taking that place itself.
+    rides in every update until then rather than taking that place itself, and follows on its own when Zoom
+    accepts an update sent before it arrived.
     """
 
     def __init__(
@@ -394,7 +412,8 @@ class ZoomAIVoiceAgentBackend:
         self._model: Final = ZOOM_AI_VOICE_AGENT_MODEL if think_provider is None else ZOOM_AI_VOICE_AGENT_BYOL_MODEL
         self._forward_lock: Final = asyncio.Lock()
         self._held: tuple[_HeldMessage, ...] = ()
-        self._guardrail_gate = _NO_SESSION_FIELDS
+        self._guardrail_gate: _HonoredSessionUpdate | None = None
+        self._sent_update_carries_gate = False
         self._session_accepted = False
         self._accepted_settings = _DEFAULT_SESSION_SETTINGS
         self._sent_settings = _DEFAULT_SESSION_SETTINGS
@@ -425,8 +444,8 @@ class ZoomAIVoiceAgentBackend:
             await self._hold(_ClientMessage(message, event))
             return
         session: Final = zoom_honored_session(as_str_mapping(event.get("session")) or {}, drop_params=self._drop_params)
-        if _is_litellm_guardrail_gate(event) and not self._session_accepted:
-            self._guardrail_gate = session
+        if _is_litellm_guardrail_gate(event, session) and not self._session_accepted:
+            self._guardrail_gate = _HonoredSessionUpdate(_BARE_SESSION_UPDATE, session)
             return
         await self._hold(_HonoredSessionUpdate(event, session))
 
@@ -438,7 +457,7 @@ class ZoomAIVoiceAgentBackend:
         async with self._forward_lock:
             while self._held and not self._must_wait(self._held[0]):
                 if self._needs_default_session(self._held[0]):
-                    await self._send_session_update(_DEFAULT_SESSION_UPDATE, {}, default=True)
+                    await self._send_session_update(_BARE_SESSION_UPDATE, {}, default=True)
                     continue
                 message, *rest = self._held
                 self._held = tuple(rest)
@@ -471,7 +490,8 @@ class ZoomAIVoiceAgentBackend:
         self, event: Mapping[str, object], session: Mapping[str, object], *, default: bool
     ) -> None:
         current: Final = self._accepted_settings
-        gated: Final = session if self._session_accepted else _merged(self._guardrail_gate, session)
+        gate: Final = None if self._session_accepted else self._guardrail_gate
+        gated: Final = session if gate is None else _merged(session, gate.session)
         settings: Final = _ZoomSessionSettings(
             input_format=as_str_mapping(_setting(gated, ("audio", "input", "format"))) or current.input_format,
             text_only=gated["output_modalities"] == ["text"] if "output_modalities" in gated else current.text_only,
@@ -486,6 +506,7 @@ class ZoomAIVoiceAgentBackend:
             ),
         }
         self._sent_settings = settings
+        self._sent_update_carries_gate = gate is not None
         self._awaiting_answer = True
         self._awaiting_default_answer = default
         self._answer_may_follow_other_errors = self._forwarded_since_last_update
@@ -498,6 +519,12 @@ class ZoomAIVoiceAgentBackend:
             self._fence = fence
             self._forwarded_since_last_update = False
             await self._backend.send(_json({"type": "conversation.item.delete", "item_id": fence}))
+
+    def _hold_gate_zoom_has_not_seen(self) -> None:
+        gate: Final = self._guardrail_gate
+        self._guardrail_gate = None
+        if gate is not None and not self._sent_update_carries_gate:
+            self._held = (gate, *self._held)
 
     def _zoom_refused_the_update(self) -> None:
         self._zoom_refused_default_session = self._zoom_refused_default_session or self._awaiting_default_answer
@@ -532,6 +559,7 @@ class ZoomAIVoiceAgentBackend:
                 self._session_accepted = True
                 self._accepted_settings = self._sent_settings
                 self._awaiting_answer = False
+                self._hold_gate_zoom_has_not_seen()
                 await self._forward_held()
             case {"type": "error", "error": {"message": str(text)}} if self._fence is not None and self._fence in text:
                 self._fence = None
