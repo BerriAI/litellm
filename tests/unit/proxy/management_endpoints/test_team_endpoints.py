@@ -18119,6 +18119,32 @@ async def test_get_team_spend_by_user_folds_the_daily_rollup_per_team_and_key_ow
 
 
 @pytest.mark.asyncio
+async def test_get_team_spend_by_user_reports_a_jwt_session_row_under_its_user(mock_db_client):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(
+        mock_db_client,
+        teams=[alpha],
+        key_spend=[
+            _team_key_spend("team-alpha", "jwt-session-dana", 0.5, 3),
+            _team_key_spend("team-alpha", "jwt-session-nobody", 0.25, 2),
+        ],
+        users=[_team_spend_by_user_user("dana")],
+    )
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    assert [(row.user_id, row.user_email, row.spend, row.api_requests) for row in response.results] == [
+        ("dana", "dana@example.com", 0.5, 3),
+        ("", None, 0.25, 2),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_unattributed_row_per_team(
     mock_db_client,
 ):

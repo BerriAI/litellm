@@ -378,10 +378,6 @@ def _jwt_of(private_key: rsa.RSAPrivateKey, subject: str, team: str) -> str:
 
 
 @pytest.mark.shares_worker_state
-@pytest.mark.xfail(
-    strict=True,
-    reason="LIT-11826: a JWT request is logged with an empty api_key until it logs jwt-session-<user_id>",
-)
 def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: Path) -> None:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
