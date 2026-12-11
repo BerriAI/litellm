@@ -838,7 +838,7 @@ def _get_validated_client_redirect_uri(request: Request, state_data: Mapping[str
     return redirect_uri
 
 
-def _append_query_params(url: str, params: dict[str, str]) -> str:
+def _append_query_params(url: str, params: Mapping[str, str]) -> str:
     parsed: Final = urlparse(url)
     query_params: Final = parse_qsl(parsed.query, keep_blank_values=True)
     query_params.extend(params.items())
@@ -3070,6 +3070,59 @@ def _authorization_response_issuer_is_trusted(response_issuer: str | None, state
     return isinstance(expected_issuer, str) and bool(expected_issuer) and response_issuer == expected_issuer
 
 
+async def _handle_callback_idp_error(
+    *,
+    request: Request,
+    state: str | None,
+    iss: str | None,
+    error: str,
+    error_description: str | None,
+    error_uri: str | None,
+) -> Response:
+    verbose_logger.info(
+        "MCP /callback received IdP error: error=%s, error_description=%s",
+        error,
+        error_description,
+    )
+    if not state:
+        return _render_oauth_error_html(error, error_description)
+
+    encoded_state: Final = await _load_encoded_oauth_state(request, state)
+    if encoded_state is None:
+        missing_error_state_response: Final = _render_oauth_error_html(error, error_description)
+        _clear_oauth_state_cookie_unless_retryable(missing_error_state_response, request, state)
+        return missing_error_state_response
+
+    try:
+        error_issuer_state: Final = TypeAdapter(dict[str, object]).validate_python(decode_state_hash(encoded_state))
+        if not _authorization_response_issuer_is_trusted(iss, error_issuer_state):
+            rejected_error: Final = _render_oauth_error_html("invalid_issuer", "Unexpected authorization issuer")
+            _clear_oauth_state_cookie(rejected_error, request, state)
+            return rejected_error
+        original_state_raw: Final = error_issuer_state.get("original_state")
+        original_state: Final = original_state_raw if isinstance(original_state_raw, str) else None
+        redirect_uri: Final = _get_validated_client_redirect_uri(request, error_issuer_state)
+    except Exception:
+        error_response: Final = _render_oauth_error_html(error, error_description)
+        _clear_oauth_state_cookie_unless_retryable(error_response, request, state)
+        return error_response
+
+    error_params: Final[Mapping[str, str]] = {
+        key: value
+        for key, value in (
+            ("error", error),
+            ("error_description", error_description),
+            ("error_uri", error_uri),
+            ("state", original_state),
+        )
+        if value is not None and (key == "state" or bool(value))
+    }
+    complete_returned_url: Final = _append_query_params(redirect_uri, error_params)
+    redirect_response: Final = RedirectResponse(url=complete_returned_url, status_code=302)
+    _clear_oauth_state_cookie(redirect_response, request, state)
+    return redirect_response
+
+
 @router.get("/callback")
 async def callback(
     request: Request,
@@ -3097,51 +3150,14 @@ async def callback(
     """
     # 1. IdP-reported error path (e.g. ``?error=access_denied``).
     if error:
-        verbose_logger.info(
-            "MCP /callback received IdP error: error=%s, error_description=%s",
-            error,
-            error_description,
+        return await _handle_callback_idp_error(
+            request=request,
+            state=state,
+            iss=iss,
+            error=error,
+            error_description=error_description,
+            error_uri=error_uri,
         )
-        if state:
-            encoded_state = await _load_encoded_oauth_state(request, state)  # rebind-ok: per-branch binding
-            if encoded_state is None:
-                missing_error_state_response: Final = _render_oauth_error_html(error, error_description)
-                _clear_oauth_state_cookie_unless_retryable(missing_error_state_response, request, state)
-                return missing_error_state_response
-            try:
-                state_data = decode_state_hash(encoded_state)
-                error_issuer_state: Final = TypeAdapter(dict[str, object]).validate_python(state_data)
-                if not _authorization_response_issuer_is_trusted(iss, error_issuer_state):
-                    rejected_error: Final = _render_oauth_error_html(
-                        "invalid_issuer", "Unexpected authorization issuer"
-                    )
-                    _clear_oauth_state_cookie(rejected_error, request, state)
-                    return rejected_error
-                original_state = state_data.get("original_state")
-                redirect_uri = _get_validated_client_redirect_uri(request, state_data)
-            except Exception:
-                # Untrusted/invalid client redirect_uri (HTTPException), or an
-                # undecryptable state (expired key, tampered): surface the IdP
-                # error inline rather than forwarding it to an attacker-controlled
-                # URL, and drop the one-time cookie we can no longer consume.
-                response = _render_oauth_error_html(error, error_description)
-                _clear_oauth_state_cookie_unless_retryable(response, request, state)
-                return response
-
-            params: dict[str, str] = {"error": error}
-            if error_description:
-                params["error_description"] = error_description
-            if error_uri:
-                params["error_uri"] = error_uri
-            if original_state is not None:
-                params["state"] = original_state
-            complete_returned_url = _append_query_params(redirect_uri, params)
-            response = RedirectResponse(url=complete_returned_url, status_code=302)
-            _clear_oauth_state_cookie(response, request, state)
-            return response
-
-        # No state — nothing to round-trip to. Show the user the error.
-        return _render_oauth_error_html(error, error_description)
 
     # 2. Neither success nor error parameters present — most likely a stray
     #    GET / dropped SSO redirect chain. Surface a 400 instead of 422.
@@ -3154,7 +3170,7 @@ async def callback(
 
     # 3. Successful authorization response.
     try:
-        encoded_state = await _load_encoded_oauth_state(request, state)  # rebind-ok: per-branch binding
+        encoded_state: Final = await _load_encoded_oauth_state(request, state)
         if encoded_state is None:
             missing_state_response: Final = _render_oauth_error_html(
                 "invalid_state",
