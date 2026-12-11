@@ -2075,13 +2075,26 @@ async def test_bedrock_batch_on_a_job_that_names_no_model_keeps_the_line_models(
     assert result.models == ["claude-sonnet-4-6", "claude-sonnet-4-6"]
 
 
+_GOVCLOUD_SONNET_4_5: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "govcloud_job",
+    (
+        {"model_arn": f"arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/{_GOVCLOUD_SONNET_4_5}"},
+        {
+            "model_arn": _GOVCLOUD_SONNET_4_5,
+            "job_arn": "arn:aws-us-gov:bedrock:us-gov-west-1:111122223333:model-invocation-job/abc123",
+        },
+    ),
+    ids=("foundation_model_arn", "plain_model_id_in_a_regional_job"),
+)
 async def test_bedrock_batch_job_in_a_region_with_its_own_price_row_prices_from_that_row(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, govcloud_job: dict[str, str]
 ) -> None:
-    model_id: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    model_id: Final = _GOVCLOUD_SONNET_4_5
     rows: Final = [_bedrock_row("claude-sonnet-4-5-20250929", 19, 5)] * 100
-    govcloud_job: Final = {"model_arn": f"arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/{model_id}"}
 
     priced_by_job: Final = await _completed_bedrock_batch(monkeypatch, rows, govcloud_job, model_name=None)
     priced_by_regional_row: Final = await _completed_bedrock_batch(

@@ -106,24 +106,35 @@ def openai_endpoint_for_bedrock_job_model(
     return "/v1/embeddings" if is_embedding_model else "/v1/chat/completions"
 
 
-def bedrock_batch_job_cost_model(batch_metadata: Mapping[str, object] | None) -> str | None:
+def _parsed_arn(value: object) -> Mapping[str, str] | None:
     from botocore.utils import ArnParser
 
+    if not isinstance(value, str) or not ArnParser.is_arn(value):
+        return None
+    return _ARN_FIELDS.validate_python(ArnParser().parse_arn(value))
+
+
+def _bedrock_cost_model_in_region(model_id: str, region: str | None) -> str:
+    regional_model: Final = f"bedrock/{region}/{model_id}"
+    return regional_model if region and is_in_cost_map(regional_model) else f"bedrock/{model_id}"
+
+
+def bedrock_batch_job_cost_model(batch_metadata: Mapping[str, object] | None) -> str | None:
     if batch_metadata is None:
         return None
     job_model: Final = batch_metadata.get("model_arn") or batch_metadata.get("modelId")
     if not isinstance(job_model, str) or not job_model:
         return None
     if not job_model.startswith("arn:"):
-        return f"bedrock/{job_model}"
-    if not ArnParser.is_arn(job_model):
+        job_arn: Final = _parsed_arn(batch_metadata.get("job_arn"))
+        return _bedrock_cost_model_in_region(job_model, None if job_arn is None else job_arn["region"])
+    arn: Final = _parsed_arn(job_model)
+    if arn is None:
         return None
-    arn: Final = _ARN_FIELDS.validate_python(ArnParser().parse_arn(job_model))
     resource_type, _, model_id = arn["resource"].partition("/")
     if resource_type not in _MODEL_NAMING_ARN_RESOURCE_TYPES or not model_id:
         return None
-    regional_model: Final = f"bedrock/{arn['region']}/{model_id}"
-    return regional_model if is_in_cost_map(regional_model) else f"bedrock/{model_id}"
+    return _bedrock_cost_model_in_region(model_id, arn["region"])
 
 
 def titan_embedding_usage_from_batch_output(model_output: Mapping[str, object]) -> Usage | None:
