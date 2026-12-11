@@ -451,6 +451,7 @@ mod tests {
             run(&format!("ALTER TABLE {table} ADD COLUMN extra int"))
                 .execute(&mut admin)
                 .await?;
+            let before = backend_pid(&pools).await?;
             let mut transaction = pools.writer().begin().await?;
             let stale = Error::from(
                 run(&select)
@@ -460,15 +461,16 @@ mod tests {
             );
             drop(transaction);
             let recycled = pools.recycle_after(&stale);
+            let replaced = backend_pid(&pools).await? != before;
             run(&select).fetch_all(pools.writer()).await?;
-            Ok::<_, Box<dyn StdError>>((stale.kind(), recycled))
+            Ok::<_, Box<dyn StdError>>((stale.kind(), recycled, replaced))
         }
         .await;
         run(&format!("DROP TABLE {table}"))
             .execute(&mut admin)
             .await?;
 
-        assert_eq!(outcome?, (ErrorKind::StalePlan, true));
+        assert_eq!(outcome?, (ErrorKind::StalePlan, true, true));
         Ok(())
     }
 
