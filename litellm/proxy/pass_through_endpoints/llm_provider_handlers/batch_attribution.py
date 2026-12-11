@@ -15,6 +15,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.safe_json_dumps import strip_null_bytes
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.types.utils import LiteLLMBatch, SpecialEnums
 
 if TYPE_CHECKING:
@@ -66,7 +67,8 @@ def request_tags_from_metadata(request_metadata: Mapping[str, object]) -> tuple[
         return tags
     key_auth_metadata: Final = request_metadata.get("user_api_key_auth_metadata")
     if isinstance(key_auth_metadata, dict):
-        return _sanitized_str_tuple(key_auth_metadata.get("tags"))
+        key_tags: Final = _sanitized_str_tuple(key_auth_metadata.get("tags"))
+        return key_tags and tuple(tag for tag in key_tags if not is_system_tag(tag))
     return None
 
 
