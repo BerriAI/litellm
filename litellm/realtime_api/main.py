@@ -18,6 +18,7 @@ from litellm.constants import (
     REALTIME_CREDENTIAL_RESOLUTION_TIMEOUT_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+    ZOOM_AI_BYOL_LLM_KEY,
     ZOOM_AI_VOICE_AGENT_URL,
     request_timeout,
 )
@@ -91,7 +92,7 @@ from ..llms.vertex_ai.realtime.transformation import (
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
 from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
-from ..llms.zoom_ai.realtime.transformation import zoom_ai_think_provider
+from ..llms.zoom_ai.realtime.transformation import ZOOM_AI_GA_ONLY_MESSAGE, zoom_ai_think_provider
 from ..utils import client as wrapper_client
 
 if TYPE_CHECKING:
@@ -266,6 +267,23 @@ def _raise_if_http_translation_rejected(custom_llm_provider: str, model: str, kw
     raise _translation_rejection_error(rejection, model, custom_llm_provider)
 
 
+async def _refuse_session(
+    websocket: "WebSocket",
+    logging_obj: LiteLLMLogging,
+    message: str,
+    error: BadRequestError,
+    *,
+    error_type: str,
+    fallback_reason: str,
+) -> None:
+    await websocket.send_text(realtime_error_event(message, error_type=error_type))
+    await websocket.close(code=1008, reason=websocket_close_reason(message, fallback=fallback_reason))
+    await logging_obj.dispatch_failure_handlers(
+        error, "".join(traceback.format_exception(error)), prefer_async_handlers=True
+    )
+    logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
+
+
 async def _refuse_translation_session(
     websocket: "WebSocket",
     rejection: _TranslationRejection,
@@ -273,12 +291,13 @@ async def _refuse_translation_session(
     model: str,
     custom_llm_provider: str,
 ) -> None:
-    message: Final = _translation_rejection_message(rejection)
-    await websocket.send_text(realtime_error_event(message, error_type=_translation_rejection_error_type(rejection)))
-    await websocket.close(code=1008, reason=websocket_close_reason(message, fallback="Translation session refused"))
-    error: Final = _translation_rejection_error(rejection, model, custom_llm_provider)
-    await logging_obj.dispatch_failure_handlers(
-        error, "".join(traceback.format_exception(error)), prefer_async_handlers=True
+    await _refuse_session(
+        websocket,
+        logging_obj,
+        _translation_rejection_message(rejection),
+        _translation_rejection_error(rejection, model, custom_llm_provider),
+        error_type=_translation_rejection_error_type(rejection),
+        fallback_reason="Translation session refused",
     )
 
 
@@ -969,6 +988,48 @@ async def live_session_upstream(deployment_params: Mapping[str, object]) -> tupl
     )
 
 
+async def _zoom_ai_realtime(
+    websocket: "WebSocket",
+    logging_obj: LiteLLMLogging,
+    model: str,
+    deployment_params: Mapping[str, object],
+    *,
+    api_base: str | None,
+    api_key: str | None,
+    timeout: float | None,
+    query_params: RealtimeQueryParams | None,
+    user_api_key_dict: object | None,
+    litellm_metadata: Mapping[str, object],
+    drop_params: bool,
+) -> None:
+    if client_sent_openai_beta_realtime_header(websocket):
+        await _refuse_session(
+            websocket,
+            logging_obj,
+            ZOOM_AI_GA_ONLY_MESSAGE,
+            BadRequestError(message=ZOOM_AI_GA_ONLY_MESSAGE, model=model, llm_provider="zoom_ai"),
+            error_type="invalid_request_error",
+            fallback_reason="Zoom AI Voice Agent supports only the GA realtime protocol",
+        )
+        return
+    think_provider: Final = zoom_ai_think_provider(model, deployment_params)
+    if think_provider is not None:
+        logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = think_provider.cost_map_name()
+    await ZoomAIRealtime(think_provider=think_provider).async_realtime(
+        model=model,
+        websocket=websocket,
+        logging_obj=logging_obj,
+        api_base=api_base or ZOOM_AI_VOICE_AGENT_URL,
+        api_key=api_key,
+        client=None,
+        timeout=timeout,
+        query_params=query_params,
+        user_api_key_dict=user_api_key_dict,
+        litellm_metadata=litellm_metadata,
+        drop_params=drop_params,
+    )
+
+
 @wrapper_client
 async def _arealtime(
     model: str,
@@ -1038,7 +1099,6 @@ async def _arealtime(
         await _refuse_translation_session(
             websocket, translation_rejection, litellm_logging_obj, model, _custom_llm_provider
         )
-        litellm_logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
         return
 
     deployment_params: Final = _OBJECT_MAPPING.validate_python(kwargs)
@@ -1207,17 +1267,13 @@ async def _arealtime(
             litellm_metadata=session_litellm_metadata,
         )
     elif _custom_llm_provider == "zoom_ai":
-        if client_sent_openai_beta_realtime_header(websocket):
-            raise ValueError(
-                "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header"
-            )
-        await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, deployment_params)).async_realtime(
-            model=model,
-            websocket=websocket,
-            logging_obj=litellm_logging_obj,
-            api_base=api_base or ZOOM_AI_VOICE_AGENT_URL,
+        await _zoom_ai_realtime(
+            websocket,
+            litellm_logging_obj,
+            model,
+            deployment_params,
+            api_base=api_base,
             api_key=dynamic_api_key,
-            client=None,
             timeout=timeout,
             query_params=upstream_query_params,
             user_api_key_dict=kwargs.get("user_api_key_dict"),

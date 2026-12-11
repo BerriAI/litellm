@@ -1,6 +1,6 @@
 """Zoom AI Voice Agent on the `/v1/realtime` endpoint. This requires websockets and runs only on the LiteLLM Proxy."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.constants import REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES, ZOOM_AI_VOICE_AGENT_URL
@@ -62,13 +62,17 @@ class ZoomAIRealtime(OpenAIRealtime):
             return await _zoom_accepts_think_provider(self._wrap_backend(zoom, drop_params=False))
 
 
+def _refusal_reason(error_event: Mapping[str, object]) -> object:
+    return (as_str_mapping(error_event.get("error")) or {}).get("message") or "Zoom gave no reason"
+
+
 async def _zoom_accepts_think_provider(zoom: RealtimeBackend) -> bool:
     await zoom.send(_TEXT_ONLY_SESSION_UPDATE)
     while True:
         match as_str_mapping(loads_json_object(await zoom.recv())) or {}:
             case {"type": "session.updated"}:
                 return True
-            case {"type": "error", "error": {"message": str(message)}}:
-                raise ValueError(f"Zoom refused the deployment's byol_* LLM: {message}")
+            case {"type": "error"} as error_event:
+                raise ValueError(f"Zoom refused the deployment's byol_* LLM: {_refusal_reason(error_event)}")
             case _:
                 continue

@@ -14,6 +14,7 @@ from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    ZOOM_AI_BYOL_LLM_KEY,
 )
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
@@ -440,6 +441,18 @@ def _xai_metered_usage(litellm_logging_obj: LitellmLoggingObject | None) -> Real
     return usage if isinstance(usage, RealtimeMeteredUsage) else None
 
 
+def _zoom_ai_byol_llm(
+    custom_llm_provider: str, litellm_logging_obj: LitellmLoggingObject | None
+) -> tuple[str, str] | None:
+    if custom_llm_provider != LlmProviders.ZOOM_AI.value or litellm_logging_obj is None:
+        return None
+    byol_llm: Final = litellm_logging_obj.model_call_details.get(ZOOM_AI_BYOL_LLM_KEY)
+    if not isinstance(byol_llm, str):
+        return None
+    provider, _, model = byol_llm.partition("/")
+    return provider, model
+
+
 def _live_response_token_costs(
     response: _LiveResponsePayload,
     custom_llm_provider: str,
@@ -579,6 +592,7 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
+    zoom_ai_byol_llm: Final = _zoom_ai_byol_llm(custom_llm_provider, litellm_logging_obj)
     input_cost_per_token, output_cost_per_token = (
         generic_cost_per_token(
             model=litellm_model_name,
@@ -588,6 +602,13 @@ def handle_realtime_stream_cost_calculation(
             model_info=token_model_info,
         )
         if token_model_info is not None
+        else _first_priced_realtime_token_costs(
+            potential_model_names=(zoom_ai_byol_llm[1],),
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=zoom_ai_byol_llm[0],
+            data_residency=None,
+        )
+        if zoom_ai_byol_llm is not None
         else _first_priced_realtime_token_costs(
             potential_model_names=potential_model_names,
             combined_usage_object=combined_usage_object,

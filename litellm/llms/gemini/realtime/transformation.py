@@ -15,6 +15,7 @@ from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
@@ -95,10 +96,6 @@ _NO_COST_MAP_ROW: Final[Mapping[str, object]] = MappingProxyType({})
 _GEMINI_LIVE_RESPONSE_MODALITIES: Final = frozenset({"TEXT", "AUDIO"})
 _GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES: Final = _GEMINI_LIVE_RESPONSE_MODALITIES | {"VIDEO"}
 
-
-OPENAI_STOCK_REALTIME_VOICES: Final[frozenset[str]] = frozenset(
-    {"alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"}
-)
 
 # Per https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api/configure-language-voice (2026-10-28)
 GEMINI_LIVE_DOCUMENTED_VOICES: Final[frozenset[str]] = frozenset(

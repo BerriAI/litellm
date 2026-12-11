@@ -99,6 +99,7 @@ async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deploym
         {
             "type": "session.update",
             "session": {
+                "listen": {"format": {"type": "pcm16", "rate": 24000}},
                 "think": {"provider": {"type": "openai", "model": "gpt-5.5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}},
                 "speak": {},
             },
@@ -119,7 +120,7 @@ async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deploym
 
 
 @pytest.mark.asyncio
-async def test_a_beta_client_is_refused_before_a_zoom_session_opens() -> None:
+async def test_a_beta_client_gets_an_invalid_request_error_and_close_1008_before_a_zoom_session_opens() -> None:
     voice_agent: Final = _FakeVoiceAgent()
     client: Final = MagicMock(
         scope={"headers": [(b"openai-beta", b"realtime=v1")]},
@@ -140,9 +141,16 @@ async def test_a_beta_client_is_refused_before_a_zoom_session_opens() -> None:
                 }
             ]
         )
-        with pytest.raises(ValueError, match="supports only the GA realtime protocol"):
-            await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
+        await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
 
+    assert _JSON.validate_json(client.send_text.await_args.args[0]) == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header",
+        },
+    }
+    assert client.close.await_args.kwargs["code"] == 1008
     assert voice_agent.handshakes == []
 
 
@@ -186,6 +194,7 @@ async def test_a_byol_health_check_passes_once_zoom_accepts_the_deployment_llm()
         {
             "type": "session.update",
             "session": {
+                "listen": {"format": {"type": "pcm16", "rate": 24000}},
                 "think": {
                     "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
                 },
@@ -212,6 +221,24 @@ async def test_a_byol_health_check_fails_with_zoom_reason_when_zoom_refuses_the_
                 api_key="<ZOOM_KEY>",
                 api_base=_voice_agent_url(server),
                 model_params=_BYOL_PARAMS,
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_byol_health_check_fails_at_once_when_zoom_refuses_without_a_reason() -> None:
+    voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "error", "error": {"type": "server_error"}})
+
+    async with voice_agent.serve() as server:
+        with pytest.raises(ValueError, match="Zoom refused the deployment's byol_\\* LLM: Zoom gave no reason"):
+            await asyncio.wait_for(
+                realtime_health_check(
+                    model="voice-agent-byol",
+                    custom_llm_provider="zoom_ai",
+                    api_key="<ZOOM_KEY>",
+                    api_base=_voice_agent_url(server),
+                    model_params=_BYOL_PARAMS,
+                ),
+                timeout=5,
             )
 
 

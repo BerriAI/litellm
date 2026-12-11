@@ -5,7 +5,8 @@ https://developers.zoom.us/docs/ai-services/voice-agent/live-mode/
 """
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from functools import reduce
 from types import MappingProxyType, TracebackType
 from typing import Final, Literal
@@ -13,6 +14,7 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_logger
+from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, without
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
@@ -20,6 +22,9 @@ from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
 ZOOM_AI_VOICE_AGENT_SUBPROTOCOL: Final = "voice-agent.zoom.v2"
 ZOOM_AI_VOICE_AGENT_MODEL: Final = "voice-agent"
 ZOOM_AI_VOICE_AGENT_BYOL_MODEL: Final = "voice-agent-byol"
+ZOOM_AI_GA_ONLY_MESSAGE: Final = (
+    "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header"
+)
 
 _GA_TO_ZOOM_THINK_FIELDS: Final = MappingProxyType(
     {
@@ -30,23 +35,11 @@ _GA_TO_ZOOM_THINK_FIELDS: Final = MappingProxyType(
     }
 )
 _TURN_DETECTION_SWITCHES: Final = ("create_response", "interrupt_response")
-_SETTINGS_ZOOM_CANNOT_HONOR: Final = (
-    (("audio", "input", "turn_detection", "type"), (None, "server_vad")),
-    (("audio", "output", "speed"), (None, 1.0)),
-    (("truncation",), (None, "auto")),
-    (("prompt",), (None,)),
-)
-_SETTINGS_ZOOM_CHOOSES_ITSELF: Final = (
-    ("audio", "input", "noise_reduction"),
-    ("audio", "input", "transcription", "model"),
-    ("audio", "input", "transcription", "prompt"),
-    *(
-        ("audio", "input", "turn_detection", knob)
-        for knob in ("threshold", "prefix_padding_ms", "silence_duration_ms", "idle_timeout_ms", "eagerness")
-    ),
-)
 _GA_PCM: Final = "audio/pcm"
+_GA_PCM_RATE: Final = 24000
 _ZOOM_PCM: Final = "pcm16"
+_ZOOM_OUTPUT_RATE: Final = 16000
+_UNSET: Final = object()
 
 
 class ZoomAIThinkProvider(BaseModel):
@@ -57,6 +50,9 @@ class ZoomAIThinkProvider(BaseModel):
     type: Literal["openai", "anthropic"] = Field(validation_alias="byol_provider")
     model: str = Field(validation_alias="byol_model")
     api_key: SecretStr = Field(validation_alias="byol_api_key")
+
+    def cost_map_name(self) -> str:
+        return f"{self.type}/{self.model}"
 
     def session_field(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -107,43 +103,114 @@ def _audio_format(
 
 
 def _setting(session: Mapping[str, object], path: tuple[str, ...]) -> object:
-    return reduce(lambda node, key: (as_str_mapping(node) or {}).get(key), path, session)
+    return reduce(lambda node, key: (as_str_mapping(node) or {}).get(key, _UNSET), path, session)
 
 
-def _refuse_settings_zoom_cannot_honor(session: Mapping[str, object]) -> None:
-    refused: Final = next(
-        (path for path, honored in _SETTINGS_ZOOM_CANNOT_HONOR if _setting(session, path) not in honored), None
+def _with_setting(session: Mapping[str, object], path: tuple[str, ...], value: object) -> Mapping[str, object]:
+    key: Final = path[0]
+    if len(path) == 1:
+        return without(session, key) if value is _UNSET else MappingProxyType({**session, key: value})
+    child: Final = as_str_mapping(session.get(key))
+    return session if child is None else MappingProxyType({**session, key: _with_setting(child, path[1:], value)})
+
+
+def _unset_or(*honored: object) -> Callable[[object], bool]:
+    return lambda value: value is _UNSET or value in honored
+
+
+def _zoom_can_listen(audio_format: object) -> bool:
+    return audio_format in (_UNSET, None) or (as_str_mapping(audio_format) or {}).get("type") == _GA_PCM
+
+
+def _zoom_can_speak(audio_format: object) -> bool:
+    if audio_format in (_UNSET, None):
+        return True
+    ga_format: Final = as_str_mapping(audio_format) or {}
+    return ga_format.get("type") == _GA_PCM and ga_format.get("rate") == _ZOOM_OUTPUT_RATE
+
+
+def _not_an_openai_voice(voice: object) -> bool:
+    return not (isinstance(voice, str) and voice.lower() in OPENAI_STOCK_REALTIME_VOICES)
+
+
+@dataclass(frozen=True, slots=True)
+class _ZoomSetting:
+    path: tuple[str, ...]
+    honored: Callable[[object], bool]
+    under_drop_params: object = _UNSET
+
+
+_TURN_DETECTION: Final = ("audio", "input", "turn_detection")
+_OPENAI_TURN_DETECTION_DEFAULTS: Final = MappingProxyType(
+    {
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": 500,
+        "idle_timeout_ms": None,
+        "eagerness": "auto",
+    }
+)
+_ZOOM_SETTINGS: Final = (
+    _ZoomSetting(("audio", "input", "format"), _zoom_can_listen),
+    _ZoomSetting(("audio", "input", "noise_reduction"), _unset_or(None)),
+    _ZoomSetting(("audio", "input", "transcription", "model"), _unset_or(None)),
+    _ZoomSetting(("audio", "input", "transcription", "prompt"), _unset_or(None, "")),
+    _ZoomSetting(
+        _TURN_DETECTION,
+        lambda turn_detection: turn_detection is not None,
+        under_drop_params=MappingProxyType(dict.fromkeys(_TURN_DETECTION_SWITCHES, False)),
+    ),
+    _ZoomSetting((*_TURN_DETECTION, "type"), _unset_or(None, "server_vad")),
+    *(
+        _ZoomSetting((*_TURN_DETECTION, knob), _unset_or(None, default))
+        for knob, default in _OPENAI_TURN_DETECTION_DEFAULTS.items()
+    ),
+    _ZoomSetting(("audio", "output", "format"), _zoom_can_speak),
+    _ZoomSetting(("audio", "output", "voice"), _not_an_openai_voice),
+    _ZoomSetting(("audio", "output", "speed"), _unset_or(None, 1.0)),
+    _ZoomSetting(("truncation",), _unset_or(None, "auto")),
+    _ZoomSetting(("prompt",), _unset_or(None)),
+    _ZoomSetting(("tracing",), _unset_or(None)),
+    _ZoomSetting(("include",), _unset_or(None, [])),
+)
+
+
+def zoom_honored_session(session: Mapping[str, object], *, drop_params: bool) -> Mapping[str, object]:
+    """The session with every setting Zoom cannot honor refused, or with drop_params, dropped"""
+    unhonored: Final = tuple(
+        setting for setting in _ZOOM_SETTINGS if not setting.honored(_setting(session, setting.path))
     )
-    if refused is not None:
+    if not unhonored:
+        return session
+    names: Final = ", ".join(f"session.{'.'.join(setting.path)}" for setting in unhonored)
+    if not drop_params:
         raise RealtimeTranscriptionProtocolError(
-            f"Zoom AI Voice Agent cannot honor session.{'.'.join(refused)}. Set drop_params to drop it instead"
+            f"Zoom AI Voice Agent cannot honor {names}. Set drop_params to drop unsupported settings instead"
         )
+    verbose_logger.debug("Zoom AI Voice Agent: drop_params dropped %s", names)
+    return reduce(
+        lambda honored, setting: _with_setting(honored, setting.path, setting.under_drop_params), unhonored, session
+    )
 
 
-def _zoom_turn_detection(audio_input: Mapping[str, object]) -> Mapping[str, object] | None:
-    if "turn_detection" not in audio_input:
-        return None
-    turn_detection: Final = as_str_mapping(audio_input["turn_detection"])
+def _zoom_turn_detection(audio_input: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    turn_detection: Final = _child(audio_input, "turn_detection")
     if turn_detection is None:
-        # GA `null` turns server VAD off. Zoom always runs its own, so the closest match is to stop it
-        # answering and interrupting on its own
-        return MappingProxyType(dict.fromkeys(_TURN_DETECTION_SWITCHES, False))
+        return None
     return _present((switch, turn_detection.get(switch)) for switch in _TURN_DETECTION_SWITCHES) or None
 
 
-def _zoom_listen(audio_input: Mapping[str, object] | None) -> Mapping[str, object] | None:
-    if audio_input is None:
-        return None
+def _zoom_listen(audio_input: Mapping[str, object] | None, input_format: Mapping[str, object]) -> Mapping[str, object]:
     language: Final = (_child(audio_input, "transcription") or {}).get("language")
-    return (
-        _present(
+    return _present(
+        (
             (
-                ("format", _audio_format(_child(audio_input, "format"), from_type=_GA_PCM, to_type=_ZOOM_PCM)),
-                ("transcription", MappingProxyType({"language": language}) if isinstance(language, str) else None),
-                ("turn_detection", _zoom_turn_detection(audio_input)),
-            )
+                "format",
+                MappingProxyType({**input_format, "type": _ZOOM_PCM, "rate": input_format.get("rate") or _GA_PCM_RATE}),
+            ),
+            ("transcription", MappingProxyType({"language": language}) if isinstance(language, str) else None),
+            ("turn_detection", _zoom_turn_detection(audio_input)),
         )
-        or None
     )
 
 
@@ -157,17 +224,20 @@ def _zoom_speak(audio_output: Mapping[str, object] | None) -> Mapping[str, objec
 
 
 def zoom_session(
-    session: Mapping[str, object], *, text_only: bool, think_provider: Mapping[str, object] | None = None
+    session: Mapping[str, object],
+    *,
+    input_format: Mapping[str, object],
+    text_only: bool,
+    think_provider: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
-    """A GA session as a Zoom session. Zoom turns speech back on for any update without `speak: null`"""
+    """A GA session Zoom can honor as a Zoom session. Zoom turns speech back on for any update without `speak: null`"""
     audio: Final = _child(session, "audio")
-    listen: Final = _zoom_listen(_child(audio, "input"))
     think: Final = _present(
         (*((zoom, session.get(ga)) for ga, zoom in _GA_TO_ZOOM_THINK_FIELDS.items()), ("provider", think_provider))
     )
     return MappingProxyType(
         {
-            **({} if listen is None else {"listen": listen}),
+            "listen": _zoom_listen(_child(audio, "input"), input_format),
             "think": think,
             "speak": None if text_only else _zoom_speak(_child(audio, "output")),
         }
@@ -248,8 +318,9 @@ class ZoomAIVoiceAgentBackend:
         self._think_provider: Final = think_provider
         self._drop_params: Final = drop_params
         self._model: Final = ZOOM_AI_VOICE_AGENT_MODEL if think_provider is None else ZOOM_AI_VOICE_AGENT_BYOL_MODEL
-        self._session_started = False
-        self._think_provider_accepted = False
+        self._session_accepted = False
+        self._session_update_pending = False
+        self._input_format: Mapping[str, object] = MappingProxyType({"type": _GA_PCM, "rate": _GA_PCM_RATE})
         self._text_only = False
 
     async def __aenter__(self) -> "ZoomAIVoiceAgentBackend":
@@ -272,7 +343,7 @@ class ZoomAIVoiceAgentBackend:
         if event.get("type") == "session.update":
             await self._send_session_update(event)
             return
-        if not self._session_started:
+        if not self._session_accepted and not self._session_update_pending:
             await self._send_session_update({"type": "session.update"})
         if self._drop_params and event.get("type") == "response.create" and "response" in event:
             await self._backend.send(_json(without(event, "response")))
@@ -280,26 +351,23 @@ class ZoomAIVoiceAgentBackend:
         await self._backend.send(message)
 
     async def _send_session_update(self, event: Mapping[str, object]) -> None:
-        session: Final = as_str_mapping(event.get("session")) or {}
-        if not self._drop_params:
-            _refuse_settings_zoom_cannot_honor(session)
-        ignored: Final = tuple(".".join(path) for path in _SETTINGS_ZOOM_CHOOSES_ITSELF if _setting(session, path))
-        if ignored:
-            verbose_logger.warning("Zoom AI Voice Agent: ignoring settings Zoom chooses itself %s", ignored)
+        session: Final = zoom_honored_session(as_str_mapping(event.get("session")) or {}, drop_params=self._drop_params)
         text_only: Final = (
             session["output_modalities"] == ["text"] if "output_modalities" in session else self._text_only
         )
+        input_format: Final = as_str_mapping(_setting(session, ("audio", "input", "format"))) or self._input_format
         think_provider: Final = (
-            None
-            if self._think_provider_accepted or self._think_provider is None
-            else self._think_provider.session_field()
+            None if self._session_accepted or self._think_provider is None else self._think_provider.session_field()
         )
         zoom_event: Final = {
             **event,
-            "session": zoom_session(session, text_only=text_only, think_provider=think_provider),
+            "session": zoom_session(
+                session, input_format=input_format, text_only=text_only, think_provider=think_provider
+            ),
         }
         self._text_only = text_only
-        self._session_started = True
+        self._input_format = input_format
+        self._session_update_pending = True
         await self._backend.send(_json(zoom_event))
 
     async def recv(self, decode: bool | None = None) -> str | bytes:
@@ -308,6 +376,12 @@ class ZoomAIVoiceAgentBackend:
         if event is None:
             return message
         ga_event: Final = ga_server_event(event, self._model)
-        if ga_event.get("type") == "session.updated":
-            self._think_provider_accepted = True
+        match ga_event.get("type"):
+            case "session.updated":
+                self._session_accepted = True
+                self._session_update_pending = False
+            case "error":
+                self._session_update_pending = False
+            case _:
+                pass
         return message if ga_event is event else _json(ga_event)

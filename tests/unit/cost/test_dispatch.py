@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
-from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY
+from litellm.constants import REALTIME_METERED_USAGE_KEY, REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY, ZOOM_AI_BYOL_LLM_KEY
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
@@ -13298,6 +13298,35 @@ def test_zoom_ai_voice_agent_bills_the_tier_the_session_reports(_local_model_cos
     )
 
     assert cost == pytest.approx(90 * byol_rate)
+
+
+def test_zoom_ai_byol_session_also_bills_the_llm_tokens_at_the_byol_model_rates(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "byol-test-llm",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06},
+    )
+    litellm.get_model_info.cache_clear()
+    start_time: Final = datetime.datetime(2025, 1, 1)
+    logging_obj: Final = _live_logging_object(start_time, start_time + datetime.timedelta(seconds=90))
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = "openai/byol-test-llm"
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent-byol"}},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 36, "output_tokens": 12}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=36, completion_tokens=12, total_tokens=48),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert cost == pytest.approx(
+        90 * litellm.model_cost["zoom_ai/voice-agent-byol"]["input_cost_per_second"] + 36 * 1e-06 + 12 * 4e-06
+    )
 
 
 def test_xai_realtime_missing_rates_bills_nothing(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
