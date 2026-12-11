@@ -74,7 +74,7 @@ def make_sync_call(
             response=err.response,
         ) from err
 
-    if response.status_code != 200:
+    if not response.is_success:
         raise BedrockError(
             status_code=response.status_code,
             message=str(response.read()),
