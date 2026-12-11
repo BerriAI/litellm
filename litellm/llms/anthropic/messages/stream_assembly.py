@@ -1,6 +1,8 @@
 import codecs
 import json
-from collections.abc import Mapping, Sequence
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType
@@ -792,7 +794,7 @@ def anthropic_sse_unfinished_blocks(all_chunks: Sequence[object]) -> Mapping[int
 def _content_events_before_upstream_error(
     sse_stream: str, events: Sequence[Mapping[str, object]]
 ) -> Sequence[Mapping[str, object]]:
-    """The stream's events minus its upstream ``error`` and every cut-off block assembly cannot read.
+    """The stream's events in block order minus its upstream ``error`` and every cut-off block assembly cannot read.
 
     A cut-off text block is still text the client was sent, so it stays. A cut-off tool call's
     input is a JSON prefix, and a cut-off thinking block has no signature, so neither is a block the
@@ -800,8 +802,9 @@ def _content_events_before_upstream_error(
     """
     if not _error_events(sse_stream):
         return events
-    cut_off: Final = _cut_off_blocks(events)
-    return tuple(event for event in events if _is_read_before_upstream_error(event, cut_off))
+    in_block_order: Final = tuple(item for item in _items_in_block_order(events) if isinstance(item, Mapping))
+    cut_off: Final = _cut_off_blocks(in_block_order)
+    return tuple(event for event in in_block_order if _is_read_before_upstream_error(event, cut_off))
 
 
 def _cut_off_blocks(events: Sequence[Mapping[str, object]]) -> frozenset[int]:
@@ -813,17 +816,22 @@ def _is_read_before_upstream_error(event: Mapping[str, object], cut_off: frozens
 
 
 def _content_items_before_upstream_error(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
-    cut_off: Final = _cut_off_blocks(tuple(item for item in items if isinstance(item, Mapping)))
+    in_block_order: Final = _items_in_block_order(items)
+    cut_off: Final = _cut_off_blocks(tuple(item for item in in_block_order if isinstance(item, Mapping)))
     return tuple(
-        item for item in items if isinstance(item, _UnappliedFrame) or _is_read_before_upstream_error(item, cut_off)
+        item
+        for item in in_block_order
+        if isinstance(item, _UnappliedFrame) or _is_read_before_upstream_error(item, cut_off)
     )
 
 
-def _streamed_input_index(event: Mapping[str, object]) -> int | None:
-    delta: Final = as_str_mapping(event.get("delta")) if event.get("type") == "content_block_delta" else None
-    if delta is None or delta.get("type") != "input_json_delta" or not delta.get("partial_json"):
-        return None
-    return _block_index(event)
+def _streams_input(item: _StreamItem) -> bool:
+    delta: Final = (
+        as_str_mapping(item.get("delta"))
+        if isinstance(item, Mapping) and item.get("type") == "content_block_delta"
+        else None
+    )
+    return delta is not None and delta.get("type") == "input_json_delta" and bool(delta.get("partial_json"))
 
 
 def _started_tool_use(event: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -831,9 +839,7 @@ def _started_tool_use(event: Mapping[str, object]) -> Mapping[str, object] | Non
     return block if block is not None and block.get("type") == "tool_use" else None
 
 
-def _with_tool_input_as_delta(
-    event: Mapping[str, object], streamed_input_indexes: frozenset[int]
-) -> tuple[Mapping[str, object], ...]:
+def _with_tool_input_as_delta(event: Mapping[str, object], streams_input: bool) -> tuple[Mapping[str, object], ...]:
     """A tool call's start event, with the input it carries moved into the delta assembly reads input from.
 
     A client takes a ``tool_use`` start's ``input`` as the call's input unless input deltas replace it.
@@ -843,24 +849,22 @@ def _with_tool_input_as_delta(
     if block is None or not tool_input:
         return (event,)
     start: Final = {**event, "content_block": {**block, "input": dict[str, object]()}}
-    if _block_index(event) in streamed_input_indexes:
+    if streams_input:
         return (start,)
     input_delta: Final = {"type": "input_json_delta", "partial_json": json.dumps(tool_input)}
     return start, {"type": "content_block_delta", "index": event.get("index"), "delta": input_delta}
 
 
-def _streamed_input_indexes(events: Sequence[Mapping[str, object]]) -> frozenset[int]:
-    return frozenset(index for event in events if (index := _streamed_input_index(event)) is not None)
-
-
 _BLOCK_EVENT_TYPES: Final = frozenset({"content_block_start", "content_block_delta", "content_block_stop"})
 
 
-def _positions_by_block(events: Sequence[Mapping[str, object]], event_type: str) -> Mapping[int, tuple[int, ...]]:
+def _positions_by_block(events: Sequence[_StreamItem], event_type: str) -> Mapping[int, tuple[int, ...]]:
     indexed: Final = sorted(
         (index, position)
         for position, event in enumerate(events)
-        if event.get("type") == event_type and (index := _block_index(event)) is not None
+        if not isinstance(event, _UnappliedFrame)
+        and event.get("type") == event_type
+        and (index := _block_index(event)) is not None
     )
     return MappingProxyType(
         {
@@ -919,27 +923,107 @@ _BLOCK_CONTENT_EVENT_TYPES: Final = frozenset({"content_block_delta", "content_b
 
 
 def _event_type(item: _StreamItem) -> object:
-    return item.get("type") if isinstance(item, Mapping) else None
+    return None if isinstance(item, _UnappliedFrame) else item.get("type")
 
 
-def _block_order_key(starts: Sequence[int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
-    """Sorts a delta or stop right after the start of the block at its ``index``, as both Anthropic SDKs apply it."""
+def _block_order_key(block_start: Callable[[int, int], int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
     index: Final = (
         item.get("index") if isinstance(item, Mapping) and _event_type(item) in _BLOCK_CONTENT_EVENT_TYPES else None
     )
-    block_start: Final = starts[index] if type(index) is int and 0 <= index < len(starts) else position
-    return min(block_start, position), _event_type(item) == "content_block_stop", position
+    start: Final = block_start(index, position) if type(index) is int else position
+    return min(start, position), _event_type(item) == "content_block_stop", position
 
 
-def _in_block_order(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
+def _last_start_before(index_starts: Sequence[int], position: int) -> int | None:
+    started: Final = bisect_left(index_starts, position)
+    return index_starts[started - 1] if started else None
+
+
+def _start_of_its_block(index_starts: Sequence[int], index_stops: Sequence[int], position: int) -> int | None:
+    stop_number: Final = bisect_left(index_stops, position)
+    is_a_stop: Final = stop_number < len(index_stops) and index_stops[stop_number] == position
+    stopped_start: Final = index_starts[stop_number] if is_a_stop and stop_number < len(index_starts) else position
+    return stopped_start if stopped_start < position else _last_start_before(index_starts, position)
+
+
+def _numbered(item: _StreamItem, number: int | None) -> _StreamItem:
+    if number is None or not isinstance(item, Mapping) or item.get("type") not in _BLOCK_EVENT_TYPES:
+        return item
+    return {**item, "index": number}
+
+
+def _is_read_by_start(
+    items: Sequence[_StreamItem],
+    starts_by_index: Mapping[int, tuple[int, ...]],
+    stops_by_index: Mapping[int, tuple[int, ...]],
+) -> bool:
+    deltas_by_index: Final = _positions_by_block(items, "content_block_delta")
+    every_index_started: Final = (deltas_by_index.keys() | stops_by_index.keys()) <= starts_by_index.keys()
+    return every_index_started or any(
+        any(delta > index_stops[0] for delta in deltas_by_index.get(index, ()))
+        for index, index_stops in stops_by_index.items()
+    )
+
+
+def _in_block_order(items: Sequence[_StreamItem]) -> tuple[tuple[int, _StreamItem], ...]:
+    """The items with each delta and stop right after the start of its block, each beside the position of its block.
+
+    A delta or stop is of the block at the list position its ``index`` names, as both Anthropic SDKs apply it. In a
+    stream that starts an index twice, a delta is of the block that last started at its ``index`` before it, the n-th
+    stop at an ``index`` stops the n-th block started there, and an event at an index no block started at is of the
+    block at that list position. The stream numbers its blocks by list position instead when it sends an event at an
+    index no block started at and reading it by list position sends no block a delta after that block stops. When
+    every delta and stop is of a block started before it, the blocks are numbered in the order they start. Otherwise
+    every item keeps its ``index``, and the block beside it is the first one started at that ``index``.
+    """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
-    ordered: Final = sorted(enumerate(items), key=lambda positioned: _block_order_key(starts, *positioned))
-    return tuple(item for _, item in ordered)
+    starts_by_index: Final = _positions_by_block(items, "content_block_start")
+    stops_by_index: Final = _positions_by_block(items, "content_block_stop")
+    restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
+    names_blocks_by_start: Final = restarts_an_index and _is_read_by_start(items, starts_by_index, stops_by_index)
+
+    def started_at_its_index(position: int, item: _StreamItem) -> int:
+        index: Final = (
+            _block_index(item)
+            if isinstance(item, Mapping) and _event_type(item) in _BLOCK_CONTENT_EVENT_TYPES
+            else None
+        )
+        index_starts: Final = starts_by_index.get(index, ()) if index is not None else ()
+        return index_starts[0] if index_starts else position
+
+    def block_start(index: int, position: int) -> int:
+        listed_start: Final = starts[index] if 0 <= index < len(starts) else position
+        own_start: Final = (
+            _start_of_its_block(starts_by_index.get(index, ()), stops_by_index.get(index, ()), position)
+            if names_blocks_by_start
+            else None
+        )
+        return listed_start if own_start is None else own_start
+
+    ordered: Final = sorted(
+        ((_block_order_key(block_start, position, item), item) for position, item in enumerate(items)),
+        key=lambda keyed: keyed[0],
+    )
+    block_numbers: Final = MappingProxyType({start: number for number, start in enumerate(starts)})
+    if all(block in block_numbers for (block, _, _), item in ordered if _event_type(item) in _BLOCK_EVENT_TYPES):
+        return tuple((block, _numbered(item, block_numbers.get(block))) for (block, _, _), item in ordered)
+    return tuple((started_at_its_index(position, item), item) for (_, _, position), item in ordered)
+
+
+def _items_in_block_order(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
+    return tuple(item for _, item in _in_block_order(items))
+
+
+def _block_indexes(events: Sequence[Mapping[str, object]], event_type: str) -> Iterator[int]:
+    return (index for event in events if event.get("type") == event_type and (index := _block_index(event)) is not None)
 
 
 def _with_every_block_stopped(events: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
     """The events plus a stop for each unstopped block, since assembly records a hosted call only at its stop."""
-    return (*events, *({"type": "content_block_stop", "index": index} for index in _unfinished_blocks(events)))
+    unstopped: Final = Counter(_block_indexes(events, "content_block_start")) - Counter(
+        _block_indexes(events, "content_block_stop")
+    )
+    return (*events, *({"type": "content_block_stop", "index": index} for index in sorted(unstopped.elements())))
 
 
 def _as_the_sdks_apply(item: _StreamItem) -> _StreamItem:
@@ -948,8 +1032,8 @@ def _as_the_sdks_apply(item: _StreamItem) -> _StreamItem:
     return _without_the_typescript_sdk_input_buffer(_delta_as_its_type_reads(item))
 
 
-def _with_its_input_as_delta(item: _StreamItem, streamed_input_indexes: frozenset[int]) -> tuple[_StreamItem, ...]:
-    return (item,) if isinstance(item, _UnappliedFrame) else _with_tool_input_as_delta(item, streamed_input_indexes)
+def _with_its_input_as_delta(item: _StreamItem, streams_input: bool) -> tuple[_StreamItem, ...]:
+    return (item,) if isinstance(item, _UnappliedFrame) else _with_tool_input_as_delta(item, streams_input)
 
 
 def _sse_frame_text(item: _StreamItem) -> str:
@@ -959,12 +1043,10 @@ def _sse_frame_text(item: _StreamItem) -> str:
 
 
 def _canonical_sse_frames(items: Sequence[_StreamItem]) -> tuple[str, ...]:
-    sdk_items: Final = tuple(_as_the_sdks_apply(item) for item in _in_block_order(items))
-    streamed_input_indexes: Final = _streamed_input_indexes(
-        tuple(item for item in sdk_items if isinstance(item, Mapping))
-    )
+    sdk_items: Final = tuple((block, _as_the_sdks_apply(item)) for block, item in _in_block_order(items))
+    blocks_streaming_input: Final = frozenset(block for block, item in sdk_items if _streams_input(item))
     canonical_items: Final = chain.from_iterable(
-        _with_its_input_as_delta(item, streamed_input_indexes) for item in sdk_items
+        _with_its_input_as_delta(item, block in blocks_streaming_input) for block, item in sdk_items
     )
     return tuple(_sse_frame_text(item) for item in canonical_items)
 
@@ -973,8 +1055,9 @@ def anthropic_sse_frames_as_read(all_chunks: Sequence[object]) -> tuple[bytes, .
     """The stream as assembly reads it, one ``event:`` and one ``data:`` line a frame, each block's events together.
 
     Every field the upstream sent stays except a ``__json_buf`` the TypeScript SDK would read as tool input, and a
-    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. A stream an upstream ``error`` event
-    ended keeps what assembly reads through the failure and then ends with that error, as
+    frame no client applies, like an unknown event or ``[DONE]``, stays as sent. When every delta and stop is of a
+    block started before it, the blocks are numbered 0, 1, 2 and so on in the order they start. A stream an upstream
+    ``error`` event ended keeps what assembly reads through the failure and then ends with that error, as
     ``anthropic_sse_error_events`` gives it.
     """
     sse_stream: Final = _joined_sse_stream(all_chunks)

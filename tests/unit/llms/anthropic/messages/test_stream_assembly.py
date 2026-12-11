@@ -1,4 +1,5 @@
 import json
+from itertools import chain
 from typing import Final
 
 import pytest
@@ -639,7 +640,7 @@ def test_overlapped_blocks_read_alike_and_assemble_by_index(chunks: tuple[bytes,
     ]
 
 
-def test_a_delta_at_a_reused_index_assembles_onto_the_block_at_that_list_position_as_the_sdks_apply_it():
+def test_a_delta_at_a_restarted_index_assembles_onto_the_block_that_last_started_there():
     assembled: Final = assemble_anthropic_sse_stream(
         _message(
             _block_start(0, _TEXT_BLOCK),
@@ -654,7 +655,140 @@ def test_a_delta_at_a_reused_index_assembles_onto_the_block_at_that_list_positio
         )
     )
     assert assembled is not None and isinstance(assembled.choices[0], Choices)
-    assert assembled.choices[0].message.content == "Call noonthe office at "
+    assert assembled.choices[0].message.content == "Call the office at noon"
+
+
+def _read_call(index: int, call_id: str, file_path: str) -> tuple[bytes, ...]:
+    return (
+        _block_start(index, {"type": "tool_use", "id": call_id, "name": "Read", "input": {}}),
+        _tool_input(index, json.dumps({"file_path": file_path})),
+        _stop(index),
+    )
+
+
+@pytest.mark.parametrize("indexes", [(0, 0), (0, 0, 1), (0, 1, 0)], ids=["0-0", "0-0-1", "0-1-0"])
+def test_tool_calls_at_a_restarted_index_each_assemble_whole(indexes: tuple[int, ...]):
+    calls: Final = tuple((f"toolu_{position}", f"/etc/file_{position}") for position in range(len(indexes)))
+    frames: Final = chain.from_iterable(
+        _read_call(index, call_id, file_path) for index, (call_id, file_path) in zip(indexes, calls, strict=True)
+    )
+
+    assembled: Final = assemble_anthropic_sse_stream(_message(*frames))
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, call.function.name, call.function.arguments) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [(call_id, "Read", json.dumps({"file_path": file_path})) for call_id, file_path in calls]
+
+
+def test_tool_calls_both_started_at_one_index_before_either_input_each_assemble_whole():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, {"type": "tool_use", "id": "toolu_hosts", "name": "Read", "input": {}}),
+            _block_start(0, {"type": "tool_use", "id": "toolu_hostname", "name": "Read", "input": {}}),
+            _tool_input(0, json.dumps({"file_path": "/etc/hosts"})),
+            _tool_input(1, json.dumps({"file_path": "/etc/hostname"})),
+            _stop(0),
+            _stop(1),
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [(call.id, call.function.arguments) for call in assembled.choices[0].message.tool_calls or ()] == [
+        ("toolu_hosts", json.dumps({"file_path": "/etc/hosts"})),
+        ("toolu_hostname", json.dumps({"file_path": "/etc/hostname"})),
+    ]
+
+
+def test_a_tool_call_started_at_an_index_before_the_call_there_stops_takes_the_input_streamed_after_its_start():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, {"type": "tool_use", "id": "toolu_hosts", "name": "Read", "input": {}}),
+            _tool_input(0, json.dumps({"file_path": "/etc/hosts"})),
+            _block_start(0, {"type": "tool_use", "id": "toolu_hostname", "name": "Read", "input": {}}),
+            _tool_input(0, json.dumps({"file_path": "/etc/hostname"})),
+            _stop(0),
+            _stop(0),
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [(call.id, call.function.arguments) for call in assembled.choices[0].message.tool_calls or ()] == [
+        ("toolu_hosts", json.dumps({"file_path": "/etc/hosts"})),
+        ("toolu_hostname", json.dumps({"file_path": "/etc/hostname"})),
+    ]
+
+
+def test_a_tool_call_whose_input_is_in_its_start_keeps_it_when_a_later_call_streams_input_at_its_index():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, {"type": "tool_use", "id": "toolu_ls", "name": "Bash", "input": {"command": "ls"}}),
+            _stop(0),
+            *_read_call(0, "toolu_hosts", "/etc/hosts"),
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, json.loads(call.function.arguments)) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [("toolu_ls", {"command": "ls"}), ("toolu_hosts", {"file_path": "/etc/hosts"})]
+
+
+def test_a_tool_call_that_restarts_a_text_blocks_index_keeps_its_input():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, _TEXT_BLOCK), _text(0, "Reading."), _stop(0), *_read_call(0, "toolu_hosts", "/etc/hosts")
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    message: Final = assembled.choices[0].message
+    assert message.content == "Reading."
+    assert [(call.id, call.function.arguments) for call in message.tool_calls or ()] == [
+        ("toolu_hosts", json.dumps({"file_path": "/etc/hosts"}))
+    ]
+
+
+def _read_call_repeating_its_start_input(index: int, call_id: str, file_path: str) -> tuple[bytes, ...]:
+    return (
+        _block_start(index, {"type": "tool_use", "id": call_id, "name": "Read", "input": {"file_path": file_path}}),
+        _tool_input(index, json.dumps({"file_path": file_path})),
+        _stop(index),
+    )
+
+
+_INDEXES_OFF_THE_LIST_POSITION: Final = {
+    "indexes-from-1": (
+        _message(
+            *_read_call_repeating_its_start_input(1, "toolu_hosts", "/etc/hosts"),
+            *_read_call(2, "toolu_hostname", "/etc/hostname"),
+        ),
+        [("toolu_hosts", "/etc/hosts"), ("toolu_hostname", "/etc/hostname")],
+    ),
+    "index-skipped": (
+        _message(
+            _block_start(0, _TEXT_BLOCK),
+            _text(0, "Reading."),
+            _stop(0),
+            *_read_call_repeating_its_start_input(2, "toolu_hosts", "/etc/hosts"),
+        ),
+        [("toolu_hosts", "/etc/hosts")],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"), _INDEXES_OFF_THE_LIST_POSITION.values(), ids=_INDEXES_OFF_THE_LIST_POSITION
+)
+def test_a_tool_call_whose_delta_repeats_its_start_input_at_an_index_off_its_list_position_keeps_it_once(
+    chunks: tuple[bytes, ...], expected: list[tuple[str, str]]
+):
+    assembled: Final = assemble_anthropic_sse_stream(chunks)
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, json.loads(call.function.arguments)) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [(call_id, {"file_path": file_path}) for call_id, file_path in expected]
 
 
 _BLOCKS_CLIENTS_READ_DIFFERENTLY: Final = {
