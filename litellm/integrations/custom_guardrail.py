@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
@@ -99,6 +99,30 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+_emits_prompt_free_guardrail_spans: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_emits_prompt_free_guardrail_spans", default=False
+)
+
+
+@contextlib.contextmanager
+def prompt_free_guardrail_spans() -> Generator[None]:
+    token: Final = _emits_prompt_free_guardrail_spans.set(True)
+    try:
+        yield
+    finally:
+        _emits_prompt_free_guardrail_spans.reset(token)
+
+
+def _span_entry(entry: StandardLoggingGuardrailInformation) -> StandardLoggingGuardrailInformation:
+    if not _emits_prompt_free_guardrail_spans.get():
+        return entry
+    from litellm.litellm_core_utils.redact_messages import (
+        _guardrail_information_without_prompt_text,  # pyright: ignore[reportPrivateUsage]  # strips a verdict like the stored payload
+    )
+
+    stripped: Final = _guardrail_information_without_prompt_text(entry)
+    return cast(StandardLoggingGuardrailInformation, stripped)  # cast-ok: the same entry with prompt fields replaced
+
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
@@ -1753,7 +1777,7 @@ class CustomGuardrail(CustomLogger):
         try:
             from litellm.integrations.otel.logger import emit_guardrail_span
 
-            emit_guardrail_span(slg)
+            emit_guardrail_span(_span_entry(slg))
         except Exception:
             pass
 

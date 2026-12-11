@@ -115,7 +115,7 @@ from litellm.exceptions import (
 from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, prompt_free_guardrail_spans
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
@@ -5684,11 +5684,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self, guardrail: CustomGuardrail, unredacted: _LogHookRun
     ) -> dict[str, object]:  # mutable-ok: loggers take a dict
         logged: Final = as_str_mapping(self._model_call_details_view.get("standard_logging_object"))
-        scanned_details, _ = await guardrail.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
-            kwargs={**unredacted.details, "standard_logging_object": logged},
-            result=unredacted.result,
-            call_type=self.call_type,
-        )
+        with prompt_free_guardrail_spans():
+            scanned_details, _ = await guardrail.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
+                kwargs={**unredacted.details, "standard_logging_object": logged},
+                result=unredacted.result,
+                call_type=self.call_type,
+            )
         scanned: Final = as_str_mapping(scanned_details.get("standard_logging_object"))
         if logged is None or scanned is None or scanned is logged:
             return self.model_call_details
