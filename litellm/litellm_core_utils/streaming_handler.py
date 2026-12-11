@@ -187,6 +187,7 @@ _DELTA_PAYLOAD_FIELDS: Final = (
     "reasoning_items",
     "provider_specific_fields",
 )
+_LOGPROB_FIELDS: Final = ("content", "refusal")
 _FinishChunk: TypeAlias = Mapping[str, object] | ChatCompletionChunk | ModelResponseStream
 
 
@@ -195,6 +196,7 @@ class _FinishView:
     chunk: _FinishChunk
     index: object
     finishes: bool
+    is_stop: bool
     carries_output: bool
     carries_usage: bool
 
@@ -219,6 +221,7 @@ def _finish_view(chunk: object) -> _FinishView | None:
             chunk=generic,
             index=generic.get("index", 0),
             finishes=bool(generic.get("is_finished")) and not _has_null_finish_reason(generic),
+            is_stop=(generic.get("finish_reason") or "stop") == "stop",
             carries_output=bool(generic.get("text"))
             or generic.get("tool_use") is not None
             or bool(generic.get("provider_specific_fields")),
@@ -227,13 +230,23 @@ def _finish_view(chunk: object) -> _FinishView | None:
     if not isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)) or len(chunk.choices or ()) != 1:
         return None
     choice: Final = chunk.choices[0]
-    delta: Final = stored_attribute(choice, "delta")
     return _FinishView(
         chunk=chunk,
         index=stored_attribute(choice, "index"),
         finishes=bool(stored_attribute(choice, "finish_reason")),
-        carries_output=any(stored_attribute(delta, field) for field in _DELTA_PAYLOAD_FIELDS),
+        is_stop=stored_attribute(choice, "finish_reason") == "stop",
+        carries_output=_choice_carries_output(choice),
         carries_usage=stored_attribute(chunk, "usage") is not None,
+    )
+
+
+def _choice_carries_output(choice: object) -> bool:
+    delta: Final = stored_attribute(choice, "delta")
+    logprobs: Final = stored_attribute(choice, "logprobs")
+    return (
+        any(stored_attribute(delta, field) for field in _DELTA_PAYLOAD_FIELDS)
+        or any(stored_attribute(choice, field) for field in STREAM_CHUNK_CHOICE_FIELDS)
+        or any(stored_attribute(logprobs, field) for field in _LOGPROB_FIELDS)
     )
 
 
@@ -298,7 +311,7 @@ class _FinishHolder:
             if view.carries_output:
                 self.held = _HeldFinish(prior.view, overtaken=True)
             return
-        if not view.carries_output and not prior.overtaken:
+        if not view.carries_output and (not prior.overtaken or view.is_stop):
             self.ready = (*self._release(), chunk)
             return
         self.held = None
