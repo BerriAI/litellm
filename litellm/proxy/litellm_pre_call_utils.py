@@ -1666,7 +1666,14 @@ def _parsed_team_callbacks(owner: str, fields: Mapping[str, object]) -> TeamCall
     )
 
 
-_CONFIG_TEAM_SETTING_NAMES: Final = frozenset({"team_id", "success_callback", "failure_callback"})
+_CONFIG_TEAM_SETTING_NAMES: Final = frozenset({"team_id", "success_callback", "failure_callback", "max_budget"})
+
+
+def _resolved_config_callback_var(value: object) -> str:
+    if not isinstance(value, str):
+        return str(value)
+    resolved: Final = litellm.utils.get_secret(value, default_value=value)
+    return str(resolved) if isinstance(resolved, bool) else resolved or value
 
 
 @dataclass(frozen=True, slots=True)
@@ -3197,9 +3204,7 @@ class LiteLLMProxyRequestSetup:
         if variables is None:
             return _usable_config_team_callbacks(team_id, team_config, raw_vars)
         resolved_vars: Final = {
-            key: (
-                litellm.utils.get_secret(value, default_value=value) or value if isinstance(value, str) else str(value)
-            )
+            key: _resolved_config_callback_var(value)
             for key, value in variables.items()
             if key not in _CONFIG_TEAM_SETTING_NAMES
         }
