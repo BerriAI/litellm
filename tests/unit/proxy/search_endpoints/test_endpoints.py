@@ -415,7 +415,7 @@ def test_tools_fetch_returns_the_page_and_bills_the_configured_tool(deepseek_htt
     sent: Final = deepseek_http.calls.last.request
     assert sent.url == "https://api.deepseek.com/v1/tools/fetch"
     assert sent.headers["authorization"] == "Bearer test-deepseek-key"
-    assert orjson.loads(sent.content) == {"url": "https://example.com/article"}
+    assert meteorjson.loads(sent.content) == {"url": "https://example.com/article"}
 
 
 def test_tools_search_sends_count_as_deepseek_count(deepseek_http: respx.MockRouter) -> None:
@@ -431,7 +431,7 @@ def test_tools_search_sends_count_as_deepseek_count(deepseek_http: respx.MockRou
 
     assert response.status_code == 200, response.text
     assert response.json()["results"][0]["url"] == "https://docs.litellm.ai"
-    assert orjson.loads(deepseek_http.calls.last.request.content) == {
+    assert meteorjson.loads(deepseek_http.calls.last.request.content) == {
         "query": "litellm",
         "count": 50,
         "need_content": True,
