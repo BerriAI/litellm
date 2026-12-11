@@ -163,6 +163,7 @@ struct Side {
     breaker: Breaker,
     recycled: Arc<Recycled>,
     checked_out: Arc<AtomicU32>,
+    connect_timeout: Option<Duration>,
 }
 
 impl Side {
@@ -186,6 +187,7 @@ impl Side {
             schema: endpoint.schema.clone(),
             recycled,
             checked_out: Arc::default(),
+            connect_timeout: endpoint.connect_timeout()?,
             breaker: Breaker::new(
                 Config {
                     failure_threshold: 1,
@@ -225,6 +227,18 @@ impl Side {
             self.breaker.record_failure(Failure::Hard, Instant::now());
         }
         result.map(|connection| self.checkout(connection))
+    }
+
+    async fn acquire_within_connect_timeout(&self) -> Result<Checkout<'_>, Error> {
+        let Some(limit) = self.connect_timeout else {
+            return self.acquire().await;
+        };
+        tokio::time::timeout(limit, self.acquire())
+            .await
+            .unwrap_or_else(|_| {
+                self.breaker.record_failure(Failure::Hard, Instant::now());
+                Err(Error::ConnectProbe(io::ErrorKind::TimedOut.into()))
+            })
     }
 }
 
@@ -296,6 +310,13 @@ impl Pools {
     /// replica that may lag behind its latest commit.
     pub async fn writer_only(&self) -> Result<Checkout<'_>, Error> {
         self.writer.acquire().await
+    }
+
+    /// [`Self::writer_only`] for a caller that keeps waiting after its own deadline, given up at the connect timeout.
+    /// sqlx bounds a connect only by the pool timeout, so a server that accepts and then never answers would
+    /// otherwise keep the slot that long after the database is back.
+    pub(crate) async fn writer_only_within_connect_timeout(&self) -> Result<Checkout<'_>, Error> {
+        self.writer.acquire_within_connect_timeout().await
     }
 
     /// Every writer slot holds a connection checked out to a caller. A slot sqlx is still connecting counts toward
