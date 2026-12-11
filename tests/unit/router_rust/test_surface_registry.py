@@ -429,3 +429,19 @@ def test_lookups_of_wildcard_matched_model_names_keep_configured_groups_cached()
         assert registry.group("known-group", field="cached_info") is known
     finally:
         router.retire()
+
+
+def test_an_in_place_edit_of_a_deployments_rpm_reaches_the_cached_group_info() -> None:
+    deployment: Final = _local_deployment("edited-group")
+    router: Final = Router(model_list=[{**deployment, "litellm_params": {**deployment["litellm_params"], "rpm": 10}}])  # pyright: ignore[reportGeneralTypeIssues]  # the helper's params are a dict
+    try:
+        registry: Final = router.registry()
+        before: Final = registry.group("edited-group", field="cached_info")
+        registry.all()[0]["litellm_params"]["rpm"] = 2
+        after: Final = registry.group("edited-group", field="cached_info")
+        assert before is not None
+        assert before.rpm == 10
+        assert after is not None
+        assert after.rpm == 2
+    finally:
+        router.retire()
