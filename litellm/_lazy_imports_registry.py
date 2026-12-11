@@ -2217,6 +2217,14 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "LiteLLM_Params": ("litellm.types.router", "LiteLLM_Params"),
             }
         ),
+        "litellm.llms.bedrock.common_utils": MappingProxyType(
+            {
+                "BedrockTokenCounter": (
+                    "litellm.llms.bedrock.count_tokens.bedrock_token_counter",
+                    "BedrockTokenCounter",
+                ),
+            }
+        ),
         "litellm.caching.caching": MappingProxyType(
             {
                 "AzureBlobCache": ("litellm.caching.azure_blob_cache", "AzureBlobCache"),

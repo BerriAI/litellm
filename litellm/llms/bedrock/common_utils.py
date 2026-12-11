@@ -9,6 +9,7 @@ import functools
 import json
 import os
 import re
+import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,7 +28,11 @@ if TYPE_CHECKING:
     from botocore.model import ServiceModel, Shape
     from botocore.parsers import EventStreamJSONParser
 
+    import litellm.llms.bedrock.common_utils as _lazy
+    from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter as BedrockTokenCounter
     from litellm.types.llms.bedrock import BedrockCreateBatchRequest
+else:
+    _lazy = sys.modules[__name__]
 
     from .base_aws_llm import BaseAWSLLM
 
@@ -36,6 +41,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
@@ -2347,10 +2353,6 @@ def _get_bedrock_output_config_effort_ceiling(
     return None
 
 
-# Import after standalone functions to avoid circular imports
-from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
-
-
 class BedrockModelInfo(BaseLLMModelInfo):
     global_config = AmazonBedrockGlobalConfig()
     all_global_regions = global_config.get_all_regions()
@@ -2427,7 +2429,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         Returns:
             BedrockTokenCounter instance for this provider.
         """
-        return BedrockTokenCounter()
+        return _lazy.BedrockTokenCounter()
 
     @staticmethod
     def extract_model_name_from_arn(model: str) -> str:
@@ -3300,3 +3302,7 @@ def bedrock_model_encrypts_agent_messages(model: str) -> bool:
     """
     name: Final = f".{model.rsplit('/', 1)[-1]}"
     return ".openai.gpt-" in name and ".openai.gpt-oss" not in name
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)
