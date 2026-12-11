@@ -31,7 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, InBodyStreamError, stream_error_frame
 from litellm.llms.base_llm.base_utils import (
     type_to_response_format_param,  # pyright: ignore[reportUnknownVariableType]  # base_utils helper returns an untyped dict
 )
@@ -79,6 +79,7 @@ _RESPONSE_FORMAT_ADAPTER: (  # mutable-ok: mirrors the dict return contract of g
     Final[TypeAdapter[dict[str, object] | None]]
 ) = TypeAdapter(dict[str, object] | None)
 _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
+_STREAM_CHUNK: Final = TypeAdapter(Mapping[str, object])
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
@@ -1101,6 +1102,13 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
         return None, user_tool_calls
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
+        error_frame: Final = stream_error_frame(_STREAM_CHUNK.validate_python(chunk)) if "error" in chunk else None
+        if error_frame is not None:
+            raise DatabricksException(
+                status_code=error_frame.status_code,
+                message=error_frame.message,
+                body=None if error_frame.body is None else dict(error_frame.body),
+            ) from InBodyStreamError(error_frame)
         try:
             translated_choices: Final = []
             for choice in chunk["choices"]:
