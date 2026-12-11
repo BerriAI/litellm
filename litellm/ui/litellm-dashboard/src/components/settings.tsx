@@ -32,6 +32,7 @@ import { useZodForm } from "@/lib/forms/useZodForm";
 
 import AlertingSettings from "./alerting/alerting_settings";
 import CloudZeroCostTracking from "./CloudZeroCostTracking/CloudZeroCostTracking";
+import TernaryCostTracking from "./TernaryCostTracking/TernaryCostTracking";
 import DeleteResourceModal from "./common_components/DeleteResourceModal";
 import {
   deleteCallback,
@@ -41,6 +42,10 @@ import {
   setCallbacksCall,
 } from "./networking";
 import { LoggingCallbacksTable } from "./Settings/LoggingAndAlerts/LoggingCallbacks/LoggingCallbacksTable";
+import {
+  findCallbackConfig,
+  getDynamicParamsForCallback,
+} from "./Settings/LoggingAndAlerts/LoggingCallbacks/callbackConfig";
 import { callbackToForm, callbackToPayload, slackToPayload } from "./Settings/LoggingAndAlerts/LoggingCallbacks/mapper";
 import { callbackSchema, slackSchema } from "./Settings/LoggingAndAlerts/LoggingCallbacks/schema";
 import type {
@@ -63,6 +68,7 @@ interface SettingsPageProps {
 const SETTINGS_TABS = [
   "logging-callbacks",
   "cloudzero-cost-tracking",
+  "ternary-cost-export",
   "alerting-types",
   "alerting-settings",
   "email-alerts",
@@ -276,39 +282,6 @@ export const CallbackSelector: React.FC<CallbackSelectorProps> = ({
       )}
     />
   );
-};
-
-const CALLBACK_CONFIG_ALIASES: Record<string, string> = { s3_v2: "s3" };
-const CALLBACK_UNSUPPORTED_PARAMS: Record<string, readonly string[]> = { s3: ["s3_partition_granularity"] };
-
-const findCallbackConfig = <T extends { id: string }>(
-  callbackConfigs: readonly T[],
-  callbackName: string | null,
-): T | undefined => {
-  if (!callbackName) {
-    return undefined;
-  }
-  const configId = CALLBACK_CONFIG_ALIASES[callbackName] ?? callbackName;
-  return callbackConfigs.find((config) => config.id === configId);
-};
-
-// Shared helper function to get dynamic params for a callback
-const getDynamicParamsForCallback = (
-  callbackName: string | null,
-  callbackConfigs: any[],
-  fallbackVariables?: Record<string, any>,
-): string[] => {
-  if (!callbackName) {
-    return fallbackVariables ? Object.keys(fallbackVariables) : [];
-  }
-
-  const callbackConfig = findCallbackConfig(callbackConfigs, callbackName);
-  if (callbackConfig?.dynamic_params) {
-    const unsupportedParams = CALLBACK_UNSUPPORTED_PARAMS[callbackName] ?? [];
-    return Object.keys(callbackConfig.dynamic_params).filter((param) => !unsupportedParams.includes(param));
-  }
-
-  return fallbackVariables ? Object.keys(fallbackVariables) : [];
 };
 
 const requiredCallbackFields = (params: string[], config: CallbackConfigOption | undefined, t: TFunction) =>
@@ -639,6 +612,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
           <TabsList variant="line" className="max-w-full justify-start overflow-x-auto">
             <TabsTrigger value="logging-callbacks">{t("loggingAndAlerts.page.tabs.loggingCallbacks")}</TabsTrigger>
             <TabsTrigger value="cloudzero-cost-tracking">{t("loggingAndAlerts.page.tabs.cloudZero")}</TabsTrigger>
+            <TabsTrigger value="ternary-cost-export">{t("loggingAndAlerts.page.tabs.ternary")}</TabsTrigger>
             <TabsTrigger value="alerting-types">{t("loggingAndAlerts.page.tabs.alertingTypes")}</TabsTrigger>
             <TabsTrigger value="alerting-settings">{t("loggingAndAlerts.page.tabs.alertingSettings")}</TabsTrigger>
             <TabsTrigger value="email-alerts">{t("loggingAndAlerts.page.tabs.emailAlerts")}</TabsTrigger>
@@ -668,6 +642,11 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
           <TabsContent value="cloudzero-cost-tracking" keepMounted>
             <div className="p-8">
               <CloudZeroCostTracking />
+            </div>
+          </TabsContent>
+          <TabsContent value="ternary-cost-export" keepMounted>
+            <div className="p-8">
+              <TernaryCostTracking />
             </div>
           </TabsContent>
           <TabsContent value="alerting-types" keepMounted>
