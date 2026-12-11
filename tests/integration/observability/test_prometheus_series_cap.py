@@ -200,13 +200,14 @@ class TestCapped:
             ), alias
 
     def test_cache_hits_past_the_cap_count_on_other(self, capped: CapRig) -> None:
-        """H8: the cache-hit twin: one populating call, hits from the warm keys, then a fourth key's hit on `other`."""
+        """H8: the cache-hit twin: each key fills its own entry, the warm keys' hits count on their own series, and a
+        fourth key's hit counts on `other`."""
         shared: Final = Call.new()
         first, second, third = capped.warm
         extra: Final = capped.key("h8")
         capped.provider.drain()
         before: Final = scrape(capped.gateway)
-        for key in (first, first, second, third, extra):
+        for key in (first, first, second, second, third, third, extra, extra):
             response = capped.chat(key, shared)
             assert response.status_code == 200 and shared.answer in response.text, response.text
         samples: Final = eventually(
@@ -216,7 +217,7 @@ class TestCapped:
         )
         assert alias_values(samples, CACHE_HITS) == capped.warm_aliases
         assert overflow_total(samples, CACHE_HITS) - overflow_total(before, CACHE_HITS) == 1
-        assert received_markers(capped.provider).count(shared.marker) == 1
+        assert received_markers(capped.provider).count(shared.marker) == 4
 
     def test_both_workers_share_the_admitted_series(self, capped: CapRig) -> None:
         """H9: fresh connections reach both workers, and each worker's own sample file names only the warm aliases

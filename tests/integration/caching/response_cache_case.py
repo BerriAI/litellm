@@ -23,7 +23,7 @@ from tests.integration._support.client import JSON_OBJECT, Scenario, eventually,
 from tests.integration._support.upstream import CONTROL_URL, ScenarioHandle, delete_scenario, register_scenario
 from tests.integration.cost_calculation.cost_tracking_case import JsonResponse, SseResponse
 
-CACHE_KEY: Final = re.compile(r"^[0-9a-f]{64}$")
+CACHE_KEY: Final = re.compile(r"^[0-9a-f]{64}(:[0-9a-f]{64})?$")
 PROVIDER_KEY: Final = "integration-provider-key"
 CHAT_MODEL: Final = "openai/gpt-4o-mini"
 TEXT_MODEL: Final = "openai/gpt-3.5-turbo-instruct"
@@ -290,7 +290,7 @@ def entry_keys(store: Redis[bytes], needle: str) -> Iterator[str]:
 
 
 def entry_key(store: Redis[bytes], needle: str) -> str | None:
-    """The response cache key (a bare sha256) whose stored value names ``needle``, or ``None``."""
+    """The response cache key whose stored value names ``needle``, or ``None``."""
     return next(entry_keys(store, needle), None)
 
 
