@@ -5786,7 +5786,7 @@ def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
         if name in (
             REQUIRED_CUSTOMER_HEADERS_SETTING,
             "agentcore_caller_token_runtime_arns",
-            CLAUDE_CODE_GATEWAY_DEFAULT_TEAM_SETTING,
+            CLAUDE_CODE_GATEWAY_SETTING,
         ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
@@ -5965,7 +5965,7 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
-        self.claude_code_gateway_default_team_id: str | None = None
+        self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
         self._last_semantic_filter_config: object = None
@@ -6017,8 +6017,9 @@ class ProxyConfig:
         yaml_settings: Final = as_str_mapping(config.get("general_settings"))
         if yaml_settings is not None and REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
             REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
-        self.claude_code_gateway_default_team_id = CLAUDE_CODE_GATEWAY_DEFAULT_TEAM_ADAPTER.validate_python(
-            (yaml_settings or {}).get(CLAUDE_CODE_GATEWAY_DEFAULT_TEAM_SETTING)
+        claude_gateway: Final = (yaml_settings or {}).get(CLAUDE_CODE_GATEWAY_SETTING)
+        self.claude_code_gateway = ClaudeCodeGatewaySettings.model_validate(
+            {} if claude_gateway is None else claude_gateway
         )
         from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
 

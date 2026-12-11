@@ -23,6 +23,7 @@ from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.proxy._types import (
+    CLI_SSO_AUTO_ENROLL,
     CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_JWTAuth,
     LiteLLM_UserTable,
@@ -10589,7 +10590,7 @@ async def test_dashboard_session_cannot_enroll_a_user_in_the_configured_claude_t
         await _complete_cli_sso_from_browser_session(
             request=_cli_callback_request(),
             key="cli-login-id",
-            flow={CLI_SSO_DEFAULT_TEAM_ID: team_id},
+            flow={CLI_SSO_DEFAULT_TEAM_ID: team_id, CLI_SSO_AUTO_ENROLL: True},
             session_key=UserAPIKeyAuth(user_id=user_id),
             prefill_user_code=None,
             prisma_client=prisma,
@@ -10601,7 +10602,7 @@ async def test_dashboard_session_cannot_enroll_a_user_in_the_configured_claude_t
 
 @pytest.mark.asyncio
 async def test_cli_callback_checks_the_configured_team_on_the_writer_before_provisioning() -> None:
-    kwargs = _cli_callback_kwargs({CLI_SSO_DEFAULT_TEAM_ID: "missing-team"})
+    kwargs = _cli_callback_kwargs({CLI_SSO_DEFAULT_TEAM_ID: "missing-team", CLI_SSO_AUTO_ENROLL: True})
     prisma = kwargs["prisma_client"]
     prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[])
 

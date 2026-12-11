@@ -39,6 +39,7 @@ from litellm.constants import (
 )
 from litellm.proxy._types import (
     CLAUDE_CODE_GATEWAY_PREFIX,
+    CLI_SSO_AUTO_ENROLL,
     CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -239,7 +240,7 @@ async def device_authorization(request: Request) -> JSONResponse:
     login_id: Final = f"cli-{secrets.token_urlsafe(24)}"
     poll_secret: Final = secrets.token_urlsafe(32)
     user_code: Final = _generate_cli_sso_user_code()
-    default_team_id: Final = proxy_config.claude_code_gateway_default_team_id
+    gateway_settings: Final = proxy_config.claude_code_gateway
     flow: Final = {
         "poll_secret_hash": _hash_cli_sso_secret(poll_secret),
         "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code(user_code)),
@@ -247,7 +248,14 @@ async def device_authorization(request: Request) -> JSONResponse:
         "user_code_verified": False,
         "session_data": None,
         CLI_SSO_BROWSER_TEAM_CHOICE: True,
-        **({CLI_SSO_DEFAULT_TEAM_ID: default_team_id} if default_team_id is not None else {}),
+        **(
+            {
+                CLI_SSO_DEFAULT_TEAM_ID: gateway_settings.default_team_id,
+                CLI_SSO_AUTO_ENROLL: gateway_settings.auto_enroll,
+            }
+            if gateway_settings.default_team_id is not None
+            else {}
+        ),
     }
     _set_cli_sso_flow(login_id=login_id, cache=cli_sso_session_cache, flow=flow)
 
@@ -419,7 +427,7 @@ async def _handle_device_code_grant(device_code: str | None) -> Response:
     if not _verify_cli_sso_poll_secret(flow, poll_secret):
         return _oauth_error_response(_OAuthError(status_code=400, error="expired_token"))
 
-    if proxy_config.claude_code_gateway_default_team_id is not None and flow.get(CLI_SSO_DEFAULT_TEAM_ID) is None:
+    if proxy_config.claude_code_gateway.default_team_id is not None and flow.get(CLI_SSO_DEFAULT_TEAM_ID) is None:
         return _oauth_error_response(
             _OAuthError(status_code=400, error="invalid_grant", description="Start a new Claude gateway sign-in")
         )

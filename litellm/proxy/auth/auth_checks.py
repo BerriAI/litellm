@@ -3138,6 +3138,23 @@ def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
 
 
+async def find_sso_user_read_only(
+    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+) -> LiteLLM_UserTable | None:
+    return await bounded_db_lookup(
+        UserRepository(prisma_client).resolve_for_auth(
+            user_id,
+            sso_user_id=user_id,
+            user_email=user_email,
+            email_verified=email_verified,
+            links_any_user=_email_fallback_links_any_user(),
+            use_writer=True,
+            read_only=True,
+        ),
+        name="user",
+    )
+
+
 async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
     if _email_fallback_links_any_user():
         return False

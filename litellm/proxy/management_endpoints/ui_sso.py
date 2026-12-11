@@ -75,6 +75,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import (
+    CLI_SSO_AUTO_ENROLL,
     CLI_SSO_DEFAULT_TEAM_ID,
     DB_CONNECTION_ERROR_TYPES,
     CommonProxyErrors,
@@ -93,6 +94,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     email_belongs_to_another_user,
+    find_sso_user_read_only,
     get_team_object,
     get_user_object,
     read_email_verified,
@@ -920,6 +922,7 @@ class _CliSsoTeamChoiceFlow(BaseModel):
 
     browser_team_choice: bool = Field(default=False, validation_alias=CLI_SSO_BROWSER_TEAM_CHOICE)
     default_team_id: str | None = Field(default=None, validation_alias=CLI_SSO_DEFAULT_TEAM_ID)
+    auto_enroll: bool = Field(default=False, strict=True, validation_alias=CLI_SSO_AUTO_ENROLL)
     teams: tuple[str, ...] = Field(default=(), validation_alias=AliasPath("session_data", "teams"))
 
 
@@ -2090,8 +2093,15 @@ async def get_existing_user_info_from_db(
     proxy_logging_obj: ProxyLogging,
     raise_database_outage: bool = False,
     email_verified: bool | None = None,
+    read_only: bool = False,
 ) -> LiteLLM_UserTable | None:
     try:
+        if read_only:
+            return (
+                None
+                if user_id is None
+                else await find_sso_user_read_only(prisma_client, user_id, user_email, email_verified)
+            )
         user_info = await get_user_object(
             user_id=user_id,
             user_email=user_email,
@@ -2141,6 +2151,8 @@ async def get_user_info_from_db(
     user_email: str | None,
     user_defined_values: SSOUserDefinedValues | None,
     alternate_user_id: str | None = None,
+    *,
+    provision_user: bool = True,
 ) -> LiteLLM_UserTable | NewUserResponse | None:
     mapped_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
     resolved_by_database_only: Final = user_defined_values is not None and (
@@ -2168,11 +2180,15 @@ async def get_user_info_from_db(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
-                raise_database_outage=resolved_by_database_only,
+                raise_database_outage=resolved_by_database_only or not provision_user,
                 email_verified=email_verified,
+                read_only=not provision_user,
             )
             if user_info is not None:
                 break
+
+        if not provision_user:
+            return user_info
 
         verbose_proxy_logger.debug(
             "user_info: %s; litellm.default_internal_user_params: %s", user_info, litellm.default_internal_user_params
@@ -2207,6 +2223,8 @@ async def get_user_info_from_db(
     except _SSOUserAdmissionError:
         raise
     except Exception as e:
+        if not provision_user and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
+            raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from e
         if resolved_by_database_only and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
             verbose_proxy_logger.exception("SSO login failed: the database could not resolve the account: %s", e)
             raise HTTPException(status_code=500, detail="Failed to retrieve user information from SSO") from e
@@ -2768,13 +2786,18 @@ async def _complete_cli_sso_callback_session(
     user_id: Final = parsed_openid_result.get("user_id")
     if _configured_custom_sso() is None:
         _require_sso_user_id(user_id)
-    default_team_id: Final = _CliSsoTeamChoiceFlow.model_validate(flow).default_team_id
+    team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
+    default_team_id: Final = team_choice_flow.default_team_id
+    require_existing_membership: Final = default_team_id is not None and not team_choice_flow.auto_enroll
     if default_team_id is not None and not await _cli_sso_team_details_or_raise(
         prisma_client=prisma_client, teams=(default_team_id,), use_writer=True
     ):
-        raise HTTPException(
-            status_code=403, detail=f"Ask your administrator to configure an existing team: {default_team_id}"
+        detail: Final = (
+            cli_sso_default_team_access_message(default_team_id)
+            if require_existing_membership
+            else f"Ask your administrator to configure an existing team: {default_team_id}"
         )
+        raise HTTPException(status_code=403, detail=detail)
     user_email: Final = parsed_openid_result.get("user_email")
     user_info: Final = await get_user_info_from_db(
         result=result,
@@ -2784,12 +2807,21 @@ async def _complete_cli_sso_callback_session(
         user_email=user_email,
         user_defined_values=user_defined_values,
         alternate_user_id=user_id,
+        provision_user=not require_existing_membership,
     )
+    if user_info is None and default_team_id is not None and require_existing_membership:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(default_team_id))
     if user_info is None:
         if user_defined_values is not None:
             _require_sso_user_id(user_defined_values["user_id"])
         raise HTTPException(status_code=500, detail="Failed to retrieve user information from SSO")
     resolved_user_id: Final = _require_sso_user_id(user_info.user_id)
+
+    existing_team: Final = (
+        await _require_claude_sso_team(prisma_client, resolved_user_id, default_team_id)
+        if default_team_id is not None and require_existing_membership
+        else None
+    )
 
     retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
     await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
@@ -2800,7 +2832,9 @@ async def _complete_cli_sso_callback_session(
         teams = user_info.teams if isinstance(user_info.teams, list) else []
 
     team_details: Final = (
-        await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=teams)
+        (existing_team,)
+        if existing_team is not None
+        else await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=teams)
         if default_team_id is None
         else await _enroll_claude_sso_team(
             prisma_client, user_api_key_cache, proxy_logging_obj, resolved_user_id, default_team_id
@@ -2861,10 +2895,14 @@ async def _enroll_claude_sso_team(
     await add_team_member(
         prisma_client, user_api_key_cache, proxy_logging_obj, litellm_proxy_admin_name, user_id, team_id
     )
+    return (await _require_claude_sso_team(prisma_client, user_id, team_id),)
+
+
+async def _require_claude_sso_team(prisma_client: PrismaClient, user_id: str, team_id: str) -> CliSsoTeamDetail:
     detail: Final = await resolve_claude_sso_team(prisma_client=prisma_client, user_id=user_id, team_id=team_id)
     if detail is None:
         raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
-    return (detail,)
+    return detail
 
 
 async def _complete_cli_sso_from_browser_session(

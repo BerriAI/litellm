@@ -63,7 +63,7 @@ class _AccessToken(BaseModel):
     user_role: str | None
 
 
-def _owned_config(path: Path, default_team_id: str | None = None) -> Path:
+def _owned_config(path: Path, default_team_id: str | None = None, *, auto_enroll: bool = False) -> Path:
     config: Final = _JSON_OBJECT.validate_python(
         yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     )
@@ -75,7 +75,16 @@ def _owned_config(path: Path, default_team_id: str | None = None) -> Path:
                 "general_settings": {
                     **general_settings,
                     "enable_claude_code_gateway": True,
-                    **({"claude_code_gateway_default_team_id": default_team_id} if default_team_id is not None else {}),
+                    **(
+                        {
+                            "claude_code_gateway": {
+                                "default_team_id": default_team_id,
+                                **({"auto_enroll": True} if auto_enroll else {}),
+                            }
+                        }
+                        if default_team_id is not None
+                        else {}
+                    ),
                 },
             }
         )
@@ -113,7 +122,7 @@ def _identity_provider(request: Request) -> Reply:
 
     if request.method == "GET" and parsed_target.path == "/userinfo":
         assert request.headers["authorization"] == f"Bearer {_IDP_ACCESS_TOKEN}", request.headers
-        return Reply(body=json.dumps({"sub": _USER_ID, "email": _USER_EMAIL}).encode())
+        return Reply(body=json.dumps({"sub": _USER_ID, "email": _USER_EMAIL, "email_verified": True}).encode())
 
     raise AssertionError(f"unexpected scripted IdP request: {request.method} {request.target}")
 
@@ -145,10 +154,12 @@ def identity_provider() -> Iterator[Wire]:
         yield wire
 
 
-def _enabled_gateway(identity_provider: Wire, directory: Path, default_team_id: str | None = None) -> Iterator[Gateway]:
+def _enabled_gateway(
+    identity_provider: Wire, directory: Path, default_team_id: str | None = None, *, auto_enroll: bool = False
+) -> Iterator[Gateway]:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE is required for the generic SSO integration test"
     with gateway_from_environment() as base_gateway:
-        config: Final = _owned_config(directory / "gateway-oauth.yaml", default_team_id)
+        config: Final = _owned_config(directory / "gateway-oauth.yaml", default_team_id, auto_enroll=auto_enroll)
         overrides: Final = {
             "GENERIC_CLIENT_ID": _CLIENT_ID,
             "GENERIC_CLIENT_SECRET": _CLIENT_SECRET,
@@ -178,11 +189,11 @@ def enabled_gateway(identity_provider: Wire, tmp_path_factory: pytest.TempPathFa
 
 @pytest.fixture(scope="module")
 def default_team_gateway(
-    identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory
+    identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
 ) -> Iterator[tuple[Gateway, str]]:
     team_id: Final = f"integration-{uuid.uuid4().hex}"
     directory: Final = tmp_path_factory.mktemp("claude-code-gateway-default-team")
-    for gateway in _enabled_gateway(identity_provider, directory, team_id):
+    for gateway in _enabled_gateway(identity_provider, directory, team_id, auto_enroll=request.param is True):
         yield gateway, team_id
 
 
@@ -660,16 +671,36 @@ def test_device_flow_mints_the_session_for_the_team_the_developer_picks_in_the_b
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize(
-    "case", ["first-sign-in", "five-teams", "already-member", "missing-team", "failed-sso", "removed", "deleted"]
+    ("default_team_gateway", "case"),
+    [
+        (True, "first-sign-in"),
+        (True, "five-teams"),
+        (True, "already-member"),
+        (True, "missing-team"),
+        (True, "failed-sso"),
+        (True, "removed"),
+        (True, "deleted"),
+        (False, "existing-member"),
+        (False, "member-by-sso-id"),
+        (False, "member-by-email"),
+        (False, "nonmember"),
+        (False, "unknown-user"),
+        (False, "missing-team-without-enrollment"),
+    ],
+    indirect=["default_team_gateway"],
+    scope="module",
 )
 def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_configured_team(
     default_team_gateway: tuple[Gateway, str], identity_provider: Wire, case: str
 ) -> None:
     gateway, default_team = default_team_gateway
     message_id: Final = f"msg_oauth_{uuid.uuid4().hex}"
-    with gateway.scenario() as scenario, wire_server(
-        lambda request: Reply(body=cc.message_reply(message_id, _BACKEND, _REPLY_CONTENT, _REPLY_USAGE))
-    ) as upstream:
+    with (
+        gateway.scenario() as scenario,
+        wire_server(
+            lambda request: Reply(body=cc.message_reply(message_id, _BACKEND, _REPLY_CONTENT, _REPLY_USAGE))
+        ) as upstream,
+    ):
         model: Final = scenario.model(model=f"anthropic/{_BACKEND}", api_base=upstream.url, api_key=_API_KEY)
         default_alias: Final = "Claude default team"
         if case == "deleted":
@@ -680,16 +711,38 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
                     scenario.delete_team(default_team)
 
             scenario.cleanups.callback(delete_configured_team_if_present)
-        elif case != "missing-team":
+        elif case not in {"missing-team", "missing-team-without-enrollment"}:
             assert scenario.team(team_id=default_team, team_alias=default_alias, models=[model]) == default_team
-        user_id: Final = _USER_ID
+        membership_match: Final = case in {"member-by-sso-id", "member-by-email"}
+        user_id: Final = f"{_USER_ID}-existing" if membership_match else _USER_ID
         initial_teams: Final = (
-            [scenario.team() for _ in range(5)] if case == "five-teams"
-            else [default_team] if case == "already-member"
+            [scenario.team() for _ in range(5)]
+            if case == "five-teams"
+            else [default_team]
+            if case == "already-member"
+            else [scenario.team(), default_team]
+            if case == "existing-member" or membership_match
+            else [scenario.team()]
+            if case == "nonmember"
             else []
         )
-        if case not in {"first-sign-in", "missing-team", "failed-sso"}:
-            assert scenario.user(user_id=user_id, user_email=_USER_EMAIL, user_role="internal_user") == user_id
+        new_user: Final = case in {
+            "first-sign-in",
+            "missing-team",
+            "failed-sso",
+            "unknown-user",
+            "missing-team-without-enrollment",
+        }
+        if not new_user:
+            assert (
+                scenario.user(
+                    user_id=user_id,
+                    user_email=None if case == "member-by-sso-id" else _USER_EMAIL,
+                    sso_user_id=_USER_ID if case == "member-by-sso-id" else None,
+                    user_role="internal_user",
+                )
+                == user_id
+            )
         for team in initial_teams:
             gateway.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user_id}})
 
@@ -700,9 +753,11 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
             if user_teams():
                 scenario.delete_user(user_id)
 
-        if case in {"first-sign-in", "missing-team", "failed-sso"}:
+        if new_user:
             scenario.cleanups.callback(delete_provisioned_user)
         before: Final = user_teams()
+        identity_query: Final = 'SELECT sso_user_id, user_email FROM "LiteLLM_UserTable" WHERE user_id = %s'
+        identity_before: Final = gateway.rows(identity_query, (user_id,))
 
         start: Final = gateway.client.post("/claude_code_gateway/oauth/device_authorization")
         assert start.status_code == 200, start.text
@@ -726,10 +781,22 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
         callback: Final = gateway.client.get(idp.headers["location"], follow_redirects=False)
         assert len(identity_provider.drain()) == 3
 
-        if case == "missing-team":
+        if case in {"missing-team", "nonmember", "unknown-user", "missing-team-without-enrollment"}:
             assert callback.status_code == 403, callback.text
-            assert f"Ask your administrator to configure an existing team: {default_team}" in callback.text
-            assert user_teams() == before == []
+            if case == "missing-team":
+                assert f"Ask your administrator to configure an existing team: {default_team}" in callback.text
+                assert before == []
+            else:
+                assert f"Ask your administrator for access to team {default_team}" in callback.text
+            assert user_teams() == before
+            assert gateway.rows(identity_query, (user_id,)) == identity_before
+            assert (
+                gateway.rows(
+                    'SELECT user_id FROM "LiteLLM_TeamMembership" WHERE user_id = %s AND team_id = %s',
+                    (user_id, default_team),
+                )
+                == []
+            )
             pending: Final = _device_code_grant(gateway, authorization.device_code)
             assert pending.status_code == 400, pending.text
             assert _JSON_OBJECT.validate_json(pending.content) == {"error": "authorization_pending"}
@@ -742,7 +809,7 @@ def test_device_sign_in_enrolls_only_after_successful_sso_and_mints_for_the_conf
             (user_id, default_team),
         ) == [{"user_id": user_id, "team_id": default_team}]
         assert gateway.rows(
-            'SELECT member->>\'role\' AS role FROM "LiteLLM_TeamTable" '
+            "SELECT member->>'role' AS role FROM \"LiteLLM_TeamTable\" "
             "CROSS JOIN LATERAL jsonb_array_elements(members_with_roles::jsonb) AS member "
             "WHERE team_id = %s AND member->>'user_id' = %s",
             (default_team, user_id),
