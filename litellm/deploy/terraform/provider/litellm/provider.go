@@ -33,6 +33,7 @@ func Provider() *schema.Provider {
 			"litellm_budget":                  resourceLiteLLMBudget(),
 			"litellm_tag":                     resourceLiteLLMTag(),
 			"litellm_project":                 resourceLiteLLMProject(),
+			"litellm_skill":                   resourceLiteLLMSkill(),
 		},
 		DataSourcesMap: map[string]*schema.Resource{
 			"litellm_credential":            dataSourceLiteLLMCredential(),
@@ -68,6 +69,8 @@ func Provider() *schema.Provider {
 			"litellm_organizations":         dataSourceLiteLLMOrganizations(),
 			"litellm_mcp_server":            dataSourceLiteLLMMCPServer(),
 			"litellm_mcp_servers":           dataSourceLiteLLMMCPServers(),
+			"litellm_skill":                 dataSourceLiteLLMSkill(),
+			"litellm_skills":                dataSourceLiteLLMSkills(),
 		},
 		Schema: map[string]*schema.Schema{
 			"api_base": {
