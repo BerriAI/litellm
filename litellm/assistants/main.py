@@ -25,6 +25,7 @@ from litellm.utils import (
 )
 
 from ..llms.azure.assistants import AzureAssistantsAPI
+from ..llms.azure.common_utils import resolve_azure_api_key
 from ..llms.openai.openai import OpenAIAssistantsAPI
 from ..types.llms.openai import *
 from ..types.router import *
@@ -170,13 +171,7 @@ def get_assistants(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
@@ -355,13 +350,7 @@ def create_assistants(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
@@ -505,13 +494,7 @@ def delete_assistant(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
@@ -679,13 +662,7 @@ def create_thread(
     elif custom_llm_provider == "azure":
         api_base = optional_params.api_base or litellm.api_base or get_secret("AZURE_API_BASE")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
@@ -828,13 +805,7 @@ def get_thread(
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
@@ -1006,13 +977,7 @@ def add_message(
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
@@ -1158,13 +1123,7 @@ def get_messages(
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
@@ -1357,13 +1316,7 @@ def run_thread(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token = None
