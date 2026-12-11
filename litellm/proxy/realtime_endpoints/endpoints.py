@@ -567,7 +567,8 @@ async def _start_realtime_billing_sideband(
     """Meter a WebRTC call from the proxy's own sideband, since its audio and usage bypass the proxy.
     One sideband meters a call, so a call another sideband already holds is left to it. While the workers'
     shared store is unreachable, `fall_back_here` meters the call from this worker instead of refusing it.
-    A `backend_model` is the model the call has to run, and `headers` are those its metering sees."""
+    A `backend_model` is the model the call has to run, and `headers` are those its metering sees. The claim
+    is renewed from the moment it is taken, so it stays held while the sideband joins."""
     claim: Final = await sidebands.claims.claim(call_id, fall_back_here=fall_back_here)
     if not isinstance(claim, SidebandClaim):
         return claim
@@ -579,15 +580,16 @@ async def _start_realtime_billing_sideband(
         is_translation=is_translation,
     )
     try:
-        joined: Final = await join_sideband(
-            call.path,
-            lambda client, _metered_seconds: sidebands.session(client, call),
-            hold=lambda supervisor, stop: sidebands.claims.held_while(claim, supervisor, stop),
-            headers=headers,
-            expected_model=None
-            if backend_model is None
-            else ExpectedCallModel(name=backend_model, is_translation=is_translation),
-        )
+        async with sidebands.claims.renewed(claim, stop=lambda: None, joined=False):
+            joined: Final = await join_sideband(
+                call.path,
+                lambda client, _metered_seconds: sidebands.session(client, call),
+                hold=lambda supervisor, stop: sidebands.claims.held_while(claim, supervisor, stop),
+                headers=headers,
+                expected_model=None
+                if backend_model is None
+                else ExpectedCallModel(name=backend_model, is_translation=is_translation),
+            )
     except asyncio.CancelledError:
         await sidebands.claims.release(claim)
         raise

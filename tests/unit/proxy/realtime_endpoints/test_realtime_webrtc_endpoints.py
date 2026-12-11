@@ -36,6 +36,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm._internal_context import current_service_target
 from litellm.proxy.realtime_endpoints.endpoints import (
     _ALLOWED_SESSION_TYPES,
+    CallSidebandSession,
     MeteredCall,
     RealtimeCallSidebands,
     _coerce_realtime_session_type,
@@ -46,12 +47,16 @@ from litellm.proxy.realtime_endpoints.endpoints import (
 )
 from litellm.proxy.realtime_endpoints.sideband import (
     SIDEBAND_ATTACH_TIMEOUT_SECONDS,
+    SIDEBAND_CLAIM_JOINING_POLL_SECONDS,
+    SIDEBAND_CLAIM_JOINING_WAIT_SECONDS,
     SIDEBAND_CLAIM_RENEW_SECONDS,
     SIDEBAND_CLAIM_TTL_SECONDS,
     SIDEBAND_CLAIM_WAIT_SECONDS,
     CallSidebandStart,
     SidebandCallGone,
+    SidebandClaim,
     SidebandClaims,
+    SidebandClaimHolder,
     SidebandClaimStore,
     SidebandClientWebSocket,
     SidebandJoined,
@@ -2556,7 +2561,7 @@ class _SharedStore:
 
     def __init__(self, clock: _Clock) -> None:
         self._clock: Final = clock
-        self._held: Final[dict[str, tuple[str, float]]] = {}  # mutable-ok: the claims the store holds
+        self._held: Final[dict[str, tuple[SidebandClaimHolder, float]]] = {}  # mutable-ok: the claims it holds
         self.targets: Final[set[str | None]] = set()  # mutable-ok: the service targets the store was called under
         self.operations = 0
         self.down = False
@@ -2565,21 +2570,23 @@ class _SharedStore:
     def before_next_hold(self, cut_in: Callable[[], Awaitable[object]]) -> None:
         self._before_next_hold = cut_in
 
-    async def hold(self, key: str, claimant: str, ttl_seconds: int) -> object:
+    async def hold(self, key: str, claimant: str, ttl_seconds: int, joined: bool) -> SidebandClaimHolder:
         self._called()
         cut_in: Final = self._before_next_hold
         if cut_in is not None:
             self._before_next_hold = None
             _ = await cut_in()
         holder: Final = self._holder(key)
-        if holder is not None and holder != claimant:
+        if holder is not None and holder.claimant != claimant:
             return holder
-        self._held[key] = (claimant, self._clock.now + ttl_seconds)
-        return claimant
+        kept: Final = SidebandClaimHolder(claimant=claimant, joined=joined or (holder is not None and holder.joined))
+        self._held[key] = (kept, self._clock.now + ttl_seconds)
+        return kept
 
     async def release(self, key: str, claimant: str) -> object:
         self._called()
-        if self._holder(key) != claimant:
+        holder: Final = self._holder(key)
+        if holder is None or holder.claimant != claimant:
             return 0
         del self._held[key]
         return 1
@@ -2593,7 +2600,7 @@ class _SharedStore:
         if self.down:
             raise ConnectionError("redis is down")
 
-    def _holder(self, key: str) -> str | None:
+    def _holder(self, key: str) -> SidebandClaimHolder | None:
         held: Final = self._held.get(key)
         return None if held is None or held[1] <= self._clock.now else held[0]
 
@@ -2693,6 +2700,12 @@ def _worker(
     return RealtimeCallSidebands(
         claims=SidebandClaims(lambda: store, sleep=sleep, claim_wait=claim_wait), session=calls.session
     )
+
+
+async def _meters_on_another_worker(claims: SidebandClaims, store: _SharedStore, call_id: str) -> None:
+    claim: Final = await claims.claim(call_id, fall_back_here=False)
+    assert isinstance(claim, SidebandClaim)
+    _ = await store.hold(claim.key, claim.claimant, SIDEBAND_CLAIM_TTL_SECONDS, joined=True)
 
 
 _ATTACH_BODY: Final[Mapping[str, object]] = {"model": "realtime-group"}
@@ -3119,7 +3132,7 @@ async def test_a_sideband_taking_its_claim_back_leaves_the_call_to_another_worke
         other: Final = _worker(calls, store)
         attached: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
         store.restart_empty()
-        store.before_next_hold(lambda: other.claims.claim("rtc_abc", fall_back_here=False))
+        store.before_next_hold(lambda: _meters_on_another_worker(other.claims, store, "rtc_abc"))
         await clock.advance(SIDEBAND_CLAIM_RENEW_SECONDS)
         left: Final = tuple(calls.left)
         while_the_other_holds: Final = await _attach(monkeypatch, attach_proxy, _worker(calls, store))
@@ -3206,6 +3219,120 @@ async def test_a_claim_stays_held_when_its_renewals_run_late(
     assert (attached.status_code, again.status_code) == (200, 409)
 
 
+def _telling_when_it_waits_on_a_joining_claim(clock: _Clock, waits: asyncio.Event) -> Callable[[float], Awaitable[None]]:
+    async def sleep(seconds: float) -> None:
+        if seconds == SIDEBAND_CLAIM_JOINING_POLL_SECONDS:
+            waits.set()
+        await clock.sleep(seconds)
+
+    return sleep
+
+
+def _answers_once_let(calls: _Calls, joining: asyncio.Event, answers: asyncio.Event) -> CallSidebandSession:
+    async def answers_late(client: SidebandClientWebSocket, call: MeteredCall) -> None:
+        joining.set()
+        _ = await answers.wait()
+        await calls.session(client, call)
+
+    return answers_late
+
+
+async def test_a_claim_stays_held_while_its_sideband_is_still_joining_the_call(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    joining: Final = asyncio.Event()
+    answers: Final = asyncio.Event()
+    async with _running_calls() as calls, asyncio.timeout(SIDEBAND_ATTACH_TIMEOUT_SECONDS):
+        slow_worker: Final = RealtimeCallSidebands(
+            claims=SidebandClaims(lambda: store, sleep=clock.sleep), session=_answers_once_let(calls, joining, answers)
+        )
+        attaching: Final = asyncio.create_task(_attach(monkeypatch, attach_proxy, slow_worker))
+        _ = await joining.wait()
+        await clock.advance(SIDEBAND_CLAIM_TTL_SECONDS * 2)
+        while_joining: Final = asyncio.create_task(
+            _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=clock.sleep))
+        )
+        await clock.advance(SIDEBAND_CLAIM_JOINING_POLL_SECONDS)
+        answers.set()
+        attached: Final = await attaching
+        await clock.advance(SIDEBAND_CLAIM_JOINING_POLL_SECONDS)
+        refused: Final = await while_joining
+
+    assert (attached.status_code, refused.status_code) == (200, 409)
+    assert len(calls.opened) == 1
+
+
+@pytest.mark.parametrize(
+    ("shares_a_store", "on_the_same_worker"),
+    [(True, False), (True, True), (False, True)],
+    ids=["another-worker-sharing-the-store", "the-same-worker", "the-same-worker-without-a-shared-store"],
+)
+async def test_an_attach_while_another_is_still_joining_the_call_meters_it_once_that_one_fails(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, shares_a_store: bool, on_the_same_worker: bool
+) -> None:
+    _caller_with_the_mini_model(monkeypatch, attach_proxy)
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock) if shares_a_store else None
+    joining: Final = asyncio.Event()
+    answers: Final = asyncio.Event()
+    waits: Final = asyncio.Event()
+    sleep: Final = _telling_when_it_waits_on_a_joining_claim(clock, waits)
+    async with _running_calls() as calls, asyncio.timeout(SIDEBAND_ATTACH_TIMEOUT_SECONDS):
+        wrong_worker: Final = RealtimeCallSidebands(
+            claims=SidebandClaims(lambda: store, sleep=sleep), session=_answers_once_let(calls, joining, answers)
+        )
+        retry_worker: Final = (
+            RealtimeCallSidebands(claims=wrong_worker.claims, session=calls.session)
+            if on_the_same_worker
+            else RealtimeCallSidebands(claims=SidebandClaims(lambda: store, sleep=sleep), session=calls.session)
+        )
+        wrong_model: Final = asyncio.create_task(
+            _attach(monkeypatch, attach_proxy, wrong_worker, body={"model": "mini-group"})
+        )
+        _ = await joining.wait()
+        retried: Final = asyncio.create_task(_attach(monkeypatch, attach_proxy, retry_worker))
+        _ = await waits.wait()
+        answers.set()
+        refused: Final = await wrong_model
+        await clock.advance(SIDEBAND_CLAIM_JOINING_POLL_SECONDS)
+        metered: Final = await retried
+
+    assert (refused.status_code, metered.status_code) == (400, 200)
+    assert calls.left == ["rtc_abc"]
+
+
+async def test_an_attach_waiting_on_a_sideband_that_never_finishes_joining_answers_409_once_its_wait_runs_out(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = _Clock()
+    store: Final = _SharedStore(clock)
+    joining: Final = asyncio.Event()
+    answers: Final = asyncio.Event()
+    waits: Final = asyncio.Event()
+    async with _running_calls() as calls, asyncio.timeout(SIDEBAND_ATTACH_TIMEOUT_SECONDS):
+        slow_worker: Final = RealtimeCallSidebands(
+            claims=SidebandClaims(lambda: store, sleep=clock.sleep), session=_answers_once_let(calls, joining, answers)
+        )
+        attaching: Final = asyncio.create_task(_attach(monkeypatch, attach_proxy, slow_worker))
+        _ = await joining.wait()
+        waiting: Final = asyncio.create_task(
+            _attach(monkeypatch, attach_proxy, _worker(calls, store, sleep=_telling_when_it_waits_on_a_joining_claim(clock, waits)))
+        )
+        _ = await waits.wait()
+        await clock.advance(SIDEBAND_CLAIM_JOINING_WAIT_SECONDS - SIDEBAND_CLAIM_JOINING_POLL_SECONDS)
+        still_waiting: Final = not waiting.done()
+        await clock.advance(SIDEBAND_CLAIM_JOINING_POLL_SECONDS * 2)
+        refused: Final = await waiting
+        answers.set()
+        attached: Final = await attaching
+
+    assert still_waiting
+    assert (attached.status_code, refused.status_code) == (200, 409)
+    assert len(calls.opened) == 1
+
+
 async def test_a_sideband_without_a_shared_store_keeps_metering_past_its_renewals(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3272,7 +3399,7 @@ async def test_every_claim_call_is_reported_under_the_realtime_call_claims_targe
         await calls.hang_up()
 
     assert attached.status_code == 200, attached.text
-    assert (store.operations, store.targets) == (3, {"realtime_call_claims"})
+    assert (store.operations, store.targets) == (4, {"realtime_call_claims"})
 
 
 async def test_a_call_stops_renewing_its_claim_once_its_sideband_ends(

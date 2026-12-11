@@ -13,6 +13,7 @@ from litellm.proxy.realtime_endpoints.sideband import (
     RedisSidebandClaimStore,
     SidebandCallGone,
     SidebandClaim,
+    SidebandClaimHolder,
     SidebandClaims,
     SidebandClientWebSocket,
     SidebandJoin,
@@ -264,17 +265,35 @@ async def test_a_sideband_its_holder_stops_while_it_waits_to_rejoin_does_not_rej
 
 
 class _ClaimScripts:
-    """Answers each claim script the way the workers' shared Redis does while the claim is free."""
+    """Runs each claim script the way the workers' shared Redis does, keeping each claim's holder and whether
+    it joined its call."""
 
     def __init__(self, encoded: bool) -> None:
         self._encoded: Final = encoded
+        self._held: Final[dict[str, tuple[str, bool]]] = {}  # mutable-ok: the claims the fake Redis holds
 
     def async_register_script(self, script: str) -> RedisScript:
-        async def _run(_keys: Sequence[str], args: Sequence[str | int]) -> object:
-            claimant: Final = str(args[0])
-            return claimant.encode() if self._encoded else claimant
+        async def _run(keys: Sequence[str], args: Sequence[str | int]) -> object:
+            match args:
+                case (claimant, _ttl_seconds, joined):
+                    return self._answer(*self._hold(keys[0], str(claimant), joined == 1))
+                case (claimant,):
+                    return int(self._held.pop(keys[0], (None, False))[0] == claimant)
+                case _:
+                    raise AssertionError(f"no claim script takes {args!r}")
 
         return _run
+
+    def _hold(self, key: str, claimant: str, joined: bool) -> tuple[str, bool]:
+        holder: Final = self._held.get(key)
+        if holder is not None and holder[0] != claimant:
+            return holder
+        self._held[key] = (claimant, joined or (holder is not None and holder[1]))
+        return self._held[key]
+
+    def _answer(self, claimant: str, joined: bool) -> list[object]:
+        answer: Final = (claimant, "1" if joined else "0")
+        return [part.encode() for part in answer] if self._encoded else list(answer)
 
 
 @pytest.mark.asyncio
@@ -283,6 +302,20 @@ async def test_a_free_claim_in_the_shared_redis_is_taken_whichever_way_redis_enc
     claims: Final = SidebandClaims(lambda: RedisSidebandClaimStore(_ClaimScripts(encoded)))
 
     assert isinstance(await claims.claim("rtc_abc", fall_back_here=False), SidebandClaim)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [True, False], ids=["redis-answers-bytes", "redis-decodes-its-answers"])
+@pytest.mark.parametrize("joined", [True, False], ids=["joined", "still-joining"])
+async def test_another_claimant_learns_from_the_shared_redis_whether_the_claims_holder_joined_its_call(
+    encoded: bool, joined: bool
+) -> None:
+    store: Final = RedisSidebandClaimStore(_ClaimScripts(encoded))
+    _ = await store.hold("rtc_abc", "first", 15, joined=joined)
+
+    assert await store.hold("rtc_abc", "second", 15, joined=False) == SidebandClaimHolder(
+        claimant="first", joined=joined
+    )
 
 
 @pytest.mark.asyncio
