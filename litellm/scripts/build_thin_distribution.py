@@ -80,12 +80,7 @@ def build_thin_wheel(litellm_wheel: Path, core_wheel: Path, out_dir: Path) -> Pa
         files[f"{dist_info}WHEEL"] = "".join(
             f"{line}\n"
             for line in [
-                *(
-                    line
-                    for line in files[f"{dist_info}WHEEL"].decode().splitlines()
-                    if not line.startswith(("Tag:", "Root-Is-Purelib:"))
-                ),
-                "Root-Is-Purelib: true",
+                *(line for line in files[f"{dist_info}WHEEL"].decode().splitlines() if not line.startswith("Tag:")),
                 f"Tag: {PURE_TAG}",
             ]
         ).encode()

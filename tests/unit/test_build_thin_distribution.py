@@ -78,7 +78,7 @@ def test_thin_wheel_ships_only_what_core_lacks_and_requires_core_with_every_prov
         assert metadata.get_payload() == "The long description\n"
         tags: Final = email.message_from_bytes(wheel.read(f"{dist_info}/WHEEL"))
         assert tags.get_all("Tag") == ["py3-none-any"]
-        assert tags["Root-Is-Purelib"] == "true"
+        assert tags["Root-Is-Purelib"] == "false", "the files must land beside litellm-core, which installs to platlib"
         recorded: Final = {
             line.split(",")[0]: line.split(",")[1:] for line in wheel.read(f"{dist_info}/RECORD").decode().splitlines()
         }
