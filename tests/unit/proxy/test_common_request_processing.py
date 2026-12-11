@@ -15363,7 +15363,7 @@ async def test_proxy_forwards_the_same_headers_and_retry_after_when_the_error_ex
     route: Literal["responses", "chat", "anthropic"], content_encoding: Literal["gzip"] | None
 ) -> None:
     wire_body, wire_headers = _upstream_rejection_wire(content_encoding)
-    upstream_headers: Final = {**wire_headers, "retry-after": "7"}
+    upstream_headers: Final = {**wire_headers, "retry-after": "7", "retry-after-ms": "7000"}
     mapped: Final = await _rejected_through_the_shared_handler(
         route, httpx.MockTransport(lambda _request: httpx.Response(429, content=wire_body, headers=upstream_headers))
     )
@@ -15382,6 +15382,7 @@ async def test_proxy_forwards_the_same_headers_and_retry_after_when_the_error_ex
     assert {name: value for name, value in forwarded.value.headers.items() if name.startswith("llm_provider-")} == {
         f"llm_provider-{name}": value for name, value in decoded_reply_headers.items()
     }
+    assert (forwarded.value.headers["retry-after"], forwarded.value.headers["retry-after-ms"]) == ("7", "7000")
     assert _get_response_headers(mapped)["retry-after"] == "7"
     assert mapped.response.content == _UPSTREAM_REJECTION_BODY
 

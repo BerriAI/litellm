@@ -937,7 +937,13 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
 from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
-from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.litellm_response_headers_middleware import (
+    HEADER_KEEP_LISTS,
+    IncludeHeaders,
+    LiteLLMResponseHeadersMiddleware,
+    kept_headers,
+    response_header_filters,
+)
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -2777,12 +2783,12 @@ async def otel_request_validation_exception_handler(request: Request, exc: Reque
     return JSONResponse(status_code=422, content={"detail": public_errors})
 
 
-def _include_litellm_headers() -> bool:
-    return litellm.include_litellm_headers is not False
+def _include_litellm_headers() -> IncludeHeaders:
+    return litellm.include_litellm_headers
 
 
-def _include_llm_provider_headers() -> bool:
-    return litellm.include_llm_provider_headers is not False
+def _include_llm_provider_headers() -> IncludeHeaders:
+    return litellm.include_llm_provider_headers
 
 
 @app.exception_handler(Exception)
@@ -2794,10 +2800,9 @@ async def otel_unhandled_exception_handler(request: Request, exc: Exception):
     litellm_call_id: Final = attribute_of(request.state, "litellm_call_id")
     if isinstance(litellm_call_id, str):
         response.headers.setdefault(LITELLM_CALL_ID_HEADER, litellm_call_id)
-    if not _include_litellm_headers():
-        response.raw_headers[:] = [
-            (name, value) for name, value in response.raw_headers if not name.lower().startswith(b"x-litellm-")
-        ]
+    header_filters: Final = response_header_filters(_include_litellm_headers(), _include_llm_provider_headers())
+    if header_filters:
+        response.raw_headers[:] = kept_headers(response.raw_headers, header_filters)
     return response
 
 
@@ -7102,6 +7107,8 @@ class ProxyConfig:
 
                     parse_budget_reset_time(value)
                     setattr(litellm, key, value)
+                elif isinstance(key, str) and key in HEADER_KEEP_LISTS and isinstance(value, list):
+                    setattr(litellm, key, HEADER_KEEP_LISTS[key].validate_python(value))
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
                 elif key == "suppress_startup_output":

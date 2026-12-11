@@ -716,9 +716,12 @@ async def test_otel_unhandled_exception_handler_returns_500_generic_payload():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("include", [True, False])
-async def test_otel_unhandled_exception_handler_honors_the_litellm_header_opt_out(
-    include: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("include", "kept"),
+    [(True, True), (False, False), (("x-litellm-call-id",), True), (("x-litellm-model-id",), False)],
+)
+async def test_otel_unhandled_exception_handler_honors_the_litellm_header_setting(
+    include: bool | tuple[str, ...], kept: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "include_litellm_headers", include)
     request: Final = _make_request()
@@ -728,7 +731,7 @@ async def test_otel_unhandled_exception_handler_honors_the_litellm_header_opt_ou
 
     assert response.status_code == 500
     assert response.headers["content-type"] == "application/json"
-    assert Headers(raw=response.raw_headers).get("x-litellm-call-id") == ("call-123" if include else None)
+    assert Headers(raw=response.raw_headers).get("x-litellm-call-id") == ("call-123" if kept else None)
 
 
 _DB_OUTAGE_503_BODY: Final = {

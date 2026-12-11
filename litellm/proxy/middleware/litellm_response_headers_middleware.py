@@ -1,18 +1,79 @@
-"""Apply the proxy's header opt-outs to all HTTP responses, including streams."""
+"""Apply the proxy's x-litellm-* and llm_provider-* header settings to all HTTP responses, including streams."""
 
-from collections.abc import Callable
-from typing import Final
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Annotated, Final
 
+from pydantic import StringConstraints, TypeAdapter
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from typing_extensions import TypeAliasType
+
+IncludeHeaders = TypeAliasType("IncludeHeaders", bool | tuple[str, ...])
+
+_LITELLM_PREFIX: Final = "x-litellm-"
+_LLM_PROVIDER_PREFIX: Final = "llm_provider-"
+_HEADER_NAME_TAIL: Final = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+
+
+def _keep_list(prefix: str) -> TypeAdapter[tuple[str, ...]]:
+    return TypeAdapter(tuple[Annotated[str, StringConstraints(pattern=f"(?i)^{prefix}{_HEADER_NAME_TAIL}")], ...])
+
+
+HEADER_KEEP_LISTS: Final = MappingProxyType(
+    {
+        "include_litellm_headers": _keep_list(_LITELLM_PREFIX),
+        "include_llm_provider_headers": _keep_list(_LLM_PROVIDER_PREFIX),
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _PrefixFilter:
+    prefix: bytes
+    kept: frozenset[bytes]
+
+    def drops(self, lowered_name: bytes) -> bool:
+        return lowered_name.startswith(self.prefix) and lowered_name not in self.kept
+
+
+def _prefix_filter(prefix: str, include: IncludeHeaders) -> _PrefixFilter | None:
+    match include:
+        case False:
+            return _PrefixFilter(prefix.encode(), frozenset())
+        case tuple():
+            return _PrefixFilter(prefix.encode(), frozenset(name.lower().encode() for name in include))
+        case _:
+            return None
+
+
+def response_header_filters(
+    include_litellm_headers: IncludeHeaders, include_llm_provider_headers: IncludeHeaders
+) -> tuple[_PrefixFilter, ...]:
+    candidates: Final = (
+        _prefix_filter(_LITELLM_PREFIX, include_litellm_headers),
+        _prefix_filter(_LLM_PROVIDER_PREFIX, include_llm_provider_headers),
+    )
+    return tuple(candidate for candidate in candidates if candidate is not None)
+
+
+def kept_headers(
+    raw_headers: Iterable[tuple[bytes, bytes]], filters: tuple[_PrefixFilter, ...]
+) -> Sequence[tuple[bytes, bytes]]:
+    return [
+        (name, value)
+        for name, value in raw_headers
+        if not any(header_filter.drops(name.lower()) for header_filter in filters)
+    ]
 
 
 class LiteLLMResponseHeadersMiddleware:
     def __init__(
         self,
         app: ASGIApp,
-        include_litellm_headers: Callable[[], bool],
-        include_llm_provider_headers: Callable[[], bool],
+        include_litellm_headers: Callable[[], IncludeHeaders],
+        include_llm_provider_headers: Callable[[], IncludeHeaders],
     ) -> None:
         self.app = app
         self.include_litellm_headers = include_litellm_headers
@@ -27,23 +88,12 @@ class LiteLLMResponseHeadersMiddleware:
             if message["type"] != "http.response.start":
                 await send(message)
                 return
-            dropped: Final = tuple(
-                prefix
-                for prefix, include in (
-                    (b"x-litellm-", self.include_litellm_headers()),
-                    (b"llm_provider-", self.include_llm_provider_headers()),
-                )
-                if not include
+            filters: Final = response_header_filters(
+                self.include_litellm_headers(), self.include_llm_provider_headers()
             )
-            if not dropped:
+            if not filters:
                 await send(message)
                 return
-            response: Final[Message] = {
-                **message,
-                "headers": [
-                    (name, value) for name, value in Headers(scope=message).raw if not name.lower().startswith(dropped)
-                ],
-            }
-            await send(response)
+            await send({**message, "headers": kept_headers(Headers(scope=message).raw, filters)})
 
         await self.app(scope, receive, send_response)

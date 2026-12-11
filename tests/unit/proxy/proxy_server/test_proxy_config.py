@@ -4092,6 +4092,59 @@ async def test_ProxyConfig_load_config_reads_a_flag_string_or_null_litellm_setti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "configured", "expected"),
+    [
+        ("include_llm_provider_headers", "[LLM_Provider-Retry-After, llm_provider-x-request-id]",
+         ("LLM_Provider-Retry-After", "llm_provider-x-request-id")),
+        ("include_litellm_headers", "[x-litellm-call-id]", ("x-litellm-call-id",)),
+        ("include_litellm_headers", "[]", ()),
+        ("include_llm_provider_headers", "false", False),
+    ],
+)
+async def test_ProxyConfig_load_config_reads_a_response_header_keep_list(
+    tmp_path, monkeypatch, key, configured, expected
+):
+    f = tmp_path / "c.yaml"
+    f.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {configured}\n")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(litellm, key, True)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(f))
+
+    assert getattr(litellm, key) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "configured"),
+    [
+        ("include_llm_provider_headers", "[retry-after]"),
+        ("include_llm_provider_headers", "[x-litellm-call-id]"),
+        ("include_litellm_headers", "[llm_provider-retry-after]"),
+        ("include_litellm_headers", "['x-litellm-call-id: 1']"),
+        ("include_litellm_headers", "[1]"),
+    ],
+)
+async def test_ProxyConfig_load_config_refuses_a_keep_list_entry_outside_its_prefix(
+    tmp_path, monkeypatch, key, configured
+):
+    f = tmp_path / "c.yaml"
+    f.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {configured}\n")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    monkeypatch.setattr(litellm, key, True)
+
+    with pytest.raises(ValidationError):
+        await ProxyConfig().load_config(router=None, config_file_path=str(f))
+
+    assert getattr(litellm, key) is True
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_load_config_resolves_a_litellm_settings_drop_params_env_ref(tmp_path, monkeypatch):
     f = tmp_path / "c.yaml"
     f.write_text("model_list: []\nlitellm_settings:\n  drop_params: os.environ/DROP_PARAMS_FROM_ENV\n")

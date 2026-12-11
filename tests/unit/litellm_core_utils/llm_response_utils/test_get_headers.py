@@ -45,6 +45,18 @@ def test_get_response_headers_with_openai_headers():
     assert result == expected_output, "Unexpected output for OpenAI headers"
 
 
+def test_a_provider_retry_hint_reaches_clients_under_its_standard_name():
+    result = get_response_headers({"retry-after": "7", "retry-after-ms": "7000", "server": "upstream"})
+
+    assert result == {
+        "retry-after": "7",
+        "retry-after-ms": "7000",
+        "llm_provider-retry-after": "7",
+        "llm_provider-retry-after-ms": "7000",
+        "llm_provider-server": "upstream",
+    }
+
+
 def test_get_response_headers_without_openai_headers():
     """
     Non-OpenAI headers are prefixed with llm_provider-
