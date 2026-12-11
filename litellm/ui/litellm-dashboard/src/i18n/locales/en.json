@@ -1983,6 +1983,8 @@
       "library": "Library",
       "explore": "Explore",
       "manage": "Manage all artifacts",
+      "options": "Library options",
+      "exploreHint": "Browse artifacts shared across your gateway.",
       "allLibrary": "My library",
       "shared": "Shared with me",
       "sharedDirect": "Shared with you",
