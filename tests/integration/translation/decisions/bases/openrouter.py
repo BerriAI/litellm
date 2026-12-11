@@ -68,7 +68,7 @@ TYPESAFE_JEV_1_13_TEST_CASE: Final = TranslationTestCase(
         "provider": "TypeSafe",
     },
     expected_litellm_response={
-        "model": "typesafe/jev-1.13-20260917",
+        "model": "openrouter/typesafe/jev-1.13",
         "answers": [
             {"type": "predicate", "name": "defect", "probability": 0.81},
             {
@@ -153,7 +153,7 @@ TYPESAFE_JEV_1_13_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "provider": "TypeSafe",
     },
     expected_litellm_response={
-        "model": "typesafe/jev-1.13-20260917",
+        "model": "openrouter/typesafe/jev-1.13",
         "answers": {
             "defect": {"type": "noul", "noul": 0.81},
             "severity": {

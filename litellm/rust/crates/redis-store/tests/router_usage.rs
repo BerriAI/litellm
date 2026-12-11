@@ -136,7 +136,7 @@ async fn a_declared_usage_read_rides_the_request_batch_and_backfills_memory(
     );
 }
 
-// main's ArmedRead settles on the batch's reply: a prefetch the pick never takes still backfills
+// Python's ArmedRead settles on the batch's reply: a prefetch the pick never takes still backfills
 // memory, and the throttle then keeps later reads off Redis
 #[rstest]
 #[tokio::test]
@@ -172,7 +172,33 @@ async fn an_abandoned_usage_prefetch_still_backfills_memory_and_holds_the_thrott
     assert_eq!(trips.seen().len(), trips_after_prefetch);
 }
 
-// main's `_take` releases a prefetch that does not cover the pick taking it, so the counters it
+#[rstest]
+#[tokio::test]
+async fn flushing_memory_forgets_the_refresh_throttle_so_the_next_read_goes_to_redis(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let store = RouterUsage::new(Some(remote(connect(&deployment))), POLICY);
+    let [rpm, _] = deployment_usage();
+    let counters = [rpm.counter.clone()];
+
+    let before = store.get_many(&counters).await.unwrap();
+    raw.send(commands::incr_by_float(
+        rpm.key,
+        Amount::Float(6.0),
+        Some(Expiry::Refresh(COUNTER_TTL)),
+    ))
+    .await
+    .unwrap();
+    store.flush_local().unwrap();
+    let after_flush = store.get_many(&counters).await.unwrap();
+
+    assert_eq!(before, vec![None]);
+    assert_eq!(after_flush, vec![Some(Number::Int(6))]);
+}
+
+// Python's `_take` releases a prefetch that does not cover the pick taking it, so the counters it
 // reserved are due again and the next read of them goes to Redis
 #[rstest]
 #[tokio::test]
@@ -656,7 +682,7 @@ async fn a_failed_pipeline_keeps_the_memory_counts_as_integers() {
     );
 }
 
-// main's _increment_deployment sends async_increment_pipeline on its own round trip, never on the
+// Python's _increment_deployment sends async_increment_pipeline on its own round trip, never on the
 // request's post-call pipeline
 #[rstest]
 #[tokio::test]
@@ -719,7 +745,7 @@ async fn a_failed_deployment_pipeline_keeps_the_memory_counts_as_integers() {
 }
 
 // The io-token check stashes a counter's fields and the store spells the key, so the key must stay
-// main's RouterCacheEnum.ITPM / OTPM spelling
+// Python's RouterCacheEnum.ITPM / OTPM spelling
 #[rstest]
 #[case::itpm(Kind::Itpm, "global_router:dep-1:bedrock/claude:itpm:12-34")]
 #[case::otpm(Kind::Otpm, "global_router:dep-1:bedrock/claude:otpm:12-34")]

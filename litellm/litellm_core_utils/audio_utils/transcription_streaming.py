@@ -15,10 +15,10 @@ from openai.types.audio import (
 )
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import process_response_headers
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
+from litellm.cost.shared.usage import (
     TranscriptionUsageObjectTransformation,
 )
+from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.types.utils import TranscriptionResponse, TranscriptionUsageTokensObject, Usage
 
 _STREAM_FLAG: Final = TypeAdapter(bool)

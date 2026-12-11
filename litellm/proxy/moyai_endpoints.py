@@ -111,7 +111,7 @@ def _sign_connect_code(master_key: str, moyai_url: str, user_id: str | None) -> 
         separators=(",", ":"),
         sort_keys=True,
     ).encode()
-    signature: Final = hmac.new(_master_key_hmac_key(master_key), payload, hashlib.sha256).digest()
+    signature: Final = hmac.digest(_master_key_hmac_key(master_key), payload, "sha256")
     return f"{_b64url(payload)}.{_b64url(signature)}"
 
 
@@ -125,7 +125,7 @@ def _decode_connect_code(master_key: str, code: str) -> _MoyaiConnectCode:
         signature: Final = _b64url_decode(signature_b64)
     except (ValueError, TypeError):
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
-    expected: Final = hmac.new(_master_key_hmac_key(master_key), payload_raw, hashlib.sha256).digest()
+    expected: Final = hmac.digest(_master_key_hmac_key(master_key), payload_raw, "sha256")
     if not hmac.compare_digest(signature, expected):
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
     try:
@@ -218,7 +218,7 @@ async def _moyai_key_alias(prisma_client: "PrismaClient", moyai_url: str) -> str
 
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> None:
-    from litellm.proxy.proxy_server import user_api_key_cache
+    from litellm.proxy.proxy_server import ui_settings_cache
 
     db_existing: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
         where={"id": "ui_settings"}
@@ -234,7 +234,7 @@ async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> N
             "update": {"ui_settings": json.dumps(ui_settings)},
         },
     )
-    await user_api_key_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
+    await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
 
 
 @router.post(

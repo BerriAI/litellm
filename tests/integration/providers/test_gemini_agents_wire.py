@@ -58,17 +58,12 @@ def test_agents_rejects_api_base_without_caller_key(
                     f"{path}?litellm_params_template={_template({'api_base': wire.url})}",
                     key=virtual_key,
                 )
-            if caller == "admin":
-                assert response.status_code == 500, response.text
-                assert response.json()["error"]["type"] == "internal_server_error", response.text
-                assert "api_base" in response.text and "api_key" in response.text, response.text
-            else:
-                assert response.status_code == 401, response.text
-                assert "caller-supplied" in response.json()["detail"], response.text
+            assert response.status_code == 400, response.text
+            assert "api_base" in response.json()["detail"]["error"], response.text
             assert wire.drain() == (), response.text
 
 
-def test_agents_forwards_caller_supplied_key_to_chosen_api_base(gateway: Gateway, tmp_path: Path) -> None:
+def test_agents_forwards_caller_supplied_key_to_the_configured_api_base(gateway: Gateway, tmp_path: Path) -> None:
     def respond(request: Request) -> Reply:
         assert request.method == "POST"
         assert request.target == "/v1beta/agents"
@@ -82,7 +77,9 @@ def test_agents_forwards_caller_supplied_key_to_chosen_api_base(gateway: Gateway
         return Reply(body=json.dumps(_AGENT_REPLY).encode())
 
     with wire_server(respond) as wire:
-        with owned_proxy_process(gateway, tmp_path, {"GEMINI_API_KEY": _ENV_GEMINI_KEY}) as owned:
+        with owned_proxy_process(
+            gateway, tmp_path, {"GEMINI_API_KEY": _ENV_GEMINI_KEY, "GEMINI_API_BASE": wire.url}
+        ) as owned:
             response: Final = owned.gateway.request(
                 "POST",
                 "/v1beta/agents",
@@ -90,7 +87,7 @@ def test_agents_forwards_caller_supplied_key_to_chosen_api_base(gateway: Gateway
                     "name": _AGENT_NAME,
                     "base_agent": "waverunner",
                     "instructions": "make slides",
-                    "litellm_params_template": {"api_base": wire.url, "api_key": "synthetic-caller-key"},
+                    "litellm_params_template": {"api_key": "synthetic-caller-key"},
                 },
             )
             assert response.status_code == 200, response.text

@@ -376,9 +376,11 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
       if (!accessToken) return;
       setModelInfo([]);
       try {
-        const uniqueModels = isMemberManaged
-          ? await fetchAutoRouterModels(accessToken, modelData?.model_info?.team_id)
-          : await fetchAvailableModels(accessToken);
+        const routerTeamId = modelData?.model_info?.team_id;
+        const uniqueModels =
+          isMemberManaged || routerTeamId
+            ? await fetchAutoRouterModels(accessToken, routerTeamId)
+            : await fetchAvailableModels(accessToken);
         if (active) setModelInfo(uniqueModels);
       } catch (error) {
         console.error("Error fetching model info:", error);
@@ -473,7 +475,7 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
       return;
     }
     if (isComplexityRouterModel) {
-      const { tiers, custom_tier_set, classifier_llm_config } = complexityRouterConfig;
+      const { tiers, custom_tier_set } = complexityRouterConfig;
       const rows = activeTierRows(complexityRouterConfig);
       const builtInTiersEmpty = Object.values(tiers).every((models) => models.length === 0);
       const tierSetError = custom_tier_set

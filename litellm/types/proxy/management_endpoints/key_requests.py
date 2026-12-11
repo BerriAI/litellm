@@ -1,10 +1,11 @@
 import enum
 from collections.abc import Iterator, Mapping
 from datetime import datetime
+from ipaddress import ip_network
 from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
-from pydantic import Field, PositiveInt, field_validator, model_validator
+from pydantic import Field, PositiveInt, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
 from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase
@@ -23,6 +24,9 @@ def _fallback_targets(rules: ContentPolicyFallbackRules) -> Iterator[object]:
             yield from targets
 
 
+_ALLOWED_IPS: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)  # mutable-ok: validates JSON arrays
+
+
 class KeyRequestBase(GenerateRequestBase):
     key: str | None = None
     tpd_limit: int | None = None
@@ -35,7 +39,28 @@ class KeyRequestBase(GenerateRequestBase):
     enable_prompt_caching: bool | None = None
     throttle_on_budget_exceeded: bool | None = None
     enforced_params: list[str] | None = None
-    allowed_routes: list[Any] | None = []
+    allowed_routes: list[object] | None = []
+    allowed_ips: list[str] | None = Field(  # mutable-ok: key update payloads pass the list directly to Prisma
+        default=None,
+        description="Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.",
+    )
+
+    @field_validator("allowed_ips", mode="before")
+    @classmethod
+    def validate_allowed_ips(cls, value: object) -> list[str] | None:  # mutable-ok: returns the validated JSON list
+        try:
+            entries: Final = _ALLOWED_IPS.validate_python(value, strict=True)
+            for entry in entries or ():
+                ip_network(entry, strict=False)
+        except (ValidationError, ValueError) as exc:
+            message: Final = "allowed_ips must be a list of valid IP addresses or CIDR ranges"
+            try:
+                from fastapi import HTTPException
+            except ImportError:
+                raise ValueError(message) from exc
+            raise HTTPException(400, message) from exc
+        return entries
+
     allowed_passthrough_routes: list[object] | None = None
     denied_passthrough_routes: list[str] | None = None
     allowed_vector_store_indexes: list[AllowedVectorStoreIndexItem] | None = None
@@ -110,6 +135,14 @@ class UpdateKeyRequest(KeyRequestBase):
     spend: float | None = None
     soft_budget: float | None = None
     metadata: dict[Any, Any] | None = None
+    lens_enabled: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Enable or disable Lens tracing for this key. Omit to retain its policy or send null to inherit "
+            "the team policy. This updates only metadata.lens_enabled and preserves other stored metadata. "
+            "When metadata is also supplied, this field takes precedence over metadata.lens_enabled."
+        ),
+    )
     temp_budget_increase: float | None = None
     temp_budget_expiry: datetime | None = None
     auto_rotate: bool | None = None

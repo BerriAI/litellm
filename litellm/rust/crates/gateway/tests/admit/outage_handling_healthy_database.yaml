@@ -1,0 +1,60 @@
+# With allow_requests_on_db_unavailable on in front of Python and a database the gateway reads and
+# that answers every read, a key's own token and the master key are served in Rust. A JWT caller
+# and a caller with a budget still go to Python whatever the database's health, since the Rust
+# app does not serve their outage handling yet. With the setting off they are served in Rust.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      admin_allowed_routes: [/v1/messages]
+    disable_budget_reservation: true
+    allow_requests_on_db_unavailable: true
+
+database: true
+
+keys:
+  sk-plain: {}
+  sk-budget: {max_budget: 10.0}
+
+rows:
+  - LiteLLM_Config: {param_name: customer_app_definition, param_value: {auto_create_customers_without_app: false}}
+
+requests:
+  - name: a key's own token
+    headers: {authorization: Bearer sk-plain}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a proxy admin JWT
+    jwt: {claims: {scope: litellm_proxy_admin}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: jwt
+
+  - name: a user JWT with no team
+    jwt: {claims: {sub: user-123, iss: "https://idp.example"}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: jwt
+
+  - name: a key with a max budget
+    headers: {authorization: Bearer sk-budget}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+    over: budget

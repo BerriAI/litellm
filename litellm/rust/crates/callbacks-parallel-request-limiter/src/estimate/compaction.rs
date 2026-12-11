@@ -195,7 +195,7 @@ fn call_ids<'a>(items: &[&'a Value]) -> Out<Vec<&'a str>> {
 
 /// `_earlier_turn_indices_answered_later`: the indices of the earlier turns holding a call whose
 /// last occurrence is answered after the compaction, with that turn's non-call items.
-fn moved_indices(earlier: &[&Value], answered: &[&str]) -> Out<Vec<usize>> {
+fn moved_indices(earlier: &[&Value], responded: &[&str]) -> Out<Vec<usize>> {
     let mut last_index: Vec<(&str, usize)> = Vec::new();
     for (index, item) in earlier.iter().enumerate() {
         if let Some(id) = call_id(item)? {
@@ -205,17 +205,17 @@ fn moved_indices(earlier: &[&Value], answered: &[&str]) -> Out<Vec<usize>> {
             }
         }
     }
-    let answered_later: Vec<usize> = last_index
+    let responded_later: Vec<usize> = last_index
         .iter()
-        .filter(|(id, _)| answered.contains(id))
+        .filter(|(id, _)| responded.contains(id))
         .map(|(_, index)| *index)
         .collect();
     let mut moved = Vec::new();
     let mut turn: Vec<usize> = Vec::new();
     let close = |turn: &mut Vec<usize>, moved: &mut Vec<usize>| -> Out<()> {
-        if turn.iter().any(|index| answered_later.contains(index)) {
+        if turn.iter().any(|index| responded_later.contains(index)) {
             for &index in turn.iter() {
-                if call_id(earlier[index])?.is_none() || answered_later.contains(&index) {
+                if call_id(earlier[index])?.is_none() || responded_later.contains(&index) {
                     moved.push(index);
                 }
             }
@@ -248,10 +248,10 @@ fn since_newest_compaction(input: &[Value]) -> Out<Vec<&Value>> {
     let moved = moved_indices(&earlier, &call_ids(&later)?)?;
     let moved_items: Vec<&Value> = moved.iter().map(|&index| earlier[index]).collect();
     let moved_call_ids = call_ids(&moved_items)?;
-    let mut first_answer = later.len();
+    let mut first_response = later.len();
     for (index, item) in later.iter().enumerate() {
         if call_id(item)?.is_some_and(|id| moved_call_ids.contains(&id)) {
-            first_answer = index;
+            first_response = index;
             break;
         }
     }
@@ -261,9 +261,9 @@ fn since_newest_compaction(input: &[Value]) -> Out<Vec<&Value>> {
             kept.push(*item);
         }
     }
-    kept.extend(&later[..first_answer]);
+    kept.extend(&later[..first_response]);
     kept.extend(moved_items);
-    kept.extend(&later[first_answer..]);
+    kept.extend(&later[first_response..]);
     Ok(kept)
 }
 

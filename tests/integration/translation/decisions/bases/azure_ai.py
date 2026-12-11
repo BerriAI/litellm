@@ -57,7 +57,7 @@ MICROSOFT_DECISION_1_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 87, "output_tokens": 3},
     },
     expected_litellm_response={
-        "model": "microsoft-decision-1",
+        "model": "azure_ai/decision-1",
         "answers": {
             "defect": {"type": "noul", "noul": 0.982013764002278},
             "severity": {

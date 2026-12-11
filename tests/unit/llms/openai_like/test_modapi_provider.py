@@ -15,7 +15,7 @@ _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_modapi",
     "object": "chat.completion",
     "created": 1_790_000_000,
-    "model": "gpt-4.1-nano",
+    "model": "gpt-5.4-mini",
     "choices": [
         {
             "index": 0,
@@ -41,27 +41,23 @@ MODAPI_MODELS: Final = tuple(sorted(name for name in litellm.model_cost if name.
 _EXPECTED_MODELS: Final = frozenset(
     f"modapi/{name}"
     for name in (
-        "gpt-4.1-nano",
-        "gpt-4.1-mini",
-        "gpt-4.1",
-        "gpt-4o-mini",
-        "gpt-5-nano",
-        "gpt-5-mini",
         "gpt-5.2",
         "gpt-5.4-mini",
         "claude-sonnet-5-5",
         "claude-opus-5-5",
-        "gemini-3.8-flash",
-        "gemini-3.1-flash-lite",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
     )
 )
-# ModAPI LLM_Standard prices in USD per 1M tokens: input, output, cache read, 5-minute cache write, 1-hour cache write.
+# ModAPI public prices (lowest public Tier group, https://modapi.ai/api/pricing, 2026-12-11) in USD per 1M tokens:
+# input, output, cache read, 5-minute cache write, 1-hour cache write.
 _EXPECTED_PRICES: Final = {
-    "modapi/gpt-4.1-nano": (0.1, 0.4, 0.025, None, None),
-    "modapi/gpt-5.2": (1.75, 14.0, 0.175, None, None),
-    "modapi/claude-sonnet-5-5": (2.0, 10.0, 0.1, 2.5, 4.0),
-    "modapi/claude-opus-5-5": (4.0, 20.0, 0.2, 5.0, 8.0),
-    "modapi/gemini-3.8-flash": (0.75, 3.75, 0.075, None, None),
+    "modapi/gpt-5.2": (0.525, 4.2, 0.0525, None, None),
+    "modapi/gpt-5.4-mini": (0.45, 2.7, 0.045, None, None),
+    "modapi/claude-sonnet-5-5": (0.2, 1.0, 0.01, 0.25, 0.4),
+    "modapi/claude-opus-5-5": (0.4, 2.0, 0.02, 0.5, 0.8),
+    "modapi/gemini-4-neon": (0.9, 4.5, 0.045, None, None),
+    "modapi/gemini-4-hydrogen": (0.45, 2.25, 0.0225, None, None),
 }
 
 
@@ -77,13 +73,13 @@ def test_modapi_provider_resolution(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("MODAPI_API_BASE", raising=False)
 
     model, provider, api_key, api_base = get_llm_provider(
-        model="modapi/gpt-4.1-nano",
+        model="modapi/gpt-5.4-mini",
         custom_llm_provider=None,
         api_base=None,
         api_key=None,
     )
 
-    assert model == "gpt-4.1-nano"
+    assert model == "gpt-5.4-mini"
     assert provider == "modapi"
     assert api_key == "modapi-test-key"
     assert api_base == _DEFAULT_API_BASE
@@ -94,7 +90,7 @@ def test_modapi_provider_keeps_explicit_credentials(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("MODAPI_API_BASE", "https://modapi.env.example/v1")
 
     _, provider, api_key, api_base = get_llm_provider(
-        model="modapi/gpt-4.1-nano",
+        model="modapi/gpt-5.4-mini",
         custom_llm_provider=None,
         api_base="https://modapi.internal.example/v1",
         api_key="modapi-explicit-key",
@@ -110,7 +106,7 @@ def test_modapi_api_base_env_overrides_default(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MODAPI_API_BASE", "https://modapi.env.example/v1")
 
     _, provider, _, api_base = get_llm_provider(
-        model="modapi/gpt-4.1-nano",
+        model="modapi/gpt-5.4-mini",
         custom_llm_provider=None,
         api_base=None,
         api_key=None,
@@ -124,13 +120,13 @@ def test_modapi_api_base_autodetects_provider(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MODAPI_API_KEY", "modapi-env-key")
 
     model, provider, api_key, api_base = get_llm_provider(
-        model="gpt-4.1-nano",
+        model="gpt-5.4-mini",
         custom_llm_provider=None,
         api_base=_DEFAULT_API_BASE,
         api_key=None,
     )
 
-    assert model == "gpt-4.1-nano"
+    assert model == "gpt-5.4-mini"
     assert provider == "modapi"
     assert api_key == "modapi-env-key"
     assert api_base == _DEFAULT_API_BASE
@@ -203,7 +199,7 @@ def test_modapi_prices_match_modapi_configuration(model: str):
 
 @pytest.mark.parametrize(
     ("model", "write_5m", "write_1h"),
-    [("modapi/claude-sonnet-5-5", 2.5, 4.0), ("modapi/claude-opus-5-5", 5.0, 8.0)],
+    [("modapi/claude-sonnet-5-5", 0.25, 0.4), ("modapi/claude-opus-5-5", 0.5, 0.8)],
 )
 def test_modapi_claude_cache_writes_are_billed_at_modapi_rates(model: str, write_5m: float, write_1h: float):
     from litellm.cost_calculator import cost_per_token
@@ -293,7 +289,7 @@ def test_modapi_chat_completion_request():
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = litellm.completion(
-            model="modapi/gpt-4.1-nano",
+            model="modapi/gpt-5.4-mini",
             messages=[{"role": "user", "content": "Say hello"}],
             max_completion_tokens=64,
             api_key="modapi-test-key",
@@ -304,7 +300,7 @@ def test_modapi_chat_completion_request():
     assert route.call_count == 1
     assert str(request.url) == _CHAT_COMPLETIONS_URL
     assert request.headers["authorization"] == "Bearer modapi-test-key"
-    assert body["model"] == "gpt-4.1-nano"
+    assert body["model"] == "gpt-5.4-mini"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_completion_tokens"] == 64
     assert response.choices[0].message.content == "Hello from ModAPI"
@@ -319,7 +315,7 @@ def test_modapi_missing_key_does_not_fall_back_to_openai_key(monkeypatch: pytest
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         with pytest.raises(litellm.AuthenticationError, match="MODAPI_API_KEY"):
             litellm.completion(
-                model="modapi/gpt-4.1-nano",
+                model="modapi/gpt-5.4-mini",
                 messages=[{"role": "user", "content": "Say hello"}],
                 max_retries=0,
             )
@@ -331,7 +327,7 @@ def test_modapi_text_completion_is_bridged_to_chat_completions():
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = litellm.text_completion(
-            model="modapi/gpt-4.1-nano",
+            model="modapi/gpt-5.4-mini",
             prompt="Say hello",
             api_key="modapi-test-key",
         )
@@ -341,7 +337,7 @@ def test_modapi_text_completion_is_bridged_to_chat_completions():
     assert route.call_count == 1
     assert str(request.url) == _CHAT_COMPLETIONS_URL
     assert request.headers["authorization"] == "Bearer modapi-test-key"
-    assert body["model"] == "gpt-4.1-nano"
+    assert body["model"] == "gpt-5.4-mini"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert response.choices[0].text == "Hello from ModAPI"
 
@@ -350,7 +346,7 @@ def test_modapi_responses_request_is_bridged_to_chat_completions():
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = litellm.responses(
-            model="modapi/gpt-4.1-nano",
+            model="modapi/gpt-5.4-mini",
             input="Say hello",
             api_key="modapi-test-key",
         )
@@ -359,7 +355,7 @@ def test_modapi_responses_request_is_bridged_to_chat_completions():
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer modapi-test-key"
-    assert body["model"] == "gpt-4.1-nano"
+    assert body["model"] == "gpt-5.4-mini"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     message_items: Final = [item for item in response.output if item.type == "message"]
     assert message_items[0].content[0].text == "Hello from ModAPI"
@@ -372,7 +368,7 @@ async def test_modapi_anthropic_messages_request_is_bridged_to_chat_completions(
     with respx.mock() as upstream:
         route: Final = upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
         response: Final = await litellm.anthropic.messages.acreate(
-            model="modapi/gpt-4.1-nano",
+            model="modapi/gpt-5.4-mini",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,
             api_key="modapi-test-key",
@@ -382,7 +378,7 @@ async def test_modapi_anthropic_messages_request_is_bridged_to_chat_completions(
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer modapi-test-key"
-    assert body["model"] == "gpt-4.1-nano"
+    assert body["model"] == "gpt-5.4-mini"
     assert body["messages"] == [{"role": "user", "content": "Say hello"}]
     assert body["max_tokens"] == 32
     assert any(block.get("text") == "Hello from ModAPI" for block in response["content"])

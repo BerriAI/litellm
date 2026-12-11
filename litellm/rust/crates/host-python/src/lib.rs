@@ -1,5 +1,5 @@
 //! The CPython runtime adapter: value marshalling, interpreter detachment, the tokio and
-//! asyncio glue, and the driver that runs a native [`Machine`](litellm_host::machine::Machine)
+//! asyncio glue, and the driver that runs a Rust [`Machine`](litellm_host::machine::Machine)
 //! against a Python binding, host services and active call hooks. Everything here is Python-specific by
 //! construction; another host language gets its own crate of the same shape.
 
@@ -16,9 +16,9 @@ mod gil;
 mod handle;
 mod hooks;
 mod marshal;
-mod native;
 mod owned;
 mod runtime;
+mod rust;
 mod services;
 
 pub use argument::{effective_py_args, lookup, present};
@@ -33,11 +33,11 @@ pub use handle::{Execution, ExecutionBody, ExecutionStep, StepTypes, Suspension}
 pub use hooks::{HookChain, HookResume, HookStep, PythonCallEvent, PythonCallHooks, PythonRuntime};
 pub use marshal::{
     Pythonized, from_py, from_py_argument, json_dumps, json_from_py, json_loads, json_object_field,
-    json_to_py, panic_to_pyerr, to_py,
+    json_parse, json_to_py, panic_to_pyerr, to_py,
 };
 pub use owned::PythonOwned;
 pub use runtime::{
-    ForkedAfterNativeRuntimeStarted, ProcessReservedForForking, enter_native, poll_async_value,
+    ForkedAfterRustRuntimeStarted, ProcessReservedForForking, enter_rust, poll_async_value,
     ready_future, reserve_process_for_forking, run_async, run_async_value, run_isolated, run_sync,
     run_sync_value, runtime_handle, runtime_started,
 };

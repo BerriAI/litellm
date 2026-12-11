@@ -76,7 +76,7 @@ pub(crate) fn retry_after(headers: &Headers, now: OffsetDateTime) -> RetryAfter 
     }) else {
         return RetryAfter::Backoff;
     };
-    let Some(seconds) = python_float(value).or_else(|| http_date_delay(value, now)) else {
+    let Some(seconds) = retry_after_seconds(value).or_else(|| http_date_delay(value, now)) else {
         return RetryAfter::Unparseable;
     };
     let seconds = if seconds > 0.0 { seconds * unit } else { 0.0 };
@@ -201,11 +201,11 @@ fn parsedate_tz(data: &str) -> Option<ParsedDate> {
         },
         _ => return None,
     };
-    let mut year = python_int(&yy)?;
-    let day = python_int(&dd)?;
-    let hour = python_int(thh)?;
-    let minute = python_int(tmm)?;
-    let second = python_int(tss)?;
+    let mut year = retry_after_int(&yy)?;
+    let day = retry_after_int(&dd)?;
+    let hour = retry_after_int(thh)?;
+    let minute = retry_after_int(tmm)?;
+    let second = retry_after_int(tss)?;
     if year < 100 {
         year += if year > 68 { 1900 } else { 2000 };
     }
@@ -214,7 +214,7 @@ fn parsedate_tz(data: &str) -> Option<ParsedDate> {
         .iter()
         .find(|(name, _)| *name == tz)
         .map(|(_, offset)| *offset)
-        .or_else(|| python_int(&tz).filter(|offset| *offset != 0 || !tz.starts_with('-')))
+        .or_else(|| retry_after_int(&tz).filter(|offset| *offset != 0 || !tz.starts_with('-')))
         .unwrap_or(0);
     let offset = zone.signum() * ((zone.abs() / 100) * 3600 + (zone.abs() % 100) * 60);
     Some(ParsedDate {
@@ -228,9 +228,9 @@ fn parsedate_tz(data: &str) -> Option<ParsedDate> {
     })
 }
 
-/// Python's `int(text)`. A value too large for `i128` saturates, which every caller then rejects
+/// `int(text)` for a date field, saturating at the `i128` bounds, which every caller then rejects
 /// as Python's `datetime` rejects the big integer.
-fn python_int(text: &str) -> Option<i128> {
+fn retry_after_int(text: &str) -> Option<i128> {
     let value = number::int(text)?;
     Some(
         i128::try_from(&value).unwrap_or(if value < BigInt::from(0) {
@@ -241,8 +241,8 @@ fn python_int(text: &str) -> Option<i128> {
     )
 }
 
-/// Python's `float(text)`, with NaN read as zero.
-fn python_float(text: &str) -> Option<f64> {
+/// `float(text)` for a delay in seconds, with NaN read as zero.
+fn retry_after_seconds(text: &str) -> Option<f64> {
     let value = number::float(text)?;
     Some(if value.is_nan() { 0.0 } else { value })
 }

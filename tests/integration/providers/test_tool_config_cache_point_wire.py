@@ -277,7 +277,7 @@ def test_messages_tool_config_point_never_reaches_gemini_through_the_chat_bridge
         assert len(wire.drain()) == 1
 
 
-def test_messages_tool_config_point_appends_a_bedrock_converse_cache_point_through_the_chat_bridge(
+def test_messages_tool_config_point_never_reaches_bedrock_nova_tools_through_the_chat_bridge(
     gateway: Gateway,
 ) -> None:
     def respond(request: Request) -> Reply:
@@ -286,8 +286,7 @@ def test_messages_tool_config_point_appends_a_bedrock_converse_cache_point_throu
         body: Final = _JSON_OBJECT.validate_json(request.body)
         assert "cache_control_injection_points" not in body, body
         tools: Final = _TOOL_LIST.validate_python(_JSON_OBJECT.validate_python(body["toolConfig"])["tools"])
-        assert [tuple(tool) for tool in tools] == [("toolSpec",), ("toolSpec",), ("cachePoint",)], tools
-        assert tools[2] == {"cachePoint": {"type": "default"}}, tools
+        assert [tuple(tool) for tool in tools] == [("toolSpec",), ("toolSpec",)], tools
         return Reply(body=_converse_reply())
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:

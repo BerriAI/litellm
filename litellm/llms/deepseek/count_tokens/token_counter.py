@@ -11,7 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.llms.anthropic.common_utils import AnthropicError
+from litellm.llms.anthropic.common_utils import AnthropicError, with_unrendered_blocks_as_text
 from litellm.llms.anthropic.count_tokens.handler import AnthropicCountTokensHandler
 from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountFields,
@@ -38,7 +38,7 @@ DEEPSEEK_TOKENIZER_TYPE: Final = "deepseek_api"
 _CHAT_REASONING_PARAMS: Final = ("thinking", "reasoning_effort")
 DEEPSEEK_COUNT_TIMEOUT_SECONDS: Final = 10.0
 DEEPSEEK_API_HOST: Final = "api.deepseek.com"
-_ESTIMATED_COUNT_STATUSES: Final = frozenset({404, 405, 408, 422, 429})
+_ESTIMATED_COUNT_STATUSES: Final = frozenset({400, 404, 405, 408, 422, 429})
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _OPTIONS: Final = TypeAdapter(dict[str, JsonValue])
 
@@ -205,7 +205,7 @@ class DeepSeekTokenCounter(BaseTokenCounter):
         try:
             result: Final = await self._handler.handle_count_tokens_request(
                 model=model_to_use,
-                messages=[dict(message) for message in messages],
+                messages=[dict(message) for message in with_unrendered_blocks_as_text(messages)],
                 auth_header=model_info.validate_environment(
                     headers={},
                     model=model_to_use,

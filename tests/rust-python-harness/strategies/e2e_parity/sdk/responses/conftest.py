@@ -26,9 +26,9 @@ def recording_server() -> Generator[RecordingServer]:
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     try:
-        import_module("litellm.rust_bridge._native")
+        import_module("litellm.rust_bridge._rust")
     except ImportError:
-        skip: Final = pytest.mark.skip(reason="requires a compiled litellm.rust_bridge._native extension")
+        skip: Final = pytest.mark.skip(reason="requires a compiled litellm.rust_bridge._rust extension")
         for item in items:
             if PARITY_ROOT in item.path.parents:
                 item.add_marker(skip)

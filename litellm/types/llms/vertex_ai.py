@@ -10,16 +10,29 @@ from typing_extensions import (
     TypedDict,
 )
 
-from litellm.types.llms.openai import ChatCompletionFileObject, EmbeddingInput
+from litellm.types.llms.openai import (
+    ChatCompletionFileObject,
+    EmbeddingInput,
+    ImageURLListItem,
+    OpenAIChatCompletionTextObject,
+)
 from litellm.types.token_count import TokenCountSourceFields
 
 # Gemini supports nested-list inputs (e.g. [["text", "image"]]) as an explicit
 # opt-in for combined embeddings — a provider-specific extension of the
 # OpenAI-faithful EmbeddingInput shape.
-GeminiEmbeddingElement = str | ChatCompletionFileObject
+GeminiEmbeddingElement = str | ChatCompletionFileObject | OpenAIChatCompletionTextObject
 GeminiEmbeddingInput = (
     EmbeddingInput | list[GeminiEmbeddingElement] | list[list[str]] | list[list[GeminiEmbeddingElement]]
 )
+
+
+class GeminiImageProviderSpecificFields(TypedDict, total=False):
+    thought_signature: ReadOnly[str]
+
+
+class GeminiImageURLListItem(ImageURLListItem):
+    provider_specific_fields: ReadOnly[GeminiImageProviderSpecificFields]
 
 
 class FunctionResponse(TypedDict, total=False):
@@ -49,26 +62,40 @@ class BlobType(TypedDict, total=False):
     data: Required[str]
 
 
-class FunctionResponsePartType(TypedDict, total=False):
-    inline_data: BlobType
-    file_data: FileDataType
+class GeminiFileInspectionMetadata(TypedDict, total=False):
+    document_metadata: ReadOnly[Mapping[str, object]]
+    spreadsheet_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
+    media_resolution: ReadOnly[Mapping[str, str]]
 
 
 class VideoMetadataType(TypedDict, total=False):
     fps: ReadOnly[float]
     startOffset: ReadOnly[str]
     endOffset: ReadOnly[str]
+    contentLayers: ReadOnly[Sequence[str]]
 
 
-class PartType(TypedDict, total=False):
+class FunctionResponsePartType(GeminiFileInspectionMetadata, total=False):
+    inline_data: BlobType
+    file_data: FileDataType
+    video_metadata: ReadOnly[VideoMetadataType]
+
+
+class SpeechMetadataType(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
+class PartType(GeminiFileInspectionMetadata, total=False):
     text: str
+    speechMetadata: ReadOnly[SpeechMetadataType]
     inline_data: BlobType
     file_data: FileDataType
     function_call: FunctionCall
     function_response: FunctionResponse
     thought: bool
     thoughtSignature: str
-    media_resolution: Literal["low", "medium", "high"]
     video_metadata: ReadOnly[VideoMetadataType]
 
 
@@ -178,7 +205,7 @@ class Retrieval(TypedDict):
 
 
 class FunctionCallingConfig(TypedDict, total=False):
-    mode: Literal["ANY", "AUTO", "NONE"]
+    mode: ReadOnly[Literal["ANY", "AUTO", "NONE", "VALIDATED"]]
     allowed_function_names: list[str]
 
 
@@ -654,6 +681,7 @@ class VertexAIBatchEmbeddingsRequestBody(TypedDict, total=False):
 
 class VertexAIBatchEmbeddingsResponseObject(TypedDict):
     embeddings: list[ContentEmbeddings]
+    usageMetadata: NotRequired[ReadOnly[object]]
 
 
 class GeminiEmbedContentRequestBody(TypedDict, total=False):
@@ -745,6 +773,11 @@ class VertexAIBatchPredictionJob(TypedDict):
     labels: NotRequired[ReadOnly[Mapping[str, str]]]
 
 
+class VertexRpcStatus(TypedDict, total=False):
+    code: ReadOnly[int]
+    message: ReadOnly[str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -756,6 +789,7 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     createTime: str
     updateTime: str
     modelVersionId: str
+    error: ReadOnly[VertexRpcStatus]
 
 
 class VertexVideoImage(TypedDict, total=False):

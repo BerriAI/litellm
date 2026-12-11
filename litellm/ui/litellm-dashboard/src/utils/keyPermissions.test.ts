@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canModifyKey } from "./keyPermissions";
+import { canEditKeySettings, canModifyKey } from "./keyPermissions";
 
 const key = { user_id: "owner", team_id: "key-team" };
 
@@ -37,5 +37,65 @@ describe("canModifyKey", () => {
   it("does not grant access through missing teams or a missing session", () => {
     expect(canModifyKey(key, undefined, "another-user", "Internal User")).toBe(false);
     expect(canModifyKey(key, null, null, null)).toBe(false);
+  });
+});
+
+describe("canEditKeySettings", () => {
+  const teamKey = { user_id: null, team_id: "key-team" } as unknown as Parameters<typeof canEditKeySettings>[0];
+  const teamWith = (permissions: string[] | null | undefined, memberRole = "user", teamId = "key-team") => [
+    {
+      team_id: teamId,
+      team_member_permissions: permissions,
+      members_with_roles: [{ user_id: "member", user_email: "member@example.com", role: memberRole }],
+    },
+  ];
+
+  it("allows a user-role member to edit an ownerless team key when the team grants /key/update", () => {
+    const teams = teamWith(["/key/info", "/key/update"]);
+    expect(canEditKeySettings(teamKey, teams, "member", "Internal User")).toBe(true);
+    expect(canModifyKey(teamKey, teams, "member", "Internal User")).toBe(false);
+  });
+
+  it.each([
+    { name: "the team grants other routes only", permissions: ["/key/info", "/key/regenerate"] },
+    { name: "the team has an empty grant list", permissions: [] },
+    { name: "the team has no grant list", permissions: null },
+  ])("denies a user-role member when $name", ({ permissions }) => {
+    expect(canEditKeySettings(teamKey, teamWith(permissions), "member", "Internal User")).toBe(false);
+  });
+
+  it("denies a caller who is not a member of the key's team even when that team grants /key/update", () => {
+    expect(canEditKeySettings(teamKey, teamWith(["/key/update"]), "outsider", "Internal User")).toBe(false);
+  });
+
+  it("does not apply another team's /key/update grant to this key", () => {
+    const teams = teamWith(["/key/update"], "user", "other-team");
+    expect(canEditKeySettings(teamKey, teams, "member", "Internal User")).toBe(false);
+  });
+
+  it("denies a granted member on a team key that belongs to another member", () => {
+    const anotherMembersKey = { user_id: "another-member", team_id: "key-team" };
+    expect(canEditKeySettings(anotherMembersKey, teamWith(["/key/update"]), "member", "Internal User")).toBe(false);
+  });
+
+  it("denies an internal viewer member even when the team grants /key/update", () => {
+    expect(canEditKeySettings(teamKey, teamWith(["/key/update"]), "member", "Internal Viewer")).toBe(false);
+  });
+
+  it("does not match a missing session against a member row without a user id", () => {
+    const teams = [
+      {
+        team_id: "key-team",
+        team_member_permissions: ["/key/update"],
+        members_with_roles: [{ user_id: null, role: "user" }],
+      },
+    ];
+    expect(canEditKeySettings({ ...teamKey, user_id: "" }, teams, null, "Internal User")).toBe(false);
+  });
+
+  it("keeps every caller canModifyKey already allows", () => {
+    expect(canEditKeySettings({ user_id: "owner", team_id: null }, [], "owner", "Internal User")).toBe(true);
+    expect(canEditKeySettings(teamKey, [], "administrator", "proxy_admin")).toBe(true);
+    expect(canEditKeySettings(teamKey, teamWith(null, "admin"), "member", "Internal User")).toBe(true);
   });
 });

@@ -5,6 +5,7 @@ The connector reads the caller's role from `/user/info?admin_mcp=true` and refus
 more key metadata than that on the proxy.
 """
 
+import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -109,12 +110,66 @@ def test_admin_mcp_user_info_stays_scoped_per_role_and_survives_a_worker_kill_ov
         assert _key_and_team_counts(candidate, "sk-not-a-key", flag)[0] == 401
 
         assert [_list_tools(candidate, admin_key)[0] for _ in range(20)] == [200] * 20
-        assert _list_tools(candidate, viewer_key)[0] == 403
+        assert _list_tools(candidate, viewer_key)[0] == 200
         assert _list_tools(candidate, None)[0] == 403
-        assert _list_tools(candidate, member_key)[0] == 403
+        assert _list_tools(candidate, member_key)[0] == 200
 
         workers: Final = eventually(owned.worker_pids, lambda pids: len(pids) >= 2, seconds=30)
         owned.kill_worker(min(workers))
         with ThreadPoolExecutor(max_workers=8) as pool:
             after_kill: Final = tuple(pool.map(lambda _: _list_tools(candidate, admin_key)[0], range(20)))
         assert after_kill == (200,) * 20
+
+
+def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: Gateway, tmp_path: Path) -> None:
+    user: Final = f"mcp-member-{uuid.uuid4().hex}"
+    with owned_proxy(gateway, tmp_path, {"LITELLM_ENABLE_ADMIN_MCP": "true"}) as candidate:
+        candidate.post("/user/new", {"user_id": user, "user_role": "internal_user", "auto_create_key": False})
+        own: Final = str(
+            candidate.post("/team/new", {"members_with_roles": [{"user_id": user, "role": "admin"}]})["team_id"]
+        )
+        other: Final = str(candidate.post("/team/new", {})["team_id"])
+        unrestricted_service: Final = str(candidate.post("/key/service-account/generate", {"team_id": own})["key"])
+        listed: Final = candidate.request(
+            "POST",
+            "/admin/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            key=unrestricted_service,
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+        assert listed.status_code == 200
+        names: Final = {tool["name"] for tool in listed.json()["result"]["tools"]}
+        assert "create_key" in names
+        assert "block_key" not in names
+        grant: Final = {"team_id": own, "allowed_routes": ["/team/info"]}
+        service: Final = str(candidate.post("/key/service-account/generate", grant)["key"])
+        personal: Final = str(candidate.post("/key/generate", {**grant, "user_id": user})["key"])
+        for key in (service, personal):
+            assert candidate.request("GET", "/user/info", key=key).status_code == 403
+            for team in (own, other):
+                native: Final = candidate.request("GET", "/team/info", key=key, params={"team_id": team})
+                call: Final = candidate.request(
+                    "POST",
+                    "/admin/mcp",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "get_team", "arguments": {"query": {"team_id": team}}},
+                    },
+                    key=key,
+                    headers={"Accept": "application/json, text/event-stream"},
+                )
+                assert call.status_code == 200
+                result: Final = call.json()["result"]
+                if team == own:
+                    assert native.status_code == 200
+                    assert (
+                        json.loads(result["content"][0]["text"])["team_info"]["team_id"]
+                        == native.json()["team_info"]["team_id"]
+                        == own
+                    )
+                else:
+                    assert native.status_code == 403
+                    assert result["isError"] is True
+                    assert team not in result["content"][0]["text"]
