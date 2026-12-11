@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Protocol, overload
 
 import httpx
-from openai.types.chat import ChatCompletionChunk
+from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from pydantic import BaseModel, TypeAdapter
 
 import litellm

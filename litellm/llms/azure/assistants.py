@@ -4,7 +4,7 @@ from collections.abc import Coroutine, Iterable
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 import httpx
-from openai import AsyncAzureOpenAI, AzureOpenAI
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
 from openai.types.shared_params.metadata import Metadata
 from typing_extensions import overload
 

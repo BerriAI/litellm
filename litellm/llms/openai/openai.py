@@ -27,15 +27,18 @@ if TYPE_CHECKING:
     )
 
 import openai
-from openai import AsyncOpenAI, AsyncStream, Omit, OpenAI, Stream
+from openai._client import AsyncOpenAI, OpenAI
+from openai._streaming import AsyncStream, Stream
+from openai._types import Omit
 from openai._base_client import make_request_options
 from openai._constants import RAW_RESPONSE_HEADER
 from openai._legacy_response import LegacyAPIResponse
 from openai._models import construct_type
 from openai._types import RequestOptions
 from openai.pagination import SyncCursorPage
-from openai.types import CreateEmbeddingResponse
-from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from openai.types.create_embedding_response import CreateEmbeddingResponse
+from openai.types.chat.chat_completion import ChatCompletion
+from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, InstanceOf, TypeAdapter, ValidationError
 from typing_extensions import overload

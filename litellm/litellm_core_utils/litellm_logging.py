@@ -30,8 +30,8 @@ from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
 
 from httpx import Response, Timeout
-from openai import AsyncStream as OpenAIAsyncStream
-from openai import Stream as OpenAIStream
+from openai._streaming import AsyncStream as OpenAIAsyncStream
+from openai._streaming import Stream as OpenAIStream
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 

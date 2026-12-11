@@ -19,7 +19,7 @@ from httpx import USE_CLIENT_DEFAULT, Response
 
 import litellm
 from litellm import verbose_logger
-from litellm.caching.caching import InMemoryCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, NON_LLM_CONNECTION_TIMEOUT
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,

@@ -31,7 +31,7 @@ from ..openai import OpenAIChatCompletion
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
-    from openai.types.realtime import RealtimeError
+    from openai.types.realtime.realtime_error import RealtimeError
     from websockets.asyncio.client import ClientConnection
 
 _SERVER_EVENT_FIELDS: Final = TypeAdapter(Mapping[str, object])
@@ -43,7 +43,7 @@ def first_event_error(first_event: str | bytes) -> "RealtimeError | None":
     event: Final = _SERVER_EVENT_FIELDS.validate_json(first_event)
     if event.get("type") != "error":
         return None
-    from openai.types.realtime import RealtimeErrorEvent
+    from openai.types.realtime.realtime_error_event import RealtimeErrorEvent
 
     return RealtimeErrorEvent.model_validate(event).error
 

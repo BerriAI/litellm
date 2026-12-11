@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias
 
 import httpx
 from cachetools import TTLCache
-from openai import APIError
+from openai._exceptions import APIError
 from pydantic import TypeAdapter
 
 import litellm

@@ -2,7 +2,8 @@ from collections.abc import Callable, Mapping
 from typing import Final
 
 import httpx
-from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.factory import prompt_factory

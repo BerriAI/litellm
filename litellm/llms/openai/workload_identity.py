@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
 import httpx
-from openai import DEFAULT_MAX_RETRIES as OPENAI_SDK_DEFAULT_MAX_RETRIES
-from openai import NOT_GIVEN, AsyncOpenAI, NotGiven, OpenAI
+from openai._constants import DEFAULT_MAX_RETRIES as OPENAI_SDK_DEFAULT_MAX_RETRIES
+from openai._client import AsyncOpenAI, OpenAI
+from openai._types import NOT_GIVEN, NotGiven
 
 import litellm
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
@@ -26,7 +27,7 @@ from .common_utils import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from openai.auth import SubjectTokenProvider, WorkloadIdentity, WorkloadIdentityAuth
+    from openai.auth._workload import SubjectTokenProvider, WorkloadIdentity, WorkloadIdentityAuth
 
 OPENAI_WIF_CLIENT_ID: Final = "litellm"
 _IDENTITY_PARAM_ENV_NAMES: Final = (
@@ -317,7 +318,7 @@ def _workload_identity_auth(config: OpenAIWorkloadIdentityConfig) -> WorkloadIde
 
 def _load_sdk_workload_identity_auth() -> type[WorkloadIdentityAuth]:
     try:
-        from openai.auth import WorkloadIdentityAuth as sdk_workload_identity_auth
+        from openai.auth._workload import WorkloadIdentityAuth as sdk_workload_identity_auth
     except ImportError as e:
         raise OpenAIError(status_code=500, message=_SDK_UPGRADE_MESSAGE) from e
     return sdk_workload_identity_auth
@@ -325,7 +326,7 @@ def _load_sdk_workload_identity_auth() -> type[WorkloadIdentityAuth]:
 
 def _load_sdk_k8s_token_provider() -> Callable[[str], SubjectTokenProvider]:
     try:
-        from openai.auth import k8s_service_account_token_provider
+        from openai.auth._workload import k8s_service_account_token_provider
     except ImportError as e:
         raise OpenAIError(status_code=500, message=_SDK_UPGRADE_MESSAGE) from e
     return k8s_service_account_token_provider

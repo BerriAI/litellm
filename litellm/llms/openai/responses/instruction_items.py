@@ -3,12 +3,10 @@ from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-from openai.types.responses import (
-    EasyInputMessageParam,
-    ResponseInputContentParam,
-    ResponseInputItemParam,
-    ResponseInputTextParam,
-)
+from openai.types.responses.easy_input_message_param import EasyInputMessageParam
+from openai.types.responses.response_input_content_param import ResponseInputContentParam
+from openai.types.responses.response_input_item_param import ResponseInputItemParam
+from openai.types.responses.response_input_text_param import ResponseInputTextParam
 
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.base_llm.base_utils import hoisted_instruction_indices, leading_instruction_block_length

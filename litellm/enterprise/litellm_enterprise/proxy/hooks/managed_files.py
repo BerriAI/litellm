@@ -32,7 +32,8 @@ import httpx
 from fastapi import HTTPException
 from litellm_enterprise.proxy.common_utils.check_batch_cost import UNPOLLED_BATCH_STATUSES
 from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
-from openai import APIConnectionError, AsyncOpenAI
+from openai._client import AsyncOpenAI
+from openai._exceptions import APIConnectionError
 from openai.types.file_deleted import FileDeleted
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypeIs, Unpack

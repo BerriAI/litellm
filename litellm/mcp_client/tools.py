@@ -9,7 +9,7 @@ from mcp.types import INTERNAL_ERROR, ListToolsResult, PaginatedRequestParams
 from mcp.types import CallToolRequestParams as MCPCallToolRequestParams
 from mcp.types import CallToolResult as MCPCallToolResult
 from mcp.types import Tool as MCPTool
-from openai.types.chat import ChatCompletionToolParam
+from openai.types.chat.chat_completion_tool_param import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
 from openai.types.shared_params.function_definition import FunctionDefinition
 from pydantic import TypeAdapter

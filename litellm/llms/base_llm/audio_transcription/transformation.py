@@ -10,13 +10,12 @@ from typing import (
 )
 
 import httpx
-from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
-from openai.types.audio import (
-    Transcription,
-    TranscriptionDiarized,
-    TranscriptionStreamEvent,
-    TranscriptionVerbose,
-)
+from openai._client import AsyncOpenAI, OpenAI
+from openai._streaming import AsyncStream, Stream
+from openai.types.audio.transcription import Transcription
+from openai.types.audio.transcription_diarized import TranscriptionDiarized
+from openai.types.audio.transcription_stream_event import TranscriptionStreamEvent
+from openai.types.audio.transcription_verbose import TranscriptionVerbose
 from openai.types.audio.transcription_create_params import (
     TranscriptionCreateParamsBase,
     TranscriptionCreateParamsStreaming,

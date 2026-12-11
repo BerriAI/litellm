@@ -65,7 +65,7 @@ import anyio
 import anyio.lowlevel
 import websockets
 import websockets.exceptions
-from openai.types.audio import TranscriptionStreamEvent
+from openai.types.audio.transcription_stream_event import TranscriptionStreamEvent
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, ValidationError, with_config
 from pydantic.fields import PydanticUndefined
 from pydantic.main import IncEx

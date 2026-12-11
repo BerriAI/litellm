@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from os import PathLike
 from typing import IO, Final, Literal, TypeVar
 
-from openai.types import Batch
+from openai.types.batch import Batch
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger

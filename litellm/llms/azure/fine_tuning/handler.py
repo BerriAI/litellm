@@ -2,7 +2,8 @@ from collections.abc import Coroutine, Mapping
 from typing import Final, cast
 
 import httpx
-from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
 
 from litellm._logging import verbose_logger
 from litellm.llms.azure.common_utils import BaseAzureLLM

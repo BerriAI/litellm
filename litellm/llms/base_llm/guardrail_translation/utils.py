@@ -12,7 +12,7 @@ from typing import (
     cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
 )
 
-from openai.types.responses import ResponseFunctionWebSearch
+from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines

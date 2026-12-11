@@ -6,7 +6,7 @@ from collections.abc import Coroutine
 from typing import Final, cast
 
 import httpx
-from openai import AsyncOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
 
 from litellm.llms.azure.azure import AsyncAzureOpenAI, AzureOpenAI
 from litellm.llms.openai.common_utils import asend_create_without_duplicates, send_create_without_duplicates

@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator, Coroutine, Mapping
 from typing import Final, cast
 
-from openai.types.chat import ChatCompletionStreamOptionsParam
+from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm

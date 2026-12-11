@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from openai import AsyncOpenAI, OpenAIError
+from openai._client import AsyncOpenAI
+from openai._exceptions import OpenAIError
 from pydantic import BaseModel, ConfigDict, SecretStr, TypeAdapter, ValidationError
 
 from litellm.caching.in_memory_cache import InMemoryCache

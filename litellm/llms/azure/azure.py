@@ -5,14 +5,9 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Final, Protocol
 
 import httpx
-from openai import (
-    APITimeoutError,
-    AsyncAzureOpenAI,
-    AsyncOpenAI,
-    AzureOpenAI,
-    BadRequestError,
-    OpenAI,
-)
+from openai._client import AsyncOpenAI, OpenAI
+from openai._exceptions import APITimeoutError, BadRequestError
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
 from pydantic import BaseModel
 
 import litellm

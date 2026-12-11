@@ -19,7 +19,7 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
 import httpx
-from openai import OpenAI
+from openai._client import OpenAI
 from pydantic import TypeAdapter
 
 import litellm

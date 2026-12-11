@@ -14,7 +14,8 @@ from pydantic.dataclasses import dataclass as pydantic_dataclass
 if TYPE_CHECKING:
     import httpx
     from aiohttp import ClientSession
-    from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+    from openai._client import AsyncOpenAI, OpenAI
+    from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
     from opentelemetry.trace import Span
 
     from litellm.litellm_core_utils.litellm_logging import Logging

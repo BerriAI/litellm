@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from openai import OpenAI
+from openai._client import OpenAI
 
 import litellm
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json

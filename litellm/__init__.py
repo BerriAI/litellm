@@ -1,5 +1,9 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
+from litellm._deferred_packages import defer as _defer_packages
+
+_defer_packages(frozenset({"openai"}), ("openai.types",))
+
 from litellm._providers import providers as _lazy_providers
 
 import gc as _gc

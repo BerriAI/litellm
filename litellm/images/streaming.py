@@ -12,13 +12,11 @@ from typing import Final, Protocol, TypeAlias
 import anyio
 import openai
 from openai._legacy_response import LegacyAPIResponse
-from openai.types import (
-    ImageEditCompletedEvent,
-    ImageEditPartialImageEvent,
-    ImageGenCompletedEvent,
-    ImageGenPartialImageEvent,
-    ImagesResponse,
-)
+from openai.types.image_edit_completed_event import ImageEditCompletedEvent
+from openai.types.image_edit_partial_image_event import ImageEditPartialImageEvent
+from openai.types.image_gen_completed_event import ImageGenCompletedEvent
+from openai.types.image_gen_partial_image_event import ImageGenPartialImageEvent
+from openai.types.images_response import ImagesResponse
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 

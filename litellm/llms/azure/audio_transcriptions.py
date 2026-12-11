@@ -1,8 +1,10 @@
 from collections.abc import Coroutine, Mapping
 from typing import TYPE_CHECKING, Final
 
-from openai import AsyncAzureOpenAI, AsyncOpenAI, AsyncStream, AzureOpenAI, OpenAI, Stream
-from openai.types.audio import TranscriptionStreamEvent
+from openai._client import AsyncOpenAI, OpenAI
+from openai._streaming import AsyncStream, Stream
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
+from openai.types.audio.transcription_stream_event import TranscriptionStreamEvent
 from pydantic import BaseModel
 
 from litellm._uuid import uuid

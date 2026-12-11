@@ -16,7 +16,7 @@ from functools import partial
 from typing import Final, Literal, cast
 
 import httpx
-from openai import AsyncOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
 from pydantic import TypeAdapter
 
 # Type aliases for provider parameters

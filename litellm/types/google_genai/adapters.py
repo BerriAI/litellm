@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 
-from openai.types.chat import ChatCompletionStreamOptionsParam
+from openai.types.chat.chat_completion_stream_options_param import ChatCompletionStreamOptionsParam
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.openai import (

@@ -44,7 +44,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-    from openai import OpenAI
+    from openai._client import OpenAI
 
     from litellm.proxy.control_plane.main import Tls
     from litellm.proxy.rust_forward.peer import ASGIApp
@@ -416,7 +416,7 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def run_health_check(host: str, port: int):
-        from openai import DEFAULT_TIMEOUT
+        from openai._constants import DEFAULT_TIMEOUT
 
         print("\nLiteLLM: Health Testing models in config")
         target: Final = _proxy_target(host, port)

@@ -111,7 +111,8 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
-    from openai.types.responses import ResponseInputImageParam, ResponseOutputItem
+    from openai.types.responses.response_input_image_param import ResponseInputImageParam
+    from openai.types.responses.response_output_item import ResponseOutputItem
     from openai.types.responses.response_text_config_param import (
         ResponseTextConfigParam as ResponseText,
     )
@@ -503,7 +504,7 @@ def _build_reasoning_item(
 
 
 def _reasoning_item_from_output_item(item: object, *, keeps_raw_text: bool = False) -> _BuiltReasoningItem | None:
-    from openai.types.responses import ResponseReasoningItem
+    from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
     if isinstance(item, ResponseReasoningItem):
         return _build_reasoning_item(
@@ -1806,11 +1807,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         Returns:
             List of Choices objects
         """
-        from openai.types.responses import (
-            ResponseFunctionToolCall,
-            ResponseOutputMessage,
-            ResponseReasoningItem,
-        )
+        from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
+        from openai.types.responses.response_output_message import ResponseOutputMessage
+        from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
         try:
             from openai.types.responses.response_output_item import (
@@ -2191,7 +2190,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     def _convert_content_to_responses_format_image(
         self, content: "ChatCompletionImageObject", role: str
     ) -> "ResponseInputImageParam":
-        from openai.types.responses import ResponseInputImageParam
+        from openai.types.responses.response_input_image_param import ResponseInputImageParam
 
         content_image_url: Final = content.get("image_url")
         actual_image_url: str | None = None

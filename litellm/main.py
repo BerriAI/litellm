@@ -41,8 +41,8 @@ if TYPE_CHECKING:
 import dotenv
 import httpx
 import openai
-from openai import AsyncStream, Stream
-from openai.types.audio import TranscriptionStreamEvent
+from openai._streaming import AsyncStream, Stream
+from openai.types.audio.transcription_stream_event import TranscriptionStreamEvent
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import assert_never, overload
@@ -9084,7 +9084,7 @@ async def amoderation(
     custom_llm_provider: str | None = None,
     **kwargs,
 ) -> OpenAIModerationResponse:
-    from openai import AsyncOpenAI
+    from openai._client import AsyncOpenAI
 
     optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)

@@ -2,8 +2,9 @@ from collections.abc import Coroutine, Mapping
 from typing import Final, cast
 
 import httpx
-from openai import AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
-from openai.types.fine_tuning import FineTuningJob
+from openai._client import AsyncOpenAI, OpenAI
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
+from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
 
 from litellm._logging import verbose_logger
 from litellm.llms.openai.workload_identity import build_async_openai_client, build_openai_client

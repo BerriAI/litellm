@@ -12,7 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 import httpx
-from openai import AsyncOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
 from pydantic import TypeAdapter
 
 import litellm

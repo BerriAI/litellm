@@ -7,12 +7,10 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from typing import Final, Protocol
 
 import anyio
-from openai import AsyncStream, Stream
-from openai.types.audio import (
-    TranscriptionStreamEvent,
-    TranscriptionTextDeltaEvent,
-    TranscriptionTextDoneEvent,
-)
+from openai._streaming import AsyncStream, Stream
+from openai.types.audio.transcription_stream_event import TranscriptionStreamEvent
+from openai.types.audio.transcription_text_delta_event import TranscriptionTextDeltaEvent
+from openai.types.audio.transcription_text_done_event import TranscriptionTextDoneEvent
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.cost.shared.usage import (

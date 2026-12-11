@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
-from openai import OpenAIError
+from openai._exceptions import OpenAIError
 from pydantic import ConfigDict
 
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError

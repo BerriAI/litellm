@@ -18,7 +18,7 @@ from litellm.rust_bridge.public_call import NativeCall, optional_mapping, option
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 
 if TYPE_CHECKING:
-    from openai.types.responses import ResponseInputParam
+    from openai.types.responses.response_input_param import ResponseInputParam
 
     from litellm.types.llms.openai import ALL_RESPONSES_API_TOOL_PARAMS
 

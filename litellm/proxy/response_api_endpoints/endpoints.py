@@ -26,7 +26,7 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from openai.types.responses import ResponseItemList
+from openai.types.responses.response_item_list import ResponseItemList
 from openai.types.responses.response_create_params import ResponseInputParam
 from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError, with_config
 from starlette.websockets import WebSocket, WebSocketDisconnect

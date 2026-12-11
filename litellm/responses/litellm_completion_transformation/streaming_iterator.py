@@ -752,7 +752,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return frozenset((*self._tool_call_id_by_index.values(), *map(_tool_call_id_of, delta_tool_calls)))
 
     def _web_search_events(self, call_id: str, web_search_call: object) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
-        from openai.types.responses import ResponseFunctionWebSearch
+        from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 
         item: Final = (
             web_search_call

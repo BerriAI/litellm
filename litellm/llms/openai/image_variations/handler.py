@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import Final
 
 import httpx
-from openai import AsyncOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 

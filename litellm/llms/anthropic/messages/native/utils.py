@@ -213,7 +213,8 @@ def anthropic_refusal_stop_details(message_or_delta: object) -> AnthropicStopDet
 
 
 def _responses_message_refusal_text(item: object) -> str | None:
-    from openai.types.responses import ResponseOutputMessage, ResponseOutputRefusal
+    from openai.types.responses.response_output_message import ResponseOutputMessage
+    from openai.types.responses.response_output_refusal import ResponseOutputRefusal
 
     if isinstance(item, ResponseOutputMessage):
         return next(

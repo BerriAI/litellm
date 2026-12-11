@@ -1,10 +1,18 @@
-from .azure_blob_cache import AzureBlobCache
-from .caching import Cache, LiteLLMCacheType
-from .dual_cache import DualCache
-from .gcs_cache import GCSCache
-from .in_memory_cache import InMemoryCache
-from .qdrant_semantic_cache import QdrantSemanticCache
-from .redis_cache import RedisCache
-from .redis_cluster_cache import RedisClusterCache
-from .redis_semantic_cache import RedisSemanticCache
-from .s3_cache import S3Cache
+from litellm._lazy_exports import lazy_exports
+
+__getattr__ = lazy_exports(
+    __name__,
+    {
+        "AzureBlobCache": ".azure_blob_cache",
+        "Cache": ".caching",
+        "LiteLLMCacheType": ".caching",
+        "DualCache": ".dual_cache",
+        "GCSCache": ".gcs_cache",
+        "InMemoryCache": ".in_memory_cache",
+        "QdrantSemanticCache": ".qdrant_semantic_cache",
+        "RedisCache": ".redis_cache",
+        "RedisClusterCache": ".redis_cluster_cache",
+        "RedisSemanticCache": ".redis_semantic_cache",
+        "S3Cache": ".s3_cache",
+    },
+)

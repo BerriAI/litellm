@@ -2,7 +2,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Final
 
-from openai import AsyncOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj

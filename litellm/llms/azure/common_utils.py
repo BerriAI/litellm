@@ -11,7 +11,10 @@ from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import httpx
 from aiohttp import ClientSession
-from openai import DEFAULT_TIMEOUT, APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from openai._client import AsyncOpenAI, OpenAI
+from openai._constants import DEFAULT_TIMEOUT
+from openai._exceptions import APIError
+from openai.lib.azure import AsyncAzureOpenAI, AzureOpenAI
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
 
