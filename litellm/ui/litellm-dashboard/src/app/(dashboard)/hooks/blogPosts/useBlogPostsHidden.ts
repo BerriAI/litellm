@@ -3,6 +3,6 @@ import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts
 
 export function useBlogPostsHidden(): boolean {
   const hiddenInThisBrowser = useDisableBlogPosts();
-  const { data, isFetched } = useUISettings();
-  return hiddenInThisBrowser || !isFetched || data?.values?.disable_blog_posts === true;
+  const { data } = useUISettings({ retryOnMount: false });
+  return hiddenInThisBrowser || data === undefined || data.values?.disable_blog_posts === true;
 }

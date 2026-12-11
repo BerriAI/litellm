@@ -8,6 +8,7 @@ import { emitLocalStorageChange, setLocalStorageItem } from "@/utils/localStorag
 import { all_admin_roles } from "@/utils/roles";
 import { LiteAdminFrame } from "@/components/liteadmin/LiteAdmin";
 import { WrappedProvider } from "@/components/Wrapped/Wrapped";
+import HomeLanding from "./HomeLanding";
 import HomePage from "./HomePage";
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
@@ -68,6 +69,9 @@ const fakeFetch = (input: RequestInfo | URL) => {
   if (requestUrl(input).endsWith("/get/ui_settings")) {
     return uiSettings.respond();
   }
+  if (/\/(organization|team)\/list/.test(requestUrl(input))) {
+    return Promise.resolve(Response.json([]));
+  }
   return Promise.resolve(
     new Response(JSON.stringify(blogPosts), { status: 200, headers: { "Content-Type": "application/json" } }),
   );
@@ -114,17 +118,14 @@ const activity: DailyActivityAggregatedResponse = {
   },
 };
 
-const renderHome = () => {
+const renderHome = (page: React.ReactNode = <HomePage />) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
-    <QueryClientProvider client={client}>
-      <HomePage />
-    </QueryClientProvider>,
-  );
+  render(<QueryClientProvider client={client}>{page}</QueryClientProvider>);
   return client;
 };
 
-const updatesFeedPost = () => within(screen.getByTestId("home-updates")).getByRole("link", { name: /post one/i });
+const uiSettingsRequests = () =>
+  vi.mocked(fetch).mock.calls.filter(([input]) => requestUrl(input) === "http://proxy.test/get/ui_settings").length;
 
 const expectNoBlogContentOnceSettled = async (client: QueryClient) => {
   expect(await within(screen.getByTestId("home-leaderboard")).findByText("gpt-6.1-sol")).toBeInTheDocument();
@@ -319,19 +320,19 @@ describe("HomePage", () => {
     expect(await within(await screen.findByTestId("home-whats-new")).findByText("mid")).toBeVisible();
   });
 
-  it("keeps showing blog content when the deployment setting cannot be loaded, including while it is retried", async () => {
+  it("shows no blog content and requests no blog posts when the deployment setting cannot be loaded", async () => {
     uiSettings.respond = () => Promise.resolve(Response.json({ detail: "Database not connected" }, { status: 500 }));
-    const client = renderHome();
-    expect(await screen.findByTestId("home-updates")).toBeVisible();
-    await waitFor(() => expect(updatesFeedPost()).toBeVisible());
-    const retried = Promise.withResolvers<Response>();
-    uiSettings.respond = () => retried.promise;
-    act(() => void client.refetchQueries());
-    await waitFor(() => expect(client.isFetching()).toBeGreaterThan(0));
-    expect(updatesFeedPost()).toBeVisible();
-    retried.resolve(Response.json({ values: { disable_blog_posts: false } }));
+    await expectNoBlogContentOnceSettled(renderHome());
+  });
+
+  it("renders Home and stops asking for UI settings when the settings call keeps failing", async () => {
+    uiSettings.respond = () => Promise.resolve(Response.json({ detail: "Database not connected" }, { status: 500 }));
+    const client = renderHome(<HomeLanding />);
+    expect(await within(await screen.findByTestId("home-leaderboard")).findByText("gpt-6.1-sol")).toBeInTheDocument();
     await waitFor(() => expect(client.isFetching()).toBe(0));
-    expect(updatesFeedPost()).toBeVisible();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(screen.getByTestId("home-leaderboard")).toBeInTheDocument();
+    expect(uiSettingsRequests()).toBe(1);
   });
 
   it("removes What's new and the Updates feed once the user hides blog posts in their browser", async () => {
