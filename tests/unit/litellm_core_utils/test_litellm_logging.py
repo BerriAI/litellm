@@ -5008,6 +5008,334 @@ async def test_shadow_snapshot_stays_private_and_is_invalidated_before_logging_g
     assert "snapshot-only" not in json.dumps(logging_obj.model_call_details, default=str)
 
 
+async def _log_through_a_logging_only_guardrail_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch, overrides_logging_hook: bool, stream: bool = False, call_type: str = "acompletion"
+) -> tuple[list[tuple[str, str]], Mapping[str, object]]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    seen: Final[list[tuple[str, str]]] = []
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class ScanningGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            texts: Final = tuple(inputs.get("texts") or ())
+            seen.extend((input_type, text) for text in texts)
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response=[{"pattern_name": text} for text in texts],
+                request_data=request_data,
+                guardrail_status="guardrail_flagged",
+            )
+            return inputs
+
+    class OverridingGuardrail(ScanningGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            seen.append(("request", json.dumps(kwargs["messages"])))
+            seen.append(("response", json.dumps(result, default=str)))
+            return kwargs, result
+
+    guardrail_class: Final = OverridingGuardrail if overrides_logging_hook else ScanningGuardrail
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime.datetime.now(),
+        litellm_call_id="logging-only-redacted",
+        function_id="logging-only-redacted",
+        dynamic_async_success_callbacks=[
+            guardrail_class(guardrail_name="scan", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+    assert len(logged) == 1
+    return seen, logged[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_redacted_verdict(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    from prometheus_client import REGISTRY
+
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]  # no public reset
+        REGISTRY.unregister(collector)
+    monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", ["pattern_name"])
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+
+    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, False, stream)
+
+    assert seen == [("request", "raw prompt"), ("response", "raw reply")]
+    verdicts: Final = logged["standard_logging_object"]["guardrail_information"]
+    assert [(entry["guardrail_status"], entry["guardrail_response"]) for entry in verdicts] == [
+        ("guardrail_flagged", REDACTED_BY_LITELLM)
+    ] * 2
+    assert "raw prompt" not in json.dumps(logged, default=str)
+    assert "raw reply" not in json.dumps(logged, default=str)
+    flagged_without_prompt_text: Final = {
+        "guardrail_name": "scan",
+        "action": "flagged",
+        "pattern_name": "",
+        "team_alias": "",
+        "hook_type": "logging_only",
+    }
+    assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", flagged_without_prompt_text) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_a_raw_logging_only_scan_of_a_call_type_without_a_translation_leaves_the_logs_as_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(
+        monkeypatch, False, call_type="amoderation"
+    )
+
+    assert "raw prompt" not in json.dumps(logged, default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_raw_logging_only_scan_leaves_verdicts_recorded_before_it_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    earlier_verdict: Final = {
+        "guardrail_name": "own",
+        "guardrail_status": "success",
+        "guardrail_response": {"entities": ["PHONE"]},
+    }
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class OwnHookGuardrail(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, dict)
+            recorded: Final = [*(payload.get("guardrail_information") or []), earlier_verdict]
+            return {**kwargs, "standard_logging_object": {**payload, "guardrail_information": recorded}}, result
+
+    class EchoingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response={"outputs": [{"text": text} for text in inputs.get("texts") or ()]},
+                request_data=request_data,
+                guardrail_status="guardrail_flagged",
+            )
+            return inputs
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="earlier-verdict",
+        function_id="earlier-verdict",
+        dynamic_async_success_callbacks=[
+            OwnHookGuardrail(guardrail_name="own", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            EchoingGuardrail(guardrail_name="echo", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    verdicts: Final = logged[0]["standard_logging_object"]["guardrail_information"]
+    assert verdicts[0] == earlier_verdict
+    assert [(entry["guardrail_name"], entry["guardrail_response"]) for entry in verdicts[1:]] == [
+        ("echo", REDACTED_BY_LITELLM)
+    ] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_logging_off", [True, False])
+async def test_a_raw_logging_only_scan_emits_guardrail_spans_without_prompt_text(
+    monkeypatch: pytest.MonkeyPatch, message_logging_off: bool
+) -> None:
+    import litellm.integrations.otel.logger as otel_logger
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    spans: Final[list[Mapping[str, object]]] = []
+    monkeypatch.setattr(otel_logger, "emit_guardrail_span", spans.append)
+
+    class EchoingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response={"outputs": [{"text": text} for text in inputs.get("texts") or ()]},
+                request_data=request_data,
+                guardrail_status="guardrail_flagged",
+            )
+            return inputs
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", message_logging_off)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="echoing-guardrail",
+        function_id="echoing-guardrail",
+        dynamic_async_success_callbacks=[
+            EchoingGuardrail(guardrail_name="echo", default_on=True, event_hook=GuardrailEventHooks.logging_only)
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    assert [(span["guardrail_name"], span["guardrail_status"]) for span in spans] == [("echo", "guardrail_flagged")] * 2
+    span_text: Final = json.dumps(spans, default=str)
+    assert ("raw prompt" in span_text, "raw reply" in span_text) == (not message_logging_off,) * 2
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_guardrail_whose_run_check_raises_does_not_stop_redacted_success_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class BrokenGuardrail(CustomGuardrail):
+        def should_run_guardrail(self, data: object, event_type: GuardrailEventHooks) -> bool:
+            raise ImportError("tag-based guardrails need litellm-enterprise")
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="broken-guardrail",
+        function_id="broken-guardrail",
+        dynamic_async_success_callbacks=[
+            BrokenGuardrail(guardrail_name="broken", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    assert len(logged) == 1
+    assert "raw prompt" not in json.dumps(logged[0], default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_stand_in_without_a_logging_hook_does_not_stop_redacted_success_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="guardrail-stand-in",
+        function_id="guardrail-stand-in",
+        dynamic_async_success_callbacks=[MagicMock(spec=CustomGuardrail), RecordingLogger()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    assert len(logged) == 1
+    assert "raw prompt" not in json.dumps(logged[0], default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_guardrail_with_its_own_logging_hook_still_sees_the_redacted_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(monkeypatch, True)
+
+    assert "raw" not in json.dumps(seen)
+    assert REDACTED_BY_LITELLM in seen[0][1] and REDACTED_BY_LITELLM in seen[1][1]
+    assert "raw prompt" not in json.dumps(logged, default=str)
+
+
 _VLLM_PHONE: Final = "555-123-4567"
 _VLLM_MASKED_MESSAGES: Final = ({"role": "user", "content": "My phone is [PHONE]"},)
 _VLLM_PROMPT_FIELDS: Final = MappingProxyType(

@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Final
+
+import pytest
+import yaml
+from _logging_only_scope_support import (
+    JSON_OBJECT,
+    _call_client,
+    _guardrail_entries,
+    _model_armor_configuration,
+    _provider_response,
+    wire_server,
+)
+from integration._support.client import Gateway, eventually, object_value
+from integration._support.database import read_rows
+from integration._support.process import owned_proxy
+from integration._support.upstream import delete_scenario, register_scenario
+from integration._support.wire import Reply, Request
+
+pytestmark: Final = pytest.mark.shares_worker_state
+
+REDACTED: Final = "redacted-by-litellm"
+MATCH_FOUND: Final = (
+    b'{"sanitizationResult":{"filterMatchState":"MATCH_FOUND",'
+    b'"filterResults":{"rai":{"raiFilterResult":{"matchState":"MATCH_FOUND"}}}}}'
+)
+
+
+def _token(_: Request) -> Reply:
+    return Reply(body=b'{"access_token":"synthetic-model-armor-token","expires_in":3600,"token_type":"Bearer"}')
+
+
+def _redacted_configuration(tmp_path: Path, identity: str, armor_url: str, token_url: str) -> Path:
+    path: Final = _model_armor_configuration(tmp_path, identity, armor_url, token_url, "input")
+    config: Final = yaml.safe_load(path.read_text())
+    config["litellm_settings"]["turn_off_message_logging"] = True
+    config["general_settings"]["store_prompts_in_spend_logs"] = True
+    del config["guardrails"][0]["litellm_params"]["logging_only_scope"]
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("complete", "stream"))
+def test_logging_only_model_armor_scans_real_call_when_message_logging_is_off(
+    gateway: Gateway, tmp_path: Path, stream: bool
+) -> None:
+    identity: Final = f"logging-only-redacted-{uuid.uuid4().hex}"
+    prompt: Final = f"synthetic redacted scan prompt {identity}"
+    reply: Final = f"synthetic redacted scan reply {identity}"
+    upstream_handle: Final = register_scenario(identity, _provider_response("chat", identity, reply, stream))
+    try:
+        with gateway.scenario() as scenario:
+            model: Final = scenario.model(
+                model="openai/gpt-4o-mini",
+                api_base=f"{upstream_handle.api_base()}/v1",
+                api_key="synthetic-provider-key",
+            )
+            with (
+                wire_server(_token, policy_edge=False) as token_edge,
+                wire_server(lambda _: Reply(body=MATCH_FOUND)) as armor_edge,
+            ):
+                config: Final = _redacted_configuration(tmp_path, identity, armor_edge.url, token_edge.url + "/token")
+                with owned_proxy(gateway, tmp_path, {}, config=config, workers=1) as candidate:
+                    result: Final = _call_client("openai_sync", "chat", candidate, model, prompt, stream, identity)
+                    assert (result.status, result.text) == (200, reply), result
+                    eventually(lambda: armor_edge.received.qsize(), lambda count: count >= 2, seconds=30)
+                    scanned: Final = tuple(JSON_OBJECT.validate_json(call.body) for call in armor_edge.drain())
+                    assert sorted(scanned, key=json.dumps) == sorted(
+                        ({"userPromptData": {"text": prompt}}, {"modelResponseData": {"text": reply}}), key=json.dumps
+                    ), scanned
+                    rows: Final = eventually(
+                        lambda: read_rows(
+                            'SELECT metadata, messages, response FROM "LiteLLM_SpendLogs" WHERE model_group=%s',
+                            (model,),
+                        ),
+                        lambda values: len(values) == 1,
+                        seconds=70,
+                    )
+                    row: Final = object_value(rows[0])
+                    verdicts: Final = tuple(
+                        (entry["guardrail_name"], entry["guardrail_mode"], entry["guardrail_status"])
+                        for entry in _guardrail_entries(row)
+                    )
+                    assert verdicts == ((identity, "logging_only", "guardrail_flagged"),) * 2, row
+                    stored: Final = json.dumps(row)
+                    assert REDACTED in json.dumps(row["response"]), row
+                    assert prompt not in stored and reply not in stored, row
+    finally:
+        delete_scenario(upstream_handle)
