@@ -3,6 +3,7 @@ a fresh proof signed by that key, so a credential that leaks on its own is usele
 
 import base64
 import hashlib
+import hmac
 from typing import Final, NamedTuple
 
 import jwt
@@ -67,6 +68,12 @@ def open_dpop_proof(
         return None
     if claims["htm"] != method or not _names_endpoint(claims["htu"], url):
         return None
-    if access_token is not None and claims.get("ath") != access_token_hash(access_token):
-        return None
+    if access_token is not None:
+        ath: Final[object] = claims.get("ath")
+        try:
+            expected_ath = access_token_hash(access_token)
+        except UnicodeEncodeError:
+            return None
+        if not isinstance(ath, str) or not hmac.compare_digest(ath, expected_ath):
+            return None
     return DpopProof(jkt=rfc7638_thumbprint(key), jti=jti)
