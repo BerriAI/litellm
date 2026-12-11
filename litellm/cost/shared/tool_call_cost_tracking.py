@@ -11,6 +11,7 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+from litellm.cost.realtime.calculator import responses_ws_billable_payloads
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.utils import (
     generic_cost_per_token,
@@ -457,8 +458,6 @@ class StandardBuiltInToolCostTracking:
     @staticmethod
     def _handle_image_generation_cost(response_object: object, custom_llm_provider: str | None) -> float:
         if isinstance(response_object, LiteLLMRealtimeStreamLoggingObject):
-            from litellm.cost.realtime.calculator import responses_ws_billable_payloads
-
             return sum(
                 StandardBuiltInToolCostTracking._image_generation_svg_authoring_cost(
                     StandardBuiltInToolCostTracking._completed_image_generation_items(
