@@ -24,7 +24,17 @@ if TYPE_CHECKING:
 
 _CALLER_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _NOT_REQUEST_FIELDS: Final = frozenset(
-    ("drop_params", "additional_drop_params", "extra_body", "extra_headers", "user", "model", "input", "voice")
+    (
+        "drop_params",
+        "additional_drop_params",
+        "extra_body",
+        "extra_headers",
+        "user",
+        "model",
+        "input",
+        "voice",
+        "priority",
+    )
 )
 
 
@@ -42,6 +52,15 @@ def _openrouter_request_fields(kwargs: Mapping[str, object] | None) -> Mapping[s
             if value is not None and key not in _NOT_REQUEST_FIELDS and not is_litellm_owned_kwarg(key)
         }
     )
+
+
+def _attribution_headers(caller_headers: Mapping[str, str]) -> Mapping[str, str]:
+    caller_names: Final = frozenset(name.lower() for name in caller_headers)
+    defaults: Final = (
+        ("HTTP-Referer", get_secret_str("OR_SITE_URL") or "https://litellm.ai"),
+        ("X-Title", get_secret_str("OR_APP_NAME") or "liteLLM"),
+    )
+    return MappingProxyType({name: value for name, value in defaults if name.lower() not in caller_names})
 
 
 class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
@@ -85,8 +104,7 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
                 message="OpenRouter API key is required. Set OPENROUTER_API_KEY or pass api_key.",
             )
         return {
-            "HTTP-Referer": get_secret_str("OR_SITE_URL") or "https://litellm.ai",
-            "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
+            **_attribution_headers(headers),
             **headers,
             "Authorization": f"Bearer {resolved_key}",
             "Content-Type": "application/json",

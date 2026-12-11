@@ -154,6 +154,7 @@ def test_speech_keeps_litellm_settings_out_of_the_openrouter_body():
             user="end-user-1",
             metadata={"team": "audio"},
             drop_params=True,
+            priority=1,
             extra_headers={"X-Trace": "abc"},
             extra_body={"model": "openai/gpt-4o-mini-tts", "response_format": "wav"},
         )
@@ -197,6 +198,23 @@ def test_speech_takes_attribution_headers_from_the_environment_and_lets_callers_
     overridden: Final = route.calls[1].request.headers
     assert (from_env["http-referer"], from_env["x-title"]) == ("https://audio-app.example", "Audio App")
     assert (overridden["http-referer"], overridden["x-title"]) == ("https://audio-app.example", "Caller App")
+
+
+def test_speech_sends_one_attribution_header_when_a_caller_overrides_it_in_another_case():
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(
+            model=_MODEL,
+            input="Hello world",
+            voice="Kore",
+            api_key="deployment-key",
+            extra_headers={"x-title": "Caller App", "http-referer": "https://caller.example"},
+        )
+
+    sent_headers: Final = route.calls[-1].request.headers
+    assert sent_headers.get_list("x-title") == ["Caller App"]
+    assert sent_headers.get_list("http-referer") == ["https://caller.example"]
 
 
 def test_speech_leaves_voice_out_for_models_that_need_none():
