@@ -14198,6 +14198,21 @@ def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
     assert config["router_settings"]["redis_host"] == "router-redis"
 
 
+@pytest.mark.parametrize("key", ["password", "url"])
+def test_config_load_keeps_a_refreshed_reference_inside_router_cache_kwargs(key: str) -> None:
+    """The router lets `cache_kwargs` override its `redis_*` settings, so a reference there is the one the Redis
+    client connects with."""
+    raw_cache_kwargs = {"password_refresh": True, key: "os.environ/ROUTER_CACHE_SECRET"}
+    raw = {"router_settings": {"redis_host": "router-redis", "cache_kwargs": raw_cache_kwargs}}
+    resolved = {
+        "router_settings": {"redis_host": "router-redis", "cache_kwargs": {**raw_cache_kwargs, key: "read-at-startup"}}
+    }
+
+    config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
+
+    assert config["router_settings"] == raw["router_settings"]
+
+
 @pytest.mark.parametrize(
     "password",
     [

@@ -5289,10 +5289,22 @@ def _block_keeping_refreshed_reference(
 def _router_settings_keeping_refreshed_reference(
     resolved: Mapping[str, object], raw: Mapping[str, object], switch: object
 ) -> Mapping[str, object] | None:
-    cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
-    setting: Final = cache_kwargs.get("password_refresh")
-    kept: Final = _kept_references(raw, switch if setting is None else setting, "redis_password", "redis_url")
-    return _block_keeping_refreshed_reference(resolved, raw, kept)
+    raw_cache_kwargs: Final = _str_keyed(raw.get("cache_kwargs")) or {}
+    setting: Final = raw_cache_kwargs.get("password_refresh")
+    refresh: Final = switch if setting is None else setting
+    kept: Final = _kept_references(raw, refresh, "redis_password", "redis_url")
+    kept_cache_kwargs: Final = _block_keeping_refreshed_reference(
+        _str_keyed(resolved.get("cache_kwargs")) or {},
+        raw_cache_kwargs,
+        _kept_references(raw_cache_kwargs, refresh, "password", "url"),
+    )
+    if not kept and kept_cache_kwargs is None:
+        return None
+    return {
+        **resolved,
+        **{key: raw[key] for key in kept},
+        **({} if kept_cache_kwargs is None else {"cache_kwargs": kept_cache_kwargs}),
+    }
 
 
 @lru_cache(maxsize=None)
