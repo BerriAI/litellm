@@ -17035,3 +17035,178 @@ async def test_callback_warns_only_when_redirect_url_exceeds_8kb_without_logging
         assert endpoints._MANAGED_AUTH_CODE_PREFIX not in matching[0]
     else:
         assert matching == [], warnings
+
+
+class _MissingEntryOAuthRedis:
+    def __init__(self, *, fail_get: bool = False) -> None:
+        self.fail_get: Final = fail_get
+
+    async def async_set_cache(self, key: str | None, value: object, *, ttl: int | None = None) -> bool | None:
+        return True
+
+    async def async_get_cache(self, key: str) -> object:
+        if self.fail_get:
+            raise RuntimeError("redis connection error")
+        return None
+
+    async def async_delete_cache(self, key: str) -> object:
+        return False
+
+
+def _callback_request_with_cookies(cookies: "Mapping[str, str] | None" = None) -> Request:
+    from starlette.requests import Request
+
+    headers: Final[tuple[tuple[bytes, bytes], ...]] = (
+        ((b"host", b"proxy.example.com"), (b"cookie", "; ".join(f"{n}={v}" for n, v in cookies.items()).encode()))
+        if cookies
+        else ((b"host", b"proxy.example.com"),)
+    )
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "https",
+            "server": ("proxy.example.com", 443),
+            "path": "/callback",
+            "root_path": "",
+            "query_string": b"",
+            "headers": headers,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_callback_missing_cookie_for_state_handle_returns_invalid_state_without_decrypt_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import secrets
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    handle: Final = secrets.token_urlsafe(32)
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+        response: Final = await endpoints.callback(
+            request=_callback_request_with_cookies(),
+            code="test-upstream-code",
+            state=handle,
+        )
+
+    body: Final = bytes(response.body).decode()
+    assert response.status_code == 400
+    assert "invalid_state" in body
+    assert "session cookie" in body
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("mcp oauth callback: no usable state cookie" in msg and handle[:8] in msg for msg in warnings), warnings
+    all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Incorrect padding" not in all_logs
+    assert "salt key" not in all_logs
+
+
+@pytest.mark.asyncio
+async def test_callback_idp_error_with_missing_cookie_for_state_handle_skips_decrypt(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import secrets
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    handle: Final = secrets.token_urlsafe(32)
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+        response: Final = await endpoints.callback(
+            request=_callback_request_with_cookies(),
+            state=handle,
+            error="access_denied",
+            error_description="User cancelled",
+        )
+
+    body: Final = bytes(response.body).decode()
+    assert response.status_code == 400
+    assert "access_denied" in body
+    assert "User cancelled" in body
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("mcp oauth callback: no usable state cookie" in msg and handle[:8] in msg for msg in warnings), warnings
+    all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Incorrect padding" not in all_logs
+    assert "salt key" not in all_logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail_get", "expected_warning"),
+    [
+        (False, "mcp oauth callback: no usable Redis OAuth state"),
+        (True, "mcp oauth state: redis read failed"),
+    ],
+    ids=["missing-entry", "redis-read-error"],
+)
+async def test_callback_redis_cookie_failure_returns_invalid_state_without_decrypt_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fail_get: bool,
+    expected_warning: str,
+) -> None:
+    import logging
+    import secrets
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", _MissingEntryOAuthRedis(fail_get=fail_get))
+    handle: Final = secrets.token_urlsafe(32)
+    nonce: Final = secrets.token_urlsafe(32)
+    sig: Final = endpoints._sign_oauth_state_redis_nonce(handle, nonce)
+    assert sig is not None
+    cookie_val: Final = f"{endpoints._OAUTH_STATE_REDIS_COOKIE_PREFIX}{nonce}.{sig}"
+    request: Final = _callback_request_with_cookies({endpoints._oauth_state_cookie_name(handle): cookie_val})
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+        response: Final = await endpoints.callback(
+            request=request,
+            code="test-upstream-code",
+            state=handle,
+        )
+
+    body: Final = bytes(response.body).decode()
+    assert response.status_code == 400
+    assert "invalid_state" in body
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(expected_warning in msg for msg in warnings), warnings
+    all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)
+    assert "Incorrect padding" not in all_logs
+    assert "salt key" not in all_logs
+
+
+@pytest.mark.asyncio
+async def test_callback_legacy_encrypted_state_without_cookie_still_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
+    encrypted_state: Final = endpoints.encode_state_with_base_url(
+        base_url="https://proxy.example.com",
+        original_state="client-state-legacy",
+        client_redirect_uri="http://127.0.0.1:33418/callback",
+    )
+
+    response: Final = await endpoints.callback(
+        request=_callback_request_with_cookies(),
+        code="test-upstream-code",
+        state=encrypted_state,
+    )
+
+    assert response.status_code == 302
+    query: Final = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["state"] == ["client-state-legacy"]
+    assert query["code"] == ["test-upstream-code"]
