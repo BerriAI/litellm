@@ -740,3 +740,46 @@ async def test_native_generate_content_retry_reports_recovered_error_and_preserv
         litellm_logging_obj=header_logging_obj,
     )
     assert headers.get("x-litellm-recovered-provider-errors") == "1"
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_cache_creation_thought_signature_fallback_preserves_original_pre_call(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+) -> None:
+    recorder: Final = _RecoveredErrorCallback()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    created: Final[list[dict[str, object]]] = []
+    generated: Final[list[dict[str, object]]] = []
+
+    answer: Final = await _complete(
+        _cached_history(f"cache creation pre_call async={is_async} stream={stream}"),
+        _backend_validating_cached_signatures(stream, created, generated),
+        is_async,
+        stream,
+    )
+    assert answer == "Berlin is 12C."
+
+    event: Final = await recorder.wait_for_event()
+    standard_logging_object: Final = event["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    recovered: Final = standard_logging_object["recovered_provider_errors"]
+    assert isinstance(recovered, list) and len(recovered) == 1
+    assert recovered[0]["attempt"] == 1
+    assert recovered[0]["status_code"] == 400
+    assert recovered[0]["trigger"] == "thought_signature_inline_fallback"
+
+    retried_body: Final = event["retried_request_body"]
+    assert isinstance(retried_body, Mapping)
+    assert _signatures_of(retried_body) == [get_dummy_thought_signature()]
+
+    additional_args: Final = event["additional_args"]
+    assert isinstance(additional_args, Mapping)
+    complete_input: Final = additional_args["complete_input_dict"]
+    original_logged: Final = json.loads(complete_input) if isinstance(complete_input, str) else complete_input
+    assert isinstance(original_logged, Mapping)
+    assert _signatures_of(original_logged) == [VERTEX_MINTED]
+

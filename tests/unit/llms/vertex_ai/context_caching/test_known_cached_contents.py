@@ -775,3 +775,42 @@ async def test_rejected_cache_retry_reports_recovered_error_logs_warning_and_pre
         litellm_logging_obj=SimpleNamespace(model_call_details=event),
     )
     assert headers.get("x-litellm-recovered-provider-errors") == "1"
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_rejected_cache_rebuild_does_not_rerun_pre_call_or_mask_rebuild_failure(
+    respx_mock: respx.MockRouter,
+    fake_provider_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.get(url__regex=r".*/cachedContents.*").mock(return_value=httpx.Response(200, json={}))
+    respx_mock.post(url__regex=r".*/cachedContents$").mock(
+        side_effect=[
+            httpx.Response(200, json=_created("cachedContents/deleted", _FAR_FUTURE)),
+            httpx.Response(500, text="cache rebuild unavailable"),
+        ]
+    )
+    respx_mock.post(url__regex=r".*:(stream)?[gG]enerateContent.*").mock(
+        side_effect=[_generated(False), _rejected(404, "CachedContent not found")]
+    )
+
+    assert await _complete(sync_mode, False) == "ok"
+
+    generate_pre_call_count = 0
+
+    def fail_if_generate_pre_call_repeats(details: dict) -> None:
+        nonlocal generate_pre_call_count
+        api_base: Final = details.get("litellm_params", {}).get("api_base", "")
+        if "enerateContent" in str(api_base):
+            generate_pre_call_count += 1
+            if generate_pre_call_count > 1:
+                raise RuntimeError("pre_call re-invoked for generateContent")
+
+    with pytest.raises(openai.APIStatusError) as exc_info:
+        await _complete(sync_mode, False, logger_fn=fail_if_generate_pre_call_repeats)
+
+    assert "pre_call re-invoked" not in str(exc_info.value)
+    assert generate_pre_call_count == 1
+

@@ -130,24 +130,74 @@ def _cache_rejected(body: RequestBody, error: httpx.HTTPStatusError | BaseLLMExc
     return body.get("cachedContent") is not None and names_rejected_cache(*status_and_message(error))
 
 
+_PRE_CALL_DETAIL_KEYS: Final = (
+    "input",
+    "api_key",
+    "additional_args",
+    "log_event_type",
+    "model",
+    "raw_request_typed_dict",
+    "api_call_start_time",
+    "current_attempt_api_call_start_time",
+)
+_MISSING: Final = object()
+
+
+class _PreCallSnapshot:
+    def __init__(self, logging_obj: "LiteLLMLoggingObj | None") -> None:
+        self._logging_obj: Final = logging_obj
+        if logging_obj is None:
+            self._saved_details: tuple[tuple[str, object], ...] = ()
+            self._saved_api_base: object = _MISSING
+            self._saved_raw_request: object = _MISSING
+            return
+        details: Final = logging_obj.model_call_details
+        self._saved_details = tuple((key, details.get(key, _MISSING)) for key in _PRE_CALL_DETAIL_KEYS)
+        litellm_params: Final = details.get("litellm_params")
+        self._saved_api_base = litellm_params.get("api_base", _MISSING) if litellm_params is not None else _MISSING
+        metadata: Final = litellm_params.get("metadata") if litellm_params is not None else None
+        self._saved_raw_request = metadata.get("raw_request", _MISSING) if metadata is not None else _MISSING
+
+    def restore(self) -> None:
+        if self._logging_obj is None:
+            return
+        details: Final = self._logging_obj.model_call_details
+        for key, value in self._saved_details:
+            if value is _MISSING:
+                details.pop(key, None)
+            else:
+                details[key] = value
+        litellm_params: Final = details.get("litellm_params")
+        if litellm_params is not None:
+            if self._saved_api_base is _MISSING:
+                litellm_params.pop("api_base", None)
+            else:
+                litellm_params["api_base"] = self._saved_api_base
+            metadata: Final = litellm_params.get("metadata")
+            if metadata is not None:
+                if self._saved_raw_request is _MISSING:
+                    metadata.pop("raw_request", None)
+                else:
+                    metadata["raw_request"] = self._saved_raw_request
+
+
 async def post_with_fresh_cache_async(
     body: RequestBody,
     rebuild: Callable[[], Awaitable[RequestBody]] | None,
     post: Callable[[RequestBody], Awaitable[Sent]],
     logging_obj: "LiteLLMLoggingObj | None" = None,
     model: str | None = None,
-    restore_pre_call: Callable[[], None] | None = None,
 ) -> tuple[RequestBody, Sent]:
     try:
         return body, await post(body)
     except (httpx.HTTPStatusError, BaseLLMException) as error:
         if rebuild is None or not _cache_rejected(body, error):
             raise
+        snapshot: Final = _PreCallSnapshot(logging_obj)
         try:
             fresh_body: Final = await rebuild()
         finally:
-            if restore_pre_call is not None:
-                restore_pre_call()
+            snapshot.restore()
         if fresh_body.get("cachedContent") == body.get("cachedContent"):
             raise
         record_recovered_provider_error(
@@ -166,18 +216,17 @@ def post_with_fresh_cache_sync(
     post: Callable[[RequestBody], Sent],
     logging_obj: "LiteLLMLoggingObj | None" = None,
     model: str | None = None,
-    restore_pre_call: Callable[[], None] | None = None,
 ) -> tuple[RequestBody, Sent]:
     try:
         return body, post(body)
     except (httpx.HTTPStatusError, BaseLLMException) as error:
         if rebuild is None or not _cache_rejected(body, error):
             raise
+        snapshot: Final = _PreCallSnapshot(logging_obj)
         try:
             fresh_body: Final = rebuild()
         finally:
-            if restore_pre_call is not None:
-                restore_pre_call()
+            snapshot.restore()
         if fresh_body.get("cachedContent") == body.get("cachedContent"):
             raise
         record_recovered_provider_error(

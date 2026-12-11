@@ -136,16 +136,18 @@ async def build_with_accepted_thought_signatures_async(
     uncached: Callable[[], Awaitable[Body]] | None,
     logging_obj: "LiteLLMLoggingObj | None" = None,
     model: str | None = None,
-) -> Body:
+) -> tuple[Body, Body]:
     """Vertex validates the signatures in a cache's contents when it creates the cache, so a rejected one there
-    sends the history inline with the placeholder instead."""
+    sends the history inline with the placeholder instead. Returns ``(logged_body, send_body)`` so pre-call
+    logging preserves the caller's original request when inline fallback rewrites signatures."""
     try:
-        return await build()
+        built: Final = await build()
     except BaseLLMException as error:
         if uncached is None or not _is_rejected_signature(error):
             raise
+        original_inline: Final = await uncached()
         inline_body: Final = _resend_body(
-            await uncached(),
+            original_inline,
             placeholders,
             error=error,
             trigger="thought_signature_inline_fallback",
@@ -154,7 +156,8 @@ async def build_with_accepted_thought_signatures_async(
         )
         if inline_body is None:
             raise
-    return inline_body
+        return original_inline, inline_body
+    return built, built
 
 
 def build_with_accepted_thought_signatures_sync(
@@ -163,14 +166,15 @@ def build_with_accepted_thought_signatures_sync(
     uncached: Callable[[], Body] | None,
     logging_obj: "LiteLLMLoggingObj | None" = None,
     model: str | None = None,
-) -> Body:
+) -> tuple[Body, Body]:
     try:
-        return build()
+        built: Final = build()
     except BaseLLMException as error:
         if uncached is None or not _is_rejected_signature(error):
             raise
+        original_inline: Final = uncached()
         inline_body: Final = _resend_body(
-            uncached(),
+            original_inline,
             placeholders,
             error=error,
             trigger="thought_signature_inline_fallback",
@@ -179,7 +183,8 @@ def build_with_accepted_thought_signatures_sync(
         )
         if inline_body is None:
             raise
-    return inline_body
+        return original_inline, inline_body
+    return built, built
 
 
 async def _post_inline_async(
