@@ -123,7 +123,7 @@ class TestBuildPartForInput:
 
     @pytest.mark.parametrize("mime_type", ["image/webp", "image/bmp", "image/heic", "image/heif", "image/avif"])
     def test_data_uri_of_an_image_type_google_embeds_reaches_google_as_inline_data(self, mime_type: str) -> None:
-        part = _build_part_for_input(f"data:{mime_type};base64,AAAA")
+        part: Final = _build_part_for_input(f"data:{mime_type};base64,AAAA")
         assert part == {"inline_data": {"mime_type": mime_type, "data": "AAAA"}}
 
     @pytest.mark.parametrize(
@@ -139,8 +139,8 @@ class TestBuildPartForInput:
     def test_gcs_url_of_an_image_type_google_embeds_reaches_google_as_file_data(
         self, extension: str, mime_type: str
     ) -> None:
-        gcs_url = f"gs://bucket/photo{extension}"
-        part = _build_part_for_input(gcs_url)
+        gcs_url: Final = f"gs://bucket/photo{extension}"
+        part: Final = _build_part_for_input(gcs_url)
         assert part == {"file_data": {"mime_type": mime_type, "file_uri": gcs_url}}
 
     def test_file_reference_resolved(self):
