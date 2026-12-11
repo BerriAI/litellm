@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.artifacts import service
+from litellm.proxy.artifacts import limits, service
 from litellm.proxy.artifacts.endpoints import router
 from litellm.proxy.artifacts.service import Artifact, PublishRequest, Refused, Viewer
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -251,6 +251,20 @@ LIMIT_ROUTES = (
 
 def _call(gateway: TestClient, method: str, path: str):
     return gateway.request(method, path, json={"max_audience": "none"} if method == "put" else None)
+
+
+def test_a_limit_over_the_cap_is_refused_and_the_limits_already_set_are_kept(gateway, monkeypatch):
+    monkeypatch.setattr(limits, "MAX_SHARING_LIMITS", 1)
+    gateway.sign_in("root")
+    gateway.put("/artifact/sharing_limit/gateway", json={"max_audience": "users"})
+
+    one_too_many = gateway.put("/artifact/sharing_limit/team/team-a", json={"max_audience": "org"})
+
+    assert (one_too_many.status_code, one_too_many.json()["detail"]) == (
+        400,
+        "At most 500 sharing limits can be set. Remove one that is no longer needed.",
+    )
+    assert [limit["level"] for limit in gateway.get("/artifact/sharing_limit/list").json()["limits"]] == ["gateway"]
 
 
 def test_a_proxy_admin_sets_reads_and_clears_sharing_limits(gateway):

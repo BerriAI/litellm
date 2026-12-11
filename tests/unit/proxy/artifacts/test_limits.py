@@ -225,3 +225,15 @@ async def test_a_user_is_in_the_organizations_they_are_a_member_of():
         frozenset(),
         frozenset(),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_users_limit_and_a_teams_with_the_same_id_are_two_limits():
+    prisma = fake_prisma({"same": {}}, team_organizations={"same": "org-1"})
+    await limits.set_limit(prisma, "user", "same", "none", "root")
+    await limits.set_limit(prisma, "team", "same", "org", "root")
+
+    await limits.clear_limit(prisma, "user", "same")
+
+    listed, _ = await limits.list_limits(prisma)
+    assert [(limit.level, limit.target_id, limit.max_audience) for limit in listed] == [("team", "same", "org")]
