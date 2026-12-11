@@ -94,7 +94,7 @@ def _without_text_completion_logprobs(
     count: Final = params.get("logprobs")
     if not isinstance(count, int) or isinstance(count, bool):
         return params
-    if not drop_params:
+    if not drops_unsupported_params(drop_params):
         raise litellm.UnsupportedParamsError(
             status_code=400,
             message=f"databricks takes a boolean logprobs, not the text completion style integer, for model={model}. "

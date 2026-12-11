@@ -3438,7 +3438,9 @@ def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(
     }
 
 
-def test_text_completion_integer_logprobs_is_never_sent_to_databricks(respx_mock: respx.MockRouter) -> None:
+def test_text_completion_integer_logprobs_is_never_sent_to_databricks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
     upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
         return_value=httpx.Response(
             status_code=200,
@@ -3469,4 +3471,6 @@ def test_text_completion_integer_logprobs_is_never_sent_to_databricks(respx_mock
     assert upstream.call_count == 0
 
     send(drop_params=True)
-    assert "logprobs" not in json.loads(upstream.calls[0].request.read())
+    monkeypatch.setattr(litellm, "drop_params", True)
+    send(drop_params=False)
+    assert ["logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False, False]
