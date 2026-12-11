@@ -1099,67 +1099,6 @@ class ResetBudgetJob:
             }
         )
 
-    async def _invalidate_enduser_caches(self, cascade: _BudgetCascade) -> _EndUserWalk:
-        """Drop the cached spend of every customer the committed tier reset zeroed.
-
-        Paged like ``_reset_windows_for``, and capless for its reason too: the
-        customers on one tier are unbounded, and a cap cannot keep its position
-        across pod elections, so it would restart at the first customer forever.
-        """
-        if not cascade.budget_ids:
-            return _ENDUSER_WALK_DONE
-        where: Final = _enduser_candidates_where(cascade)
-        walk = _EndUserWalk()
-        while walk.cursor is not None:
-            walk = await self._invalidate_enduser_page(
-                cascade, where=where, cursor=walk.cursor, reached=walk.invalidated
-            )
-        return walk
-
-    async def _invalidate_enduser_page(
-        self, cascade: _BudgetCascade, where: Mapping[str, object], cursor: str, reached: int
-    ) -> _EndUserWalk:
-        """Invalidate one page of customers and say where the walk goes next."""
-        try:
-            rows: Final = await self._fetch_enduser_page(where=where, cursor=cursor)
-        except Exception as e:
-            verbose_proxy_logger.warning(
-                "Failed to fetch end users for cache invalidation after %s customers (cursor %r): %s. "
-                "The customers past that page keep their cached spend until it expires.",
-                reached,
-                cursor,
-                e,
-            )
-            return _EndUserWalk(cursor=None, invalidated=reached, truncated=True)
-        if not rows:
-            return _EndUserWalk(cursor=None, invalidated=reached)
-        reset_rows: Final = await self._rows_to_invalidate(rows, cascade)
-        await self._invalidate_caches(
-            counter_keys=tuple(_enduser_counter_key(row) for row in reset_rows),
-            cache_keys=tuple(key for row in reset_rows for key in _enduser_cache_keys(row)),
-        )
-        walked: Final = reached + len(reset_rows)
-        if len(rows) < RESET_BUDGET_JOB_BATCH_SIZE:
-            return _EndUserWalk(cursor=None, invalidated=walked)
-        return _EndUserWalk(cursor=rows[-1].user_id, invalidated=walked)
-
-    async def _rows_to_invalidate(
-        self, rows: Sequence[_EndUserRow], cascade: _BudgetCascade
-    ) -> tuple[_EndUserRow, ...]:
-        """The page's customers on an expiring tier. A failed key default lookup keeps the linked
-        ones, so the walk goes on to the later pages."""
-        (tiers,) = await asyncio.gather(self._enduser_tiers(rows, cascade), return_exceptions=True)
-        if isinstance(tiers, Exception):
-            verbose_proxy_logger.warning(
-                "Failed to read which customers spent through a key default tier: %s. "
-                "The unlinked customers of this page keep their cached spend until it expires.",
-                tiers,
-            )
-            return tuple(row for row in rows if row.budget_id is not None)
-        if isinstance(tiers, BaseException):
-            raise tiers
-        return self._rows_on_expiring_tiers(rows, tiers)
-
     async def _closing_windows(
         self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
     ) -> Mapping[str, str]:
@@ -1354,7 +1293,9 @@ class ResetBudgetJob:
         committed page already reset for the same window.
         Each page invalidates its own caches right after its commit, so no
         zeroed row sits behind a cached spend that still rejects requests.
-        Capless like ``_invalidate_enduser_caches``, for its reason.
+        Capless: the customers on one tier are unbounded, and a cap cannot keep
+        its position across pod elections, so it would restart at the first
+        customer forever.
         """
         if not cascade.budget_ids:
             return 0
@@ -1569,7 +1510,7 @@ class ResetBudgetJob:
             return _BudgetCascadeFailed(cascade=_EMPTY_CASCADE, error=e)
 
         try:
-            await self._reset_enduser_spend(cascade)
+            endusers_reset: Final = await self._reset_enduser_spend(cascade)
             await self._reset_customer_team_spend(cascade)
             await self._reset_customer_member_spend(cascade)
             await self._commit_budget_cascade(cascade)
@@ -1583,7 +1524,7 @@ class ResetBudgetJob:
                 (advance.reset_at for advance in cascade.budget_resets),
                 cutoff=datetime.now(timezone.utc),
             ),
-            endusers=await self._invalidate_enduser_caches(cascade),
+            endusers=_EndUserWalk(cursor=None, invalidated=endusers_reset),
         )
 
     async def reset_budget_for_litellm_budget_table(self) -> None:
