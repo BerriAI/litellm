@@ -248,10 +248,8 @@ _AZURE_DEPLOYMENT_ROUTES: Final = ("responses/", "o_series/", "gpt5_series/")
 
 def _azure_deployment_name(requested_model: str) -> str:
     deployment: Final = requested_model.removeprefix("azure/")
-    return next(
-        (deployment.removeprefix(route) for route in _AZURE_DEPLOYMENT_ROUTES if deployment.startswith(route)),
-        deployment,
-    )
+    route: Final = next((route for route in _AZURE_DEPLOYMENT_ROUTES if deployment.startswith(route)), None)
+    return deployment if route is None else _azure_deployment_name(deployment.removeprefix(route))
 
 
 def _azure_served_model(

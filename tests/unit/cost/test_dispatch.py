@@ -7513,7 +7513,9 @@ def _azure_served_model_rows(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, fl
     return rates
 
 
-@pytest.mark.parametrize("route", ["", "gpt5_series/", "o_series/", "responses/"])
+@pytest.mark.parametrize(
+    "route", ["", "gpt5_series/", "o_series/", "responses/", "responses/gpt5_series/", "responses/o_series/"]
+)
 def test_azure_responses_deployment_name_is_priced_from_the_served_model_header(
     monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
