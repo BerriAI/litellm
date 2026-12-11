@@ -1886,3 +1886,59 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
     assert mock_passthrough_auth.await_count == expected_preflight_calls
     assert mock_modern_preflight.await_count == expected_modern_preflight_calls
     assert mock_handle_request.await_count == 1
+
+
+def test_owner_fingerprint_is_stable_across_dcr_bridge_envelope_refresh() -> None:
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+
+    from pydantic import SecretStr
+
+    from litellm.proxy.mcp_server.outbound_credentials.bridge_credentials import envelope_keys_from_master_key
+    from litellm.proxy.mcp_server.outbound_credentials.envelope import (
+        SealedEnvelope,
+        UpstreamTokenGrant,
+        mint_envelope,
+        user_identity,
+    )
+    from litellm.proxy.mcp_server.server import _owner_fingerprint_for
+
+    master_key = "test-master-key-for-envelope-fingerprint"
+    keys = envelope_keys_from_master_key(master_key)
+    identity = user_identity(server_id="srv-1", user_id="user-123")
+    now = datetime.now(timezone.utc)
+
+    def sealed(access_token: str, minted_at: datetime) -> str:
+        result = mint_envelope(
+            identity,
+            UpstreamTokenGrant(access_token=SecretStr(access_token), token_type="Bearer", expires_in=3600),
+            keys,
+            minted_at,
+        )
+        assert isinstance(result, SealedEnvelope)
+        return result.token.get_secret_value()
+
+    first = sealed("upstream-token-one", now)
+    refreshed = sealed("upstream-token-two", now + timedelta(minutes=5))
+    assert first != refreshed
+
+    with patch("litellm.proxy.proxy_server.master_key", master_key):
+        first_fingerprint = _owner_fingerprint_for(UserAPIKeyAuth(), {"Authorization": f"Bearer {first}"})
+        refreshed_fingerprint = _owner_fingerprint_for(UserAPIKeyAuth(), {"Authorization": f"Bearer {refreshed}"})
+        forged_keys = envelope_keys_from_master_key("a-different-master-key")
+        forged_result = mint_envelope(
+            identity,
+            UpstreamTokenGrant(access_token=SecretStr("upstream-token-three"), token_type="Bearer", expires_in=3600),
+            forged_keys,
+            now,
+        )
+        assert isinstance(forged_result, SealedEnvelope)
+        forged_fingerprint = _owner_fingerprint_for(
+            UserAPIKeyAuth(), {"Authorization": f"Bearer {forged_result.token.get_secret_value()}"}
+        )
+
+    expected = f"user:{hashlib.sha256(b'user-123').hexdigest()}"
+    assert first_fingerprint == expected
+    assert refreshed_fingerprint == expected
+    assert forged_fingerprint != expected
+    assert forged_fingerprint.startswith("oauth:")
