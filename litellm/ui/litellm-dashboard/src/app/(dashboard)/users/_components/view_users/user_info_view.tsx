@@ -83,6 +83,8 @@ interface TeamOption {
 const shouldRefreshBudget = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
   user.rollover_max_budget != null || changes.rollover_max_budget !== undefined;
 
+const keptUnlessEdited = <T,>(edited: T | undefined, stored: T): T => (edited === undefined ? stored : edited);
+
 export default function UserInfoView({
   userId,
   onClose,
@@ -350,12 +352,11 @@ export default function UserInfoView({
           user_alias: formValues.user_alias ?? userData.user_alias,
           user_role: formValues.user_role ?? userData.user_role,
           models: formValues.models ?? userData.models,
-          max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
-          soft_budget: formValues.soft_budget === undefined ? userData.soft_budget : formValues.soft_budget,
-          tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
-          rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
-          budget_duration:
-            formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
+          max_budget: keptUnlessEdited(formValues.max_budget, userData.max_budget),
+          soft_budget: keptUnlessEdited(formValues.soft_budget, userData.soft_budget),
+          tpm_limit: keptUnlessEdited(formValues.tpm_limit, userData.tpm_limit),
+          rpm_limit: keptUnlessEdited(formValues.rpm_limit, userData.rpm_limit),
+          budget_duration: keptUnlessEdited(formValues.budget_duration, userData.budget_duration),
           metadata: formValues.metadata ?? userData.metadata,
           model_max_budget: formValues.model_max_budget ?? userData.model_max_budget,
           object_permission: objectPermission
