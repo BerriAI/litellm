@@ -490,6 +490,13 @@ class PipelineExecutor:
             )
 
             duration = time.perf_counter() - start_time
+            _emit_pipeline_step_metrics(
+                step=step,
+                mode=mode,
+                outcome=outcome,
+                latency_seconds=duration,
+                original_exception=original_exception,
+            )
 
             action = _pipeline_action_for_step(step, outcome, original_exception)
 
@@ -840,6 +847,45 @@ def _carry_working_guardrail_information(
     if recorded is existing:
         return
     _append_guardrail_information(request_data=request_data, entries=[e for e in recorded if e not in existing])
+
+
+# litellm_guardrail_* status of each step outcome; a skipped step did not run its guardrail
+_PIPELINE_STEP_METRIC_STATUS: Final[Mapping[str, str]] = MappingProxyType(
+    {"pass": "success", "fail": "intervened", "error": "error"}
+)
+
+
+def _emit_pipeline_step_metrics(
+    step: PipelineStep,
+    mode: str,
+    outcome: str,
+    latency_seconds: float,
+    original_exception: Exception | None,
+) -> None:
+    """
+    Record a step's run in the litellm_guardrail_* Prometheus metrics, as the flat
+    callback loop does for a directly attached guardrail, so a guardrail counts the same
+    whether it runs in a policy pipeline or not. ``fail`` (the guardrail intervened) is
+    ``intervened``; ``skip`` is not recorded.
+    """
+    status: Final = _PIPELINE_STEP_METRIC_STATUS.get(outcome)
+    if status is None:
+        return
+    # Deferred: litellm.proxy.utils imports this module
+    from litellm.proxy.utils import ProxyLogging
+
+    error_type: Final = (
+        (type(original_exception).__name__ if original_exception is not None else "PipelineStepError")
+        if status == "error"
+        else None
+    )
+    ProxyLogging._emit_guardrail_metrics(
+        guardrail_name=step.guardrail,
+        latency_seconds=latency_seconds,
+        status=status,
+        error_type=error_type,
+        hook_type=mode,
+    )
 
 
 def _pipeline_action_for_step(step: PipelineStep, outcome: str, original_exception: Exception | None) -> str:

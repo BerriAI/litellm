@@ -2589,3 +2589,100 @@ def test_pipeline_step_is_detect_only_when_no_reachable_action_touches_the_respo
     step = PipelineStep(guardrail="scanner", on_pass=on_pass, on_fail=on_fail, on_error=on_error)
 
     assert pipeline_step_is_detect_only(step) is detect_only
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Prometheus guardrail metrics of the pipeline steps
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def emitted_guardrail_metrics(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, str | None, str]]:
+    """The (guardrail, status, error_type, hook_type) of each litellm_guardrail_* sample."""
+    from litellm.proxy.utils import ProxyLogging
+
+    emitted: list[tuple[str, str, str | None, str]] = []
+
+    def record(guardrail_name, latency_seconds, status, error_type, hook_type):
+        assert latency_seconds >= 0
+        emitted.append((guardrail_name, status, error_type, hook_type))
+
+    monkeypatch.setattr(ProxyLogging, "_emit_guardrail_metrics", staticmethod(record))
+    return emitted
+
+
+@pytest.mark.skipif(HTTPException is None, reason="fastapi not installed")
+@pytest.mark.asyncio
+async def test_each_step_records_the_guardrail_metrics(monkeypatch, emitted_guardrail_metrics):
+    """A guardrail in a pipeline counts in litellm_guardrail_* as a directly attached one:
+    an intervention is `intervened`, a pass is `success`, an error carries its type."""
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            AlwaysFailGuardrail(guardrail_name="simple-filter"),
+            HttpStatusGuardrail("primary-mod", status_code=503),
+            AlwaysPassGuardrail(guardrail_name="advanced-filter"),
+        ],
+    )
+
+    await PipelineExecutor.execute_steps(
+        steps=[
+            PipelineStep(guardrail="simple-filter", on_fail="next", on_pass="allow"),
+            PipelineStep(guardrail="primary-mod", on_fail="block", on_error="next", on_pass="allow"),
+            PipelineStep(guardrail="advanced-filter", on_fail="block", on_pass="allow"),
+        ],
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "borderline content"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="content-safety",
+    )
+
+    assert emitted_guardrail_metrics == [
+        ("simple-filter", "intervened", None, "pre_call"),
+        ("primary-mod", "error", "HTTPException", "pre_call"),
+        ("advanced-filter", "success", None, "pre_call"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_guardrail_records_an_error(emitted_guardrail_metrics):
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="nonexistent-guard", on_fail="block", on_pass="allow")],
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "test"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="test-policy",
+    )
+
+    assert emitted_guardrail_metrics == [("nonexistent-guard", "error", "PipelineStepError", "pre_call")]
+
+
+@pytest.mark.skipif(HTTPException is None, reason="fastapi not installed")
+@pytest.mark.asyncio
+async def test_a_skipped_step_records_no_metrics(monkeypatch, emitted_guardrail_metrics):
+    """A step whose guardrail did not run (stream scope) is not counted."""
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            StreamScopedPassGuardrail(guardrail_name="stream-only", stream_scope="streaming"),
+            AlwaysFailGuardrail(guardrail_name="later-block"),
+        ],
+    )
+
+    await PipelineExecutor.execute_steps(
+        steps=[
+            PipelineStep(guardrail="stream-only", on_fail="block", on_pass="allow"),
+            PipelineStep(guardrail="later-block", on_fail="block", on_pass="allow"),
+        ],
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "hi"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="stream-scope",
+    )
+
+    assert emitted_guardrail_metrics == [("later-block", "intervened", None, "pre_call")]
