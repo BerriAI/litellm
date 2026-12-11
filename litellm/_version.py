@@ -14,11 +14,7 @@ _core_version: Final = _installed_version("litellm-core")
 
 
 def _installs_through_core() -> bool:
-    try:
-        requirements = importlib.metadata.requires("litellm") or []
-    except Exception:
-        return False
-    return any(requirement.startswith("litellm-core") for requirement in requirements)
+    return any(requirement.startswith("litellm-core") for requirement in importlib.metadata.requires("litellm") or ())
 
 
 if _legacy_version is not None and _core_version is not None and not _installs_through_core():
