@@ -54,7 +54,6 @@ MAX_SHARE_CHANGES: Final = 10
 _MATCHES_SHOWN: Final = 5
 # Never text/html: a bucket that became reachable from a browser must not serve a page there.
 _STORED_CONTENT_TYPE: Final = "application/octet-stream"
-_MARKDOWN_OBJECT: Final = TypeAdapter(str)
 _WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
@@ -100,29 +99,30 @@ class Refused:
 NOT_FOUND: Final = Refused(ARTIFACT_NOT_FOUND)
 
 
-class PublishRequest(BaseModel):
+ArtifactFormat: TypeAlias = Literal["html", "markdown"]
+
+
+class ArtifactSource(BaseModel):
+    """What was published, as written. ``format`` names the viewer that renders it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    format: ArtifactFormat
+    content: str
+
+
+class PublishRequest(ArtifactSource):
     model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
 
-    html: str | None = Field(default=None, min_length=1, max_length=MAX_ARTIFACT_BYTES)
-    markdown: (
-        Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=MAX_ARTIFACT_BYTES)] | None
-    ) = None
+    content: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=MAX_ARTIFACT_BYTES)]
     title: str = Field(min_length=1, max_length=200)
     artifact_id: str | None = None
     visibility: ArtifactVisibility | None = None
     share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
 
-    @model_validator(mode="after")
-    def _one_document(self) -> "PublishRequest":
-        if (self.html is None) == (self.markdown is None):
-            raise ValueError("pass exactly one of html or markdown")
-        return self
-
-    @field_validator("html", "markdown")
+    @field_validator("content")
     @classmethod
-    def _storable(cls, content: str | None) -> str | None:
-        if content is None:
-            return None
+    def _storable(cls, content: str) -> str:
         if not content.strip():
             raise ValueError("the page is blank")
         if "\x00" in content:
@@ -169,9 +169,8 @@ class Artifact(BaseModel):
 
 
 class OpenedArtifact(Artifact):
-    html: str
-    markdown: str | None = None
-    content_hash: str | None = None
+    source: ArtifactSource
+    content_hash: str
     allow_public_links: bool = False
     allow_sharing_with_everyone: bool = False
 
@@ -394,24 +393,18 @@ def _storage_holding(storage_url: str, settings: ArtifactSettings) -> BaseFileSt
 
 
 async def _stored(
-    settings: ArtifactSettings, artifact_id: str, request: PublishRequest, *, replacing: bool
+    settings: ArtifactSettings, artifact_id: str, source: ArtifactSource, *, replacing: bool
 ) -> Mapping[str, object] | Refused:
-    """What to write so the artifact holds this page: its page row in Postgres, or where it went in object
-    storage. ``replacing`` clears the page row an earlier version left."""
+    """What to write so the artifact holds this source: its format on the row, and its content in the page row in
+    Postgres or in object storage. ``replacing`` clears the page row an earlier version left."""
     cleared: Final[Mapping[str, object]] = {"deleteMany": {}} if replacing else {}
     if settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME:
-        page: Final = {"html": request.html or "", "markdown": request.markdown}
-        return {"storage_url": None, "pages": {**cleared, "create": [page]}}
-    # Older gateways display every object as HTML. Escape markup in the JSON string for rolling upgrades.
-    extension, content = (
-        ("json", _MARKDOWN_OBJECT.dump_json(request.markdown).replace(b"<", b"\\u003c"))
-        if request.markdown is not None
-        else ("html", (request.html or "").encode())
-    )
+        page: Final = {"content": source.content}
+        return {"format": source.format, "storage_url": None, "pages": {**cleared, "create": [page]}}
     try:
         storage_url: Final = await _object_storage(settings).upload_file(
-            content,
-            f"{artifact_id}.{extension}",
+            source.content.encode(),
+            f"{artifact_id}.{source.format}",
             _STORED_CONTENT_TYPE,
             path_prefix="artifacts" if settings.storage_backend == "azure_storage" else artifact_id,
             file_naming_strategy="uuid",
@@ -419,7 +412,7 @@ async def _stored(
     except Exception as error:  # noqa: BLE001  # whatever the storage raised may name buckets or accounts
         verbose_proxy_logger.exception("Could not store artifact %s: %s", artifact_id, error)
         return Refused("The page could not be stored. Ask the gateway admin to check artifact storage.")
-    return {"storage_url": storage_url, **({"pages": cleared} if replacing else {})}
+    return {"format": source.format, "storage_url": storage_url, **({"pages": cleared} if replacing else {})}
 
 
 async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
@@ -1020,26 +1013,25 @@ async def _visible_page(
     return (current, sharing) if current is not None and can_view(current, viewer, sharing) else None
 
 
-async def _read_page(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings) -> tuple[str, str | None]:
-    if row.storage_url is None:
-        return next(((page.html, page.markdown) for page in row.pages or ()), ("", None))
-    content: Final = await _storage_holding(row.storage_url, settings).download_file(row.storage_url)
-    if row.storage_url.endswith(".json"):
-        return "", _MARKDOWN_OBJECT.validate_json(content)
-    return content.decode(), None
+async def _source(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings) -> ArtifactSource:
+    content: Final = (
+        "".join(page.content for page in row.pages or ())
+        if row.storage_url is None
+        else (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
+    )
+    return ArtifactSource.model_validate({"format": row.format, "content": content})
 
 
 async def _open_revision(
     row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings, viewer: Viewer | None, sharing: Sharing
 ) -> OpenedArtifact:
-    html, markdown = await _read_page(row, settings)
+    source: Final = await _source(row, settings)
     artifact: Final = _as_artifact(row, viewer, sharing)
     return OpenedArtifact.model_validate(
         {
             **artifact.model_dump(),
-            "html": html,
-            "markdown": markdown,
-            "content_hash": sha256(markdown.encode()).hexdigest() if markdown is not None else None,
+            "source": source,
+            "content_hash": sha256(source.content.encode()).hexdigest(),
             "allow_public_links": sharing.opens_public_links if artifact.can_edit else False,
             "allow_sharing_with_everyone": sharing.opens_to_everyone if artifact.can_edit else False,
         }

@@ -3,7 +3,7 @@ is false (or no database is connected), and always acting as the authenticated c
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, TypeAlias, get_args
 from urllib.parse import quote
 
 from mcp.types import CallToolResult, TextContent, Tool
@@ -54,7 +54,7 @@ _TARGET_SCHEMA: Final = {
 
 _PUBLISH_DESCRIPTION: Final = (
     "Publish a Markdown document or HTML page and return its shareable browser link. Give it a title and pass "
-    "the full file contents in exactly one of markdown or html. Use markdown for reports, notes, and guides. "
+    "the full file contents in content with its format. Use markdown for reports, notes, and guides. "
     "The LiteLLM reader renders headings, lists, tables, and code, with a section outline and links to selected text. "
     "Use html for custom layouts, dashboards, or interactive prototypes, with CSS and JavaScript inline. "
     "Artifacts cannot load external resources, call a backend, or navigate to another site. "
@@ -110,13 +110,15 @@ _ARTIFACT_TOOLS: Final = (
             "type": "object",
             "properties": {
                 _TARGET: _TARGET_SCHEMA,
-                "html": {
+                "format": {
                     "type": "string",
-                    "description": "Full .html file contents, including any inline CSS and JavaScript.",
+                    "enum": list(get_args(service.ArtifactFormat)),
+                    "description": "What content is written in.",
                 },
-                "markdown": {
+                "content": {
                     "type": "string",
-                    "description": "Full .md file contents, preserving newlines and indentation.",
+                    "description": "Full file contents, preserving newlines and indentation. An html file carries "
+                    "its CSS and JavaScript inline.",
                 },
                 "title": {"type": "string", "description": "Short, specific title."},
                 "artifact_id": {"type": "string", "description": "Update this existing artifact in place."},
@@ -128,7 +130,7 @@ _ARTIFACT_TOOLS: Final = (
                     "list. To add or remove people by email address, call litellm_share_artifact.",
                 },
             },
-            "required": [_TARGET, "title"],
+            "required": [_TARGET, "format", "content", "title"],
         },
     ),
     Tool(
@@ -443,7 +445,7 @@ def _invalid(name: str, error: ValidationError) -> CallToolResult:
 
 def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        key: f"<{len(value)} characters>" if key in ("html", "markdown") and isinstance(value, str) else value
+        key: f"<{len(value)} characters>" if key == "content" and isinstance(value, str) else value
         for key, value in arguments.items()
     }
 

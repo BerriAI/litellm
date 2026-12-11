@@ -117,7 +117,7 @@ class FakeArtifacts:
         if nested is None:
             return list(current)
         kept = [] if "deleteMany" in nested else list(current)
-        pages = kept + [SimpleNamespace(html=page["html"], markdown=page.get("markdown")) for page in nested.get("create", ())]
+        pages = kept + [SimpleNamespace(content=page["content"]) for page in nested.get("create", ())]
         assert len(pages) <= 1, "an artifact has one page row at most"
         return pages
 
@@ -183,7 +183,13 @@ class FakeArtifacts:
 
     async def create(self, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> SimpleNamespace:
         fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
-        defaults = {"team_id": None, "visibility": "private", "storage_url": None, "updated_at": UPDATED_AT}
+        defaults = {
+            "team_id": None,
+            "visibility": "private",
+            "format": "html",
+            "storage_url": None,
+            "updated_at": UPDATED_AT,
+        }
         related = {"shares": self._shares((), data.get("shares")), "pages": self._pages((), data.get("pages"))}
         row = self._checked(SimpleNamespace(**{**defaults, **fields, **related}))
         self.rows[row.artifact_id] = row
@@ -375,5 +381,5 @@ def published_minutes_apart(prisma: SimpleNamespace, *artifact_ids: str) -> None
 
 
 def stored_pages(prisma: SimpleNamespace) -> list[str]:
-    """The HTML held in page rows, in the order the artifacts were created."""
-    return [page.html for row in prisma.db.litellm_artifacttable.rows.values() for page in row.pages]
+    """The content held in page rows, in the order the artifacts were created."""
+    return [page.content for row in prisma.db.litellm_artifacttable.rows.values() for page in row.pages]

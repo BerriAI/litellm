@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 from fastapi import HTTPException
@@ -47,7 +48,7 @@ async def _call_gateway_tool(name, arguments, key, **context):
 
 async def _publish(key: UserAPIKeyAuth = OWNER_KEY, **arguments: object) -> dict[str, object]:
     result = await _call_gateway_tool(
-        "litellm_publish_artifact", {"html": "<p>v1</p>", "title": "Report", **arguments}, key
+        "litellm_publish_artifact", {"format": "html", "content": "<p>v1</p>", "title": "Report", **arguments}, key
     )
     assert result.is_error is False, _text(result)
     return json.loads(_text(result))
@@ -61,26 +62,33 @@ async def test_published_markdown_opens_at_the_same_shared_link_as_its_html_pred
         {
             "artifact_id": first["artifact_id"],
             "title": "Costs < estimates",
-            "markdown": "    preserved indent\n\n# Costs\n\n| Tier | Cost |\n| --- | ---: |\n| A | 2 |\n\n<aside>literal</aside>",
+            "format": "markdown",
+            "content": "    preserved indent\n\n# Costs\n\n| Tier | Cost |\n| --- | ---: |\n| A | 2 |\n\n<aside>literal</aside>",
         },
         OWNER_KEY,
     )
     assert not updated.is_error and json.loads(_text(updated))["url"] == first["url"]
     page = await service.opened(prisma, service.ArtifactSettings(), service.Viewer("guest"), first["artifact_id"])
     assert page is not None
-    assert page.html == ""
-    assert page.markdown is not None and page.markdown.startswith("    preserved indent")
-    assert page.content_hash
+    assert page.source.format == "markdown" and page.source.content.startswith("    preserved indent")
     assert await service.opened(prisma, service.ArtifactSettings(), service.Viewer("out"), first["artifact_id"]) is None
 
-    await _publish(artifact_id=first["artifact_id"], html="<p>Revised</p>")
-    assert stored_pages(prisma) == ["<p>Revised</p>"]
+    await _publish(artifact_id=first["artifact_id"], content="<p>Revised</p>")
+    revised = await service.opened(prisma, service.ArtifactSettings(), service.Viewer("guest"), first["artifact_id"])
+    assert revised is not None and revised.source == service.ArtifactSource(format="html", content="<p>Revised</p>")
+    assert revised.content_hash != page.content_hash
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "content",
-    [{}, {"html": "one", "markdown": "two"}, {"markdown": "  "}, {"markdown": "a\x00b"}],
+    [
+        {},
+        {"content": "one"},
+        {"format": "pdf", "content": "one"},
+        {"format": "markdown", "content": "  "},
+        {"format": "markdown", "content": "a\x00b"},
+    ],
 )
 async def test_invalid_document_leaves_the_previous_version_available(prisma, content):
     first = await _publish()
@@ -94,7 +102,7 @@ async def test_invalid_document_leaves_the_previous_version_available(prisma, co
 async def test_a_markdown_page_that_exceeds_the_utf8_byte_limit_is_refused(prisma, monkeypatch):
     monkeypatch.setattr(service, "MAX_ARTIFACT_BYTES", 8192)
     result = await _call_gateway_tool(
-        "litellm_publish_artifact", {"title": "Report", "markdown": "é" * 5000}, OWNER_KEY
+        "litellm_publish_artifact", {"title": "Report", "format": "markdown", "content": "é" * 5000}, OWNER_KEY
     )
     assert result.is_error and "8192 bytes" in _text(result)
     assert stored_pages(prisma) == []
@@ -122,14 +130,18 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
     )
     assert await artifact_tool_definitions(OWNER_KEY) == ()
     assert (
-        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY)
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "Report"}, OWNER_KEY
+        )
     ).is_error
 
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     assert await artifact_tool_definitions(OWNER_KEY) == ()
     assert (
-        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "Report"}, OWNER_KEY)
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "Report"}, OWNER_KEY
+        )
     ).is_error
 
 
@@ -150,7 +162,11 @@ async def test_a_credential_with_no_user_or_scoped_to_named_servers_or_opted_out
     prisma, key
 ):
     assert await artifact_tool_definitions(key) == ()
-    assert (await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>x</p>", "title": "t"}, key)).is_error
+    assert (
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "t"}, key
+        )
+    ).is_error
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
@@ -159,7 +175,7 @@ async def test_a_request_pinned_to_servers_or_a_toolset_gets_no_artifact_tools_a
     """A client on ``/{server}/mcp`` or ``/toolset/{name}/mcp``, or sending ``x-mcp-servers``, asked for those
     tools only. A tool of theirs named ``publish_artifact`` has to reach them, not the gateway's own."""
     scoped_to = ("github",)
-    publish = {"html": "<p>x</p>", "title": "t"}
+    publish = {"format": "html", "content": "<p>x</p>", "title": "t"}
 
     assert await artifact_tool_definitions(OWNER_KEY, scoped_to) == ()
     assert (await _call_gateway_tool("litellm_publish_artifact", publish, OWNER_KEY, scoped_to=scoped_to)).is_error
@@ -176,13 +192,15 @@ async def test_a_pre_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_
     seen = []
 
     async def blocking_hook(user_api_key_dict, data, call_type):
-        seen.append((call_type, data["mcp_tool_name"], data["mcp_arguments"]["html"]))
+        seen.append((call_type, data["mcp_tool_name"], data["mcp_arguments"]["content"]))
         raise HTTPException(status_code=400, detail="blocked by guardrail")
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked by guardrail"):
-        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>secret</p>", "title": "t"}, OWNER_KEY)
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>secret</p>", "title": "t"}, OWNER_KEY
+        )
 
     assert seen == [("call_mcp_tool", "litellm_publish_artifact", "<p>secret</p>")]
     assert prisma.db.litellm_artifacttable.rows == {}
@@ -191,11 +209,14 @@ async def test_a_pre_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_
 @pytest.mark.asyncio
 async def test_a_pre_mcp_call_guardrail_that_rewrites_arguments_decides_what_is_stored(prisma, monkeypatch):
     async def masking_hook(user_api_key_dict, data, call_type):
-        return {**data, "modified_arguments": {**data["mcp_arguments"], "html": "<p>[REDACTED]</p>"}}
+        return {
+            **data,
+            "modified_arguments": {**data["mcp_arguments"], "format": "html", "content": "<p>[REDACTED]</p>"},
+        }
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", masking_hook)
 
-    await _publish(html="<p>secret</p>")
+    await _publish(content="<p>secret</p>")
 
     assert stored_pages(prisma) == ["<p>[REDACTED]</p>"]
 
@@ -238,11 +259,19 @@ async def test_a_post_mcp_call_guardrail_that_blocks_a_publish_leaves_the_artifa
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked by guardrail"):
-        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>new</p>", "title": "Blocked"}, OWNER_KEY)
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>new</p>", "title": "Blocked"}, OWNER_KEY
+        )
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await _call_gateway_tool(
             "litellm_publish_artifact",
-            {"html": "<p>v2</p>", "title": "Replaced", "visibility": "private", "artifact_id": kept["artifact_id"]},
+            {
+                "format": "html",
+                "content": "<p>v2</p>",
+                "title": "Replaced",
+                "visibility": "private",
+                "artifact_id": kept["artifact_id"],
+            },
             OWNER_KEY,
         )
     with pytest.raises(HTTPException, match="blocked by guardrail"):
@@ -276,7 +305,13 @@ async def test_a_blocked_update_gets_its_page_back_even_when_its_old_visibility_
     with pytest.raises(HTTPException, match="blocked by guardrail"):
         await _call_gateway_tool(
             "litellm_publish_artifact",
-            {"html": "<p>v2</p>", "title": "Replaced", "visibility": "everyone", "artifact_id": public["artifact_id"]},
+            {
+                "format": "html",
+                "content": "<p>v2</p>",
+                "title": "Replaced",
+                "visibility": "everyone",
+                "artifact_id": public["artifact_id"],
+            },
             OWNER_KEY,
         )
 
@@ -294,7 +329,7 @@ async def test_publishing_over_an_artifact_whose_stored_page_cannot_be_read_repl
 
     prisma.db.litellm_artifacttable.before_page_read = unreadable_page
 
-    repaired = await _publish(artifact_id=broken["artifact_id"], html="<p>v2</p>")
+    repaired = await _publish(artifact_id=broken["artifact_id"], content="<p>v2</p>")
 
     assert (repaired["url"], stored_pages(prisma)) == (broken["url"], ["<p>v2</p>"])
 
@@ -308,7 +343,9 @@ async def _blocked_update(monkeypatch, **arguments: object) -> None:
     with monkeypatch.context() as blocked:
         blocked.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", blocking_hook)
         with pytest.raises(HTTPException, match="blocked by guardrail"):
-            await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>v2</p>", **arguments}, OWNER_KEY)
+            await _call_gateway_tool(
+                "litellm_publish_artifact", {"format": "html", "content": "<p>v2</p>", **arguments}, OWNER_KEY
+            )
 
 
 def _page_read_fails() -> None:
@@ -359,7 +396,9 @@ async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "during_call_hook", blocking_hook)
 
     with pytest.raises(HTTPException, match="blocked Report"):
-        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>secret</p>", "title": "Report"}, OWNER_KEY)
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>secret</p>", "title": "Report"}, OWNER_KEY
+        )
 
     assert prisma.db.litellm_artifacttable.rows == {}
 
@@ -368,7 +407,7 @@ async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_
 @pytest.mark.parametrize(
     ("tool", "arguments", "closed_as"),
     [
-        ("litellm_publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, "async_success"),
+        ("litellm_publish_artifact", {"format": "html", "content": "<p>v1</p>", "title": "Report"}, "async_success"),
         ("litellm_list_artifacts", {}, "async_success"),
         ("litellm_find_artifacts", {}, "async_success"),
         ("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, "async_failure"),
@@ -426,7 +465,9 @@ async def test_a_tool_call_that_raises_closes_its_log_entry_as_a_failure(prisma,
     prisma.db.litellm_artifacttable.fail_next_write = True
 
     with pytest.raises(RuntimeError, match="database unavailable"):
-        await _call_gateway_tool("litellm_publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, OWNER_KEY)
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>v1</p>", "title": "Report"}, OWNER_KEY
+        )
 
     (entry,) = entries
     assert entry.should_run_logging(event_type="async_failure") is False
@@ -434,33 +475,41 @@ async def test_a_tool_call_that_raises_closes_its_log_entry_as_a_failure(prisma,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["html", "markdown"])
+@pytest.mark.parametrize("format", get_args(service.ArtifactFormat))
 async def test_the_log_entry_keeps_the_size_of_the_page_and_the_guardrail_still_scans_all_of_it(
-    prisma, monkeypatch, field
+    prisma, monkeypatch, format
 ):
     page = "x" * 5000
     seen = []
 
     async def recording_hook(user_api_key_dict, data, call_type):
         logged = data["litellm_logging_obj"].model_call_details["mcp_tool_call_metadata"]["arguments"]
-        seen.append((data["mcp_arguments"][field] == page, logged))
+        seen.append((data["mcp_arguments"]["content"] == page, logged))
         return data
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", recording_hook)
 
-    result = await _call_gateway_tool("litellm_publish_artifact", {"title": "Report", field: page}, OWNER_KEY)
+    result = await _call_gateway_tool(
+        "litellm_publish_artifact", {"title": "Report", "format": format, "content": page}, OWNER_KEY
+    )
 
-    assert not result.is_error and seen == [(True, {field: f"<{len(page)} characters>", "title": "Report"})]
+    assert not result.is_error and seen == [
+        (True, {"content": f"<{len(page)} characters>", "format": format, "title": "Report"})
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("key", "arguments", "refusal"),
     [
-        (OWNER_KEY, {"html": "<p>x</p>"}, "Invalid arguments for litellm_publish_artifact: title: Field required"),
+        (
+            OWNER_KEY,
+            {"format": "html", "content": "<p>x</p>"},
+            "Invalid arguments for litellm_publish_artifact: title: Field required",
+        ),
         (
             UserAPIKeyAuth(user_id="never-created"),
-            {"html": "<p>x</p>", "title": "t"},
+            {"format": "html", "content": "<p>x</p>", "title": "t"},
             "Artifacts need a key that belongs to a gateway user",
         ),
     ],
@@ -536,7 +585,7 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
 @pytest.mark.asyncio
 async def test_publish_with_an_artifact_id_keeps_the_link(prisma):
     first = await _publish()
-    second = await _publish(artifact_id=first["artifact_id"], html="<p>v2</p>")
+    second = await _publish(artifact_id=first["artifact_id"], content="<p>v2</p>")
 
     assert second["url"] == first["url"]
     assert stored_pages(prisma) == ["<p>v2</p>"]
@@ -546,7 +595,9 @@ async def test_publish_with_an_artifact_id_keeps_the_link(prisma):
 @pytest.mark.parametrize("field", ["user_id", "owner_user_id", "team_id"])
 async def test_publish_refuses_arguments_that_try_to_name_the_owner(prisma, field):
     result = await _call_gateway_tool(
-        "litellm_publish_artifact", {"html": "<p>x</p>", "title": "t", field: "someone-else"}, OWNER_KEY
+        "litellm_publish_artifact",
+        {"format": "html", "content": "<p>x</p>", "title": "t", field: "someone-else"},
+        OWNER_KEY,
     )
 
     assert result.is_error is True
@@ -772,7 +823,7 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
         ({"remove_users": ["x"] * 11}, "remove_users"),
         ({"visibility": "nobody"}, "visibility"),
         ({"share_with": ["mate"]}, "share_with"),
-        ({"html": "<p>x</p>", "visibility": "team"}, "html"),
+        ({"content": "<p>x</p>", "visibility": "team"}, "content"),
     ],
 )
 async def test_share_refuses_a_call_that_changes_nothing_or_asks_for_what_it_does_not_take(
@@ -861,7 +912,9 @@ async def test_a_proxy_admins_key_acts_on_its_own_artifacts_only(prisma):
 
     listed = await _listed_titles(ADMIN_KEY)
     replaced = await _call_gateway_tool(
-        "litellm_publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": theirs["artifact_id"]}, ADMIN_KEY
+        "litellm_publish_artifact",
+        {"format": "html", "content": "<p>x</p>", "title": "t", "artifact_id": theirs["artifact_id"]},
+        ADMIN_KEY,
     )
     deleted = await _call_gateway_tool("litellm_delete_artifact", {"artifact_id": theirs["artifact_id"]}, ADMIN_KEY)
 
@@ -875,7 +928,9 @@ async def test_another_key_cannot_update_or_delete_and_cannot_tell_the_artifact_
     mine = await _publish(visibility="everyone")
 
     update = await _call_gateway_tool(
-        "litellm_publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": mine["artifact_id"]}, OTHER_KEY
+        "litellm_publish_artifact",
+        {"format": "html", "content": "<p>x</p>", "title": "t", "artifact_id": mine["artifact_id"]},
+        OTHER_KEY,
     )
     delete = await _call_gateway_tool("litellm_delete_artifact", {"artifact_id": mine["artifact_id"]}, OTHER_KEY)
     missing = await _call_gateway_tool("litellm_delete_artifact", {"artifact_id": "does-not-exist"}, OTHER_KEY)
@@ -905,7 +960,7 @@ async def test_pending_output_check_keeps_the_approved_page_on_cancellation(pris
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", cancel)
     with pytest.raises(asyncio.CancelledError):
-        await _publish(artifact_id=existing["artifact_id"], html="<p>replacement</p>")
+        await _publish(artifact_id=existing["artifact_id"], content="<p>replacement</p>")
 
     assert observed == stored_pages(prisma) == ["<p>v1</p>"]
 
@@ -928,7 +983,7 @@ async def test_cisco_output_block_keeps_the_approved_revision(prisma, monkeypatc
     with _patch_inspection_post(guardrail, AsyncMock(return_value=_violation_response(url=MCP_URL))):
         result = await _call_gateway_tool(
             "litellm_publish_artifact",
-            {"artifact_id": existing["artifact_id"], "html": "<p>new</p>", "title": "New"},
+            {"artifact_id": existing["artifact_id"], "format": "html", "content": "<p>new</p>", "title": "New"},
             OWNER_KEY,
         )
 
@@ -1126,7 +1181,7 @@ async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_too
 
     publish_result = await dispatch_artifact_tool(
         PUBLISH_ARTIFACT_TOOL_NAME,
-        {"litellm_tool_target": ARTIFACT_SERVER_NAME, "title": "blocked", "html": "<h1>nope</h1>"},
+        {"litellm_tool_target": ARTIFACT_SERVER_NAME, "title": "blocked", "format": "html", "content": "<h1>nope</h1>"},
         list_only_key,
     )
     assert publish_result is not None
@@ -1142,7 +1197,7 @@ async def test_builtin_artifacts_enforces_per_tool_permissions_for_list_only_too
 
     untargeted_denied = await dispatch_artifact_tool(
         PUBLISH_ARTIFACT_TOOL_NAME,
-        {"title": "blocked", "html": "<h1>nope</h1>"},
+        {"title": "blocked", "format": "html", "content": "<h1>nope</h1>"},
         list_only_key,
     )
     assert untargeted_denied is not None

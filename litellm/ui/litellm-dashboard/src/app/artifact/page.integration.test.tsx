@@ -41,7 +41,8 @@ const ARTIFACT = {
   can_edit: false,
   allow_public_links: false,
   allow_sharing_with_everyone: false,
-  html: PAGE,
+  source: { format: "html", content: PAGE },
+  content_hash: "b".repeat(64),
 };
 
 let answers: Record<string, { status: number; body: unknown }> = {};
@@ -96,10 +97,12 @@ describe("Artifact viewer page", () => {
       status: 200,
       body: {
         ...ARTIFACT,
-        html: "",
         content_hash: "a".repeat(64),
-        markdown:
-          "# Review\n\n## Results\n\n### Timing\n\nFirst sample.\n\n## Results\n\n![Chart](https://example.org/chart.png) [Source](https://example.org) <b>literal</b>",
+        source: {
+          format: "markdown",
+          content:
+            "# Review\n\n## Results\n\n### Timing\n\nFirst sample.\n\n## Results\n\n![Chart](https://example.org/chart.png) [Source](https://example.org) <b>literal</b>",
+        },
       },
     };
     renderWithProviders(<ArtifactPage />);
@@ -118,14 +121,16 @@ describe("Artifact viewer page", () => {
       status: 200,
       body: {
         ...ARTIFACT,
-        html: "",
         content_hash: "a".repeat(64),
-        markdown: [
-          "# Report",
-          "> ## Findings",
-          "- ### Findings",
-          "[Top](#report) [Quote](#findings) [List](#findings-1)",
-        ].join("\n\n"),
+        source: {
+          format: "markdown",
+          content: [
+            "# Report",
+            "> ## Findings",
+            "- ### Findings",
+            "[Top](#report) [Quote](#findings) [List](#findings-1)",
+          ].join("\n\n"),
+        },
       },
     };
     renderWithProviders(<ArtifactPage />);
@@ -147,9 +152,11 @@ describe("Artifact viewer page", () => {
       status: 200,
       body: {
         ...ARTIFACT,
-        html: "",
         content_hash: "a".repeat(64),
-        markdown: "First[^note] then again[^note].\n\n[^note]: Supporting evidence.",
+        source: {
+          format: "markdown",
+          content: "First[^note] then again[^note].\n\n[^note]: Supporting evidence.",
+        },
       },
     };
     renderWithProviders(<ArtifactPage />);
