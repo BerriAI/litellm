@@ -12,22 +12,8 @@ from openai._legacy_response import (
     HttpxBinaryResponseContent as _HttpxBinaryResponseContent,
 )
 from openai._types import Response as SDKResponse
-from openai.lib.streaming._assistants import (
-    AssistantEventHandler,
-    AssistantStreamManager,
-    AsyncAssistantEventHandler,
-    AsyncAssistantStreamManager,
-)
 from openai.pagination import AsyncCursorPage, SyncCursorPage
 from openai.types import Batch, EmbeddingCreateParams, FileObject
-from openai.types.beta.assistant import Assistant
-from openai.types.beta.assistant_tool_param import AssistantToolParam
-from openai.types.beta.thread_create_params import (
-    Message as OpenAICreateThreadParamsMessage,
-)
-from openai.types.beta.threads.message import Message as OpenAIMessage
-from openai.types.beta.threads.message_content import MessageContent
-from openai.types.beta.threads.run import Run
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
 from openai.types.chat.chat_completion_modality import ChatCompletionModality
@@ -102,7 +88,29 @@ from litellm.types.responses.main import (
 from .base import CachedTokensDetails
 
 if TYPE_CHECKING:
+    from openai.lib.streaming._assistants import (
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+    )
+    from openai.types.beta.assistant import Assistant
+    from openai.types.beta.assistant_tool_param import AssistantToolParam
+    from openai.types.beta.thread_create_params import (
+        Message as OpenAICreateThreadParamsMessage,
+    )
+    from openai.types.beta.threads.message import Message as OpenAIMessage
+    from openai.types.beta.threads.message_content import MessageContent
+    from openai.types.beta.threads.run import Run
+
     from litellm.types.utils import Usage
+
+
+def __getattr__(name: str) -> builtins.object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)
+
 
 FileContent = IO[bytes] | bytes | PathLike[str]
 
@@ -192,6 +200,14 @@ class HttpxBinaryResponseContent(_HttpxBinaryResponseContent, Generic[_ResponseT
 
     def unread_response(self) -> httpx.Response | None:
         return None if self.response.is_stream_consumed else self.response
+
+    def close(self) -> None:
+        if isinstance(self.response.stream, httpx.AsyncByteStream):
+            from litellm.llms.custom_httpx.stream_close import close_async_stream
+
+            close_async_stream(self.aclose)
+        else:
+            super().close()
 
     def set_response_cost(self, response_cost: float | None) -> None:
         if response_cost is None:
@@ -1330,6 +1346,7 @@ OpenAIImageGenerationOptionalParams = Literal[
     "n",
     "output_compression",
     "output_format",
+    "partial_images",
     "quality",
     "response_format",
     "size",
@@ -1341,6 +1358,7 @@ OpenAIImageGenerationOptionalParams = Literal[
     "raw",
     "num_images",
     "image_url",
+    "image_prompt",
     "image_prompt_strength",
     "aspect_ratio",
     "area",

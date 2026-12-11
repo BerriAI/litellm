@@ -49,7 +49,7 @@ def cost_candidates(
     )
 
 
-def _token_counts(request: CostRequest, model: str | None) -> ResponseTokenCounts:
+def _token_counts(request: CostRequest, model: str | None, *, completion_as_given: bool) -> ResponseTokenCounts:
     if request.response_carries_usage:
         return response_token_counts(request.completion_response)
     if model is None:
@@ -64,12 +64,33 @@ def _token_counts(request: CostRequest, model: str | None) -> ResponseTokenCount
         ),
         completion_tokens=token_counter(
             model=model,
-            text=request.completion
-            if request.completion is None or isinstance(request.completion, str)
+            text=request.completion  # pyright: ignore[reportArgumentType]  # the flat fee routes count the caller's value as given
+            if completion_as_given or request.completion is None or isinstance(request.completion, str)
             else list(request.completion),
         ),
         cache_creation_input_tokens=None,
         cache_read_input_tokens=None,
+    )
+
+
+def raise_unless_a_candidate_counts_tokens(request: CostRequest, *, requires_model: bool) -> None:
+    """A2A and MCP calls bill a flat fee, and still raise what token counting raises when no candidate gets through it."""
+    for candidate in request.candidates:
+        try:
+            _ = _token_counts(request, candidate.model, completion_as_given=True)
+            if requires_model and candidate.model is None:
+                raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+        except Exception:  # noqa: BLE001  # a failing candidate gives way to the next one, whatever it raised
+            if candidate.is_last or (candidate.is_last_primary and request.custom_llm_provider != "ai21_chat"):
+                raise
+        else:
+            return
+    raise _no_candidate_priced_error(request)
+
+
+def _no_candidate_priced_error(request: CostRequest) -> Exception:
+    return Exception(
+        f"Unable to calculate cost for received potential model names - {tuple((c.model, c.pricing_provider) for c in request.candidates if not c.is_catalog_fallback)}"
     )
 
 
@@ -109,7 +130,7 @@ def first_priced_candidate_cost(
     for candidate in request.candidates:
         try:
             verbose_logger.debug("selected model name for cost calculation: %s", candidate.model)
-            token_counts = _token_counts(request, candidate.model)
+            token_counts = _token_counts(request, candidate.model, completion_as_given=False)
             hidden_params = (
                 getattr(request.completion_response, "_hidden_params", None) if request.response_carries_usage else None
             )
@@ -137,6 +158,4 @@ def first_priced_candidate_cost(
             verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", candidate.model, e)
             if candidate.is_last or (candidate.is_last_primary and custom_llm_provider != "ai21_chat"):
                 raise
-    raise Exception(  # noqa: TRY002  # callers have always seen a plain Exception when no candidate exists
-        f"Unable to calculate cost for received potential model names - {tuple((c.model, c.pricing_provider) for c in request.candidates if not c.is_catalog_fallback)}"
-    )
+    raise _no_candidate_priced_error(request)

@@ -838,6 +838,7 @@ export default function KeyInfoView({
             <TabsContent value="lens">
               <LensControls
                 kind="key"
+                entityId={currentKeyData.token_id || currentKeyData.token}
                 policy={readLensPolicy(currentKeyData.metadata)}
                 teamPolicy={readLensPolicy(lensTeam.data?.metadata)}
                 teamPolicyStatus={inheritedLensStatus}
@@ -1082,6 +1083,21 @@ export default function KeyInfoView({
                           ))
                         ) : (
                           <Badge variant="secondary">{t("keyDetail.keyInfoView.settings.allRoutesAllowed")}</Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.allowedIps")}</p>
+                      <div className="flex flex-wrap gap-2 mt-1">
+                        {currentKeyData.allowed_ips?.length ? (
+                          Array.from(new Set(currentKeyData.allowed_ips), (entry) => (
+                            <Badge key={entry} variant="secondary">
+                              {entry}
+                            </Badge>
+                          ))
+                        ) : (
+                          <Badge variant="secondary">{t("keyDetail.keyInfoView.settings.allIpsAllowed")}</Badge>
                         )}
                       </div>
                     </div>

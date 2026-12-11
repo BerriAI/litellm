@@ -4,7 +4,7 @@ Cost calculation for search providers.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -21,6 +21,7 @@ from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.utils import get_model_info
 
 if TYPE_CHECKING:
+    from litellm.cost.shared.cost_request import CostRequest
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 PROVIDER_USAGE_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
@@ -231,55 +232,50 @@ def _priced_search_cost(
     )
 
 
-def search_cost(
-    *,
-    model_candidates: Sequence[str | None],
-    primary_candidate_count: int,
-    completion_response: object | None,
-    response_carries_usage: bool,
-    custom_llm_provider: str | None,
-    pricing_provider: str | None,
-    region_name: str | None,
-    optional_params: Mapping[str, object] | None,
-    custom_pricing: bool | None,
-    service_tier: str | None,
-    data_residency: str | None,
-    litellm_logging_obj: LitellmLoggingObject | None,
-) -> float:
+def search_cost(request: CostRequest) -> float:
     """Price a search call per query, trying each model name candidate in order and returning the first that prices.
 
     A deployment's `input_cost_per_query` wins over the cost map when the call has custom pricing. A provider
     inferred from one candidate's model name carries over to the candidates after it.
     """
-    configured_cost_per_query: Final = configured_search_cost_per_query(litellm_logging_obj) if custom_pricing else None
-    hidden_params: Final[object] = (
-        getattr(completion_response, "_hidden_params", None) if response_carries_usage else None
+    configured_cost_per_query: Final = (
+        configured_search_cost_per_query(request.litellm_logging_obj) if request.custom_pricing else None
     )
-    provider = custom_llm_provider  # rebind-ok: a provider found for one candidate carries over to the next
-    for idx, candidate in enumerate(model_candidates):
+    completion_response: Final = request.completion_response
+    hidden_params: Final[object] = (
+        getattr(completion_response, "_hidden_params", None) if request.response_carries_usage else None
+    )
+    provider = request.custom_llm_provider  # rebind-ok: a provider found for one candidate carries over to the next
+    for candidate in request.candidates:
         try:
             if hidden_params is not None:
-                provider = pricing_provider or require_attributes(hidden_params, SupportsGetWithDefault, "get").get(
-                    "custom_llm_provider", provider or None
-                )
-            if candidate is None:
-                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
-            model, provider = _inferred_model_and_provider(candidate) if provider is None else (candidate, provider)
+                provider = request.pricing_provider or require_attributes(
+                    hidden_params, SupportsGetWithDefault, "get"
+                ).get("custom_llm_provider", provider or None)
+            if candidate.model is None:
+                raise model_is_none_error(f"{completion_response}", request.litellm_logging_obj)
+            model, provider = (
+                _inferred_model_and_provider(candidate.model) if provider is None else (candidate.model, provider)
+            )
             return _priced_search_cost(
                 model=model,
                 custom_llm_provider=provider,  # pyright: ignore[reportArgumentType]  # hidden params are untyped
                 region_name=(
-                    _hidden_region_name(hidden_params, region_name) if hidden_params is not None else region_name
+                    _hidden_region_name(hidden_params, request.region_name)
+                    if hidden_params is not None
+                    else request.region_name
                 ),
                 completion_response=completion_response,
-                optional_params=optional_params,
+                optional_params=request.optional_params,
                 configured_cost_per_query=configured_cost_per_query,
-                service_tier=service_tier,
-                data_residency=data_residency,
-                litellm_logging_obj=litellm_logging_obj,
+                service_tier=request.service_tier,
+                data_residency=request.data_residency,
+                litellm_logging_obj=request.litellm_logging_obj,
             )
         except Exception as e:
-            verbose_logger.debug("search_cost() - Error calculating cost for model=%s - %s", candidate, e)
-            if idx == len(model_candidates) - 1 or (idx == primary_candidate_count - 1 and provider != "ai21_chat"):
+            verbose_logger.debug("search_cost() - Error calculating cost for model=%s - %s", candidate.model, e)
+            if candidate.is_last or (candidate.is_last_primary and provider != "ai21_chat"):
                 raise
-    raise ValueError(f"Unable to calculate search cost for received potential model names - {model_candidates}")
+    raise ValueError(
+        f"Unable to calculate search cost for received potential model names - {tuple(candidate.model for candidate in request.candidates)}"
+    )

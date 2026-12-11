@@ -4,6 +4,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from traceback import walk_tb
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
@@ -35,6 +36,12 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    ProfileUnavailable,
+    resolve_effective_servers,
+    resolve_usable_server,
+    verify_profile_token,
+)
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
     MCPServerListError,
@@ -42,6 +49,7 @@ from litellm.proxy.mcp_server.exceptions import (
     MCPUpstreamAuthError,
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
+    ServerListFault,
     ServerListOk,
     ServerOutcome,
     classify_list_exception,
@@ -58,6 +66,7 @@ from litellm.proxy.mcp_server.ui_session_utils import (
     acting_user_auth,
     build_effective_auth_contexts,
 )
+from litellm.proxy.mcp_server.upstream import checks_forwarded_token
 from litellm.proxy.mcp_server.utils import (
     MCPMissingUserEnvVarsError,
     add_server_prefix_to_name,
@@ -246,6 +255,8 @@ if MCP_AVAILABLE:
         _UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
         UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES,
         ListedToolsCaller,
+        caller_authorization_fans_out,
+        client_forwarded_authorization_headers,
         global_mcp_server_manager,
     )
     from litellm.proxy.mcp_server.oauth_utils import (
@@ -257,11 +268,13 @@ if MCP_AVAILABLE:
         MCPServer,
         _aggregate_server_key,
         _fire_mcp_tool_call_logging,
+        _get_byok_credential,
         execute_mcp_tool,
         filter_tools_by_allowed_tools,
         filter_tools_by_key_team_permissions,
         fire_mcp_tool_call_failure_logging,
         resolve_native_tool_name_for_server,
+        unusable_profile_list_outcomes,
     )
     from litellm.proxy.mcp_server.server import (  # noqa: F401  # legacy module exports
         _apply_toolset_scope,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -484,7 +497,7 @@ if MCP_AVAILABLE:
             return False
         return to_server_spec(server) is None
 
-    def _v1_resolved_oauth2_server_ids(allowed_server_ids: list[str]) -> set[str]:
+    def _v1_resolved_oauth2_server_ids(allowed_server_ids: Sequence[str]) -> set[str]:
         """Return the subset of *allowed_server_ids* whose per-user OAuth2 token is still
         resolved by v1.
 
@@ -496,6 +509,26 @@ if MCP_AVAILABLE:
             for sid in allowed_server_ids
             if _is_v1_resolved_oauth2_server(global_mcp_server_manager.get_mcp_server_by_id(sid))
         }
+
+    def _checked_caller_headers(
+        server: MCPServer,
+        caller_oauth2_headers: Mapping[str, str] | None,
+        raw_headers: Mapping[str, str],
+        user_api_key_dict: UserAPIKeyAuth,
+        scope_servers: Sequence[MCPServer] | None = None,
+    ) -> dict[str, str] | None:  # mutable-ok: extra_headers keeps the plain-dict header contract
+        if not caller_oauth2_headers or not checks_forwarded_token(server):
+            return None
+        if caller_authorization_fans_out(server, scope_servers):
+            return None
+        exact_authorization: Final = next(
+            (v for k, v in raw_headers.items() if k.lower() == "authorization" and v), None
+        )
+        if exact_authorization is None:
+            return None
+        return client_forwarded_authorization_headers(
+            server, {"Authorization": exact_authorization}, dict(raw_headers), user_api_key_dict
+        )
 
     async def _get_user_oauth_extra_headers(
         server: MCPServer,
@@ -758,10 +791,15 @@ if MCP_AVAILABLE:
         record_listing: bool,
         use_tool_list_cache: bool,
     ) -> list[MCPTool]:
+        mcp_auth_header: Final = (
+            server_auth_header
+            if server_auth_header is not None or not checks_forwarded_token(server)
+            else await _get_byok_credential(server, user_api_key_auth)
+        )
         return list(
             await global_mcp_server_manager.get_tools_from_server(
                 server=server,
-                mcp_auth_header=server_auth_header,
+                mcp_auth_header=mcp_auth_header,
                 extra_headers=extra_headers,
                 add_prefix=False,
                 raw_headers=raw_headers,
@@ -793,6 +831,14 @@ if MCP_AVAILABLE:
 
         if apply_tool_filters and proxy_logging_obj is not None:
             await proxy_logging_obj.enforce_mcp_server_rate_limits(user_api_key_auth, server)
+        with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+            if (
+                server.uses_auth_profile
+                and server.auth_type == MCPAuth.oauth2
+                and isinstance(server.auth_profile_id, str)
+            ):
+                global_mcp_server_manager.catalog.assert_current(server)
+            await verify_profile_token(server, user_api_key_auth)
         listed_generation: Final = global_mcp_server_manager.listed_tools_generation(server.server_id)
         tools: Final = await _list_server_tools(
             server,
@@ -838,20 +884,26 @@ if MCP_AVAILABLE:
     ) -> dict[str, PinnedMCPTool]:
         from litellm.proxy.proxy_server import proxy_logging_obj
 
-        mcp_auth_header, mcp_server_auth_headers, raw_headers, _ = _extract_mcp_headers_from_request(
-            request, user_api_key_dict
+        mcp_auth_header, mcp_server_auth_headers, raw_headers, caller_oauth2_headers = (
+            _extract_mcp_headers_from_request(request, user_api_key_dict)
         )
-        upstream: Final = await _list_server_tools(
-            server.model_copy(update={"pinned_tools": None, "tool_name_to_description": None}),
-            _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header),
-            raw_headers,
-            user_api_key_dict,
-            await _get_user_oauth_extra_headers(server, user_api_key_dict),
-            IPAddressUtils.get_mcp_client_ip(request),
-            None,
-            record_listing=False,
-            use_tool_list_cache=False,
-        )
+        try:
+            upstream: Final = await _list_server_tools(
+                server.model_copy(update={"pinned_tools": None, "tool_name_to_description": None}),
+                _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header),
+                raw_headers,
+                user_api_key_dict,
+                await _get_user_oauth_extra_headers(server, user_api_key_dict)
+                or _checked_caller_headers(server, caller_oauth2_headers, raw_headers, user_api_key_dict),
+                IPAddressUtils.get_mcp_client_ip(request),
+                None,
+                record_listing=False,
+                use_tool_list_cache=False,
+            )
+        except MCPUpstreamAuthError as e:
+            if not checks_forwarded_token(server):
+                raise
+            raise _relay_upstream_auth_http_exception(e, request) from e
         scan: Final = await scan_tool_descriptions(
             apply_description_overrides(upstream, server),
             server,
@@ -893,13 +945,14 @@ if MCP_AVAILABLE:
 
     async def _list_tools_for_single_server(
         server_id: str,
-        allowed_server_ids: list[str],
+        allowed_server_ids: Sequence[str],
         rest_client_ip: str | None,
         mcp_server_auth_headers: dict[str, dict[str, str]],
         mcp_auth_header: str | None,
         raw_headers_from_request: dict[str, str],
         user_api_key_dict: UserAPIKeyAuth,
         apply_tool_filters: bool = True,
+        caller_oauth2_headers: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
         """Handle tool listing for a single server_id request."""
         # Resolve a server name to its UUID if needed
@@ -935,13 +988,14 @@ if MCP_AVAILABLE:
                     "message": f"The key is not allowed to access server {server_id}",
                 },
             )
-        server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id)
-        if server is None:
+        registered_server: Final = global_mcp_server_manager.get_mcp_server_by_id(server_id)
+        if registered_server is None:
             return {
                 "tools": [],
                 "error": "server_not_found",
                 "message": f"Server with id {server_id} not found",
             }
+        server: Final = await resolve_usable_server(registered_server, user_api_key_dict, preflight_token=False)
 
         server_auth_header: Final = _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header)
         user_oauth_extra_headers: Final = await _get_user_oauth_extra_headers(server, user_api_key_dict)
@@ -952,7 +1006,8 @@ if MCP_AVAILABLE:
                 server_auth_header,
                 raw_headers_from_request,
                 user_api_key_dict,
-                extra_headers=user_oauth_extra_headers,
+                extra_headers=user_oauth_extra_headers
+                or _checked_caller_headers(server, caller_oauth2_headers, raw_headers_from_request, user_api_key_dict),
                 apply_tool_filters=apply_tool_filters,
                 client_ip=rest_client_ip,
             )
@@ -962,6 +1017,8 @@ if MCP_AVAILABLE:
             # lets standards-compliant MCP clients run the upstream OAuth flow.
             raise
         except ProxyRateLimitError:
+            raise
+        except ProfileUnavailable:
             raise
         except MCPServerListError as e:
             fault: Final = classify_list_exception(e)
@@ -1012,6 +1069,16 @@ if MCP_AVAILABLE:
                 detail=f"Toolset '{toolset_name}' not found",
             )
         return await apply_toolset_scope(user_api_key_dict, toolset.toolset_id)
+
+    async def permitted_mcp_server_ids(request: Request, auth: UserAPIKeyAuth) -> tuple[tuple[str, ...], int]:
+        contexts: Final = await build_effective_auth_contexts(auth)
+        grants: Final = tuple(
+            [await global_mcp_server_manager.get_allowed_mcp_servers(user_api_key_auth=context) for context in contexts]
+        )
+        allowed, blocked = global_mcp_server_manager.filter_server_ids_by_ip_with_info(
+            list(dict.fromkeys(chain.from_iterable(grants))), IPAddressUtils.get_mcp_client_ip(request)
+        )
+        return tuple(allowed), blocked
 
     @router.get("/tools/list", dependencies=[Depends(user_api_key_auth)])
     @catalog_operation(global_manager)
@@ -1085,27 +1152,12 @@ if MCP_AVAILABLE:
                     "message": "Successfully retrieved tools",
                 }
 
-            mcp_auth_header, mcp_server_auth_headers, raw_headers_from_request, _ = _extract_mcp_headers_from_request(
-                request, user_api_key_dict
+            mcp_auth_header, mcp_server_auth_headers, raw_headers_from_request, caller_oauth2_headers = (
+                _extract_mcp_headers_from_request(request, user_api_key_dict)
             )
-
-            auth_contexts: Final = await build_effective_auth_contexts(user_api_key_dict)
 
             _rest_client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
-
-            allowed_server_ids_set: Final[set[str]] = set()
-            for auth_context in auth_contexts:
-                servers = await global_mcp_server_manager.get_allowed_mcp_servers(
-                    user_api_key_auth=auth_context,
-                )
-                allowed_server_ids_set.update(servers)
-
-            (
-                allowed_server_ids,
-                _ip_blocked_count,
-            ) = global_mcp_server_manager.filter_server_ids_by_ip_with_info(
-                list(allowed_server_ids_set), _rest_client_ip
-            )
+            allowed_server_ids, _ip_blocked_count = await permitted_mcp_server_ids(request, user_api_key_dict)
 
             # If server_id is specified, only query that specific server
             if server_id:
@@ -1118,6 +1170,7 @@ if MCP_AVAILABLE:
                     raw_headers_from_request=raw_headers_from_request,
                     user_api_key_dict=user_api_key_dict,
                     apply_tool_filters=apply_tool_filters,
+                    caller_oauth2_headers=caller_oauth2_headers,
                 )
             else:
                 if not allowed_server_ids:
@@ -1167,10 +1220,19 @@ if MCP_AVAILABLE:
                             server_auth_header,
                             raw_headers_from_request,
                             user_api_key_dict,
-                            extra_headers=user_oauth_extra_headers,
+                            extra_headers=user_oauth_extra_headers
+                            or _checked_caller_headers(
+                                server,
+                                caller_oauth2_headers,
+                                raw_headers_from_request,
+                                user_api_key_dict,
+                                scope_servers=queried_servers,
+                            ),
                             apply_tool_filters=apply_tool_filters,
                             client_ip=_rest_client_ip,
                         )
+                    except ProfileUnavailable as e:
+                        return (), ServerListFault(tag="internal", status_code=e.status_code)
                     except Exception as e:
                         verbose_logger.warning(
                             "Error getting tools from %s: %s", server.name, classify_list_exception(e).tag
@@ -1178,15 +1240,25 @@ if MCP_AVAILABLE:
                         return (), classify_list_exception(e)
                     return tools_result, ServerListOk(tool_count=len(tools_result))
 
-                queried_servers: Final = tuple(
+                registered_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
                     if server is not None
                 )
+                resolutions: Final = await resolve_effective_servers(
+                    registered_servers, user_api_key_dict, preflight_token=False
+                )
+                queried_servers: Final = resolutions.usable
                 listings: Final = tuple([await list_server(server) for server in queried_servers])
                 list_tools_result: Final = [tool for tools, _ in listings for tool in tools]
                 server_outcomes: Final = MappingProxyType(
-                    {_aggregate_server_key(server): outcome for server, (_, outcome) in zip(queried_servers, listings)}
+                    {
+                        **{
+                            _aggregate_server_key(server): outcome
+                            for server, (_, outcome) in zip(queried_servers, listings)
+                        },
+                        **unusable_profile_list_outcomes(resolutions.left_out),
+                    }
                 )
                 errors: Final = tuple(
                     f"{key}: {outcome.tag}" for key, outcome in server_outcomes.items() if outcome.tag != "ok"
@@ -1329,12 +1401,12 @@ if MCP_AVAILABLE:
         )
         return target_server, guardrail_auth
 
-    @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)])
+    @router.post("/tools/call", dependencies=[Depends(user_api_key_auth)], response_model=None)
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
         request: Request,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-    ):
+    ) -> "CallToolResult":
         """
         REST API to call a specific MCP tool with the provided arguments
         """

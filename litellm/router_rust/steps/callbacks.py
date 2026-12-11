@@ -17,7 +17,8 @@ which outcome callbacks the Python router would still have running for a request
 router core.
 """
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+import contextlib
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -289,12 +290,25 @@ class OptionalChecks:
         if self.optional_callbacks is None:
             self.optional_callbacks = []
         self.optional_callbacks.append(callback)
+        self._sync_affinity_settings()
+
+    def _existing_affinity(self) -> DeploymentAffinityCheck | None:
+        return next((cb for cb in self.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck)), None)
+
+    def _sync_affinity_settings(self) -> None:
+        existing: Final = self._existing_affinity()
+        if existing is None:
+            return
+        existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
+        existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
+        existing.session_pin_admits = self._session_pin_admits
+        if self.model_group_affinity_config:
+            existing.model_group_affinity_config = self.model_group_affinity_config
 
     def ensure_deployment_affinity_callback(self) -> None:
         """``_ensure_deployment_affinity_callback``: the affinity check with every global flag off."""
-        if any(isinstance(cb, DeploymentAffinityCheck) for cb in self.optional_callbacks or ()):
-            return
-        self._own(self._affinity_check(False, False, False))
+        if self._existing_affinity() is None:
+            self._own(self._affinity_check(False, False, False))
 
     def _add_affinity(self, checks: Sequence[object]) -> None:
         user_key: Final = "deployment_affinity" in checks
@@ -302,21 +316,14 @@ class OptionalChecks:
         session_id: Final = "session_affinity" in checks
         if not (user_key or responses_api or session_id):
             return
-        if self.optional_callbacks is None:
-            self.optional_callbacks = []
-        existing: Final = next(
-            (cb for cb in self.optional_callbacks if isinstance(cb, DeploymentAffinityCheck)),
-            None,
-        )
+        existing: Final = self._existing_affinity()
         if existing is None:
             self._own(self._affinity_check(user_key, responses_api, session_id))
             return
         existing.enable_user_key_affinity = existing.enable_user_key_affinity or user_key
         existing.enable_responses_api_affinity = existing.enable_responses_api_affinity or responses_api
         existing.enable_session_id_affinity = existing.enable_session_id_affinity or session_id
-        existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
-        if self.model_group_affinity_config:
-            existing.model_group_affinity_config = self.model_group_affinity_config
+        self._sync_affinity_settings()
 
     def _add_encrypted_content_affinity(self, enable_global_affinity: bool) -> None:
         """``_add_encrypted_content_affinity_check``."""
@@ -639,7 +646,7 @@ def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str
     )
 
 
-def _request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:
+def request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:
     """The request as the filters read it in the Python router: the Rust walk holds what the Python
     one keeps in the attempt's kwargs, ``_excluded_deployment_ids`` from a weighted failover hop,
     ``_retry_skipped_deployment_ids`` from the retry loop (``deployment_ids_failed_in_request``) and
@@ -655,6 +662,30 @@ def _request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, o
         **({"_retry_skipped_deployment_ids": skipped} if skipped else {}),
         **({"_target_order": target_order} if target_order is not None else {}),
     }
+
+
+@contextlib.contextmanager
+def narrowed_for_custom_pick(
+    request: Mapping[str, object], step: Mapping[str, object]
+) -> Generator[Mapping[str, object]]:
+    """The request a custom strategy picks from. The narrowing keys sit on the caller's own dict for the
+    length of the pick, so what the strategy writes into ``request_kwargs`` still reaches the call."""
+    narrowed: Final = request_with_failed_ids(request, step)
+    if narrowed is request or not isinstance(request, dict):
+        yield narrowed
+        return
+    added: Final = {key: narrowed[key] for key in _NARROWING_KEYS if narrowed.get(key) is not request.get(key)}
+    before: Final = {key: request[key] for key in added if key in request}
+    request.update(added)
+    try:
+        yield request
+    finally:
+        request.update(before)
+        for key in added.keys() - before.keys():
+            request.pop(key, None)
+
+
+_NARROWING_KEYS: Final = ("_excluded_deployment_ids", "_retry_skipped_deployment_ids", "_target_order")
 
 
 def _ids_of(value: object) -> Sequence[object]:
@@ -841,7 +872,7 @@ class RustOptionalChecks:
         if not self._opt.has_filters(request):
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
-        narrowed: Final = _request_with_failed_ids(request, step)
+        narrowed: Final = request_with_failed_ids(request, step)
         pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
             remaining, preferred_id = await self._opt.filter_deployments(

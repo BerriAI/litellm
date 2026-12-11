@@ -11,7 +11,7 @@ use litellm_callbacks::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Affiliation, Caller, Credential, Named, StoredKey, Team,
+    Affiliation, Caller, Credential, DATABASE_UNAVAILABLE_USER_ID, Named, StoredKey, Team,
     record::{Budget, Label},
 };
 use litellm_gateway_inference::{
@@ -60,7 +60,8 @@ pub enum Unwritable {
 
 /// Who `identity` is charged as: a key by the hash its row is stored under, its alias and its
 /// owner, the master key by Python's alias for it and the proxy admin, and a JWT by the user it
-/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, each with the team, organization,
+/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, and a caller served while the
+/// database is unavailable by the key and user the auth core names it, each with the team, organization,
 /// project and end user it names. Only a stored row gives an alias. The spend,
 /// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
 /// `UserAPIKeyAuth`: the key row's own, and for the master key the defaults of the admin identity
@@ -81,6 +82,14 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             Some(MASTER_KEY_ALIAS.to_owned()),
             None,
             Some(PROXY_ADMIN_NAME.to_owned()),
+            Some(Budget::default()),
+            None,
+            Some(Map::new()),
+        ),
+        Credential::DatabaseUnavailable => (
+            None,
+            None,
+            Some(DATABASE_UNAVAILABLE_USER_ID.to_owned()),
             Some(Budget::default()),
             None,
             Some(Map::new()),
@@ -343,6 +352,10 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         deployment_tags: &deployment_tags,
         call: entries.served_call()?,
         cache_key: entries.attempt.as_ref().and_then(AttemptRecord::cache_key),
+        injected_cache: entries
+            .attempt
+            .as_ref()
+            .and_then(AttemptRecord::injected_cache),
     })
 }
 
@@ -988,6 +1001,15 @@ mod tests {
             key_hash: Some(MASTER_KEY_ALIAS.to_owned()),
             user_id: Some(PROXY_ADMIN_NAME.to_owned()),
             end_user_id: Some("e1".to_owned()),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_key_unread_while_the_database_is_unavailable(
+        Authenticated::from(Caller::database_unavailable()),
+        Charged {
+            user_id: Some("__db_unavailable_fallback__".to_owned()),
             spend: Some(0.0),
             metadata: Some(Map::new()),
             ..Charged::default()

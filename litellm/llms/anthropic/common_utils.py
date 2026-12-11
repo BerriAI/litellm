@@ -1377,13 +1377,18 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
+        deployment_capabilities: Container[str] = frozenset(),
     ) -> None:
         thinking: Final = optional_params.get("thinking")
         if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
             return
-        if not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+        if "thinking_always_on" not in deployment_capabilities and not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ):
             return
-        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+        if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
+            model, "supports_between_tools_thinking", custom_llm_provider
+        ):
             optional_params["thinking"] = AnthropicThinkingParam(type="between_tools")  # rebind-ok: in-place out-param
             return
         litellm.verbose_logger.warning(DROP_DISABLED_THINKING_WARNING, model)

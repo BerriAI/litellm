@@ -1,17 +1,17 @@
 import asyncio
 import inspect
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID, uuid4
 
 import pytest
 import yaml
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import JsonValue, ValidationError
 
@@ -88,6 +88,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     _validate_max_budget,
     _validate_reset_spend_value,
     _validate_update_key_data,
+    bulk_generate_team_keys,
     can_modify_verification_token,
     check_org_key_model_specific_limits,
     check_team_key_model_specific_limits,
@@ -108,6 +109,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     raise_on_invalid_key_logging_config,
     raise_on_invalid_key_metadata,
     raise_on_logging_credential_change,
+    regenerate_key_fn,
     reset_key_spend_fn,
     update_key_fn,
     validate_key_list_check,
@@ -165,6 +167,7 @@ def test_typed_lens_key_update_rejects_coerced_values(value: object) -> None:
     with pytest.raises(ValidationError):
         UpdateKeyRequest.model_validate({"key": "key-hash", "lens_enabled": value})
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+    BulkGenerateTeamKeysRequest,
     BulkUpdateKeyRequest,
     BulkUpdateKeyResponse,
     CustomKeyPolicyRequest,
@@ -6043,7 +6046,8 @@ async def test_persist_deleted_verification_tokens():
 
 
 @pytest.mark.asyncio
-async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch, cleanup_fails):
     mock_prisma_client = AsyncMock()
     mock_user_api_key_cache = MagicMock()
 
@@ -6100,6 +6104,19 @@ async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
     # Or the code extracts it. Let's return the list directly since that's what the test expects
     mock_delete_data = AsyncMock(return_value=["hashed-token-1", "hashed-token-2"])
     mock_prisma_client.delete_data = mock_delete_data
+    cache_eviction = AsyncMock()
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.delete_cache_key_objects",
+        cache_eviction,
+    )
+
+    async def clean_transcripts(*args):
+        mock_delete_data.assert_awaited_once()
+        cache_eviction.assert_awaited_once()
+        if cleanup_fails:
+            raise RuntimeError("Chat storage unavailable")
+
+    mock_prisma_client.writer_db.execute_raw = AsyncMock(side_effect=clean_transcripts)
 
     # Mock cache delete_cache method
     mock_user_api_key_cache.delete_cache = MagicMock()
@@ -6143,6 +6160,11 @@ async def test_delete_verification_tokens_persists_deleted_keys(monkeypatch):
     assert isinstance(result["deleted_keys"], list)
     assert set(result["deleted_keys"]) == {"hashed-token-1", "hashed-token-2"}
     assert len(deleted_keys) == 2
+    assert mock_prisma_client.writer_db.execute_raw.await_args.args[1:] == (
+        [],
+        ["hashed-token-1", "hashed-token-2", hash_token("hashed-token-1"), hash_token("hashed-token-2")],
+        [],
+    )
 
 
 class _RecordingEvict:
@@ -25849,6 +25871,197 @@ async def test_customer_binding_requires_admin_on_key_creation(field: str) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, ["192.0.2.0/24", "2001:db8::/32"]),
+        ({"allowed_ips": None}, ["192.0.2.0/24", "2001:db8::/32"]),
+        ({"allowed_ips": ["192.0.2.7", "2001:db8:1::/48"]}, ["192.0.2.7", "2001:db8:1::/48"]),
+        ({"allowed_ips": ["::ffff:192.0.2.0/121"]}, ["::ffff:192.0.2.0/121"]),
+    ],
+    ids=["omitted", "null", "narrower", "mapped-narrower"],
+)
+async def test_restricted_key_generates_only_a_key_within_its_allowlist(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object], expected: list[str]
+) -> None:
+    prisma: Final = AsyncMock()
+    prisma.insert_data.return_value = SimpleNamespace(token=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    caller: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24", "2001:db8::/32"]
+    )
+    await _common_key_generation_helper(
+        data=GenerateKeyRequest.model_validate(fields),
+        user_api_key_dict=caller,
+        litellm_changed_by=None,
+        team_table=None,
+    )
+    assert prisma.insert_data.await_args.kwargs["data"]["allowed_ips"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ("personal", "service", "bulk-team"))
+async def test_restricted_caller_minting_routes_store_inherited_allowlist(
+    monkeypatch: pytest.MonkeyPatch, route: Literal["personal", "service", "bulk-team"]
+) -> None:
+    team: Final = LiteLLM_TeamTableCachedObj(
+        team_id="team",
+        members_with_roles=[Member(user_id="caller", role="admin"), Member(user_id="member", role="user")],
+    )
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team)
+    prisma.writer_db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    prisma.writer_db.litellm_usertable.find_unique = AsyncMock(
+        return_value=LiteLLM_UserTable(user_id="member", user_role=LitellmUserRoles.INTERNAL_USER),
+    )
+    prisma.insert_data.return_value = SimpleNamespace(token=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"team_admin_editable_team_fields": ["create_member_keys"]}
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.get_team_object", AsyncMock(return_value=team)
+    )
+    caller: Final = UserAPIKeyAuth(
+        user_id="caller", user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"]
+    )
+
+    if route == "personal":
+        await generate_key_fn(data=GenerateKeyRequest(), user_api_key_dict=caller, litellm_changed_by=None)
+    elif route == "service":
+        await generate_service_account_key_fn(
+            data=GenerateKeyRequest(team_id=team.team_id), user_api_key_dict=caller, litellm_changed_by=None
+        )
+    else:
+        await bulk_generate_team_keys(
+            data=BulkGenerateTeamKeysRequest(team_id=team.team_id, user_ids=("member",)),
+            user_api_key_dict=caller,
+            litellm_changed_by=None,
+        )
+    assert prisma.insert_data.await_args.kwargs["data"]["allowed_ips"] == ["192.0.2.0/24"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ("update", "regenerate-body", "regenerate-path"))
+async def test_restricted_caller_cannot_widen_scope_on_key_mutation_routes(
+    monkeypatch: pytest.MonkeyPatch, route: Literal["update", "regenerate-body", "regenerate-path"]
+) -> None:
+    team: Final = LiteLLM_TeamTableCachedObj(
+        team_id="team", members_with_roles=[Member(user_id="owner", role="admin")]
+    )
+    existing: Final = LiteLLM_VerificationToken(
+        token="existing",
+        user_id="owner",
+        team_id=team.team_id if route == "update" else None,
+        allowed_ips=["198.51.100.0/24"],
+    )
+    prisma: Final = AsyncMock()
+    prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing)
+    prisma.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={team.team_id: team})))
+    caller: Final = UserAPIKeyAuth(
+        user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"]
+    )
+
+    if route == "update":
+        with pytest.raises(ProxyException, match="cannot exceed") as caught:
+            await update_key_fn(
+                request=MagicMock(spec=Request),
+                data=UpdateKeyRequest(key="existing", allowed_ips=[]),
+                user_api_key_dict=caller,
+                litellm_changed_by=None,
+            )
+    else:
+        with pytest.raises(ProxyException, match="cannot exceed") as caught:
+            await regenerate_key_fn(
+                key="existing" if route == "regenerate-path" else None,
+                data=RegenerateKeyRequest(key="existing", allowed_ips=[]) if route == "regenerate-body" else None,
+                user_api_key_dict=caller,
+                litellm_changed_by=None,
+            )
+    assert str(caught.value.code) == "403"
+    prisma.update_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("generate", "update", "regenerate"))
+@pytest.mark.parametrize(
+    "allowed_ips", ([], ["192.0.0.0/16"], ["2001:db9::/48"], ["192.0.2.7", "::1"], ["::ffff:192.0.0.0/112"])
+)
+async def test_restricted_key_cannot_write_an_allowlist_outside_its_own(
+    operation: Literal["generate", "update", "regenerate"], allowed_ips: list[str]
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24", "2001:db8::/32"]
+    )
+    existing: Final = LiteLLM_VerificationToken(token="existing", allowed_ips=caller.allowed_ips)
+    if operation == "generate":
+        with pytest.raises(HTTPException, match="cannot exceed") as rejected:
+            await _common_key_generation_helper(
+                data=GenerateKeyRequest(allowed_ips=allowed_ips),
+                user_api_key_dict=caller,
+                litellm_changed_by=None,
+                team_table=None,
+            )
+        assert rejected.value.status_code == 403
+        return
+    data: Final = (
+        UpdateKeyRequest(key="existing", allowed_ips=allowed_ips)
+        if operation == "update"
+        else RegenerateKeyRequest(allowed_ips=allowed_ips)
+    )
+    with pytest.raises(HTTPException, match="cannot exceed") as rejected:
+        await prepare_key_update_data(data, existing, user_api_key_dict=caller)
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", (None, RegenerateKeyRequest(allowed_ips=None)), ids=["omitted", "null"])
+@pytest.mark.parametrize("allowed_ips", (None, ["198.51.100.0/24"]))
+async def test_restricted_key_cannot_regenerate_a_key_with_broader_stored_scope(
+    data: RegenerateKeyRequest | None,
+    allowed_ips: list[str] | None,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _execute_virtual_key_regeneration
+
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"])
+    existing: Final = LiteLLM_VerificationToken(token="existing", allowed_ips=allowed_ips)
+    with pytest.raises(HTTPException, match="cannot exceed") as rejected:
+        await _execute_virtual_key_regeneration(
+            prisma_client=AsyncMock(),
+            key_in_db=existing,
+            hashed_api_key=existing.token,
+            key="existing",
+            data=data,
+            user_api_key_dict=caller,
+            litellm_changed_by=None,
+            user_api_key_cache=AsyncMock(),
+            proxy_logging_obj=MagicMock(),
+        )
+    assert rejected.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("update", "regenerate"))
+@pytest.mark.parametrize("fields", ({}, {"allowed_ips": None}, {"allowed_ips": ["192.0.2.7"]}))
+async def test_restricted_key_can_preserve_or_narrow_an_allowlist(
+    operation: Literal["update", "regenerate"], fields: dict[str, object]
+) -> None:
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, allowed_ips=["192.0.2.0/24"])
+    existing: Final = LiteLLM_VerificationToken(token="existing", allowed_ips=caller.allowed_ips)
+    data: Final = (
+        UpdateKeyRequest.model_validate({"key": "existing", **fields})
+        if operation == "update"
+        else RegenerateKeyRequest.model_validate(fields)
+    )
+    values: Final = await prepare_key_update_data(data, existing, user_api_key_dict=caller)
+    assert values.get("allowed_ips", existing.allowed_ips) == (fields.get("allowed_ips") or existing.allowed_ips)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("request_type", ("key", "user"))
 async def test_direct_key_mint_cannot_bypass_customer_binding_authorization(request_type: Literal["key", "user"]) -> None:
     with pytest.raises(HTTPException) as rejected:
@@ -26054,3 +26267,156 @@ async def test_key_team_changes_cannot_remove_inherited_header_policy(
         return
     result: Final = await call
     assert result["team_id"] == new_team
+
+
+
+_OPT_OUT_METADATA: Final = {"opted_out_global_guardrails": ["pii"]}
+_ALLOW_KEY_POLICY: Final = MappingProxyType({"decision": True})
+
+
+async def _allow_key_policy(_policy_request: CustomKeyPolicyRequest) -> Mapping[str, object]:
+    return _ALLOW_KEY_POLICY
+
+
+@pytest.mark.asyncio
+async def test_generate_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.litellm.default_key_generate_params",
+        None,
+        raising=False,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await _common_key_generation_helper(
+            data=GenerateKeyRequest(metadata=dict(_OPT_OUT_METADATA)),
+            user_api_key_dict=_make_alice_internal_user(),
+            litellm_changed_by=None,
+            team_table=None,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_service_account_key_refuses_a_team_admin_opting_the_key_out_of_a_default_guardrail() -> None:
+    generate_key_helper: Final = AsyncMock(return_value=_POLICY_GENERATED_KEY)
+    mock_prisma: Final = _policy_generate_prisma()
+    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=MagicMock())
+
+    with (
+        _generate_policy_mocks(mock_prisma, generate_key_helper, _allow_key_policy),
+        patch(  # test-quality-ok: team lookup is outside the opt-out check
+            "litellm.proxy.management_endpoints.key_management_endpoints.get_team_object",
+            new_callable=AsyncMock,
+            return_value=LiteLLM_TeamTableCachedObj(
+                team_id="team-1", members_with_roles=[Member(user_id="alice", role="admin")]
+            ),
+        ),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await generate_service_account_key_fn(
+                data=GenerateKeyRequest(team_id="team-1", metadata=dict(_OPT_OUT_METADATA)),
+                user_api_key_dict=_make_alice_internal_user(),
+                litellm_changed_by=None,
+            )
+
+    assert exc_info.value.status_code == 403
+    generate_key_helper.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", metadata=dict(_OPT_OUT_METADATA)),
+            existing_key_row=_make_personal_key_row_for_alice(),
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_update_key_lets_a_non_admin_resend_a_stored_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_prisma_client: Final = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    existing_key_row: Final = _make_personal_key_row_for_alice()
+    existing_key_row.metadata = dict(_OPT_OUT_METADATA)
+
+    result: Final = await _validate_update_key_data(
+        data=UpdateKeyRequest(key="sk-alice-personal", metadata=dict(_OPT_OUT_METADATA)),
+        existing_key_row=existing_key_row,
+        user_api_key_dict=_make_alice_internal_user(),
+        llm_router=None,
+        premium_user=True,
+        prisma_client=mock_prisma_client,
+        user_api_key_cache=MagicMock(),
+    )
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_regenerate_key_refuses_a_non_admin_opting_the_key_out_of_a_default_guardrail() -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
+
+    mock_repo: Final = MagicMock()
+    mock_repo.table.find_unique = AsyncMock(return_value=_make_regenerate_existing_key())
+
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.prisma_client", AsyncMock()),
+        patch(
+            "litellm.proxy.management_endpoints.key_management_endpoints.VerificationTokenRepository",
+            return_value=mock_repo,
+        ),
+        pytest.raises(ProxyException) as exc_info,
+    ):
+        await regenerate_key_fn(
+            key=None,
+            data=RegenerateKeyRequest(key="sk-alice-personal", metadata=dict(_OPT_OUT_METADATA)),
+            user_api_key_dict=_make_alice_internal_user(),
+            litellm_changed_by=None,
+        )
+
+    assert int(exc_info.value.code) == 403
+    assert "opted_out_global_guardrails" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_team_keys_refuses_a_team_member_opting_keys_out_of_a_default_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import bulk_update_team_keys
+    from litellm.types.proxy.management_endpoints.key_management_endpoints import (
+        BulkUpdateTeamKeysRequest,
+        KeyUpdateFields,
+    )
+
+    mock: Final = _setup_team_keys_mocks(monkeypatch, find_many=[_make_team_key("tok-a")], update_data=AsyncMock())
+
+    response: Final = await bulk_update_team_keys(
+        data=BulkUpdateTeamKeysRequest(
+            team_id="team-abc", key_ids=["tok-a"], update_fields=KeyUpdateFields(metadata=dict(_OPT_OUT_METADATA))
+        ),
+        user_api_key_dict=_internal_user(),
+        litellm_changed_by=None,
+    )
+
+    assert (len(response.successful_updates), len(response.failed_updates)) == (0, 1)
+    assert "opted_out_global_guardrails" in response.failed_updates[0].failed_reason
+    mock.update_data.assert_not_called()

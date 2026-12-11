@@ -1,12 +1,12 @@
 mod endpoint;
 mod error;
 mod location;
-mod params;
 mod probe;
+mod query;
 mod settings;
 
 use litellm_config::GeneralSettings;
-use litellm_db::Endpoint;
+use litellm_db::ConnectOptions;
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
@@ -27,8 +27,8 @@ pub struct Ignored {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Database {
-    pub writer: Endpoint,
-    pub reader: Option<Endpoint>,
+    pub writer: ConnectOptions,
+    pub reader: Option<ConnectOptions>,
     pub ignored: Vec<Ignored>,
 }
 
@@ -92,14 +92,14 @@ pub async fn interpret(
     source: &'static str,
     url: &str,
     overlay: &Overlay,
-) -> Result<(Endpoint, Vec<Ignored>), Error> {
+) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     resolve_endpoint(&Location::from_url(source, url)?, overlay).await
 }
 
 async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
-) -> Result<(Endpoint, Vec<Ignored>), Error> {
+) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     let tls_offered = !endpoint::needs_tls_probe(location)
         || probe::server_offers_tls(&location.host, location.port).await;
     endpoint::endpoint(location, overlay, tls_offered)

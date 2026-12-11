@@ -6710,7 +6710,7 @@ export const userAgentSummaryCall = async (
   accessToken: string,
   startTime: Date,
   endTime: Date,
-  filter?: readonly string[] | "ai-tools",
+  tagFilters?: string[],
 ) => {
   /**
    * Get user agent summary statistics
@@ -6728,8 +6728,7 @@ export const userAgentSummaryCall = async (
       query: {
         start_date: formatDate(startTime),
         end_date: formatDate(endTime),
-        tag_filters: Array.isArray(filter) && filter.length > 0 ? [...filter] : undefined,
-        ai_tools: filter === "ai-tools" || undefined,
+        tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
       },
     });
   } catch (error) {
@@ -7039,6 +7038,16 @@ export const withdrawSkillSubmission = (
 
 export const getSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.get(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });
+
+export const scanDraftSkill = (accessToken: string, source: File | string) => {
+  const body = new FormData();
+  if (typeof source === "string") body.append("source", source);
+  else body.append("file", source);
+  return apiClient.post<components["schemas"]["SkillScanReport"]>("/skill-hub/skills/scan", {
+    accessToken,
+    rawBody: body,
+  });
+};
 
 export const startSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.post(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });

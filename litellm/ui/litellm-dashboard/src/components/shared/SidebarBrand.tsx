@@ -75,7 +75,7 @@ export function SidebarBrand({
           <Link
             href={homeHref}
             onClick={() => setOpenMobile(false)}
-            className="flex min-w-0 items-center"
+            className="flex shrink-0 items-center"
             aria-label={homeLabel}
           >
             <SidebarLogo custom={[logoUrl]} base={baseUrl} dark={false} collapsed={collapsed} />
@@ -85,9 +85,10 @@ export function SidebarBrand({
             <Badge
               variant="outline"
               render={<a href="https://docs.litellm.ai/release_notes" target="_blank" rel="noopener noreferrer" />}
-              className="px-1.5 py-0 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
+              title={`v${version}`}
+              className="min-w-0 shrink px-1.5 py-0 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
             >
-              v{version}
+              <span className="truncate">v{version}</span>
             </Badge>
           )}
         </div>

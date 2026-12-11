@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
@@ -93,6 +94,7 @@ from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
     ErrorEventError,
+    OutputTokensDetails,
     ResponseAPIUsage,
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
@@ -568,6 +570,8 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
+        self._generated_reasoning_chars = 0
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -685,6 +689,10 @@ class BaseResponsesAPIStreamingIterator:
                     _args_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
                     if isinstance(_args_delta, str):
                         self._generated_tool_arguments += _args_delta
+                elif _event_type in _REASONING_DELTA_EVENTS:
+                    _reasoning_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
+                    if isinstance(_reasoning_delta, str):
+                        self.record_relayed_reasoning(_reasoning_delta)
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
                 _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
@@ -753,6 +761,7 @@ class BaseResponsesAPIStreamingIterator:
                                     self.request_data.get("input"),
                                     self.request_data,
                                     self._generated_content + self._generated_tool_arguments,
+                                    generated_reasoning=self._generated_reasoning,
                                     use_default_image_token_count=False,
                                 )
                                 if _estimate_wanted
@@ -1181,7 +1190,7 @@ class BaseResponsesAPIStreamingIterator:
 
     def _record_partial_usage_for_failure(self) -> None:
         if (
-            not (self._generated_content or self._generated_tool_arguments)
+            not self._relayed_billable_output
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1194,6 +1203,7 @@ class BaseResponsesAPIStreamingIterator:
             self.request_data.get("input"),
             self.request_data,
             self._generated_content + self._generated_tool_arguments,
+            generated_reasoning=self._generated_reasoning,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1285,6 +1295,21 @@ class BaseResponsesAPIStreamingIterator:
         """Whether the stream began a tool call, which a text continuation could never finish."""
         return self._started_tool_call
 
+    @property
+    def _relayed_billable_output(self) -> bool:
+        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning_chars)
+
+    @property
+    def _generated_reasoning(self) -> str:
+        return "".join(self._generated_reasoning_parts)
+
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        kept: Final = reasoning[: _MAX_BUFFERED_REASONING_CHARS - self._generated_reasoning_chars]
+        if self._replays_stored_stream or not kept:
+            return
+        self._generated_reasoning_parts.append(kept)
+        self._generated_reasoning_chars += len(kept)
+
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
@@ -1304,14 +1329,15 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not (self._generated_content or self._generated_tool_arguments):
+        if reported is None and not self._relayed_billable_output:
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
             self._generated_content + self._generated_tool_arguments,
-            use_default_image_token_count=False,
+            generated_reasoning=self._generated_reasoning,
+            use_default_image_token_count=not (self._generated_content or self._generated_tool_arguments),
         )
         if usage is None:
             return None
@@ -1327,14 +1353,13 @@ class BaseResponsesAPIStreamingIterator:
 
     @property
     def relayed_no_billable_output(self) -> bool:
-        """Whether a consumer leaving now leaves nothing to bill: no text or tool arguments were relayed, and no
-        terminal event or failure log billed the stream."""
+        """Whether a consumer leaving now leaves nothing to bill: no text, tool arguments, or reasoning were relayed, and
+        no terminal event or failure log billed the stream."""
         return not (
             self._replays_stored_stream
             or self._billed_without_disconnect()
             or self._usage_of_the_response_failed_while_read_on() is not None
-            or self._generated_content
-            or self._generated_tool_arguments
+            or self._relayed_billable_output
         )
 
     def _billed_without_disconnect(self) -> bool:
@@ -1452,6 +1477,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             request_data,
             call_type,
         )
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._replays_stored_stream = replays_stored_stream
         self.stream_iterator = SSEDecoder().aiter_bytes(response.aiter_bytes())
         self._outlives_its_consumer = False
@@ -1463,11 +1489,15 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return self
 
     async def __anext__(self) -> ResponsesAPIStreamingResponse:
-        try:
-            return await self._next_event()
-        except Exception:
-            await self._await_pending_logging()
-            raise
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            try:
+                return await self._next_event()
+            except Exception:
+                await self._await_pending_logging()
+                raise
+
+    def close(self) -> None:
+        close_async_stream(self.aclose)
 
     async def aclose(self) -> None:
         if not self._outlives_its_consumer or self._settled_after_consumer_left or self._reached_its_end():
@@ -1527,7 +1557,10 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         pending: Final = self._pending_upstream_read
         if pending is not None and not pending.cancel() and not pending.cancelled():
             pending.exception()
-        await self.response.aclose()
+        try:
+            await self.response.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
 
     async def _read_upstream_event(self) -> ServerSentEvent | None:
         if not self._outlives_its_consumer:
@@ -1625,15 +1658,26 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type,
         )
         self._replays_stored_stream = replays_stored_stream
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self.stream_iterator = SSEDecoder().iter_bytes(response.iter_bytes())
 
     def __iter__(self):
         return self
 
     def close(self) -> None:
-        self.response.close()
+        try:
+            self.response.close()
+        finally:
+            self.sync_stream_cleanup.close()
 
-    def __next__(self):
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1707,6 +1751,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         super().__init__(
             response=httpx.Response(200),
             model=model,
@@ -1759,7 +1804,14 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __iter__(self):
         return self
 
+    def close(self) -> None:
+        self.sync_stream_cleanup.close()
+
     def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         if self._idx >= len(self._events):
             raise StopIteration
         evt: Final = self._events[self._idx]
@@ -1793,6 +1845,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             request_data=request_data,
             call_type=call_type,
         )
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self._completed_response_cache_hit = True
         self._persist_completed_response_before_logging = False
         self._events: list[ResponsesAPIStreamingResponse] = []
@@ -1832,7 +1885,14 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __iter__(self):
         return self
 
+    def close(self) -> None:
+        self.sync_stream_cleanup.close()
+
     def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         if self._idx >= len(self._events):
             raise StopIteration
         evt: Final = self._events[self._idx]
@@ -2163,6 +2223,10 @@ _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS: Final = frozenset(
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS | {
     ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA
 }
+_MAX_BUFFERED_REASONING_CHARS: Final = 1_000_000
+_REASONING_DELTA_EVENTS: Final = frozenset(
+    {ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA.value, "response.reasoning_text.delta"}
+)
 _STRING_TOOL_INPUT_FIELD_BY_EVENT: Final[Mapping[str, str]] = MappingProxyType(
     {
         ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value: "delta",
@@ -2187,12 +2251,19 @@ def _string_tool_input_fix(chunk: Mapping[str, object]) -> Mapping[str, str]:
     return {field_name: "" if value is None else json.dumps(value, ensure_ascii=False)}
 
 
+def _response_token_count(model: str, text: str) -> int:
+    return litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
+        model=model, text=text, count_response_tokens=True
+    )
+
+
 def _estimate_usage_from_text(
     model: str,
     request_input: object,
     responses_api_request: Mapping[str, object],
     generated_text: str,
     *,
+    generated_reasoning: str = "",
     use_default_image_token_count: bool = False,
 ) -> ResponseAPIUsage:
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
@@ -2203,12 +2274,12 @@ def _estimate_usage_from_text(
     input_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, messages=messages, use_default_image_token_count=use_default_image_token_count
     )
-    output_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
-        model=model, text=generated_text, count_response_tokens=True
-    )
+    reasoning_tokens: Final = _response_token_count(model, generated_reasoning) if generated_reasoning else 0
+    output_tokens: Final = reasoning_tokens + _response_token_count(model, generated_text)
     return ResponseAPIUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=reasoning_tokens) if reasoning_tokens else None,
         total_tokens=input_tokens + output_tokens,
     )
 
@@ -2219,6 +2290,7 @@ def _estimate_usage_safely(
     responses_api_request: Mapping[str, object],
     generated_text: str,
     *,
+    generated_reasoning: str = "",
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
     if litellm.disable_token_counter is True:
@@ -2229,6 +2301,7 @@ def _estimate_usage_safely(
             request_input=request_input,
             responses_api_request=responses_api_request,
             generated_text=generated_text,
+            generated_reasoning=generated_reasoning,
             use_default_image_token_count=use_default_image_token_count,
         )
     except Exception as e:

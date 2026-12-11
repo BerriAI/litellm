@@ -2,8 +2,10 @@
 Vertex AI forwards request ``labels`` to Cloud Billing, so proxy identity becomes labels only when the operator sets
 ``litellm.vertex_request_label_fields``. Identity resolves first and the ``user_api_key_`` prefix is reserved, so a
 caller can neither evict nor forge it. Identity and ``spend_logs_metadata`` text is lowercased, every character Google's
-label rules disallow becomes ``_``, and it is cut to 63 characters, so an alias like ``AI Platform`` still bills under a
-compliant ``ai_platform`` label. Caller labels pass through verbatim, as they do with the setting off.
+label rules disallow becomes ``_``, and it is cut to 63 characters, so an alias like ``AI Platform`` still bills
+under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through verbatim. Claude also gets the
+``requester_metadata`` keys the setting names, rewritten the same way, cut to 128 UTF-8 bytes, placed after the
+operator's labels and capped at 32.
 """
 
 from __future__ import annotations
@@ -13,24 +15,43 @@ import json
 import unicodedata
 from collections.abc import Iterable, Mapping
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
 from pydantic import TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 import litellm
+from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
+    END_USER_IP_METADATA_KEYS,
+    LITELLM_CALL_ID_METADATA_KEYS,
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS,
+    LOGGING_INTEGRATION_ID_METADATA_KEYS,
+)
 
 VERTEX_REQUEST_LABELS_MAX: Final = 64
 VERTEX_PARTNER_REQUEST_LABELS_MAX: Final = 32
 VERTEX_REQUEST_LABEL_MAX_CHARS: Final = 63
+VERTEX_PARTNER_REQUEST_LABEL_MAX_BYTES: Final = 128
 VERTEX_REQUEST_LABEL_IDENTITY_PREFIX: Final = "user_api_key_"
 VERTEX_REQUEST_LABEL_CLIENT_FIELD: Final = "spend_logs_metadata"
 VERTEX_LABELS_HEADER: Final = "X-Vertex-AI-Labels"
+
+_PARTNER_METADATA_TEXT_MAX_CHARS: Final = 256
 
 _METADATA_PARAM_NAMES: Final = ("metadata", "litellm_metadata")
 _KEY_START_CATEGORIES: Final = frozenset(("Ll", "Lo"))
 _LABEL_CHARACTER_CATEGORIES: Final = frozenset(("Ll", "Lo", "Nd", "Nl", "No"))
 _ANY_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _ANY_SEQUENCE: Final = TypeAdapter(tuple[object, ...])
+_LITELLM_METADATA_KEYS: Final = (
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS
+    | LITELLM_CALL_ID_METADATA_KEYS
+    | frozenset(AGENT_ATTRIBUTION_METADATA_KEYS)
+    | LOGGING_INTEGRATION_ID_METADATA_KEYS
+    | END_USER_IP_METADATA_KEYS
+)
 
 Label: TypeAlias = tuple[str, str]
 _HeaderValue = TypeVar("_HeaderValue")
@@ -50,8 +71,8 @@ def _is_label_character(character: str) -> bool:
 
 
 def _normalized(text: str) -> str:
-    compliant: Final = (character if _is_label_character(character) else "_" for character in text.lower())
-    return "".join(compliant)[:VERTEX_REQUEST_LABEL_MAX_CHARS]
+    head: Final = text.lower()[:VERTEX_REQUEST_LABEL_MAX_CHARS]
+    return "".join(character if _is_label_character(character) else "_" for character in head)
 
 
 def _normalized_label(key: str, value: str) -> Label | None:
@@ -65,16 +86,65 @@ def _is_reserved(key: str) -> bool:
     return key.strip().lower().startswith(VERTEX_REQUEST_LABEL_IDENTITY_PREFIX)
 
 
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: reads client metadata without copying it
+    return isinstance(value, Mapping)
+
+
 def vertex_metadata_sources(litellm_params: Mapping[str, object]) -> tuple[Mapping[object, object], ...]:
     candidates: Final = (litellm_params.get(name) for name in _METADATA_PARAM_NAMES)
-    return tuple(_ANY_MAPPING.validate_python(source) for source in candidates if isinstance(source, Mapping))
+    return tuple(source for source in candidates if _is_mapping(source))
 
 
 def string_labels(source: object) -> tuple[Label, ...]:
-    if not isinstance(source, Mapping):
+    if not _is_mapping(source):
         return ()
-    pairs: Final = _ANY_MAPPING.validate_python(source).items()
-    return tuple((key, value) for key, value in pairs if isinstance(key, str) and isinstance(value, str))
+    return tuple((key, value) for key, value in source.items() if isinstance(key, str) and isinstance(value, str))
+
+
+def _within_partner_bytes(text: str) -> str:
+    return text.encode()[:VERTEX_PARTNER_REQUEST_LABEL_MAX_BYTES].decode(errors="ignore")
+
+
+def _partner_label(key: str, value: str) -> Label | None:
+    label: Final = _normalized_label(key[:_PARTNER_METADATA_TEXT_MAX_CHARS], value[:_PARTNER_METADATA_TEXT_MAX_CHARS])
+    if label is None or label[0] in _LITELLM_METADATA_KEYS or _is_reserved(label[0]):
+        return None
+    return _within_partner_bytes(label[0]), _within_partner_bytes(label[1])
+
+
+def _metadata_label_keys(allowed_fields: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        field
+        for field in dict.fromkeys(allowed_fields)
+        if field != VERTEX_REQUEST_LABEL_CLIENT_FIELD and not _is_reserved(field)
+    )
+
+
+def _named_string_pairs(source: object, keys: tuple[str, ...]) -> tuple[Label, ...]:
+    if not _is_mapping(source):
+        return ()
+    pairs: Final = ((key, source.get(key)) for key in keys)
+    return tuple((key, value) for key, value in pairs if isinstance(value, str))
+
+
+def vertex_partner_metadata_labels(
+    litellm_params: Mapping[str, object], allowed_fields: tuple[str, ...]
+) -> Mapping[str, str]:
+    """
+    ``requester_metadata`` labels for a partner model, opt-in per key. Only the keys ``allowed_fields`` names besides
+    the ``user_api_key_`` identity fields and ``spend_logs_metadata`` are read, matched exactly before any rewrite,
+    from ``metadata`` before ``litellm_metadata``. LiteLLM's trace, agent and logging ids, the end user's IP and
+    reserved ``user_api_key_`` keys stay out even when named. Each label is rewritten like identity text and cut to the
+    128 UTF-8 bytes rawPredict accepts, since rawPredict rejects the whole request with a 400 for one label that breaks
+    Google's rules, where Gemini's generateContent accepts it.
+    """
+    keys: Final = _metadata_label_keys(allowed_fields)
+    sources: Final = vertex_metadata_sources(litellm_params) if keys else ()
+    candidates: Final = (_named_string_pairs(source.get("requester_metadata"), keys) for source in sources)
+    pairs: Final = next((labels for labels in candidates if labels), ())
+    rewritten: Final = (_partner_label(key, value) for key, value in pairs)
+    kept: Final = tuple(label for label in rewritten if label is not None)
+    return MappingProxyType(dict(_first_occurrences(kept, VERTEX_PARTNER_REQUEST_LABELS_MAX)))
 
 
 def _first_text(sources: tuple[Mapping[object, object], ...], field: str) -> str | None:
@@ -157,11 +227,13 @@ def vertex_partner_labels_header(
     caller_labels: object,
     outbound_headers: Mapping[str, object],
     litellm_params: Mapping[str, object],
+    metadata_labels: Mapping[str, str] = MappingProxyType({}),
 ) -> str | None:
     """
     The ``X-Vertex-AI-Labels`` value for a partner model call once ``allowed_fields`` is non-empty. A decodable labels
-    header the caller already set stands in for ``caller_labels``, as it does with the setting off, and the result
-    replaces it.
+    header the caller already set stands in for ``caller_labels`` and ``metadata_labels``, as it does with the setting
+    off, and the result replaces it. ``metadata_labels`` follow the identity and ``spend_logs_metadata`` labels, so a
+    client's metadata can neither change an operator's label nor push it past the cap.
     """
     caller_header: Final = next(
         (value for name, value in outbound_headers.items() if is_vertex_labels_header(name)), None
@@ -173,4 +245,6 @@ def vertex_partner_labels_header(
         litellm_params,
         VERTEX_PARTNER_REQUEST_LABELS_MAX,
     )
-    return base64.b64encode(json.dumps(dict(resolved)).encode()).decode() if resolved else None
+    trailing: Final = () if decoded_header is not None else tuple(metadata_labels.items())
+    labels: Final = _first_occurrences((*resolved, *trailing), VERTEX_PARTNER_REQUEST_LABELS_MAX)
+    return base64.b64encode(json.dumps(dict(labels)).encode()).decode() if labels else None

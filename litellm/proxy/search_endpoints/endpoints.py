@@ -3,15 +3,15 @@
 from collections.abc import Mapping
 from typing import Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import request_body_kind
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
 router: Final = APIRouter()
@@ -31,25 +31,25 @@ def _body_error(request: Request, error: Exception) -> Exception:
 @router.post(
     "/v1/search/{search_tool_name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/search/{search_tool_name}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/v1/search",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.post(
     "/search",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 async def search(
@@ -141,7 +141,7 @@ async def search(
     )
 
     try:
-        data: Final = orjson.loads(await request.body())
+        data: Final = meteorjson.loads(await request.body())
         if not isinstance(data, dict):
             raise TypeError("search request body must be a JSON object")
     except (RuntimeError, ValueError, TypeError) as error:
@@ -236,13 +236,13 @@ async def search(
 @router.get(
     "/v1/search/tools",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 @router.get(
     "/search/tools",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["search"],
 )
 async def list_search_tools(

@@ -882,7 +882,7 @@ COST_MAP_ENTRIES: Final[dict[str, dict[str, JsonValue]]] = {
         "input_cost_per_image_token": 2.2e-06,
         "output_cost_per_image_token": 5.1e-06,
     },
-    "amazon.nova-canvas-next": {
+    "amazon.titan-image-generator-next": {
         "litellm_provider": "bedrock",
         "mode": "image_generation",
         "output_cost_per_image": 0.045,
