@@ -2423,6 +2423,25 @@ class TestToolResultDocuments:
         output = self._tool_output(self._translate([self._base64_document()]))
         assert output == [{"type": "input_file", "filename": "document.pdf", "file_data": self.PDF_DATA_URI}]
 
+    def test_pdf_replayed_as_image_becomes_file_part(self):
+        pdf_image = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": self.PDF_B64},
+        }
+
+        items = self._translate([{"type": "text", "text": "PDF file read"}, pdf_image])
+
+        assert self._tool_output(items) == [
+            {"type": "input_text", "text": "PDF file read"},
+            {"type": "input_file", "filename": "document.pdf", "file_data": self.PDF_DATA_URI},
+        ]
+        assert not any(
+            part.get("type") == "input_image"
+            for item in items
+            if item.get("type") == "message"
+            for part in item.get("content", [])
+        )
+
     def test_document_title_becomes_filename(self):
         output = self._tool_output(self._translate([self._base64_document(title="quarterly-report.pdf")]))
         assert output == [{"type": "input_file", "filename": "quarterly-report.pdf", "file_data": self.PDF_DATA_URI}]
