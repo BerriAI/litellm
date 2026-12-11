@@ -5337,3 +5337,44 @@ async def test_guardrail_action_metric_emits_for_per_chunk_streaming_hook_block(
         == 1.0
     )
 
+
+@pytest.mark.asyncio
+async def test_logging_only_guardrail_still_redacts_when_proxy_utils_cannot_be_imported(monkeypatch):
+    import sys
+
+    from litellm.litellm_core_utils.litellm_logging import Logging, _LogHookRun
+
+    class RedactingLoggingGuardrail(CustomGuardrail):
+        async def async_logging_hook(self, kwargs, result, call_type):
+            kwargs["messages"] = [{"role": "user", "content": "[REDACTED]"}]
+            return kwargs, result
+
+    guardrail = RedactingLoggingGuardrail(
+        guardrail_name="sdk-logging-redactor",
+        event_hook=GuardrailEventHooks.logging_only,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setitem(sys.modules, "litellm.proxy.utils", None)
+
+    logging_obj = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "my secret ssn"}],
+        stream=False,
+        call_type="completion",
+        start_time=None,
+        litellm_call_id="sdk-redact-1",
+        function_id="fn-1",
+    )
+    logging_obj.model_call_details = {
+        "messages": [{"role": "user", "content": "my secret ssn"}],
+        "litellm_params": {"metadata": {}},
+    }
+
+    await logging_obj._async_logging_hook(
+        prepared=_LogHookRun(details=logging_obj.model_call_details, result="ok"),
+        callback=guardrail,
+    )
+
+    assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "[REDACTED]"}]
+

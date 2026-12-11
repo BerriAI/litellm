@@ -81,6 +81,7 @@ from litellm.cost.shared.guardrail_cost import (
     guardrail_information_cost,
     is_str_keyed_dict,
     native_bedrock_guardrail_information,
+    object_items,
     object_mapping,
     with_guardrail_entry,
 )
@@ -164,6 +165,7 @@ from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
     decoded_json_object,
     finite_cost,
+    get_metadata_variable_name_from_kwargs,
     get_parent_otel_span_from_kwargs,
     get_provider_response_headers_from_hidden_params,
     has_attributes,
@@ -2749,7 +2751,12 @@ class Logging(LiteLLMLoggingBaseClass):
         exc: BaseException | None,
         content_modified: bool = False,
     ) -> None:
-        from litellm.proxy.utils import ProxyLogging
+        if not any(type(cb).__name__ == "PrometheusLogger" for cb in litellm.callbacks):
+            return
+        try:
+            from litellm.proxy.utils import ProxyLogging
+        except ImportError:
+            return
 
         ProxyLogging.emit_guardrail_action_metrics(
             guardrail_name=callback.guardrail_name or type(callback).__name__,
@@ -2763,10 +2770,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
     @staticmethod
     def _recorded_guardrail_count(request_data: object) -> int:
-        from litellm.proxy.utils import object_mapping, recorded_guardrail_information
-
-        mapping: Final = object_mapping(request_data)
-        return len(recorded_guardrail_information(mapping)) if mapping is not None else 0
+        mapping: Final = as_str_mapping(request_data)
+        if mapping is None:
+            return 0
+        metadata_key: Final = get_metadata_variable_name_from_kwargs(mapping)
+        bucket: Final = as_str_mapping(mapping.get(metadata_key))
+        recorded: Final = bucket.get("standard_logging_guardrail_information") if bucket is not None else None
+        return len(object_items(recorded))
 
     async def _post_mcp_tool_call_one(self, run: "_McpToolCallRun", callback: CustomLogger) -> None:
         response_obj: Final = run.response_obj
