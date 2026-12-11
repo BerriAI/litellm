@@ -7,8 +7,15 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.change_requests.types import Proposal, ProposalStatus, ProposeRequest, Refusal, SnapshotConfig
-from litellm.proxy.change_requests.versions import Version
+from litellm.proxy.change_requests.types import (
+    Proposal,
+    ProposalStatus,
+    ProposeRequest,
+    Refusal,
+    SnapshotConfig,
+    ToDeploy,
+)
+from litellm.proxy.change_requests.versions import DeployFailed, Version
 from litellm.proxy.management.teams.authz import is_team_member
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.table_repositories import ResourceVersionRepository
@@ -27,6 +34,8 @@ class GovernedResource(Protocol):
     async def validate(
         self, resource_id: str, live: Version | None, change: Mapping[str, JsonValue], request_base_url: str, /
     ) -> SnapshotConfig | Refusal: ...
+
+    async def deploy(self, by: str, change: ToDeploy, /) -> Refusal | None: ...
 
     def redact(
         self, resource_id: str, config: SnapshotConfig, /, *, is_admin: bool, request_base_url: str
@@ -94,14 +103,26 @@ class ChangeRequests:
     async def reject(
         self, caller: UserAPIKeyAuth, proposal_id: str, note: str | None, request_base_url: str
     ) -> Proposal | Refusal:
-        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
-            return Refusal(status_code=403, detail="Only a proxy admin can decide a change request")
-        row: Final = await self._proposal_row(proposal_id)
-        if row is None:
-            return _not_found(proposal_id)
-        if row.created_by == caller.user_id:
-            return Refusal(status_code=403, detail="A change request is decided by someone other than its proposer")
+        row: Final = await self._decidable(caller, proposal_id)
+        if isinstance(row, Refusal):
+            return row
         return await self._decide(caller, row, "rejected", note, request_base_url)
+
+    async def deploy(self, caller: UserAPIKeyAuth, proposal_id: str, request_base_url: str) -> Proposal | Refusal:
+        row: Final = await self._decidable(caller, proposal_id)
+        if isinstance(row, Refusal):
+            return row
+        if row.status != "proposed":
+            return Refusal(status_code=409, detail=f"Change request {row.id} is already decided")
+        config: Final = None if row.config is None else _JSON_OBJECT.validate_python(row.config)
+        change: Final = ToDeploy(row.id, row.resource_id, config, row.team_id)
+        try:
+            refusal: Final = await self._resources[row.resource_type].deploy(caller.user_id or "unknown", change)
+        except DeployFailed as failed:
+            return failed.refusal
+        if refusal is not None:
+            return refusal
+        return await self.get(caller, row.id, request_base_url)
 
     async def get(self, caller: UserAPIKeyAuth, proposal_id: str, request_base_url: str) -> Proposal | Refusal:
         row: Final = await self._proposal_row(proposal_id)
@@ -122,6 +143,16 @@ class ChangeRequests:
             take=_PAGE,
         )
         return await self._shown(caller, rows, request_base_url)
+
+    async def _decidable(self, caller: UserAPIKeyAuth, proposal_id: str) -> "VersionRow | Refusal":
+        if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+            return Refusal(status_code=403, detail="Only a proxy admin can decide a change request")
+        row: Final = await self._proposal_row(proposal_id)
+        if row is None:
+            return _not_found(proposal_id)
+        if row.created_by == caller.user_id:
+            return Refusal(status_code=403, detail="A change request is decided by someone other than its proposer")
+        return row
 
     async def _proposal_row(self, proposal_id: str) -> "VersionRow | None":
         row: Final = await self._versions.find_unique(where={"id": proposal_id})

@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Annotated, Final, Literal, TypeAlias, TypeVar
+from typing import Annotated, Final, TypeAlias, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.routing import APIRoute
@@ -37,7 +37,7 @@ router: Final = APIRouter(prefix="/v1/change_requests", route_class=_SwitchedRou
 class DecideRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    deploy: Literal[False]
+    deploy: bool
     note: str | None = None
 
 
@@ -97,4 +97,7 @@ async def withdraw(proposal_id: str, request: Request, caller: Caller) -> Propos
 
 @router.post("/{proposal_id}/decide")
 async def decide(proposal_id: str, body: DecideRequest, request: Request, caller: Caller) -> Proposal:
-    return _answer(await _engine().reject(caller, proposal_id, body.note, str(request.base_url)))
+    engine: Final = _engine()
+    if body.deploy:
+        return _answer(await engine.deploy(caller, proposal_id, str(request.base_url)))
+    return _answer(await engine.reject(caller, proposal_id, body.note, str(request.base_url)))
