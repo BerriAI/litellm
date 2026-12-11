@@ -13,7 +13,7 @@ use litellm_secret_value::SecretValue;
 
 use crate::{
     DatabaseUrl, PgBouncerRefusal, render,
-    source::{Authority, ChannelBinding, DEFAULT_PORT, Key},
+    source::{Authority, ChannelBinding, DEFAULT_PORT, Key, Options},
     tls::{CaFile, Server, Settled},
 };
 
@@ -306,14 +306,10 @@ impl fmt::Display for Ini<'_> {
 /// PgBouncer refuses most `-c` settings in a client's `options`, so each new server connection runs them as
 /// `SET` statements instead. Every client shares them, as every client shared the one `DATABASE_URL`.
 fn connect_query(options: &str) -> Result<String, PgBouncerRefusal> {
-    let settings = shlex::split(options)
-        .and_then(|tokens| {
-            crate::endpoint::fold(&tokens)
-                .iter()
-                .map(|token| crate::endpoint::setting(token))
-                .collect::<Option<Vec<_>>>()
-        })
-        .ok_or_else(|| PgBouncerRefusal::Options(str_repr(options)))?;
+    let Options { settings, unsent } = Options::read(options);
+    if !unsent.is_empty() {
+        return Err(PgBouncerRefusal::Options(str_repr(options)));
+    }
     Ok(settings
         .iter()
         .map(|(name, value)| {
@@ -474,9 +470,21 @@ mod tests {
         "?options=-cstatement_timeout%3D5000%20--lock_timeout%3D10",
         " connect_query='SET statement_timeout TO ''5000''; SET lock_timeout TO ''10'''"
     )]
-    #[case::a_quote_in_a_value(
+    #[case::quotes_stay_in_the_value(
         "?options=-c%20search_path%3D%22it%27s%22",
-        " connect_query='SET search_path TO ''it''''s'''"
+        " connect_query='SET search_path TO ''\"it''''s\"'''"
+    )]
+    #[case::an_unclosed_quote_is_an_ordinary_character(
+        "?options=-c%20a%3D%27x",
+        " connect_query='SET a TO ''''''x'''"
+    )]
+    #[case::a_backslash_keeps_a_space_in_the_value(
+        "?options=-c%20search_path%3Da%5C%20b",
+        " connect_query='SET search_path TO ''a b'''"
+    )]
+    #[case::a_dash_in_a_name_is_an_underscore(
+        "?options=--lock-timeout%3D10",
+        " connect_query='SET lock_timeout TO ''10'''"
     )]
     #[case::an_empty_last_value_wins("?options=-c%20a%3D1&options=", "")]
     fn options_become_the_connect_query(#[case] query: &str, #[case] connect_query: &str) {
@@ -561,7 +569,10 @@ mod tests {
         "names no CA bundle"
     )]
     #[case::an_option_that_is_not_a_setting("postgresql://u@db/x?options=foo", "cannot translate")]
-    #[case::an_unclosed_quote("postgresql://u@db/x?options=-c%20a%3D%27x", "cannot translate")]
+    #[case::a_flag_whose_value_is_not_a_setting(
+        "postgresql://u@db/x?options=-c%20-c%20a%3D1",
+        "cannot translate"
+    )]
     fn a_url_pgbouncer_cannot_serve_is_refused(#[case] url: &str, #[case] reason: &str) {
         let refusal = planned(url, &defaults())
             .err()

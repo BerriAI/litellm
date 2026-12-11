@@ -1,11 +1,9 @@
-use std::iter;
-
 use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
 use litellm_python_compat::number;
 
 use crate::{
     Error, Expected, Ignored,
-    source::{ChannelBinding, DEFAULT_PORT, DatabaseUrl, Key, Query},
+    source::{ChannelBinding, DEFAULT_PORT, DatabaseUrl, Key, Options, Query},
     tls::{Server, Settled},
 };
 
@@ -194,48 +192,11 @@ fn session_options(
     query: &Query,
     timeouts: &[(&'static str, i64)],
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let pinned = query.get(Key::Options).unwrap_or_default();
-    let (settings, unsent): (Vec<(String, String)>, Vec<String>) = match shlex::split(pinned) {
-        Some(tokens) => {
-            let folded = fold(&tokens);
-            (
-                folded.iter().filter_map(|token| setting(token)).collect(),
-                folded
-                    .iter()
-                    .filter(|token| setting(token).is_none())
-                    .cloned()
-                    .collect(),
-            )
-        }
-        None => (Vec::new(), vec![pinned.to_owned()]),
-    };
+    let Options { settings, unsent } = Options::read(query.get(Key::Options).unwrap_or_default());
     let configured: Vec<(String, String)> = timeouts
         .iter()
         .filter(|timeout| !settings.iter().any(|(name, _)| name.as_str() == timeout.0))
         .map(|(name, milliseconds)| ((*name).to_owned(), milliseconds.to_string()))
         .collect();
     (settings.into_iter().chain(configured).collect(), unsent)
-}
-
-pub(crate) fn fold(tokens: &[String]) -> Vec<String> {
-    let previous = iter::once(None).chain(tokens.iter().map(Some));
-    let following = tokens.iter().skip(1).map(Some).chain(iter::once(None));
-    tokens
-        .iter()
-        .zip(previous)
-        .zip(following)
-        .filter(|((_, previous), _)| previous.is_none_or(|token| token.as_str() != "-c"))
-        .map(|((token, _), following)| match following {
-            Some(next) if token.as_str() == "-c" => format!("-c{next}"),
-            _ => token.clone(),
-        })
-        .collect()
-}
-
-pub(crate) fn setting(token: &str) -> Option<(String, String)> {
-    let rest = token
-        .strip_prefix("-c")
-        .or_else(|| token.strip_prefix("--"))?;
-    let (name, value) = rest.split_once('=')?;
-    Some((name.to_owned(), value.to_owned()))
 }

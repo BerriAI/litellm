@@ -13,6 +13,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
+use url::form_urlencoded;
 
 const WRITER: &str = "postgresql://app:secret@db.internal/proxy";
 
@@ -830,16 +831,46 @@ async fn a_host_parameter_listing_several_hosts_is_refused_by_name(#[case] hosts
     vec!["DATABASE_URL options -B", "DATABASE_URL options 64"]
 )]
 #[case::bare_setting("statement_timeout=5", vec![], vec!["DATABASE_URL options statement_timeout=5"])]
-#[case::unbalanced_quote("-c 'unterminated", vec![], vec!["DATABASE_URL options -c 'unterminated"])]
+#[case::every_spelling_of_a_setting(
+    "-c a=1 -cb=2 --c=3",
+    vec![("a", "1"), ("b", "2"), ("c", "3")],
+    vec![]
+)]
+#[case::quotes_are_ordinary_characters(
+    "-c search_path='a b'",
+    vec![("search_path", "'a")],
+    vec!["DATABASE_URL options b'"]
+)]
+#[case::a_backslash_keeps_the_next_character(
+    r"-c search_path=a\ b -c x=y\\z",
+    vec![("search_path", "a b"), ("x", r"y\z")],
+    vec![]
+)]
+#[case::every_whitespace_separates_words(
+    " -c\ta=1\n\n-c\x0Bb=2\x0C-c\rc=3 ",
+    vec![("a", "1"), ("b", "2"), ("c", "3")],
+    vec![]
+)]
+#[case::a_dash_in_a_name_is_an_underscore(
+    "--statement-timeout=5 -c lock-timeout=1",
+    vec![("statement_timeout", "5"), ("lock_timeout", "1")],
+    vec![]
+)]
+#[case::a_flag_whose_value_is_not_a_setting_reports_both_words(
+    "-c -c a=1",
+    vec![],
+    vec!["DATABASE_URL options -c -c", "DATABASE_URL options a=1"]
+)]
+#[case::a_trailing_flag("-c", vec![], vec!["DATABASE_URL options -c"])]
 #[tokio::test]
-async fn options_the_pool_cannot_send_are_reported_instead_of_failing(
+async fn options_are_read_as_the_postgres_server_reads_them(
     #[case] options: &str,
     #[case] sent: Vec<(&str, &str)>,
     #[case] unsent: Vec<&str>,
 ) {
     let url = format!(
         "postgresql://u@db/proxy?options={}",
-        options.replace(' ', "%20")
+        form_urlencoded::byte_serialize(options.as_bytes()).collect::<String>()
     );
 
     let (endpoint, ignored) = interpret(Setting::DatabaseUrl, &url, &budgeted(2))
