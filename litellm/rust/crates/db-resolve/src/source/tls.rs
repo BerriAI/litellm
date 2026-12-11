@@ -2,31 +2,32 @@
 
 use crate::{
     source::{Key, Query, SslModeText},
-    tls::{CaFile, Check, Requested, Roots, SslAccept, Tls, Verify},
+    tls::{CaFile, Requested, Roots, SslAccept, Tls, Verify},
 };
 
 impl Requested {
     pub(crate) fn read(query: &Query) -> Self {
-        let mode = query.ssl_mode();
-        let libpq_check = match mode {
-            SslModeText::VerifyCa => Some(Check::Chain),
-            SslModeText::VerifyFull => Some(Check::ChainAndHost),
-            SslModeText::Disable
-            | SslModeText::Prefer
-            | SslModeText::Require
-            | SslModeText::Unknown => None,
+        let quaint_cert = query.get(Key::Sslcert);
+        let libpq_root = query.get(Key::Sslrootcert);
+        let system = quaint_cert.is_none() && libpq_root == Some("system");
+        let mode = match query.ssl_mode() {
+            SslModeText::Disable => SslModeText::Disable,
+            _ if system => SslModeText::VerifyFull,
+            mode => mode,
         };
-        let libpq_root_cert = query.get(Key::Sslrootcert);
-        let strict = query.get(Key::Sslaccept).map_or(
-            libpq_check.is_some() || libpq_root_cert.is_some(),
-            |accept| accept.parse() == Ok(SslAccept::Strict),
+        let strict = query.last(Key::Sslaccept).map_or(
+            matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull) || libpq_root.is_some(),
+            |accept| accept.parse() != Ok(SslAccept::AcceptInvalidCerts),
         );
-        let verify = strict.then(|| Verify {
-            check: libpq_check.unwrap_or(Check::ChainAndHost),
-            roots: query
-                .get(Key::Sslcert)
-                .or(libpq_root_cert)
-                .map_or(Roots::System, |path| Roots::File(CaFile(path.into()))),
+        let verify = strict.then(|| {
+            match quaint_cert
+                .or(libpq_root.filter(|_| !system))
+                .map(|path| CaFile(path.into()))
+            {
+                Some(file) if mode == SslModeText::VerifyCa => Verify::Chain(file),
+                Some(file) => Verify::ChainAndHost(Roots::File(file)),
+                None => Verify::ChainAndHost(Roots::System),
+            }
         });
         match (mode, verify) {
             (SslModeText::Disable, _) => Self::Tls(Tls::Off),

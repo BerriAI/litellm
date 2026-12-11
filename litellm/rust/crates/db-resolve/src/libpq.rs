@@ -145,9 +145,9 @@ mod tests {
         "postgresql://u@writer/db?sslmode=require&sslcert=/ca.pem&sslaccept=strict",
         "postgresql://u@writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
     )]
-    #[case::an_accept_mode_neither_dialect_knows_does_not_verify(
+    #[case::an_accept_mode_neither_dialect_knows_verifies_as_prisma_does(
         "postgresql://u@writer/db?sslmode=require&sslcert=/ca.pem&sslaccept=yes",
-        "postgresql://u@writer/db?sslmode=require"
+        "postgresql://u@writer/db?sslrootcert=%2Fca.pem&sslmode=verify-full"
     )]
     #[case::the_last_accept_mode_wins(
         "postgresql://u@writer/db?sslmode=require&sslcert=/ca.pem&sslaccept=accept_invalid_certs&sslaccept=strict",
