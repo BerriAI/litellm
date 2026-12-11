@@ -1256,6 +1256,7 @@ async def test_datadog_llm_obs_logger_reused_in_build_custom_logger(monkeypatch:
     """Test that build_custom_logger_compatible_class reuses existing DataDogLLMObsLogger instance (#54272)."""
     monkeypatch.setenv("DD_API_KEY", "test-key")
     monkeypatch.setenv("DD_SITE", "datadoghq.com")
+    monkeypatch.setattr(litellm, "datadog_llm_observability_params", None)
 
     from litellm.litellm_core_utils import litellm_logging as logging_module
 
@@ -1273,5 +1274,56 @@ async def test_datadog_llm_obs_logger_reused_in_build_custom_logger(monkeypatch:
         assert type(loggers[0]) is DataDogLLMObsLogger
         assert all(logger is loggers[0] for logger in loggers)
         assert sum(isinstance(cb, DataDogLLMObsLogger) for cb in logging_module._in_memory_loggers) == 1
+        loggers[0].retire()
+    finally:
+        logging_module._in_memory_loggers.clear()
+
+
+@pytest.mark.asyncio
+async def test_datadog_llm_obs_logger_replaces_stale_logger_on_reconfig(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reconfiguring key or turn_off_message_logging evicts and retires the cached logger (#54324)."""
+    import asyncio
+
+    monkeypatch.setenv("DD_API_KEY", "old-key")
+    monkeypatch.setenv("DD_SITE", "datadoghq.com")
+    monkeypatch.setattr(litellm, "datadog_llm_observability_params", None)
+
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+
+    logging_module._in_memory_loggers.clear()
+    try:
+        first_logger = logging_module.build_custom_logger_compatible_class(
+            logging_integration="datadog_llm_observability",
+            internal_usage_cache=None,
+            llm_router=None,
+            custom_logger_init_args={},
+        )
+        assert isinstance(first_logger, DataDogLLMObsLogger)
+        first_task = first_logger._periodic_flush_task
+        assert first_task is not None
+        assert first_logger.DD_API_KEY == "old-key"
+        assert first_logger.turn_off_message_logging is False
+
+        # Reconfigure with a new API key and turn_off_message_logging=True
+        monkeypatch.setenv("DD_API_KEY", "new-key")
+        monkeypatch.setattr(litellm, "datadog_llm_observability_params", {"turn_off_message_logging": True})
+
+        second_logger = logging_module.build_custom_logger_compatible_class(
+            logging_integration="datadog_llm_observability",
+            internal_usage_cache=None,
+            llm_router=None,
+            custom_logger_init_args={},
+        )
+        await asyncio.sleep(0)
+
+        assert isinstance(second_logger, DataDogLLMObsLogger)
+        assert second_logger is not first_logger
+        assert second_logger.DD_API_KEY == "new-key"
+        assert second_logger.turn_off_message_logging is True
+        assert second_logger._payload_logging_is_off({}) is True
+        assert first_task.cancelled()
+        assert logging_module._in_memory_loggers.count(first_logger) == 0
+        assert sum(isinstance(cb, DataDogLLMObsLogger) for cb in logging_module._in_memory_loggers) == 1
+        second_logger.retire()
     finally:
         logging_module._in_memory_loggers.clear()

@@ -7264,9 +7264,24 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(_datadog_metrics_logger)
         return _datadog_metrics_logger
     elif logging_integration == "datadog_llm_observability":
+        stale_loggers: Final[list[DataDogLLMObsLogger]] = []
+        reusable_logger: DataDogLLMObsLogger | None = None
         for callback in _in_memory_loggers:
             if isinstance(callback, DataDogLLMObsLogger):
-                return callback
+                if reusable_logger is None and callback.matches_current_config():
+                    reusable_logger = callback
+                else:
+                    stale_loggers.append(callback)
+
+        if stale_loggers:
+            stale_ids: Final = frozenset(id(cb) for cb in stale_loggers)
+            _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if id(cb) not in stale_ids]
+            for stale in stale_loggers:
+                litellm.logging_callback_manager.remove_callback_from_all_lists(stale)
+                stale.retire()
+
+        if reusable_logger is not None:
+            return reusable_logger
 
         _datadog_llm_obs_logger: Final = DataDogLLMObsLogger()
         _in_memory_loggers.append(_datadog_llm_obs_logger)
