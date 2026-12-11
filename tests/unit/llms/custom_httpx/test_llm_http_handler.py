@@ -2475,7 +2475,15 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("trigger", "error_body", "request_body", "litellm_params", "use_native_output_rebuild", "expected_error_type"),
+    (
+        "trigger",
+        "error_body",
+        "request_body",
+        "litellm_params",
+        "use_native_output_rebuild",
+        "expected_error_type",
+        "caller_messages",
+    ),
     [
         pytest.param(
             "thinking_strip",
@@ -2499,6 +2507,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             GenericLiteLLMParams(),
             False,
             "invalid_request_error",
+            (),
             id="thinking_strip",
         ),
         pytest.param(
@@ -2513,6 +2522,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             GenericLiteLLMParams(drop_params=True),
             False,
             "invalid_request_error",
+            (),
             id="strict_tools_drop",
         ),
         pytest.param(
@@ -2535,6 +2545,7 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             GenericLiteLLMParams(),
             False,
             "invalid_request_error",
+            (),
             id="tool_use_id_rename",
         ),
         pytest.param(
@@ -2549,7 +2560,52 @@ async def test_anthropic_post_skips_the_thinking_strip_retry_when_block_binding_
             GenericLiteLLMParams(),
             True,
             None,
+            (),
             id="native_output_rebuild",
+        ),
+        pytest.param(
+            "thinking_strip",
+            json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found"
+                            " `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a"
+                            " thinking block"
+                        ),
+                    },
+                }
+            ),
+            {
+                "model": "claude-opus-4-1",
+                "max_tokens": 1024,
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "messages": [
+                    {"role": "user", "content": "What is the weather in Paris?"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}],
+                    },
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]},
+                ],
+            },
+            GenericLiteLLMParams(),
+            False,
+            "invalid_request_error",
+            (
+                {"role": "user", "content": "What is the weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]},
+            ),
+            id="thinking_strip_after_the_unsigned_strip",
         ),
     ],
 )
@@ -2561,6 +2617,7 @@ async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_cal
     litellm_params: GenericLiteLLMParams,
     use_native_output_rebuild: bool,
     expected_error_type: str | None,
+    caller_messages: tuple[dict[str, object], ...],
 ) -> None:
     import copy as _copy
     import logging as _logging
@@ -2619,6 +2676,7 @@ async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_cal
             api_key="test-key",
             model="claude-fable-5-2",
             rebuild_without_native_output=rebuild_fn,
+            caller_messages=caller_messages,
         )
 
     assert resp.status_code == 200

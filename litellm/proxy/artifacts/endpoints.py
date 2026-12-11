@@ -64,6 +64,8 @@ _UNCACHED: Final = [Depends(_uncached)]
 
 
 def _raise_public(refused: Refused) -> NoReturn:
+    if refused == service.MANAGE_REQUIRES_ADMIN:
+        raise HTTPException(status_code=403, detail=refused.reason)
     if refused == service.STALE_ARTIFACT:
         raise HTTPException(status_code=409, detail=refused.reason)
     raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
@@ -90,13 +92,16 @@ async def list_artifacts(
     ],
     offset: Annotated[int, Query(ge=0)] = 0,
     search: str = "",
+    scope: service.ArtifactBrowseScope = "accessible",
 ) -> ArtifactListResponse:
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
     ``next_offset`` is the ``offset`` to ask for it with."""
     prisma_client, settings = _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)
-    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search)
+    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
+    if isinstance(page, Refused):
+        _raise_public(page)
     return ArtifactListResponse(
         artifacts=page.artifacts,
         has_more=page.has_more,

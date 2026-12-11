@@ -1,0 +1,237 @@
+.bar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 48px;
+  padding: 6px 18px;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #0117be;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+}
+.brand img {
+  width: 17px;
+  height: 17px;
+}
+:global(.dark) .brand {
+  color: var(--foreground);
+}
+:global(.dark) .brand img {
+  filter: brightness(0) invert(1);
+}
+.notice {
+  margin-inline-start: auto;
+  max-width: 45%;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.outline {
+  max-height: min(65vh, 30rem);
+  overflow: auto;
+}
+.outline a {
+  display: block;
+  border-radius: 4px;
+  padding: 7px 10px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.outline a:hover,
+.outline a[aria-current] {
+  background: var(--accent);
+}
+.reader {
+  width: min(720px, calc(100% - 48px));
+  margin: 54px auto 0;
+  padding-bottom: 40vh;
+  color: var(--foreground);
+  font-size: 16px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.reader:has(article > h1:first-child) > .fallback {
+  display: none;
+}
+.reader :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.03em;
+}
+.reader h1 {
+  font-size: clamp(28px, 3vw, 36px);
+  line-height: 1.2;
+  margin: 0 0 19px;
+}
+.reader h2 {
+  font-size: 21px;
+}
+.reader h3 {
+  font-size: 18px;
+}
+.reader details {
+  margin-top: 32px;
+}
+.reader [id] {
+  scroll-margin-top: 82px;
+}
+.reader details details {
+  margin-top: 22px;
+}
+.reader summary {
+  position: relative;
+  list-style: none;
+  width: fit-content;
+  cursor: pointer;
+  margin-bottom: 11px;
+}
+.reader summary::-webkit-details-marker {
+  display: none;
+}
+.reader summary::before {
+  content: "";
+  position: absolute;
+  inset-inline-end: calc(100% + 9px);
+  top: 0.65em;
+  width: 7px;
+  height: 7px;
+  border: solid var(--muted-foreground);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.reader details[open] > summary::before {
+  transform: rotate(45deg);
+  opacity: 0;
+}
+.reader details[open] > summary:is(:hover, :focus-visible)::before {
+  opacity: 1;
+}
+.reader p {
+  margin-bottom: 16px;
+}
+.reader strong {
+  font-weight: 625;
+}
+.reader :is(ul, ol) {
+  margin: 0 0 18px;
+  padding-inline-start: 22px;
+}
+.reader ul {
+  list-style: disc;
+}
+.reader ol {
+  list-style: decimal;
+}
+.reader li + li {
+  margin-top: 4px;
+}
+.reader blockquote {
+  border-inline-start: 3px solid var(--border);
+  padding-inline-start: 16px;
+  color: var(--muted-foreground);
+}
+.reader hr {
+  margin: 24px 0;
+  border-color: var(--border);
+}
+.reader article a {
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tableScroll,
+.reader pre {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 14px 0 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.reader table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+}
+.reader :is(th, td) {
+  padding: 9px 12px;
+  text-align: start;
+  vertical-align: top;
+}
+.reader [align="right"] {
+  text-align: right;
+}
+.reader [align="center"] {
+  text-align: center;
+}
+.reader th {
+  font-weight: 500;
+  color: var(--muted-foreground);
+  background: var(--muted);
+}
+.reader td {
+  border-top: 1px solid var(--border);
+}
+.reader pre {
+  padding: 14px 17px;
+  background: var(--muted);
+  line-height: 1.5;
+}
+.reader code {
+  font:
+    14px/1.5 var(--font-mono),
+    monospace;
+}
+.reader :not(pre) > code {
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: var(--muted);
+}
+.status {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 90vw;
+  width: max-content;
+  padding: 8px 12px;
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+}
+:global(.dark) .reader {
+  --passage-color: var(--foreground);
+}
+.reader :global(::highlight(litellm-artifact-passage)) {
+  background-color: color-mix(in srgb, var(--passage-color, #0117be) 32%, transparent);
+  color: var(--foreground);
+}
+@media (max-width: 760px) {
+  .bar {
+    padding-inline: 14px;
+    gap: 8px;
+  }
+  .reader {
+    width: calc(100% - 44px);
+    margin-top: 30px;
+  }
+  .reader details[open] > summary::before {
+    opacity: 0.8;
+  }
+  .reader :is(th, td) {
+    padding: 8px 10px;
+  }
+}
