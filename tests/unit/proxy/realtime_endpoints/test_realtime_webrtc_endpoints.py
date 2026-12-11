@@ -2358,7 +2358,9 @@ async def test_a_realtime_token_restores_the_owner_limits_the_caller_was_authent
         caller_auth=_caller_auth_for_token(caller, None if minted_by == "no stored key" else stored),
         key=None if minted_by == "no stored key" else "caller-key-hash",
     )
-    restored: Final = await _caller_auth_from_token(_decode_realtime_token_payload(token), "owner-1", None)
+    restored: Final = await _caller_auth_from_token(
+        _decode_realtime_token_payload(token), "owner-1", None, Request({"type": "http"})
+    )
 
     assert restored is not None
     assert (
