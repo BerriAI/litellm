@@ -1934,8 +1934,10 @@ def _anthropic_proxy_error_sse_frame(proxy_exc: ProxyException) -> AnthropicErro
     )
 
 
-def _anthropic_refusal_sse_frame(refusal: HTTPException) -> AnthropicErrorSseFrame:
-    return _anthropic_proxy_error_sse_frame(proxy_exception_from_http_exception(refusal, {}))
+def _anthropic_refusal_sse_frame(failure: BaseException) -> AnthropicErrorSseFrame | None:
+    if not isinstance(failure, HTTPException):
+        return None
+    return _anthropic_proxy_error_sse_frame(proxy_exception_from_http_exception(failure, {}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -6420,7 +6422,7 @@ class ProxyBaseLLMRequestProcessing:
                 serialize_refusal_after_output=True,
             ),
             ping_interval_seconds=keepalive_ping_interval_seconds,
-            refusal_frame_after_start=_anthropic_refusal_sse_frame,
+            error_frame_after_start=_anthropic_refusal_sse_frame,
         )
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)
