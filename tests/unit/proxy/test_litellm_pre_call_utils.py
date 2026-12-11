@@ -13941,30 +13941,20 @@ def _claude_code_request() -> Request:
         ),
         (("LITELLM_AI_TOOL:cursor:team:platform",), ["mine"]),
         ((), ["mine"]),
-        (
-            RuntimeError("tag lookup failed"),
-            [
-                "mine",
-                "LITELLM_AI_TOOL:claude-code:team:platform",
-                "LITELLM_AI_TOOL:claude-code:team:platform:user:alice",
-            ],
-        ),
     ],
 )
-async def test_only_ai_tool_tags_with_a_tag_row_reach_the_tag_budget_gate_unless_the_lookup_fails(
-    configured: tuple[str, ...] | Exception, stamped: list[str]
+async def test_only_ai_tool_tags_with_a_tag_row_reach_the_tag_budget_gate(
+    configured: tuple[str, ...], stamped: list[str]
 ) -> None:
     from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
     request: Final = _claude_code_request()
     request_data: Final[dict[str, object]] = {"model": "gpt-5", "metadata": {"tags": ["mine"]}}
 
-    async def tag_rows(tag_names: tuple[str, ...], **_: object) -> dict[str, object] | Exception:
-        if isinstance(configured, Exception):
-            return configured
+    async def tag_rows(tag_names: tuple[str, ...], **_: object) -> dict[str, object]:
         return {name: object() for name in tag_names if name in configured}
 
-    with patch("litellm.proxy.auth.auth_checks.read_tag_objects_batch", side_effect=tag_rows):
+    with patch("litellm.proxy.auth.auth_checks.get_tag_objects_batch", side_effect=tag_rows):
         await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
             request=request,
             request_data=request_data,
@@ -13993,7 +13983,7 @@ async def test_ai_tool_budget_tags_are_not_mistaken_for_caller_tags_when_client_
     async def tag_rows(tag_names: tuple[str, ...], **_: object) -> dict[str, object]:
         return {name: object() for name in tag_names if name == team_tag}
 
-    with patch("litellm.proxy.auth.auth_checks.read_tag_objects_batch", side_effect=tag_rows):
+    with patch("litellm.proxy.auth.auth_checks.get_tag_objects_batch", side_effect=tag_rows):
         await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
             request=request,
             request_data=request_data,
@@ -14009,3 +13999,19 @@ async def test_ai_tool_budget_tags_are_not_mistaken_for_caller_tags_when_client_
             _reject_clientside_metadata_tags_check(settings, request_data, "/v1/chat/completions", request)
     else:
         _reject_clientside_metadata_tags_check(settings, request_data, "/v1/chat/completions", request)
+
+
+def test_a_reserved_tag_on_a_key_never_reaches_the_tag_budget_gate() -> None:
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    request_data: Final[dict[str, object]] = {"model": "gpt-5", "metadata": {"tags": ["mine"]}}
+
+    LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed",
+            metadata={"tags": ["LITELLM_AI_TOOL:claude-code:team:platform", "LITELLM_REGION_EU", "env:prod"]},
+        ),
+    )
+
+    assert request_data["metadata"] == {"tags": ["mine", "LITELLM_REGION_EU", "env:prod"]}

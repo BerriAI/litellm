@@ -3153,8 +3153,11 @@ class LiteLLMProxyRequestSetup:
         if not key_metadata:
             return
 
-        key_tags: Final = key_metadata.get("tags")
-        if not key_tags or not isinstance(key_tags, list):
+        raw_key_tags: Final = key_metadata.get("tags")
+        if not isinstance(raw_key_tags, list):
+            return
+        key_tags: Final = [tag for tag in _OBJECT_LIST_ADAPTER.validate_python(raw_key_tags) if not is_system_tag(tag)]
+        if not key_tags:
             return
 
         _metadata_variable_name: Final = get_metadata_variable_name_from_kwargs(request_data)
@@ -3221,7 +3224,7 @@ class LiteLLMProxyRequestSetup:
         prisma_client: "PrismaClient | None",
         user_api_key_cache: "UserApiKeyCache",
     ) -> None:
-        from litellm.proxy.auth.auth_checks import read_tag_objects_batch
+        from litellm.proxy.auth.auth_checks import get_tag_objects_batch
 
         candidates: Final = ai_tool_budget_tags(
             request.headers.get("user-agent") if "headers" in request.scope else None,
@@ -3230,12 +3233,10 @@ class LiteLLMProxyRequestSetup:
         )
         if not candidates or prisma_client is None:
             return
-        configured: Final = await read_tag_objects_batch(
+        configured: Final = await get_tag_objects_batch(
             tag_names=candidates, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
         )
-        tags: Final = (
-            candidates if isinstance(configured, Exception) else tuple(tag for tag in candidates if tag in configured)
-        )
+        tags: Final = tuple(tag for tag in candidates if tag in configured)
         request.state.litellm_ai_tool_budget_tags = tags  # rebind-ok: add_litellm_data_to_request re-adds these
         if tags:
             if not isinstance(getattr(request.state, "litellm_baggage_client_metadata_tags", None), bool):
