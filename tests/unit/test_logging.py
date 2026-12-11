@@ -1195,8 +1195,8 @@ def test_stamped_record_is_not_scanned_again(monkeypatch):
 
 
 def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
-    """The stamp is a private sentinel, so a caller passing extra={"litellm_redacted": True}
-    still gets the full scrub, and only the filter's own stamp lets a later pass skip it."""
+    """The filter tracks scrubbed records itself, so a caller passing extra={"litellm_redacted": True}
+    still gets the full scrub, and only the filter's own pass lets a later one skip it."""
     counting = _CountingPattern(secret_redaction._SECRET_RE)
     monkeypatch.setenv("LITELLM_RUST", "0")
     monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
@@ -1209,6 +1209,23 @@ def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
     assert counting.calls == 1
 
     assert SecretRedactionFilter().filter(record) is True
+    assert counting.calls == 1
+
+
+def test_scrubbed_record_gains_no_attribute_for_other_handlers_to_export(monkeypatch):
+    """Handlers outside litellm, such as OpenTelemetry's LoggingHandler, export every extra record
+    attribute as log data, so scrubbing must not add one, and the later pass still skips the rescan."""
+    counting = _CountingPattern(secret_redaction._SECRET_RE)
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _make_record(logging.INFO, "Application startup complete.")
+    attributes_before = set(vars(record))
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert set(vars(record)) == attributes_before
     assert counting.calls == 1
 
 
