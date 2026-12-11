@@ -1,13 +1,22 @@
+import base64
 import dataclasses
+import hashlib
 import json
+import secrets
 import threading
+import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import jwt
 
-from tests.integration._support.client import Gateway, eventually
+from tests.integration._support.client import Gateway, Scenario, eventually
+from tests.integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_calls
+from tests.integration._support.oauth_server import oauth_server
 from tests.integration._support.openai_wire import chat_reply
 from tests.integration._support.wire import Reply, Request, wire_server
 
@@ -15,6 +24,8 @@ HELD_REPLY_SECONDS: Final = 30
 HOLD: Final = "hold this call open"
 FAIL: Final = "fail this call"
 QUICK: Final = "answer this call"
+HELD_TOOL_SECONDS: Final = 15
+CLIENT_REDIRECT: Final = "http://127.0.0.1:9/cb"
 
 
 def _provider(release: threading.Event) -> Callable[[Request], Reply]:
@@ -135,3 +146,101 @@ def test_user_slot_is_freed_after_the_client_drops_a_stream(gateway: Gateway) ->
             eventually(lambda: _status(gateway, model, key), lambda status: status == 200, seconds=30)
         finally:
             release.set()
+
+
+def _signed_in_browser(gateway: Gateway, scenario: Scenario, user_id: str) -> httpx.Client:
+    claims: Final = {
+        "user_id": user_id,
+        "key": scenario.key(user_id=user_id, duration="10m"),
+        "login_method": "username_password",
+        "exp": int(time.time()) + 600,
+    }
+    return httpx.Client(
+        base_url=str(gateway.client.base_url),
+        cookies={"token": jwt.encode(claims, gateway.key, algorithm="HS256")},
+        trust_env=False,
+    )
+
+
+def _dcr_login_envelope(gateway: Gateway, scenario: Scenario, alias: str, user_id: str) -> str:
+    verifier: Final = secrets.token_urlsafe(48)
+    challenge: Final = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    with _signed_in_browser(gateway, scenario, user_id) as browser:
+        started: Final = browser.get(
+            f"/{alias}/authorize",
+            params={
+                "client_id": "desktop-client",
+                "redirect_uri": CLIENT_REDIRECT,
+                "response_type": "code",
+                "state": "client-state",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            },
+        )
+        assert started.status_code in (302, 307), started.text
+        consent: Final = httpx.get(started.headers["location"], follow_redirects=False, trust_env=False)
+        assert consent.status_code == 302, consent.text
+        returned: Final = browser.get(
+            consent.headers["location"].removeprefix(str(gateway.client.base_url).rstrip("/")),
+            cookies=started.cookies,
+        )
+    assert returned.status_code == 302, returned.text
+    assert returned.headers["location"].startswith(CLIENT_REDIRECT), returned.headers["location"]
+    redeemed: Final = gateway.client.post(
+        f"/{alias}/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": parse_qs(urlsplit(returned.headers["location"]).query)["code"][0],
+            "code_verifier": verifier,
+            "client_id": "desktop-client",
+            "redirect_uri": CLIENT_REDIRECT,
+        },
+    )
+    assert redeemed.status_code == 200, redeemed.text
+    envelope: Final = redeemed.json()["access_token"]
+    assert isinstance(envelope, str)
+    return envelope
+
+
+def test_user_cap_holds_a_dcr_login_to_one_mcp_tool_call_at_a_time(gateway: Gateway) -> None:
+    started: Final = threading.Event()
+    with (
+        mcp_peer(rich=True, on_slow=started.set) as peer,
+        oauth_server() as auth,
+        gateway.scenario() as scenario,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        alias: Final = "ucap" + uuid.uuid4().hex[:8]
+        register_mcp(
+            scenario,
+            peer,
+            alias,
+            auth_type="oauth_delegate",
+            dcr_bridge=True,
+            allow_all_keys=True,
+            issuer=auth.issuer,
+            authorization_url=auth.issuer + "/authorize",
+            token_url=auth.issuer + "/token",
+            credentials={"client_id": "gateway-client", "client_secret": "gateway-secret"},
+        )
+        user: Final = scenario.user(max_parallel_requests=1)
+        caller: Final = McpCaller(
+            gateway,
+            None,
+            "server_mcp",
+            alias,
+            headers={"Authorization": f"Bearer {_dcr_login_envelope(gateway, scenario, alias, user)}"},
+        )
+        assert caller.initialize().ok
+        held: Final = pool.submit(caller.call, f"{alias}-slow", {"seconds": HELD_TOOL_SECONDS})
+        assert started.wait(timeout=30), "the held tool call never reached the MCP server"
+        assert len(tool_calls(peer.drain())) == 1
+        refused: Final = caller.call(f"{alias}-add", {"a": 2, "b": 3})
+        assert refused.status == 200, refused.raw
+        assert "max_parallel_requests" in (refused.error or ""), refused.raw
+        assert tool_calls(peer.drain()) == (), "the refused call must not reach the MCP server"
+        assert held.result().ok
+        served: Final = eventually(
+            lambda: caller.call(f"{alias}-add", {"a": 2, "b": 3}), lambda outcome: outcome.ok, seconds=30
+        )
+        assert served.text == "5", served.raw
