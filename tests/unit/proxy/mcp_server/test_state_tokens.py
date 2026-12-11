@@ -2,9 +2,16 @@ import base64
 from typing import Final
 
 import pytest
+from pydantic import JsonValue
 
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
-from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
+from litellm.proxy.mcp_server.state_tokens import (
+    OpenedState,
+    StateTokenError,
+    open_sealed_state,
+    open_state,
+    seal_state,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -13,7 +20,7 @@ def state_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_state_is_portable_repeatable_and_preserves_json() -> None:
-    value: Final = {"caller": "user-a", "upstream": {"cursor": "opaque+/=", "offset": 3}, "revision": "r1"}
+    value: Final[JsonValue] = {"caller": "user-a", "upstream": {"cursor": "opaque+/=", "offset": 3}, "revision": "r1"}
     sealed: Final = seal_state(value, purpose="pagination", expires_at=200, now=100)
     assert isinstance(sealed, Ok)
     assert open_state(sealed.ok, purpose="pagination", now=150) == Ok(value)
@@ -61,6 +68,14 @@ def test_state_expires_at_the_deadline(now: int) -> None:
     assert isinstance(sealed, Ok)
     assert open_state(sealed.ok, purpose="pagination", now=now) == Error(StateTokenError.EXPIRED)
     assert seal_state("private", purpose="pagination", expires_at=200, now=now) == Error(StateTokenError.EXPIRED)
+
+
+def test_open_sealed_state_returns_expired_envelope_without_changing_open_state() -> None:
+    value: Final[JsonValue] = {"cursor": "upstream-42"}
+    sealed: Final = seal_state(value, purpose="pagination", expires_at=200, now=100)
+    assert isinstance(sealed, Ok)
+    assert open_sealed_state(sealed.ok, purpose="pagination") == Ok(OpenedState(expires_at=200, value=value))
+    assert open_state(sealed.ok, purpose="pagination", now=200) == Error(StateTokenError.EXPIRED)
 
 
 def test_altered_ciphertext_is_rejected() -> None:
