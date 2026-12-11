@@ -421,12 +421,6 @@ impl Settings {
             Err(invalid_region(&region))
         }
     }
-
-    pub fn url_region(&self) -> String {
-        self.region_name
-            .as_ref()
-            .map_or_else(|| "None".to_owned(), loaded_str)
-    }
 }
 
 fn invalid_region(region: &str) -> String {

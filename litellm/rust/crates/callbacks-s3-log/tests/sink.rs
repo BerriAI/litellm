@@ -633,6 +633,55 @@ async fn a_region_param_wins_over_the_constructor_region() {
     );
 }
 
+#[rstest]
+#[case::param(json!({"s3_aws_session_token": "session"}), Some("ap-south-1"), Some("/us-east-1/"))]
+#[case::environment(json!({"s3_region_name": null, "s3_aws_session_token": "session"}), Some("ap-south-1"), Some("/ap-south-1/"))]
+#[case::default(json!({"s3_region_name": null, "s3_aws_session_token": "session"}), None, Some("/us-west-2/"))]
+#[case::invalid(json!({"s3_region_name": null, "s3_aws_session_token": "session"}), Some("Ap_South"), None)]
+#[tokio::test]
+async fn a_download_signs_with_the_region_its_upload_signed_with(
+    #[case] extra: Value,
+    #[case] region: Option<&str>,
+    #[case] scope: Option<&str>,
+) {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"id\": \"a\"}"))
+        .mount(&server)
+        .await;
+    let (sink, host) = sink_from(&server, extra, Constants::default(), false, region);
+    submit(&sink, event(&host, "a", "{}")).await;
+    sink.flush().await;
+    let downloaded = sink.download(DAY_KEY).await;
+
+    let signed: Vec<(String, bool)> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            (
+                request.method.to_string(),
+                header(request, "authorization").is_some_and(|authorization| {
+                    scope.is_some_and(|scope| authorization.contains(scope))
+                }),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, bool)> = scope
+        .map(|_| vec![("PUT".to_owned(), true), ("GET".to_owned(), true)])
+        .unwrap_or_default();
+    assert_eq!(signed, expected);
+    assert_eq!(
+        downloaded.as_deref(),
+        scope.map(|_| b"{\"id\": \"a\"}".as_slice())
+    );
+}
+
 const HOUR_KEY: &str = "base/2026-11-13/09/time-09-05-07-000042_a.json";
 const DAY_KEY: &str = "base/2026-11-13/time-09-05-07-000042_a.json";
 

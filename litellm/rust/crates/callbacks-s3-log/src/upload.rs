@@ -245,16 +245,19 @@ impl Uploader {
             .await;
     }
 
+    fn region(&self) -> Result<String, String> {
+        self.settings
+            .signing_region(|| Ok(self.environment_region.clone()))
+    }
+
     async fn attempt(
         &self,
         url: &str,
+        region: &str,
         headers: &[(String, String)],
         body: &Bytes,
     ) -> Result<Attempt, String> {
         let credentials = self.resolve_credentials().await?;
-        let region = self
-            .settings
-            .signing_region(|| Ok(self.environment_region.clone()))?;
         let put = || {
             send(
                 &self.client,
@@ -263,7 +266,7 @@ impl Uploader {
                     url,
                     headers,
                     body: body.clone(),
-                    region: &region,
+                    region,
                     credentials: &credentials,
                     time: (self.clock)(),
                     read_timeout: Some(self.settings.attempt_timeout),
@@ -304,11 +307,18 @@ impl Uploader {
         limiter: &Limiter,
         in_flush: bool,
     ) -> Outcome {
-        let url = object_url(&self.settings, &object.key);
+        let region = match self.region() {
+            Ok(region) => region,
+            Err(error) => {
+                tracing::error!("Error uploading to s3: {error}");
+                return Outcome::Retry;
+            }
+        };
+        let url = object_url(&self.settings, &region, &object.key);
         let headers = self.headers(object, body);
         let mut attempt_number = 0;
         let last = loop {
-            let attempt = match self.attempt(&url, &headers, body).await {
+            let attempt = match self.attempt(&url, &region, &headers, body).await {
                 Ok(attempt) => attempt,
                 Err(error) => {
                     tracing::error!("Error uploading to s3: {error}");
@@ -380,21 +390,19 @@ impl Uploader {
                 return None;
             }
         };
-        let Some(region) = self
-            .settings
-            .region_name
-            .as_ref()
-            .map(litellm_python_compat::json::loaded_str)
-        else {
-            tracing::error!("Error downloading from S3: no s3_region_name to sign with");
-            return None;
+        let region = match self.region() {
+            Ok(region) => region,
+            Err(error) => {
+                tracing::error!("Error downloading from S3: {error}");
+                return None;
+            }
         };
         let headers = [("x-amz-content-sha256".to_owned(), EMPTY_SHA256.to_owned())];
         let reply = send(
             &self.download_client,
             SignedRequest {
                 method: Method::GET,
-                url: &object_url(&self.settings, key),
+                url: &object_url(&self.settings, &region, key),
                 headers: &headers,
                 body: Bytes::new(),
                 region: &region,
