@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { clearTokenCookies, getCookie, storeLoginToken } from "./cookieUtils";
+import { clearTokenCookies, getCookie, getCookieFromDocument, storeLoginToken } from "./cookieUtils";
 import { getToken, setToken } from "./mcpTokenStore";
+import { adoptWorkerSelection } from "./workerSessions";
+
+const getWorkersForLogout = vi.hoisted(() => vi.fn());
+vi.mock("@/components/networking", () => ({ getWorkersForLogout }));
 
 describe("cookieUtils", () => {
   beforeEach(() => {
@@ -10,6 +14,8 @@ describe("cookieUtils", () => {
       document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/");
     });
     sessionStorage.clear();
+    adoptWorkerSelection();
+    localStorage.clear();
 
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
@@ -136,6 +142,77 @@ describe("cookieUtils", () => {
   });
 
   describe("storeLoginToken", () => {
+    it.each([
+      { scenario: "different key", discoveredId: "a" },
+      { scenario: "same token", discoveredId: "a" },
+      { scenario: "same key", discoveredId: "a" },
+      { scenario: "different URL", discoveredId: "a" },
+      { scenario: "registry unavailable", discoveredId: null },
+      { scenario: "worker moved", discoveredId: "a", discoveredUrl: "https://moved.example" },
+      { scenario: "different worker at old URL", discoveredId: "b" },
+    ])("replaces a retained worker session ($scenario)", async ({ scenario, discoveredId, discoveredUrl }) => {
+      const url = "https://worker.example";
+      const worker = { id: "a", url };
+      getWorkersForLogout
+        .mockReset()
+        .mockResolvedValue(discoveredId ? [{ worker_id: discoveredId, url: discoveredUrl ?? url }] : null);
+      const jwt = (key: string, nonce: number) => ["e30", btoa(JSON.stringify({ key, nonce })), "signature"].join(".");
+      const previous = jwt("old-key", 1);
+      const next = scenario === "same token" ? previous : jwt(scenario === "same key" ? "old-key" : "new-key", 2);
+      const previousUrl = scenario === "different URL" ? "https://old.example" : url;
+      sessionStorage.setItem("litellm_worker_sessions", JSON.stringify({ a: { url: previousUrl, token: previous } }));
+      sessionStorage.setItem("litellm_selected_worker_id", worker.id);
+      sessionStorage.setItem("litellm_worker_url", url);
+      adoptWorkerSelection();
+      const fetchWorker = vi.fn(async () => Response.json({}, { status: 503 }));
+      vi.stubGlobal("fetch", fetchWorker);
+      try {
+        await storeLoginToken(next, worker);
+
+        expect(getCookie("token")).toBe(next);
+        const needsDiscovery = !["same token", "same key", "different URL"].includes(scenario);
+        expect(getWorkersForLogout).toHaveBeenCalledTimes(needsDiscovery ? 1 : 0);
+        if (scenario === "different key") {
+          const options = {
+            method: "POST",
+            headers: expect.objectContaining({ Authorization: ["Bearer", "old-key"].join(" ") }),
+            credentials: "omit",
+            redirect: "error",
+          };
+          expect(fetchWorker).toHaveBeenCalledExactlyOnceWith(
+            `${url}/session/logout`,
+            expect.objectContaining(options),
+          );
+        } else {
+          expect(fetchWorker).not.toHaveBeenCalled();
+        }
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+    it("does not expose a worker token in cookies or when a different worker is active", () => {
+      document.cookie = "token=control-plane-token; path=/";
+      sessionStorage.setItem("litellm_selected_worker_id", "a");
+      sessionStorage.setItem("litellm_worker_url", "https://a.example");
+      adoptWorkerSelection();
+      storeLoginToken("worker-a-token", { id: "a", url: "https://a.example" });
+      expect(getCookie("token")).toBe("worker-a-token");
+      expect(document.cookie).toBe("token=control-plane-token");
+
+      sessionStorage.setItem("litellm_worker_url", "https://b.example");
+      expect(getCookie("token")).toBeNull();
+    });
+
+    it("ignores a late login response for another worker registered at the same URL", () => {
+      const url = "https://worker.example";
+      sessionStorage.setItem("litellm_selected_worker_id", "b");
+      sessionStorage.setItem("litellm_worker_url", url);
+      adoptWorkerSelection();
+      storeLoginToken("worker-a-token", { id: "a", url });
+      expect(getCookie("token")).toBeNull();
+      expect(sessionStorage.getItem("litellm_worker_sessions")).toBeNull();
+    });
+
     it("should store the token in sessionStorage", () => {
       storeLoginToken("my-jwt-token");
       expect(sessionStorage.getItem("token")).toBe("my-jwt-token");
@@ -200,6 +277,57 @@ describe("cookieUtils", () => {
   });
 
   describe("getCookie", () => {
+    it.each([getCookie, getCookieFromDocument])(
+      "keeps the control-plane cookie when legacy storage is inaccessible",
+      (readToken) => {
+        const token = "current-control-plane-session";
+        document.cookie = `token=${token}; path=/`;
+        sessionStorage.setItem("token", token);
+        const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+          throw new DOMException("Access to storage denied", "SecurityError");
+        });
+        try {
+          expect(readToken("token")).toBe(token);
+          expect(document.cookie).toContain(`token=${token}`);
+          expect(sessionStorage.getItem("token")).toBe(token);
+        } finally {
+          storage.mockRestore();
+        }
+      },
+    );
+
+    it("discards a legacy fallback in a second tab without clearing a new control-plane cookie", () => {
+      localStorage.setItem("litellm_worker_url", "https://legacy.example");
+      expect(getCookie("token")).toBeNull();
+
+      sessionStorage.clear();
+      sessionStorage.setItem("token", "legacy-worker-session");
+      document.cookie = "token=current-control-plane-session; path=/";
+
+      expect(getCookie("token")).toBe("current-control-plane-session");
+      expect(sessionStorage.getItem("token")).toBeNull();
+    });
+
+    it.each([getCookie, getCookieFromDocument])(
+      "discards legacy worker credentials before reading an unscoped token",
+      (readToken) => {
+        localStorage.setItem("litellm_selected_worker_id", "legacy");
+        localStorage.setItem("litellm_worker_url", "https://legacy.example");
+        document.cookie = "token=legacy-worker-session; path=/";
+        sessionStorage.setItem("token", "legacy-worker-session");
+        try {
+          expect(readToken("token")).toBeNull();
+          expect(document.cookie).not.toContain("token=");
+          expect(sessionStorage.getItem("token")).toBeNull();
+          expect(localStorage.getItem("litellm_selected_worker_id")).toBeNull();
+          expect(localStorage.getItem("litellm_worker_url")).toBeNull();
+        } finally {
+          localStorage.removeItem("litellm_selected_worker_id");
+          localStorage.removeItem("litellm_worker_url");
+        }
+      },
+    );
+
     it("should return cookie value when it exists", () => {
       document.cookie = "token=my-test-token; path=/";
       expect(getCookie("token")).toBe("my-test-token");

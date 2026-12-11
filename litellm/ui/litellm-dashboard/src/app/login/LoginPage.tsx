@@ -7,7 +7,7 @@ import {
   exchangeLoginCode,
   getProxyBaseUrl,
   getRuntimeBackendBaseUrl,
-  switchToWorkerUrl,
+  type LiteLLMWellKnownUiConfig,
 } from "@/components/networking";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { PasswordInput } from "@/components/shared/PasswordInput";
@@ -20,12 +20,25 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { toast } from "@/lib/toast";
 import { clearTokenCookies, getCookieFromDocument } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
+import { showPendingLogoutNotice } from "@/utils/logoutNotice";
 import { consumeReturnUrl, getLoginUrl, getReturnUrl, isValidReturnUrl } from "@/utils/returnUrlUtils";
 import { navigateToUiPage } from "@/utils/uiNavigation";
+import {
+  clearActiveWorkerSession,
+  getActiveWorkerToken,
+  isSelectedWorker,
+  isWorkerRouteInvalidated,
+  readWorkerStorage,
+  SELECTED_WORKER_KEY,
+  WORKER_URL_KEY,
+  workerSessionRequest,
+} from "@/utils/workerSessions";
 import { CircleAlert, Info, TriangleAlert, X } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { parseAsString, useQueryStates } from "nuqs";
+import { type MutableRefObject, Suspense, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { useWorker } from "@/hooks/useWorker";
@@ -92,29 +105,183 @@ function SsoEnabledNotice() {
   );
 }
 
+function hasUnresolvedWorkerSelection(selectedWorkerId: string | null, workers: { worker_id: string }[]): boolean {
+  const hasWorkerBinding = Boolean(selectedWorkerId || readWorkerStorage(WORKER_URL_KEY));
+  return hasWorkerBinding && !workers.some((w) => w.worker_id === selectedWorkerId);
+}
+
+const loginQueryParsers = { code: parseAsString, worker: parseAsString };
+
+function discardRemovedWorkerHint(
+  params: URLSearchParams,
+  config: LiteLLMWellKnownUiConfig | undefined,
+  discoverySucceeded: boolean,
+  clearWorker: () => void,
+): boolean {
+  if (!discoverySucceeded || !config) return false;
+  const requestedWorkerId = params.get("worker") ?? readWorkerStorage(SELECTED_WORKER_KEY);
+  if (!requestedWorkerId || config.workers?.some((w) => w.worker_id === requestedWorkerId)) return false;
+  if (params.has("worker")) clearWorker();
+  return true;
+}
+
+interface HandleSsoCallbackOptions {
+  params: URLSearchParams;
+  uiConfig: LiteLLMWellKnownUiConfig | undefined;
+  clearLoginParams: (patch: { code: null; worker?: null }) => Promise<URLSearchParams>;
+  clearSelectedWorker: () => void;
+  disconnectFromWorker: () => void;
+  onExchangeError: (message: string) => void;
+  stopLoading: () => void;
+  exchangingSsoCodeRef: MutableRefObject<string | null>;
+}
+
+function isRegisteredControlPlaneWorker(
+  uiConfig: LiteLLMWellKnownUiConfig | undefined,
+  workerId: string | null,
+): boolean {
+  return Boolean(
+    uiConfig?.is_control_plane && workerId && uiConfig.workers?.some((entry) => entry.worker_id === workerId),
+  );
+}
+
+function resetRejectedWorkerSsoCallback(options: HandleSsoCallbackOptions, workerId: string | null): void {
+  const { params, uiConfig, clearLoginParams, clearSelectedWorker, disconnectFromWorker } = options;
+  const workerStillRegistered = isRegisteredControlPlaneWorker(uiConfig, params.get("worker") ?? workerId);
+  disconnectFromWorker();
+  if (!workerStillRegistered) {
+    clearSelectedWorker();
+  }
+  void clearLoginParams(!workerStillRegistered && params.has("worker") ? { code: null, worker: null } : { code: null });
+}
+
+function handleSsoCallback(options: HandleSsoCallbackOptions): boolean {
+  const { params, uiConfig, clearLoginParams, onExchangeError, stopLoading, exchangingSsoCodeRef } = options;
+  if (exchangingSsoCodeRef.current) {
+    return true;
+  }
+  const rawSsoCode = params.get("code");
+  const ssoCode = rawSsoCode && /^[a-zA-Z0-9._~+/=-]+$/.test(rawSsoCode) ? rawSsoCode : null;
+  if (!ssoCode) {
+    return false;
+  }
+  const workerId = readWorkerStorage(SELECTED_WORKER_KEY);
+  const workerUrl = readWorkerStorage(WORKER_URL_KEY);
+  const hasWorkerContext = Boolean(workerId || workerUrl || params.has("worker"));
+  const worker = workerId ? uiConfig?.workers?.find((entry) => entry.worker_id === workerId) : undefined;
+  if (hasWorkerContext && !uiConfig) {
+    toast.error(i18n.t("toast.titles.serviceUnavailable"));
+    stopLoading();
+    return true;
+  }
+  const hasValidWorkerTarget = Boolean(uiConfig?.is_control_plane && worker && worker.url === workerUrl);
+  if (hasWorkerContext && !hasValidWorkerTarget) {
+    resetRejectedWorkerSsoCallback(options, workerId);
+    toast.error(i18n.t("toast.titles.serviceUnavailable"));
+    stopLoading();
+    return true;
+  }
+  exchangingSsoCodeRef.current = ssoCode;
+  void clearLoginParams({ code: null })
+    .then(() => exchangeLoginCode(ssoCode, worker?.url ?? null))
+    .then(() => {
+      if (worker && !isSelectedWorker(worker.worker_id, worker.url)) {
+        exchangingSsoCodeRef.current = null;
+        stopLoading();
+        return;
+      }
+      window.location.replace("/ui/?login=success");
+    })
+    .catch((err: unknown) => {
+      exchangingSsoCodeRef.current = null;
+      const message = err instanceof Error && err.message ? err.message : i18n.t("toast.titles.serviceUnavailable");
+      onExchangeError(message);
+      toast.error(message);
+      stopLoading();
+    });
+  return true;
+}
+
+function getValidStoredWorkerId(config: LiteLLMWellKnownUiConfig | undefined): string | null {
+  if (!config?.is_control_plane) return null;
+  const storedId = readWorkerStorage(SELECTED_WORKER_KEY);
+  const storedUrl = readWorkerStorage(WORKER_URL_KEY);
+  if (!storedId || !storedUrl) return null;
+  return config.workers?.some((w) => w.worker_id === storedId && w.url === storedUrl) ? storedId : null;
+}
+
+async function validateExistingWorkerSession(
+  workerId: string | null,
+  session: { url: string; token: string },
+  isActive: () => boolean,
+  stopLoading: () => void,
+): Promise<void> {
+  const status = await workerSessionRequest(session, "validate");
+  if (!isActive() || !isSelectedWorker(workerId, session.url)) return;
+  if (status === "valid") {
+    navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? "/ui", true);
+    return;
+  }
+  if (status === "rejected") {
+    clearActiveWorkerSession();
+  }
+  stopLoading();
+}
+
+function handleExistingSession(isActive: () => boolean, stopLoading: () => void): boolean {
+  const workerUrl = readWorkerStorage(WORKER_URL_KEY);
+  if (workerUrl) {
+    const workerToken = getActiveWorkerToken();
+    if (!workerToken || isJwtExpired(workerToken)) return false;
+    void validateExistingWorkerSession(
+      readWorkerStorage(SELECTED_WORKER_KEY),
+      { url: workerUrl, token: workerToken },
+      isActive,
+      stopLoading,
+    );
+    return true;
+  }
+  const rawToken = getCookieFromDocument("token");
+  if (!rawToken || isJwtExpired(rawToken)) return false;
+  navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? "/ui", true);
+  return true;
+}
+
+function getLoginAlertError(loginError: unknown, ssoError: string | null, hasUnresolvedWorker: boolean): string | null {
+  if (loginError instanceof Error) return loginError.message;
+  if (ssoError) return ssoError;
+  return hasUnresolvedWorker ? i18n.t("toast.titles.serviceUnavailable") : null;
+}
+
 function LoginPageContent() {
   const { t } = useTranslation();
+  useEffect(showPendingLogoutNotice, []);
+  const [, setLoginParams] = useQueryStates(loginQueryParsers);
   const [isLoading, setIsLoading] = useState(true);
-  const { data: uiConfig, isLoading: isConfigLoading } = useUIConfig();
+  const { data: uiConfig, isLoading: isConfigLoading, isSuccess: isConfigSuccess } = useUIConfig();
   const loginMutation = useLogin();
-  const { workers, selectWorker } = useWorker();
+  const { workers, selectWorker, disconnectFromWorker } = useWorker();
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
+  const [ssoError, setSsoError] = useState<string | null>(null);
+  const exchangingSsoCodeRef = useRef<string | null>(null);
   const workerFieldId = useId();
   const form = useZodForm(loginSchema, { defaultValues: { username: "", password: "" } });
 
   // Pre-select worker from URL param (e.g. /ui/login?worker=team-b)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const workerParam = params.get("worker");
+    const workerParam = params.get("worker") ?? readWorkerStorage(SELECTED_WORKER_KEY);
     if (workerParam) {
       setSelectedWorkerId(workerParam);
     }
   }, []);
 
   useEffect(() => {
-    if (isConfigLoading) {
+    if (isConfigLoading || isWorkerRouteInvalidated()) {
       return;
     }
+
+    let cancelled = false;
 
     // Check if admin UI is disabled
     if (uiConfig && uiConfig.admin_ui_disabled) {
@@ -122,40 +289,48 @@ function LoginPageContent() {
       return;
     }
 
-    // Cross-origin SSO: worker redirected back with a single-use code.
-    // Exchange it for the JWT via the worker's /v3/login/exchange endpoint.
     const params = new URLSearchParams(window.location.search);
-    const rawSsoCode = params.get("code");
-    // Validate the SSO code is a plausible OAuth authorization code (alphanumeric
-    // plus common URL-safe chars) so that arbitrary user input cannot trigger the
-    // exchange endpoint.
-    const ssoCode = rawSsoCode && /^[a-zA-Z0-9._~+/=-]+$/.test(rawSsoCode) ? rawSsoCode : null;
-    if (ssoCode) {
-      const rawWorkerUrl = localStorage.getItem("litellm_worker_url");
-      // Validate the stored worker URL: only allow http(s) URLs.
-      const workerUrl = rawWorkerUrl && /^https?:\/\/.+/.test(rawWorkerUrl) ? rawWorkerUrl : null;
-      exchangeLoginCode(ssoCode, workerUrl).then(() => {
-        params.delete("code");
-        const cleanSearch = params.toString();
-        window.history.replaceState(null, "", window.location.pathname + (cleanSearch ? `?${cleanSearch}` : ""));
-        window.location.replace("/ui/?login=success");
-      });
+    const ssoCallbackOptions: HandleSsoCallbackOptions = {
+      params,
+      uiConfig,
+      clearLoginParams: (patch) => setLoginParams(patch),
+      clearSelectedWorker: () => setSelectedWorkerId(null),
+      disconnectFromWorker,
+      onExchangeError: (message) => setSsoError(message),
+      stopLoading: () => setIsLoading(false),
+      exchangingSsoCodeRef,
+    };
+    if (handleSsoCallback(ssoCallbackOptions)) return;
+
+    if (discardRemovedWorkerHint(params, uiConfig, isConfigSuccess, () => void setLoginParams({ worker: null }))) {
+      const validStoredWorkerId = getValidStoredWorkerId(uiConfig);
+      if (validStoredWorkerId) {
+        setSelectedWorkerId(validStoredWorkerId);
+      } else {
+        disconnectFromWorker();
+        setSelectedWorkerId(null);
+      }
+      setIsLoading(false);
       return;
     }
 
     // If switching workers on a control plane, clear the old token and show login
     const switchingWorker = params.has("worker");
     if (switchingWorker && uiConfig?.is_control_plane) {
-      clearTokenCookies();
+      clearTokenCookies(true);
       setIsLoading(false);
       return;
     }
 
-    const rawToken = getCookieFromDocument("token");
-    if (rawToken && !isJwtExpired(rawToken)) {
-      // User already logged in - redirect to return URL or default
-      navigateToUiPage(consumeReturnUrl(getRuntimeBackendBaseUrl()) ?? "/ui", true);
-      return;
+    if (
+      handleExistingSession(
+        () => !cancelled,
+        () => setIsLoading(false),
+      )
+    ) {
+      return () => {
+        cancelled = true;
+      };
     }
 
     if (uiConfig && uiConfig.auto_redirect_to_sso) {
@@ -170,22 +345,25 @@ function LoginPageContent() {
     }
 
     setIsLoading(false);
-  }, [isConfigLoading, uiConfig]);
+  }, [disconnectFromWorker, isConfigLoading, isConfigSuccess, setLoginParams, uiConfig]);
 
   const handleSubmit = ({ username, password }: LoginFormValues) => {
+    setSsoError(null);
     // If a worker is selected, point proxyBaseUrl at it before login
     const selectedWorker = workers.find((w) => w.worker_id === selectedWorkerId);
     if (selectedWorker) {
-      switchToWorkerUrl(selectedWorker.url);
+      selectWorker(selectedWorker.worker_id);
+    } else if (hasUnresolvedWorker) {
+      toast.error(t("toast.titles.serviceUnavailable"));
+      return;
     }
 
     loginMutation.mutate(
       { username, password, useV3: !!selectedWorker },
       {
         onSuccess: (data) => {
-          // Update the worker context with the selected worker
           if (selectedWorker) {
-            selectWorker(selectedWorker.worker_id);
+            if (!isSelectedWorker(selectedWorker.worker_id, selectedWorker.url)) return;
             // Stay on the CP's UI — proxyBaseUrl already points at the worker
             navigateToUiPage("/ui/?login=success");
           } else {
@@ -195,16 +373,17 @@ function LoginPageContent() {
         },
         onError: () => {
           // Reset proxyBaseUrl on login failure
-          if (selectedWorker) {
-            switchToWorkerUrl(null);
+          if (selectedWorker && isSelectedWorker(selectedWorker.worker_id, selectedWorker.url)) {
+            disconnectFromWorker();
           }
         },
       },
     );
   };
 
-  const error = loginMutation.error instanceof Error ? loginMutation.error.message : null;
   const isLoginLoading = loginMutation.isPending;
+  const hasUnresolvedWorker = hasUnresolvedWorkerSelection(selectedWorkerId, workers);
+  const alertError = getLoginAlertError(loginMutation.error, ssoError, hasUnresolvedWorker);
 
   if (isConfigLoading || isLoading) {
     return <LoadingScreen />;
@@ -277,10 +456,10 @@ function LoginPageContent() {
                 </Alert>
               )}
 
-              {error && (
+              {alertError && (
                 <Alert variant="error">
                   <CircleAlert />
-                  <AlertTitle>{error}</AlertTitle>
+                  <AlertTitle>{alertError}</AlertTitle>
                 </Alert>
               )}
 
@@ -334,7 +513,7 @@ function LoginPageContent() {
                     )}
                   </FormField>
 
-                  <Button type="submit" size="lg" disabled={isLoginLoading} className="w-full">
+                  <Button type="submit" size="lg" disabled={isLoginLoading || hasUnresolvedWorker} className="w-full">
                     {isLoginLoading && (
                       <UiLoadingSpinner className="size-4" role="img" aria-label={t("login.form.loading")} />
                     )}
@@ -355,14 +534,10 @@ function LoginPageContent() {
                       type="button"
                       variant="outline"
                       size="lg"
-                      disabled={isLoginLoading || (!!selectedWorkerId && workers.length === 0)}
+                      disabled={isLoginLoading || hasUnresolvedWorker}
                       onClick={() => {
                         const selectedWorker = workers.find((w) => w.worker_id === selectedWorkerId);
-                        if (selectedWorker) {
-                          // Store worker selection so useWorker hook restores it after redirect
-                          localStorage.setItem("litellm_selected_worker_id", selectedWorkerId!);
-                          switchToWorkerUrl(selectedWorker.url);
-                        }
+                        if (selectedWorker) selectWorker(selectedWorker.worker_id);
                         // SSO on the worker (or this instance if no worker), always
                         // include return_to so the callback redirects back here
                         const ssoBase = selectedWorker?.url ?? getProxyBaseUrl();
@@ -386,5 +561,9 @@ function LoginPageContent() {
 }
 
 export default function LoginPage() {
-  return <LoginPageContent />;
+  return (
+    <Suspense>
+      <LoginPageContent />
+    </Suspense>
+  );
 }

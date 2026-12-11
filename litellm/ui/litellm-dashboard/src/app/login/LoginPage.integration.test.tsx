@@ -1,7 +1,7 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderWithProviders, testQueryClient } from "@/../tests/test-utils";
 import LoginPage from "./LoginPage";
 
 const mockPush = vi.fn();
@@ -56,14 +56,7 @@ import { switchToWorkerUrl } from "@/components/networking";
 
 let WORKERS: { worker_id: string; name: string; url: string }[] = [];
 
-const renderLoginPage = () => {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <LoginPage />
-    </QueryClientProvider>,
-  );
-};
+const renderLoginPage = () => renderWithProviders(<LoginPage />, { searchParams: window.location.search });
 
 const setSearch = (search: string) => {
   Object.defineProperty(window, "location", {
@@ -76,8 +69,17 @@ const originalLocation = window.location;
 
 describe("LoginPage submit payload", () => {
   beforeEach(() => {
+    testQueryClient.clear();
     vi.clearAllMocks();
+    sessionStorage.clear();
     WORKERS = [];
+    mockSelectWorker.mockImplementation((id: string) => {
+      const worker = WORKERS.find((entry) => entry.worker_id === id);
+      if (!worker) return;
+      sessionStorage.setItem("litellm_selected_worker_id", id);
+      sessionStorage.setItem("litellm_worker_url", worker.url);
+      switchToWorkerUrl(worker.url);
+    });
     setSearch("");
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: {

@@ -10321,6 +10321,7 @@
   },
   "toast": {
     "titles": {
+      "logoutRevocationIncomplete": "Signed out of this tab, but some sessions could not be revoked on the server.",
       "budgetExceeded": "Budget Exceeded",
       "serviceUnavailable": "Service Unavailable",
       "authenticationError": "Authentication Error",

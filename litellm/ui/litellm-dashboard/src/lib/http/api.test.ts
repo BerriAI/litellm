@@ -1,13 +1,15 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchClient } from "./api";
+import { backgroundFetchClient, fetchClient } from "./api";
 import { ApiError } from "./client";
+import { registerControlPlaneProxy } from "./controlPlaneProxy";
 import { shouldRetry } from "@/contexts/ReactQueryProvider";
 import {
   registerAuthHeaderNameGetter,
   registerAuthTokenGetter,
   registerBaseUrlGetter,
   registerErrorHandler,
+  registerRequestGuard,
 } from "./runtime";
 
 const jsonResponse = (status: number, body: unknown): Response =>
@@ -46,9 +48,46 @@ describe("typed api client middleware", () => {
   });
 
   afterEach(() => {
+    registerRequestGuard(() => {});
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
+
+  it.each([fetchClient, backgroundFetchClient])(
+    "guards worker requests before dispatching through the control plane",
+    async (client) => {
+      const origin = "https://ui.example";
+      vi.stubGlobal("window", { location: { origin } });
+      registerBaseUrlGetter(() => origin);
+      const unregister = registerControlPlaneProxy({
+        prefix: "/control-plane",
+        dataplane: "worker-a",
+        token: "session",
+        canRead: true,
+        canWrite: false,
+        expire: vi.fn(),
+      });
+      const fetch = vi.fn().mockResolvedValue(jsonResponse(200, { data: [] }));
+      vi.stubGlobal("fetch", fetch);
+
+      try {
+        registerRequestGuard(() => {
+          throw new Error("Worker route is no longer available.");
+        });
+        await expect(client.GET("/model_group/info")).rejects.toThrow("Worker route is no longer available.");
+        expect(fetch).not.toHaveBeenCalled();
+
+        registerRequestGuard(() => {});
+        await expect(client.GET("/model_group/info")).resolves.toMatchObject({ data: { data: [] } });
+        expect(fetch).toHaveBeenCalledExactlyOnceWith(
+          "/control-plane/dataplanes/worker-a/proxy/model_group/info",
+          expect.objectContaining({ credentials: "omit" }),
+        );
+      } finally {
+        unregister();
+      }
+    },
+  );
 
   it("injects the bearer token under the registered auth header name", async () => {
     registerAuthTokenGetter(() => "sk-test");
