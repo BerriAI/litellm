@@ -479,11 +479,11 @@ def test_device_authorization_polls_complete_sso_and_mints_a_model_restricted_be
             model_b_response: Final = enabled_gateway.client.post(
                 "/claude_code_gateway/v1/messages", json={**request_body, "model": model_b}, headers=bearer_headers
             )
-            assert model_b_response.status_code == 403, model_b_response.text
+            assert model_b_response.status_code == 404, model_b_response.text
             assert _JSON_OBJECT.validate_json(model_b_response.content) == {
                 "type": "error",
                 "error": {
-                    "type": "permission_error",
+                    "type": "not_found_error",
                     "message": (
                         f"The requested model '{model_b}' is not available for this API key, or the model name is "
                         "invalid. Check the models available to you and try again."
