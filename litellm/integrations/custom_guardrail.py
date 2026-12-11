@@ -537,6 +537,11 @@ class CustomGuardrail(CustomLogger):
         self.logging_only_continue_on_input_failure = False
         if timeout is not None:
             self.timeout = timeout
+        streaming_buffer_until_moderated: Final[object] = cast(  # cast-ok: widen legacy config before narrowing
+            object, kwargs.pop("streaming_buffer_until_moderated", None)
+        )
+        if isinstance(streaming_buffer_until_moderated, bool):
+            self.streaming_buffer_until_moderated = streaming_buffer_until_moderated
 
         if supported_event_hooks:
             ## validate event_hook is in supported_event_hooks

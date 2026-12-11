@@ -15727,7 +15727,7 @@ def test_ttft_keepalive_ends_a_late_responses_passthrough_block_with_the_block_r
         completed: Final = json.loads(frames[-1].split("\n", 1)[1].removeprefix("data: "))
 
         assert collected[0] == TTFT_PING
-        assert (names[0], names[-1]) == ("event: response.created", "event: response.completed")
+        assert (names[0], names[-1]) == ("event: response.created", "event: response.incomplete")
         assert "event: error" not in names
         assert completed["response"]["output"][0]["content"][0]["text"] == "blocked by policy"
 
@@ -17782,6 +17782,17 @@ class TestAnthropicMessagesStreamErrorFrame:
             request_data={"model": "claude-sonnet-4-5"},
             proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
         )
+
+    async def test_http_refusal_before_the_first_messages_chunk_is_an_anthropic_json_error(self) -> None:
+        failure: Final = HTTPException(status_code=400, detail="Streaming response blocked by Model Armor")
+        response: Final = await create_response(self._sse_generator_failing_with(failure), "text/event-stream", {})
+
+        assert isinstance(response, JSONResponse)
+        assert response.status_code == 400
+        assert json.loads(response.body) == {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "Streaming response blocked by Model Armor"},
+        }
 
     @pytest.mark.parametrize(
         "status_code, expected_error_type",
