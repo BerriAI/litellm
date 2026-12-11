@@ -415,6 +415,8 @@ pub struct LiteLlmSettings {
     pub set_verbose: Option<bool>,
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
     pub require_auth_for_metrics_endpoint: Option<Value>,
+    #[serde_as(as = "LaxBool")]
+    pub prometheus_callback_execution_metrics: Option<bool>,
     pub prometheus_emit_stream_label: Option<IsTrueFlag>,
     pub prometheus_exclude_metrics: Option<Lenient<BTreeSet<String>>>,
     pub prometheus_exclude_labels: Option<Lenient<BTreeSet<String>>>,

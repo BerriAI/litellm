@@ -151,6 +151,7 @@ from litellm.litellm_core_utils.batch_utils import (
     POLLED_BATCH_ID_KWARG,
     batch_cost_is_final,
 )
+from litellm.litellm_core_utils.callback_timing import measure_callback_execution, timed_callback_name
 from litellm.litellm_core_utils.classifier_logging import (
     ClassifierAudit,
     classifier_audit_fields,
@@ -198,6 +199,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
+from litellm.litellm_core_utils.logging_worker import in_logging_worker
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -1235,6 +1237,8 @@ class Logging(LiteLLMLoggingBaseClass):
         log_raw_request_response: bool = False,
         supports_correlation_logging: bool = True,
         raw_request_only: bool = False,
+        *,
+        is_callback_log_replay: bool = False,
     ):
         _input: Final[str | None] = messages  # save original value of messages
         if messages is not None:
@@ -1311,6 +1315,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.sync_streaming_chunks: list[object] = []
         self.log_raw_request_response = log_raw_request_response
         self.raw_request_only = raw_request_only
+        self._is_callback_log_replay: Final = is_callback_log_replay
 
         # Initialize dynamic callbacks
         self.dynamic_input_callbacks: list[str | Callable[..., object] | CustomLogger] | None = dynamic_input_callbacks
@@ -5705,6 +5710,11 @@ class Logging(LiteLLMLoggingBaseClass):
             else None
         )
 
+    def _timed_success_callback_name(self, callback: CustomLogger) -> str | None:
+        if self.stream or self._is_callback_log_replay or self.call_type not in _CHAT_CALL_TYPES:
+            return None
+        return timed_callback_name(callback, "async_log_success_event")
+
     async def _deliver_async_success_to(
         self,
         callback: object,
@@ -5751,16 +5761,25 @@ class Logging(LiteLLMLoggingBaseClass):
                     ),
                     custom_logger=callback,
                 )
+                execution_path: Final = "background" if in_logging_worker() else "request_path"
                 if isinstance(callback, ShadowEvalLogger) and (not self.stream or delivers_final_stream_log):
-                    await callback.async_log_success_event(
-                        kwargs=model_call_details,
-                        response_obj=model_call_details["async_complete_streaming_response"]
+                    shadow_response: Final = (
+                        model_call_details["async_complete_streaming_response"]
                         if self.stream
-                        else redacted_response_obj_for_custom_logger(result, callback),
-                        start_time=start_time,
-                        end_time=end_time,
-                        guardrail_snapshot=self.shadow_eval_request_snapshot,
+                        else redacted_response_obj_for_custom_logger(result, callback)
                     )
+                    with measure_callback_execution(
+                        self._timed_success_callback_name(callback),
+                        "async_log_success_event",
+                        execution_path,
+                    ):
+                        await callback.async_log_success_event(
+                            kwargs=model_call_details,
+                            response_obj=shadow_response,
+                            start_time=start_time,
+                            end_time=end_time,
+                            guardrail_snapshot=self.shadow_eval_request_snapshot,
+                        )
                 elif self.stream is True:
                     if delivers_final_stream_log:
                         await callback.async_log_success_event(
@@ -5777,12 +5796,18 @@ class Logging(LiteLLMLoggingBaseClass):
                             end_time=end_time,
                         )
                 else:
-                    await callback.async_log_success_event(
-                        kwargs=model_call_details,
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
-                        start_time=start_time,
-                        end_time=end_time,
-                    )
+                    response_obj: Final = redacted_response_obj_for_custom_logger(result, callback)
+                    with measure_callback_execution(
+                        self._timed_success_callback_name(callback),
+                        "async_log_success_event",
+                        execution_path,
+                    ):
+                        await callback.async_log_success_event(
+                            kwargs=model_call_details,
+                            response_obj=response_obj,
+                            start_time=start_time,
+                            end_time=end_time,
+                        )
             if callable(callback):  # custom logger functions
                 global customLogger
                 if customLogger is None:
