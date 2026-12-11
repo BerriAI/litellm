@@ -13050,7 +13050,6 @@ async def _model_selected_team_listings(
     user_api_key_dict: UserAPIKeyAuth,
     list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
 ) -> tuple[tuple[str, _KeyModelListing], ...]:
-    """What `/v1/models` lists for the other teams JWT auth picks between by a request's model."""
     team_ids: Final = await proxy_jwt.model_selected_teams(
         user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
     )
@@ -13070,7 +13069,6 @@ async def _model_selected_team_listings(
 def _added_row_descriptions(
     merged: Sequence[_KeyModelListing], added_by: Sequence[tuple[str, _KeyModelListing]]
 ) -> MappingProxyType[str, str]:
-    """The descriptions of the rows each other team added to the listing, read as that team reads them."""
     added: Final = chain.from_iterable(
         configured_descriptions(after.labels[len(before.labels) :], llm_router, team_id=team_id).items()
         for (before, after), (team_id, _) in zip(pairwise(merged), added_by, strict=True)
