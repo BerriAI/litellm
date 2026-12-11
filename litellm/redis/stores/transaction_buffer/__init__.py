@@ -12,8 +12,11 @@ __all__ = ["LegacySpendBatch", "TransactionBufferStore"]
 
 @dataclass(frozen=True, slots=True)
 class LegacySpendBatch:
-    """What one delivery appends to each queue, as ``(queue, value)`` pairs. Publishing it again under the same
-    ``delivery`` appends nothing to a queue that already took its values, so a failed publish is retried whole."""
+    """What one delivery appends to each queue, as ``(queue, value)`` pairs.
+
+    Redis scripting lets a retry reuse the delivery's receipts. When the Redis ACL denies scripting,
+    publication uses the old list pipeline and an ambiguous failure can replay a write.
+    """
 
     delivery: str
     entries: tuple[tuple[str, str], ...]
@@ -54,8 +57,7 @@ class TransactionBufferStore:
         return await self._handle.lengths(tuple(queues)) if queues else ()
 
     async def publish_legacy(self, batch: LegacySpendBatch, max_len: int = 10_000, ttl: int = 86_400) -> Sequence[int]:
-        """Appends the batch's values to each of its queues once in one round trip. Returns each queue's length, in
-        the order the queues first appear."""
+        """Appends the batch to its queues and returns their lengths in first-seen queue order."""
         return await self._handle.publish_legacy(batch.delivery, batch.entries, max(0, max_len), max(0, ttl))
 
     async def pop(self, queue: str, count: int) -> Sequence[str]:

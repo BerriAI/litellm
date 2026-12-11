@@ -6,16 +6,30 @@
 mod keys;
 mod types;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::future::{join_all, try_join_all};
 use litellm_redis_client::{Declared, Feature, RedisBatch, RedisClient, commands};
+use tokio::sync::OnceCell;
 
 use crate::Error;
 pub use keys::Queue;
 pub use types::{GatewayCount, RequestErrorCount};
 
 pub const MAX_PARKED_ROWS: usize = 100_000;
+
+const LEGACY_QUEUES: &[Queue] = &[
+    Queue::Balances,
+    Queue::DailyUser,
+    Queue::DailyTeam,
+    Queue::DailyOrg,
+    Queue::DailyEndUser,
+    Queue::DailyTag,
+    Queue::DailyAgent,
+    Queue::DailyCustomerMember,
+    Queue::Window,
+    Queue::SpendLogs,
+];
 
 const PUBLISH_ONCE: &str = r#"
 if redis.call('EXISTS', KEYS[2]) == 1 then return redis.call('LLEN', KEYS[1]) end
@@ -29,8 +43,8 @@ redis.call('SET', KEYS[2], '1', 'EX', 86400)
 return size
 "#;
 
-/// What one delivery appends to each queue. Publishing it again reuses its receipts, so a queue
-/// that already took its values takes none again.
+/// What one delivery appends to each queue. When scripting is available, receipts make retries
+/// idempotent.
 pub struct LegacySpendBatch {
     delivery: String,
     entries: Vec<(Queue, Vec<String>)>,
@@ -91,6 +105,7 @@ pub struct TransactionBuffer {
     client: RedisClient,
     max_len: usize,
     ttl: Duration,
+    scripted_legacy: Arc<OnceCell<bool>>,
 }
 
 impl TransactionBuffer {
@@ -99,6 +114,7 @@ impl TransactionBuffer {
             client,
             max_len: 10_000,
             ttl: Duration::from_secs(86_400),
+            scripted_legacy: Arc::new(OnceCell::new()),
         }
     }
 
@@ -204,26 +220,74 @@ impl TransactionBuffer {
         }
     }
 
+    fn receipt(&self, key: &str, delivery: &str) -> Result<String, Error> {
+        Ok(self
+            .client
+            .namespace()
+            .colocated_sibling(key, delivery)
+            .ok_or_else(|| {
+                commands::unexpected_reply("cannot address transaction receipt in the queue slot")
+            })?)
+    }
+
+    fn legacy_cap(&self, queue: Queue) -> usize {
+        match queue {
+            Queue::SpendLogs => MAX_PARKED_ROWS,
+            _ => self.max_len,
+        }
+    }
+
+    async fn supports_legacy_receipts(&self) -> Result<bool, Error> {
+        let pipeline = RedisBatch::pipelined(self.client.clone());
+        let replies = LEGACY_QUEUES
+            .iter()
+            .map(|queue| {
+                pipeline.add(commands::eval_source::<i64>(
+                    "return 1",
+                    &[(*queue).into()],
+                    Vec::<String>::new(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        pipeline.flush().await;
+        let mut allowed = true;
+        for reply in replies {
+            match reply.resolve().await {
+                Ok(_) => (),
+                Err(error) if error.permission_denied() => allowed = false,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !allowed {
+            tracing::warn!(
+                "Redis denied scripting, falling back to list writes without spend delivery receipts"
+            );
+        }
+        Ok(allowed)
+    }
+
     /// The length of each queue after it took the batch's values, in the batch's queue order.
     pub async fn publish_legacy(&self, batch: &LegacySpendBatch) -> Result<Vec<usize>, Error> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Choose before any writes. An ambiguous script failure must never replay as a list push.
+        let scripted = *self
+            .scripted_legacy
+            .get_or_try_init(|| self.supports_legacy_receipts())
+            .await?;
         let pipeline = RedisBatch::pipelined(self.client.clone());
         let mut replies = Vec::with_capacity(batch.entries.len());
         let ttl = self.ttl.as_secs().to_string();
         for (queue, values) in &batch.entries {
             let key = <&str>::from(*queue);
-            let receipt = self
-                .client
-                .sibling_key(key, &batch.delivery)
-                .ok_or_else(|| {
-                    commands::unexpected_reply(
-                        "cannot address transaction receipt in the queue slot",
-                    )
-                })?;
-            let cap = match queue {
-                Queue::SpendLogs => MAX_PARKED_ROWS,
-                _ => self.max_len,
+            let cap = self.legacy_cap(*queue);
+            if !scripted {
+                replies.push(pipeline.add(commands::rpush_and_trim(key, values, cap, self.ttl)));
+                continue;
             }
-            .to_string();
+            let receipt = self.receipt(key, &batch.delivery)?;
+            let cap = cap.to_string();
             let args: Vec<_> = [cap.as_str(), ttl.as_str()]
                 .into_iter()
                 .chain(values.iter().map(String::as_str))

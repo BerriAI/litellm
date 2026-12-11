@@ -68,6 +68,10 @@ const CONNECTION_ERR_MESSAGES: &[&str] = &[
 ];
 
 impl Error {
+    pub fn permission_denied(&self) -> bool {
+        matches!(self, Self::Server(error) if error.kind() == ErrorKind::Server(ServerErrorKind::NoPerm))
+    }
+
     pub(crate) fn classify(error: RedisError, deployment: Deployment) -> Self {
         match (error.kind(), deployment) {
             (ErrorKind::Parse | ErrorKind::UnexpectedReturnType, _) => Self::Decode(error),

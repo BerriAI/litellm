@@ -2,11 +2,11 @@ mod support;
 
 use std::time::Duration;
 
-use litellm_redis_client::{Operation, RedisClient, Ttl, commands};
+use litellm_redis_client::{Namespace, Operation, RedisClient, Ttl, commands};
 use litellm_redis_store::transaction_buffer::{LegacySpendBatch, Queue, TransactionBuffer};
 use litellm_redis_testing::{RedisCluster, RedisDeployment, RedisServer, Topology};
 use rstest::rstest;
-use support::{connect, connect_observed};
+use support::{connect, connect_observed, redis_config};
 
 /// The Redis a test runs on. `RedisCache` pops a list by count from major version 7 and one value
 /// at a time before it.
@@ -240,6 +240,72 @@ async fn a_redis_that_is_down_fails_every_push_and_pop() {
             && popped.is_err()
             && popped_all.is_err(),
         "{pushed:?} {pushed_all:?} {trimmed:?} {popped:?} {popped_all:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_namespace_with_a_closing_brace_can_publish_and_retry_legacy_spend(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let mut config = redis_config(&deployment);
+    config.namespace = Namespace::new("billing}region");
+    let buffer = TransactionBuffer::new(RedisClient::new(config).unwrap());
+    let batch = LegacySpendBatch::fresh([(Queue::Balances, "charge".to_owned())]);
+
+    let first = buffer.publish_legacy(&batch).await.unwrap();
+    let retry = buffer.publish_legacy(&batch).await.unwrap();
+    let held = listed(
+        &connect(&deployment),
+        "billing}region:litellm_spend_update_buffer",
+    )
+    .await;
+
+    assert_eq!(
+        (first, retry, held),
+        (vec![1], vec![1], values(&["charge"]))
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_client_denied_scripting_can_still_publish_bounded_legacy_spend(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    raw.send(commands::rpush(
+        "litellm_spend_update_buffer",
+        &values(&["old charge"]),
+    ))
+    .await
+    .unwrap();
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", "-@scripting"])
+        .await
+        .unwrap();
+    let eval = raw
+        .send(commands::eval_source::<i64>(
+            "return 1",
+            &["litellm_spend_update_buffer"],
+            Vec::<String>::new(),
+        ))
+        .await;
+    assert!(eval.is_err(), "{eval:?}");
+    let ttl = Duration::from_secs(90);
+    let buffer = TransactionBuffer::new(raw.clone()).with_limits(1, ttl);
+    let batch = LegacySpendBatch::fresh([(Queue::Balances, "new charge".to_owned())]);
+
+    let lengths = buffer.publish_legacy(&batch).await.unwrap();
+
+    assert_eq!(lengths, vec![2]);
+    assert!(
+        matches!(raw.send(commands::ttl("litellm_spend_update_buffer")).await.unwrap(), Ttl::Expires(left) if !left.is_zero() && left <= ttl)
+    );
+    assert_eq!(
+        buffer.pop(Queue::Balances, 2).await.unwrap(),
+        values(&["new charge"])
     );
 }
 

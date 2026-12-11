@@ -116,9 +116,8 @@ impl Lists for TransactionBuffer {
     }
 }
 
-/// The batch a refused publish left. It is sent again under the same receipts before another is
-/// built, so a list that already took its entry takes none twice. Holding it also keeps one
-/// delivery in flight.
+/// The batch a refused publish left, retried under the same delivery ID before another is built.
+/// With scripting, receipts let a previously successful list skip its retry.
 #[derive(Default)]
 struct Unsent(tokio::sync::Mutex<Option<LegacySpendBatch>>);
 
