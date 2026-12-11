@@ -3,7 +3,6 @@ Helper functions for health check calls.
 """
 
 import base64
-import contextlib
 import itertools
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -42,6 +41,7 @@ _WILDCARD_PROBE_COST_MAP_MODES: Final[Mapping[str, frozenset[str]]] = MappingPro
     {"decisions": DECISIONS_MODEL_MODES, "responses": frozenset({"responses", "chat"})}
 )
 _WILDCARD_TOKEN_CAPPED_MODES: Final = frozenset({"completion", "responses"})
+_WILDCARD_CHAT_PROBED_MODES: Final = frozenset({"chat", "image_generation", "image_edit", "video_generation"})
 _RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, object])
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
 EXTRACTION_HEALTH_CHECK_FIELDS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
@@ -159,7 +159,7 @@ def _is_route_segment(custom_llm_provider: str, segment: str, model_after_segmen
 
 
 def _wildcard_served_models(
-    wildcard: str, custom_llm_provider: str, ranked_models: Sequence["RankedModel"]
+    wildcard: str, custom_llm_provider: str, ranked_models: Sequence["RankedModel"], limit: int | None
 ) -> tuple[str, ...]:
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
@@ -185,7 +185,7 @@ def _wildcard_served_models(
     return tuple(
         itertools.islice(
             dict.fromkeys(f"{provider_prefix}{route_prefix}{model_id}" for model_id, _ in served_model_ids),
-            WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT,
+            limit,
         )
     )
 
@@ -200,7 +200,14 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
         for ranked_model in ranked_models[:WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT]
     )
     return tuple(
-        dict.fromkeys((*_wildcard_served_models(wildcard, custom_llm_provider, ranked_models), *provider_probes))
+        dict.fromkeys(
+            (
+                *_wildcard_served_models(
+                    wildcard, custom_llm_provider, ranked_models, WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT
+                ),
+                *provider_probes,
+            )
+        )
     )
 
 
@@ -209,7 +216,7 @@ def wildcard_mode_health_check_models(wildcard: str, custom_llm_provider: str, h
 
     cost_map_modes: Final = _WILDCARD_PROBE_COST_MAP_MODES.get(handler_mode, frozenset({handler_mode}))
     return _wildcard_served_models(
-        wildcard, custom_llm_provider, rank_models_from_llm_provider(custom_llm_provider, cost_map_modes)
+        wildcard, custom_llm_provider, rank_models_from_llm_provider(custom_llm_provider, cost_map_modes), None
     )
 
 
@@ -218,9 +225,14 @@ def _optional_text(value: object) -> str | None:
 
 
 async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]]) -> object:
+    from litellm.exceptions import AuthenticationError
+
     for probe in probes[:-1]:
-        with contextlib.suppress(Exception):
+        try:
             return await probe()
+        except Exception as error:
+            if isinstance(error, AuthenticationError):
+                raise
     return await probes[-1]()
 
 
@@ -238,7 +250,7 @@ class HealthCheckHelpers:
         handler_mode: Final = health_check_handler_mode(mode)
         mode_probes: Final = (
             ()
-            if handler_mode == "chat"
+            if handler_mode in _WILDCARD_CHAT_PROBED_MODES
             else HealthCheckHelpers._wildcard_mode_probes(
                 wildcard=model,
                 custom_llm_provider=custom_llm_provider,
@@ -250,7 +262,11 @@ class HealthCheckHelpers:
         )
         if not mode_probes:
             await HealthCheckHelpers._ahealth_check_wildcard_chat_models(
-                model, custom_llm_provider, model_params, litellm_logging_obj
+                model,
+                custom_llm_provider,
+                model_params,
+                litellm_logging_obj,
+                missing_models="chat" if handler_mode in _WILDCARD_CHAT_PROBED_MODES else f"{handler_mode} or chat",
             )
             return {}
         return health_check_response(await _first_answer(mode_probes))
@@ -261,6 +277,7 @@ class HealthCheckHelpers:
         custom_llm_provider: str,
         model_params: Mapping[str, object],
         litellm_logging_obj: "Logging",
+        missing_models: str,
     ) -> None:
         from litellm import acompletion
 
@@ -268,7 +285,8 @@ class HealthCheckHelpers:
         if len(probe_models) == 0:
             raise Exception(
                 f"Unable to health check wildcard model {model} for provider {custom_llm_provider}: the cost map has "
-                "no chat model for this provider. Set model_info.health_check_model to a model this wildcard serves"
+                f"no {missing_models} model for this provider. Set model_info.health_check_model to a model this "
+                "wildcard serves"
             )
         await acompletion(
             **{

@@ -2353,14 +2353,22 @@ def openai_embedding_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         "openai",
         {
             "openai/gpt-fixture-nano": ("chat", 1e-10),
-            "openai/text-embedding-fixture-large": ("embedding", 2e-9),
+            "openai/text-embedding-fixture-large": ("embedding", 3e-9),
+            "openai/text-embedding-fixture-medium": ("embedding", 2e-9),
             "openai/text-embedding-fixture-small": ("embedding", 1e-9),
         },
     )
 
 
-def _embedding_without_the_small_model(request: httpx.Request) -> httpx.Response:
-    if json.loads(request.content)["model"] == "text-embedding-fixture-small":
+_ALL_OPENAI_FIXTURE_EMBEDDING_MODELS: Final = (
+    "text-embedding-fixture-small",
+    "text-embedding-fixture-medium",
+    "text-embedding-fixture-large",
+)
+
+
+def _embedding_from_the_large_model_only(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] != "text-embedding-fixture-large":
         return httpx.Response(
             404, json={"error": {"message": "fixture model not found", "type": "invalid_request_error"}}
         )
@@ -2369,17 +2377,34 @@ def _embedding_without_the_small_model(request: httpx.Request) -> httpx.Response
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("openai_embedding_catalog")
-async def test_embedding_mode_wildcard_health_check_falls_back_to_the_next_served_embedding_model(
+async def test_embedding_mode_wildcard_health_check_tries_every_served_embedding_model_until_one_answers(
     respx_mock: respx.MockRouter,
 ) -> None:
-    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding_without_the_small_model)
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding_from_the_large_model_only)
 
     response: Final = await ahealth_check(
         {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
     )
 
     assert "error" not in response, response
-    assert _sent_models(upstream) == ["text-embedding-fixture-small", "text-embedding-fixture-large"]
+    assert tuple(_sent_models(upstream)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_stops_at_the_first_rejected_key(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
+        401, json={"error": {"message": "fixture key is invalid", "type": "invalid_request_error"}}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "fixture key is invalid" in response["error"], response
+    assert _sent_models(upstream) == ["text-embedding-fixture-small"]
 
 
 @pytest.mark.asyncio
@@ -2397,8 +2422,42 @@ async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_m
     )
 
     assert "fixture key lacks embedding access" in response["error"], response
-    assert _sent_models(embeddings_route) == ["text-embedding-fixture-small", "text-embedding-fixture-large"]
+    assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
     assert not chat_route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["image_generation", "image_edit", "video_generation"])
+async def test_media_generation_mode_wildcard_health_check_keeps_the_chat_probe(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mode: str
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {
+            "openai/gpt-fixture-nano": ("chat", 1e-10),
+            "openai/media-fixture-image": ("image_generation", 1e-11),
+            "openai/media-fixture-edit": ("image_edit", 1e-11),
+            "openai/media-fixture-video": ("video_generation", 1e-11),
+        },
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check({"model": "openai/media-fixture-*", "api_key": "fake-key"}, mode=mode)
+
+    assert response == {}
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+
+
+@pytest.mark.asyncio
+async def test_wildcard_health_check_with_no_cost_map_model_of_its_mode_or_chat_names_both_in_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_catalog(monkeypatch, "voyage", {"voyage/voyage-fixture-rerank": ("rerank", 1e-9)})
+
+    response: Final = await ahealth_check({"model": "voyage/voyage-fixture-*", "api_key": "fake-key"}, mode="embedding")
+
+    assert "the cost map has no embedding or chat model for this provider" in response["error"], response
 
 
 @pytest.mark.asyncio
