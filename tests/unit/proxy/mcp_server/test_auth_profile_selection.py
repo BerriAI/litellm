@@ -168,6 +168,20 @@ def test_a_selected_profile_without_its_secret_is_incomplete_never_the_default(g
     assert select_auth_profile(server, (_grants({"tickets": granted}),)) == IncompleteProfile("tickets", granted)
 
 
+@pytest.mark.parametrize("token_url", ("/oauth/token", "https://issuer.example/token#frag"))
+def test_a_selected_oauth_profile_with_invalid_token_url_is_incomplete_never_the_default(token_url: str) -> None:
+    bad_oauth: Final = {
+        "id": "badurl",
+        "auth_type": "oauth2",
+        "oauth2_flow": "client_credentials",
+        "client_id": "badurl-client",
+        "client_secret": "badurl-secret",
+        "token_url": token_url,
+    }
+    server: Final = _server(profiles=(*_PROFILES, bad_oauth))
+    assert select_auth_profile(server, (_grants({"tickets": "badurl"}),)) == IncompleteProfile("tickets", "badurl")
+
+
 @pytest.mark.parametrize(
     ("carriers", "expected"),
     (

@@ -3,7 +3,9 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import urlsplit
 
+import httpx
 from pydantic import SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
@@ -67,11 +69,43 @@ def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
             assert_never(profile)  # pragma: no cover
 
 
+def _is_valid_token_url(value: str) -> bool:
+    if any(ch.isspace() for ch in value) or "#" in value:
+        return False
+    try:
+        parts: Final = urlsplit(value)
+        _ = parts.port
+        parsed: Final = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and "\\" not in parts.netloc
+        and parts.username is None
+        and parts.password is None
+        and not parts.fragment
+        and parsed.scheme in ("http", "https")
+        and bool(parsed.host)
+        and not parsed.userinfo
+        and not parsed.fragment
+    )
+
+
 def profile_credentials_error(server: str, profiles: Iterable[MCPAuthProfile]) -> InvalidAuthProfiles | None:
     for profile in profiles:
         missing = _missing_credentials(profile)
         if missing:
             return InvalidAuthProfiles(f"Profile '{profile.id}' of MCP server '{server}' requires {', '.join(missing)}")
+        if (
+            isinstance(profile, ClientCredentialsAuthProfile)
+            and profile.token_url is not None
+            and not _is_valid_token_url(profile.token_url)
+        ):
+            return InvalidAuthProfiles(
+                f"Profile '{profile.id}' of MCP server '{server}' has an invalid token_url; "
+                "expected an http:// or https:// URL without embedded credentials or a fragment"
+            )
     return None
 
 
