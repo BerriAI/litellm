@@ -20,6 +20,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -32,6 +33,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
 from functools import partial, reduce
+from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
 from typing import (
@@ -154,7 +156,7 @@ from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
@@ -417,6 +419,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
     from litellm.repositories.prisma_protocols import TableActions
+    from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 
@@ -1302,36 +1305,130 @@ def _system_prompt_text(system_input: object) -> str:
     return "".join(_prompt_block_text(block) for block in object_items(system_input))
 
 
-def count_request_input_tokens(model: str, request_input: object, system_input: object) -> int:
+_MAX_FORMATTED_TOOL_SCHEMA_DEPTH: Final = 32
+_MAX_FORMATTED_TOOL_SCHEMA_CHARS: Final = 1_000_000
+_CHARS_PER_ESTIMATED_TOKEN: Final = 4
+_PROVIDER_REQUEST_TOOL_FIELDS: Final = ("tools", "toolConfig")
+
+
+def count_request_input_tokens(
+    model: str, request_input: object, system_input: object, tools: object = None, tool_choice: object = None
+) -> int:
+    if litellm.disable_token_counter is True:
+        return 0
     system_text: Final = _system_prompt_text(system_input)
     system_tokens: Final = litellm.token_counter(model=model, text=system_text) if system_text else 0
-    if isinstance(request_input, str):
-        return system_tokens + litellm.token_counter(model=model, text=request_input)
-    if not isinstance(request_input, list) or not request_input:
-        return system_tokens
-    text_entries: Final = tuple(entry for entry in request_input if isinstance(entry, str))
-    if len(text_entries) == len(request_input):
-        return system_tokens + litellm.token_counter(model=model, text="".join(text_entries))
-    return system_tokens + litellm.token_counter(
-        model=model, messages=request_input, use_default_image_token_count=True
+    sent_tools: Final = (
+        cast("list[ChatCompletionToolParam]", tools)  # cast-ok: token_counter reads each tool as a mapping
+        if isinstance(tools, list) and tools
+        else None
+    )
+    sent_text: Final = _text_only_input(request_input)
+    if sent_text is not None and sent_tools is None:
+        return system_tokens + litellm.token_counter(model=model, text=sent_text)
+    tool_levels: Final = tuple((tool, _schema_levels(tool)) for tool in sent_tools or ())
+    list_fits: Final = sum(_schema_text_chars(levels) for _, levels in tool_levels) <= _MAX_FORMATTED_TOOL_SCHEMA_CHARS
+    formatted_tools: Final = [
+        tool for tool, levels in tool_levels if list_fits and len(levels) <= _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
+    ] or None
+    unformatted_tool_tokens: Final = (
+        sum(
+            _schema_text_chars(levels)
+            for _, levels in tool_levels
+            if not list_fits or len(levels) > _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
+        )
+        // _CHARS_PER_ESTIMATED_TOKEN
+    )
+    sent_messages: Final = (
+        [{"role": "user", "content": sent_text}] if sent_text is not None else list(object_items(request_input))
+    )
+    if not sent_messages and formatted_tools is None:
+        return system_tokens + unformatted_tool_tokens
+    return (
+        system_tokens
+        + unformatted_tool_tokens
+        + litellm.token_counter(
+            model=model,
+            messages=cast("list[AllMessageValues]", sent_messages),  # cast-ok: dicts or Message objects
+            tools=formatted_tools,
+            tool_choice=None
+            if formatted_tools is None
+            else tool_choice
+            if isinstance(tool_choice, str)
+            else object_mapping(tool_choice),
+            use_default_image_token_count=True,
+        )
     )
 
 
-def _estimate_dispatched_failure_usage(model: str, request_input: object, system_input: object) -> Usage | None:
+def _schema_levels(schema: object) -> tuple[tuple[object, ...], ...]:
+    """The values at each nesting level, stopping one level past the depth token_counter formats: it serializes a
+    tool schema and indents it once per level, so a deeper or huge one is estimated from its text length instead."""
+    return tuple(
+        takewhile(bool, accumulate(range(_MAX_FORMATTED_TOOL_SCHEMA_DEPTH), _next_schema_level, initial=(schema,)))
+    )
+
+
+def _next_schema_level(level: tuple[object, ...], _depth: int) -> tuple[object, ...]:
+    return tuple(chain.from_iterable(_schema_children(value) for value in level))
+
+
+def _schema_children(value: object) -> Iterable[object]:
+    return value.values() if isinstance(value, Mapping) else object_items(value)
+
+
+def _schema_text_chars(levels: tuple[tuple[object, ...], ...]) -> int:
+    return sum(_schema_value_chars(value) for value in chain.from_iterable(levels))
+
+
+def _schema_value_chars(value: object) -> int:
+    if isinstance(value, str):
+        return 1 + len(value)
+    if isinstance(value, Mapping):
+        return 1 + sum(len(str(key)) for key in value)
+    return 1 + len(str(value)) if isinstance(value, (int, float)) else 1
+
+
+def _text_only_input(request_input: object) -> str | None:
+    if isinstance(request_input, str):
+        return request_input
+    entries: Final = object_items(request_input)
+    text_entries: Final = tuple(entry for entry in entries if isinstance(entry, str))
+    return "".join(text_entries) if entries and len(text_entries) == len(entries) else None
+
+
+def _estimate_dispatched_failure_usage(
+    model: str, request_input: object, system_input: object, tools: object = None, tool_choice: object = None
+) -> Usage | None:
     """A request that failed after dispatch consumed provider-billed input
     tokens, but no provider usage ever came back. Estimate the input side with
     the same tokenizer fallback interrupted streams use, so the spend log's
     failure row records what was sent instead of zero."""
+    counted_with_tools: Final = _counted_input_tokens(model, request_input, system_input, tools, tool_choice)
+    input_tokens: Final = (
+        counted_with_tools
+        if counted_with_tools is not None or not tools
+        else _counted_input_tokens(model, request_input, system_input, None, None)
+    )
+    if not input_tokens or input_tokens <= 0:
+        return None
+    return Usage(prompt_tokens=input_tokens, completion_tokens=0, total_tokens=input_tokens)
+
+
+def _counted_input_tokens(
+    model: str, request_input: object, system_input: object, tools: object, tool_choice: object
+) -> int | None:
     try:
         with without_huggingface_tokenizer_downloads():
-            input_tokens: Final = count_request_input_tokens(
-                model=model, request_input=request_input, system_input=system_input
+            return count_request_input_tokens(
+                model=model,
+                request_input=request_input,
+                system_input=system_input,
+                tools=tools,
+                tool_choice=tool_choice,
             )
     except Exception:
         return None
-    if input_tokens <= 0:
-        return None
-    return Usage(prompt_tokens=input_tokens, completion_tokens=0, total_tokens=input_tokens)
 
 
 _INPUT_ESTIMABLE_CALL_TYPES: Final = frozenset(
@@ -1436,11 +1533,8 @@ def _estimated_prompt_usage(
         return None
     dispatched_input: Final = model_call_details.get("messages")
     optional_params: Final = model_call_details.get("optional_params")
-    dispatched_system: Final = (
-        (optional_params.get("system") or optional_params.get("instructions"))
-        if isinstance(optional_params, dict)
-        else None
-    )
+    dispatched_params: Final = object_mapping(optional_params) or {}
+    dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
     system_input: Final = next(
         (
             system
@@ -1455,7 +1549,30 @@ def _estimated_prompt_usage(
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
+        tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
+        tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
     )
+
+
+def _dispatched_tool_param(
+    name: str, model_call_details: Mapping[str, object], dispatched_call_type: str | None
+) -> object:
+    """Tools can be replaced or dropped after optional_params is recorded (extra_body, drop_params, a bridge to
+    another provider), so the request the provider received decides when the call got far enough to record one.
+    A Responses request is read from it directly. Any other one is in its provider's own format, so only an
+    extra_body it still carries (sent over the top-level fields) and whether it has tools at all are read from it."""
+    provider_request: Final = object_mapping(
+        (object_mapping(model_call_details.get("additional_args")) or {}).get("complete_input_dict")
+    )
+    dispatched_params: Final = object_mapping(model_call_details.get("optional_params")) or {}
+    if provider_request and dispatched_call_type in _RESPONSES_CALL_TYPES:
+        return provider_request.get(name)
+    sent_extra_body: Final = object_mapping((provider_request or dispatched_params).get("extra_body")) or {}
+    if name in sent_extra_body:
+        return sent_extra_body[name]
+    if provider_request and not any(provider_request.get(field) for field in _PROVIDER_REQUEST_TOOL_FIELDS):
+        return None
+    return dispatched_params.get(name)
 
 
 def _dispatched_request_input(
@@ -1936,16 +2053,17 @@ def _stamp_deployment_attribution(
     if dispatched:
         return attribution
     litellm_params[PROXY_REJECTED_BEFORE_ROUTING_KEY] = True
-    if "model_info" not in attribution:
+    if "model_group" not in attribution:
         return attribution
     if litellm_params.get("metadata") is None:
         litellm_params["metadata"] = {}
     metadata: Final = litellm_params["metadata"]
     if not isinstance(metadata, dict):
         return attribution
-    metadata.setdefault("model_info", attribution["model_info"])
+    if "model_info" in attribution:
+        metadata.setdefault("model_info", attribution["model_info"])
     routing: Final = MappingProxyType(
-        {"deployment": attribution["deployment"], **({"model_group": model_group} if model_group else {})}
+        {key: attribution[key] for key in ("deployment", "model_group") if key in attribution}
     )
     metadata.update(routing)
     litellm_metadata: Final = litellm_params.get("litellm_metadata")
@@ -1957,7 +2075,8 @@ def _stamp_deployment_attribution(
 def _deployment_attribution_for_model_group(model_group: object, team_id: str | None) -> Mapping[str, object]:
     """Provider fields the router would have stamped had it reached a deployment:
     ``custom_llm_provider`` when every deployment in the group resolves to the same
-    provider, plus ``model_info`` and ``deployment`` when the group has exactly one.
+    provider, ``model_group`` whenever the group has a deployment, plus ``model_info`` and
+    ``deployment`` when the group has exactly one.
     ``team_id`` picks the key's team deployments over a global group of the same public name."""
     if not isinstance(model_group, str) or model_name_holds_a_newline(model_group):
         return _EMPTY_LIFT
@@ -1997,6 +2116,7 @@ def _deployment_attribution_for_model_group(model_group: object, team_id: str | 
     )
     return MappingProxyType(
         {
+            "model_group": model_group,
             **({"custom_llm_provider": shared_provider} if shared_provider is not None else {}),
             **(
                 {
@@ -11159,6 +11279,8 @@ async def get_available_models_for_user(
         List of model names available to the user
     """
     from litellm.proxy.auth.auth_checks import (
+        personal_key_owner_model_access_applies,
+        personal_key_owner_visible_models,
         personal_key_team_model_access_applies,
         personal_key_team_visible_models,
     )
@@ -11230,9 +11352,7 @@ async def get_available_models_for_user(
     )
 
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
-    key_model_check_skipped: Final = (
-        bool(user_api_key_dict.config) or SpecialModelNames.all_team_models.value in key_model_names
-    )
+    key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
@@ -11263,10 +11383,29 @@ async def get_available_models_for_user(
             team_id=effective_team_id,
         )
     )
+    owner_filtered_models: Final = (
+        list(
+            await personal_key_owner_visible_models(
+                models=complete_models,
+                user_api_key_dict=user_api_key_dict,
+                llm_router=llm_router,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        )
+        if personal_key_owner_model_access_applies(
+            user_api_key_dict=user_api_key_dict,
+            requested_team_object=requested_team_object,
+            key_models=key_models,
+            team_models=team_models,
+        )
+        else complete_models
+    )
     all_models: Final = (
         list(
             await personal_key_team_visible_models(
-                models=complete_models,
+                models=owner_filtered_models,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
                 prisma_client=prisma_client,
@@ -11278,7 +11417,7 @@ async def get_available_models_for_user(
             )
         )
         if personal_key_team_model_access_applies(user_api_key_dict)
-        else complete_models
+        else owner_filtered_models
     )
 
     agent_visible: Final = await _agent_access_group_visible_models(

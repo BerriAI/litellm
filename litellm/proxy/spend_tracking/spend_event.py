@@ -26,7 +26,6 @@ import litellm
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
-from litellm.proxy.spend_tracking.budget_scopes import local_scope_counters
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
@@ -220,14 +219,13 @@ def is_offloadable_success(response_obj: object, kwargs: ObjectMapping) -> bool:
 
     Batches and interaction polls need the concrete response class. A batch retrieve needs the polled batch id,
     which message redaction can hide. A video status poll needs the status and the video id. A background
-    response's settling read needs the settlement flag. Native Soniox scope charges need typed admission counters."""
+    response's settling read needs the settlement flag."""
     call_type: Final = kwargs.get("call_type")
     return (
         not isinstance(response_obj, _NOT_OFFLOADED_RESPONSE_TYPES)
         and not is_batch_retrieve_call_type(call_type)
         and not is_video_status_call_type(call_type)
         and kwargs.get(SETTLES_BACKGROUND_RESPONSE_KWARG) is not BackgroundResponseSettlement.SETTLES
-        and not local_scope_counters(kwargs.get("litellm_call_id"))
     )
 
 

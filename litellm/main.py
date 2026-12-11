@@ -123,7 +123,12 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    recorded_model_prefix,
+    set_hidden_param,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -164,7 +169,9 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_price_region,
     bedrock_route_for_request,
+    bedrock_served_endpoint,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
@@ -305,6 +312,7 @@ from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
 from .llms.azure.common_utils import (
     default_azure_api_version,
     has_explicit_azure_entra_credentials,
+    resolve_azure_api_key,
     uses_azure_entra_id_auth,
 )
 from .llms.azure.completion.handler import AzureTextCompletion
@@ -1862,17 +1870,13 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
 
     api_version = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-    api_key = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
+    request_azure_ad_token: Final = OPTIONAL_STR.validate_python(
+        optional_params.get("extra_body", {}).pop("azure_ad_token", None)
     )
+    azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-    azure_ad_token: Final = optional_params.get("extra_body", {}).pop("azure_ad_token", None) or get_secret_str(
-        "AZURE_AD_TOKEN"
-    )
+    if not api_key and not (request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params)):
+        api_key = resolve_azure_api_key(api_key)
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
     azure_ad_token_provider: Final = azure_ad_token_provider_value if callable(azure_ad_token_provider_value) else None
@@ -4298,13 +4302,18 @@ def _complete_vertex_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     model_route: Final = get_vertex_ai_model_route(model=model, litellm_params=litellm_params)
 
     if model_route == VertexAIModelRoute.PARTNER_MODELS:
+        additional_drop_params: Final = _requested_additional_drop_params(ctx)
         model_response = vertex_partner_models_chat_completion.completion(
             model=model,
             messages=messages,
             model_response=model_response,
             print_verbose=print_verbose,
             optional_params=new_params,
-            litellm_params=litellm_params,
+            litellm_params=(
+                litellm_params
+                if additional_drop_params is None
+                else {**litellm_params, "additional_drop_params": additional_drop_params}
+            ),
             logger_fn=logger_fn,
             encoding=_get_encoding(),
             api_base=api_base,
@@ -4679,6 +4688,12 @@ def _complete_sagemaker(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 _ADDITIONAL_DROP_PARAMS_ADAPTER: Final = TypeAdapter(list[str])
+
+
+def _requested_additional_drop_params(ctx: CompletionDispatchContext) -> object:
+    return _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs).get("additional_drop_params")
+
+
 _OPTIONAL_PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OLLAMA_EMBEDDING_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, str])
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -4817,6 +4832,21 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    requested_drop_params: Final = _requested_additional_drop_params(ctx)
+    additional_drop_params: Final = (
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(requested_drop_params)
+        if requested_drop_params is not None
+        else None
+    )
+    bedrock_route: Final = bedrock_route_for_request(
+        model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
+    )
+    price_region: Final = bedrock_price_region(
+        bedrock_route, model, bedrock_served_endpoint(bedrock_route, api_base, ctx.optional_params), ctx.optional_params
+    )
+    logging.set_price_region(price_region)
+    if price_region is not None:
+        set_hidden_param(model_response, "region_name", price_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
@@ -4835,12 +4865,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
-    additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
-        else None
-    )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
@@ -6648,7 +6672,7 @@ def completion(
             )
 
         validated_model_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, dict) else None
+            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(
@@ -6672,10 +6696,14 @@ def completion(
         )
         streams: Final = stream is True
 
-        def timeout_for_optional_params(attempt_params: Mapping[str, object]) -> float | httpx.Timeout:
+        def timeout_for_optional_params(
+            attempt_params: Mapping[str, object], *, transport: bool = False
+        ) -> float | httpx.Timeout:
             if not streams:
-                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED)
-            return resolve_timeout(stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE)
+                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED, transport=transport)
+            return resolve_timeout(
+                stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE, transport=transport
+            )
 
         timeout = timeout_for_optional_params(optional_params)
         logging.record_applied_timeout(timeout)
@@ -6769,6 +6797,7 @@ def completion(
             azure_scope=kwargs.get("azure_scope"),
             max_retries=max_retries,
             timeout=timeout,
+            keepalive_timeout=kwargs.get("keepalive_timeout"),
             litellm_request_debug=kwargs.get("litellm_request_debug", False),
             tpm=kwargs.get("tpm"),
             rpm=kwargs.get("rpm"),
@@ -6935,7 +6964,9 @@ def completion(
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
             )
-            reasoning_drop_warnings.log_unless_dropped_effort_sent(bridge_optional_params)
+            reasoning_drop_warnings.log_unless_effort_sent(
+                responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
+            )
             bridged: Final = responses_api_bridge.completion(
                 model=model,
                 messages=messages,
@@ -7010,7 +7041,7 @@ def completion(
             stream=dispatch_stream,
             temperature=temperature,
             text_completion=text_completion,
-            timeout=timeout,
+            timeout=timeout_for_optional_params(optional_params, transport=True),
             timeout_for_optional_params=timeout_for_optional_params,
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
@@ -7684,9 +7715,19 @@ def embedding(
                 or default_azure_api_version(api_base, get_secret_str("AZURE_API_VERSION"))
             )
 
-            azure_ad_token: Final = optional_params.pop("azure_ad_token", None) or get_secret_str("AZURE_AD_TOKEN")
+            request_azure_ad_token: Final = OPTIONAL_STR.validate_python(optional_params.pop("azure_ad_token", None))
+            azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-            api_key = api_key or litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY")
+            api_key = (
+                api_key
+                if (
+                    api_key
+                    or request_azure_ad_token
+                    or azure_ad_token_provider is not None
+                    or has_explicit_azure_entra_credentials(litellm_params_dict)
+                )
+                else (litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY"))
+            )
 
             if api_base is None:
                 raise ValueError("No API Base provided for Azure OpenAI LLM provider. Set 'AZURE_API_BASE' in .env")
@@ -8367,8 +8408,11 @@ def embedding(
             # set API KEY
             api_key = (
                 api_key
-                or litellm.api_key  # for deepinfra/perplexity/anyscale/friendliai we check in get_llm_provider and pass in the api key from there
-                or get_secret_str("AZURE_AI_API_KEY")
+                or (
+                    None
+                    if has_explicit_azure_entra_credentials(litellm_params_dict)
+                    else (litellm.api_key or get_secret_str("AZURE_AI_API_KEY"))
+                )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
             )
 
@@ -9371,9 +9415,16 @@ def transcription(
 
         azure_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-        azure_ad_token: Final = kwargs.pop("azure_ad_token", None) or get_secret_str("AZURE_AD_TOKEN")
+        request_azure_ad_token: Final = OPTIONAL_STR.validate_python(kwargs.pop("azure_ad_token", None))
+        azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-        api_key = api_key or litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY")
+        api_key = (
+            api_key
+            if (
+                api_key or request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params_dict)  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+            )
+            else (litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY"))
+        )
 
         optional_params["extra_headers"] = extra_headers
 
@@ -9835,13 +9886,22 @@ def speech(
                 request_kwargs, os.environ, litellm.enable_azure_ad_token_refresh is True
             )
 
+            has_explicit_entra: Final = request_azure_ad_token is not None or has_explicit_azure_entra_credentials(
+                request_kwargs
+            )
             api_key = (
                 api_key
                 or (None if uses_entra_id else provider_api_key)
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret("AZURE_OPENAI_API_KEY")
-                or get_secret("AZURE_API_KEY")
+                or (
+                    None
+                    if has_explicit_entra
+                    else (
+                        litellm.api_key
+                        or litellm.azure_key
+                        or get_secret("AZURE_OPENAI_API_KEY")
+                        or get_secret("AZURE_API_KEY")
+                    )
+                )
             )
 
             azure_ad_token: Final[str | None] = request_azure_ad_token or get_secret("AZURE_AD_TOKEN")

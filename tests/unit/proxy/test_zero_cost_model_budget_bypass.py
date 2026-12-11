@@ -698,6 +698,7 @@ class TestOverBudgetRequestThroughModelGroupAlias:
 
 
 _CHAT: Final = "/v1/chat/completions"
+_PERSISTENT_CHAT: Final = "/v1/litellm-chat/vercel-ai/chat"
 
 
 def _routed_request(
@@ -706,7 +707,7 @@ def _routed_request(
     scope: Final[dict[str, object]] = {  # mutable-ok: ASGI scope literal
         "type": "http",
         "method": "POST",
-        "path": _CHAT,
+        "path": template or _CHAT,
         "headers": [],
         "query_string": query,
         MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY: router_aliases_applied,
@@ -726,6 +727,38 @@ _KEY_FREE: Final = {"aliases": {"free-key": "free-model"}}
         pytest.param("free-key", _KEY_FREE, {}, {}, True, id="key-alias-to-free"),
         pytest.param("free-team", {"team_model_aliases": {"free-team": "free-model"}}, {}, {}, True, id="team-to-free"),
         pytest.param("free-model", {"aliases": {"free-model": "paid-model"}}, {}, {}, False, id="key-alias-to-paid"),
+        pytest.param(
+            "free-model",
+            {"aliases": {"free-model": "paid-model"}},
+            {"template": _PERSISTENT_CHAT},
+            {},
+            False,
+            id="persistent-chat-key-alias-to-paid",
+        ),
+        pytest.param(
+            "free-model",
+            {"team_model_aliases": {"free-model": "paid-model"}},
+            {"template": _PERSISTENT_CHAT},
+            {},
+            False,
+            id="persistent-chat-team-alias-to-paid",
+        ),
+        pytest.param(
+            "free-model",
+            {"router_settings": {"model_group_alias": {"free-model": "paid-model"}}},
+            {"template": _PERSISTENT_CHAT},
+            {},
+            False,
+            id="persistent-chat-router-alias-to-paid",
+        ),
+        pytest.param(
+            "free-model",
+            {},
+            {"template": _PERSISTENT_CHAT, "router_aliases_applied": False},
+            {"completion_model": "paid-model"},
+            False,
+            id="persistent-chat-completion-model-override",
+        ),
         pytest.param(
             "free-model", {"team_model_aliases": {"free-model": "paid-model"}}, {}, {}, False, id="team-alias-to-paid"
         ),
@@ -771,7 +804,7 @@ async def test_budget_waiver_judges_the_model_request_preparation_serves(
     with patch("litellm.proxy.proxy_server.general_settings", settings):
         skip: Final = await _should_skip_budget_checks(
             request_data={"model": body_model},
-            route=_CHAT,
+            route=request_kwargs.get("template") or _CHAT,
             request=_routed_request(**request_kwargs),
             llm_router=free_and_paid_router,
             valid_token=UserAPIKeyAuth(token="t", **token_fields),
