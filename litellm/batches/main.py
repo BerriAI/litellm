@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import callable_of, float_of, requi
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
+from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -324,13 +325,7 @@ def create_batch(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -488,13 +483,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
         api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
         api_version: Final = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         if extra_body is not None:
@@ -840,13 +829,7 @@ def list_batches(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -1039,13 +1022,7 @@ def cancel_batch(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:

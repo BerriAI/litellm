@@ -30,12 +30,16 @@ from litellm.caching import RedisCache
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_REQUEST_ERRORS_BUFFER_KEY,
+    REDIS_TRANSACTION_BUFFER_MAX_LEN,
+    REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
     REQUEST_ERRORS_MAX_ROWS_PER_UPSERT,
     REQUEST_ERRORS_UNKNOWN_STATUS_CODE,
 )
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.types.proxy.request_errors import RequestErrorKey, RequestErrorSnapshot
+from litellm.types.services import ServiceTypes
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -235,10 +239,36 @@ class RequestErrorRedisBuffer:
     def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
         self._redis_cache: Final = redis_cache
         self._pod_lock_manager: Final = pod_lock_manager
+        self._last_reported_queue_size: int = 0
+
+    async def _emit_queue_size(self, queue_size: int, call_type: str) -> None:
+        try:
+            await service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # ServiceLogging has untyped hook kwargs
+                service=ServiceTypes.REDIS_REQUEST_ERRORS_QUEUE,
+                duration=0,
+                call_type=call_type,
+                event_metadata={
+                    "gauge_labels": ServiceTypes.REDIS_REQUEST_ERRORS_QUEUE,
+                    "gauge_value": queue_size,
+                },
+            )
+        except Exception:  # noqa: BLE001 -- metric hook failure must not disrupt buffer writes or drains
+            return
+        self._last_reported_queue_size = queue_size
+
+    async def _refresh_queue_size_if_nonzero(self) -> None:
+        if self._last_reported_queue_size <= 0:
+            return
+        try:
+            current_len: Final = await self._redis_cache.async_llen(key=REDIS_REQUEST_ERRORS_BUFFER_KEY)
+        except Exception:  # noqa: BLE001 -- metric refresh must not disrupt idle flush ticks
+            return
+        await self._emit_queue_size(current_len, call_type="request_error_redis_buffer_refresh")
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
     async def push(self, snapshot: RequestErrorSnapshot) -> None:
         if not snapshot:
+            await self._refresh_queue_size_if_nonzero()
             return
         rows: Final[tuple[_BufferedRow, ...]] = tuple(
             (key.date, key.api_key, key.team_id, key.user_id, key.model_group, key.status_code, count)
@@ -250,9 +280,22 @@ class RequestErrorRedisBuffer:
     async def _rpush(self, entries: tuple[str | bytes, ...]) -> None:
         if not entries:
             return
-        await self._redis_cache.async_rpush(  # pyright: ignore[reportUnknownMemberType]  # redis cache span parameter is untyped
-            key=REDIS_REQUEST_ERRORS_BUFFER_KEY, values=entries
+        pre_trim_len: Final = await self._redis_cache.async_rpush_and_trim(
+            key=REDIS_REQUEST_ERRORS_BUFFER_KEY,
+            values=entries,
+            max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
         )
+        overflowed: Final = REDIS_TRANSACTION_BUFFER_MAX_LEN > 0 and pre_trim_len > REDIS_TRANSACTION_BUFFER_MAX_LEN
+        if overflowed:
+            verbose_proxy_logger.warning(
+                "Redis transaction buffer %s exceeded cap of %d; dropped %d oldest entry(s)",
+                REDIS_REQUEST_ERRORS_BUFFER_KEY,
+                REDIS_TRANSACTION_BUFFER_MAX_LEN,
+                pre_trim_len - REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            )
+        queue_size: Final = REDIS_TRANSACTION_BUFFER_MAX_LEN if overflowed else pre_trim_len
+        await self._emit_queue_size(queue_size, call_type="request_error_redis_buffer_push")
 
     @with_service_target(_REQUEST_ERROR_QUEUE_TARGET)
     async def _pop_batch(self) -> tuple[str | bytes, ...]:
@@ -266,11 +309,13 @@ class RequestErrorRedisBuffer:
     async def pop(self) -> RequestErrorSnapshot:
         """Drains the Redis list; a cancellation mid-drain puts the popped entries back before propagating."""
         entries: Final[list[str | bytes]] = []  # mutable-ok: bounded drain, folded once per call
+        drained_cleanly = False  # rebind-ok: set true only after drain completes without error
         try:
             while True:
                 batch = await self._pop_batch()
                 entries.extend(batch)
                 if len(batch) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
+                    drained_cleanly = True
                     break
         except asyncio.CancelledError:
             try:
@@ -282,6 +327,8 @@ class RequestErrorRedisBuffer:
             verbose_proxy_logger.warning(
                 "Request error tracking - Redis read failed, folding the entries already popped", exc_info=True
             )
+        if drained_cleanly:
+            await self._emit_queue_size(0, call_type="request_error_redis_buffer_drain")
         return fold_counts(_buffered_counts(entries))
 
     async def commit_if_leader(self, prisma_client: "PrismaClient") -> RequestErrorSnapshot:

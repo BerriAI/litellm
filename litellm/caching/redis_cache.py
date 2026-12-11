@@ -93,6 +93,8 @@ class _AsyncRedisCommands(Protocol):
 
     def lpop(self, name: str, count: int | None = None) -> Awaitable[object]: ...
 
+    def llen(self, name: str) -> Awaitable[int]: ...
+
     def getrange(self, key: str, start: int, end: int) -> Awaitable[object]: ...
 
     def set(
@@ -2243,8 +2245,9 @@ class RedisCache(BaseCache):
         key: str,
         values: Sequence[str | bytes | int | float],
         max_len: int,
+        ttl: int | None = None,
     ) -> int:
-        """Append values and keep only the newest ``max_len`` entries in one MULTI/EXEC.
+        """Append values, keep only the newest ``max_len`` entries, and refresh ``ttl`` in one MULTI/EXEC.
 
         Returns the list length right after the push, so callers can tell how many
         of the oldest entries the trim dropped.
@@ -2253,9 +2256,12 @@ class RedisCache(BaseCache):
         namespaced_key: Final = self.check_and_fix_namespace(key=key)
         start_time: Final = time.time()
         try:
-            async with _redis_client.pipeline(transaction=True) as pipe:
+            async with _transaction_or_cluster_pipeline(_redis_client) as pipe:
                 pipe.rpush(namespaced_key, *values)
-                pipe.ltrim(namespaced_key, -max_len, -1)
+                if max_len > 0:
+                    pipe.ltrim(namespaced_key, -max_len, -1)
+                if ttl is not None and ttl > 0:
+                    pipe.expire(namespaced_key, ttl)
                 results: Final = await pipe.execute()
             for r in results:
                 if isinstance(r, Exception):
@@ -2290,15 +2296,95 @@ class RedisCache(BaseCache):
         rpush_list: Sequence[RedisPipelineRpushOperation],
     ) -> list[int]:
         """Helper function for pipeline rpush operations"""
+        rpush_indices: Final[list[int]] = []  # mutable-ok: local accumulator tracking RPUSH result offsets
+        cmd_index = 0  # rebind-ok: tracks cumulative command count queued on the pipeline
         for rpush_op in rpush_list:
             key = self.check_and_fix_namespace(key=rpush_op["key"])
             pipe.rpush(key, *rpush_op["values"])
-        results: Final = await pipe.execute()
-        # Preserve positional correspondence — raise on per-command errors
+            rpush_indices.append(cmd_index)
+            cmd_index += 1
+            max_len = rpush_op.get("max_len")
+            if max_len is not None and max_len > 0:
+                pipe.ltrim(key, -max_len, -1)
+                cmd_index += 1
+            ttl = rpush_op.get("ttl")
+            if ttl is not None and ttl > 0:
+                pipe.expire(key, ttl)
+                cmd_index += 1
+        results: Final[Sequence[object]] = await pipe.execute()
         for r in results:
             if isinstance(r, Exception):
                 raise r
-        return results
+        return [
+            int(val) if isinstance(val, (int, float, str, bytes)) else 0 for val in (results[i] for i in rpush_indices)
+        ]
+
+    @_redis_circuit_breaker_guard
+    async def async_llen(self, key: str) -> int:
+        _redis_client: Final = self._async_commands()
+        namespaced_key: Final = self.check_and_fix_namespace(key=key)
+        start_time: Final = time.time()
+        try:
+            length: Final = int(await _redis_client.llen(namespaced_key))
+        except Exception as e:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    error=e,
+                    call_type="async_llen",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            raise
+        else:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    call_type="async_llen",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            return length
+
+    @_redis_circuit_breaker_guard
+    async def async_llen_pipeline(self, keys: Sequence[str]) -> tuple[int, ...]:
+        if not keys:
+            return ()
+        _redis_client: Final = self._async_commands()
+        start_time: Final = time.time()
+        try:
+            async with _redis_client.pipeline(transaction=False) as pipe:
+                for key in keys:
+                    pipe.llen(self.check_and_fix_namespace(key=key))
+                results: Final = _PIPELINE_REPLIES.validate_python(
+                    await pipe.execute()  # pyright: ignore[reportUnknownMemberType]  # redis pipeline execute is untyped
+                )
+            for r in results:
+                if isinstance(r, Exception):
+                    raise r
+        except Exception as e:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    error=e,
+                    call_type="async_llen_pipeline",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            raise
+        else:
+            asyncio.create_task(
+                self.service_logger_obj.async_service_success_hook(  # pyright: ignore[reportUnknownMemberType]  # untyped hook kwargs
+                    service=ServiceTypes.REDIS,
+                    duration=time.time() - start_time,
+                    call_type="async_llen_pipeline",
+                    caller=_get_call_stack_info(),
+                )
+            )
+            return tuple(int(val) if isinstance(val, (int, float, str, bytes)) else 0 for val in results)
 
     @_redis_circuit_breaker_guard
     async def async_rpush_pipeline(

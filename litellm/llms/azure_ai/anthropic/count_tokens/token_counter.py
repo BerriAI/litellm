@@ -149,8 +149,12 @@ class AzureAIAnthropicTokenCounter(BaseTokenCounter):
         context_management: CountContextManagement | None,
     ) -> TokenCountResponse | None:
         from litellm.llms.anthropic.common_utils import AnthropicError
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 
-        api_key: Final = optional_str(litellm_params.get("api_key")) or os.getenv("AZURE_AI_API_KEY")
+        explicit_api_key: Final = optional_str(litellm_params.get("api_key"))
+        api_key: Final = explicit_api_key or (
+            None if has_explicit_azure_entra_credentials(litellm_params) else os.getenv("AZURE_AI_API_KEY")
+        )
         api_base: Final = (
             optional_str(litellm_params.get("api_base"))
             or os.getenv("AZURE_AI_API_BASE")
