@@ -431,7 +431,8 @@ _Detections: TypeAlias = Sequence[PresidioAnalyzeResponseItem] | _PresidioAnonym
 
 
 def _error_retrieved(scan: asyncio.Future[_ScanT]) -> None:
-    scan.cancelled() or scan.exception()
+    if not scan.cancelled():
+        scan.exception()
 
 
 async def _scanned_together(scans: Iterable[Awaitable[_ScanT]]) -> tuple[_ScanT, ...]:
