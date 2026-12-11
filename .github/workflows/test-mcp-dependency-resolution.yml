@@ -122,7 +122,8 @@ jobs:
       - uses: ./.github/actions/cache-cargo-build
       - name: Build the core wheel and source distribution
         run: >-
-          uv run --no-project --with coverage==7.14.0 python -m coverage run --rcfile=/dev/null
+          uv run --no-project --with coverage==7.14.0 --with 'tomli==2.4.1; python_version < "3.11"'
+          python -m coverage run --rcfile=/dev/null
           --branch --include="*/litellm/scripts/build_core_distribution.py"
           litellm/scripts/build_core_distribution.py --out-dir dist/core
       - name: Verify metadata, resources, and independent source rebuild

@@ -99,7 +99,8 @@ a provider whose requirement is missing raises an error that names the extra to 
 Install one SDK distribution per environment because `litellm` and `litellm-core` own
 overlapping Python files. Use `litellm` for the proxy, CLI, and its optional extras
 
-Build and install core from this checkout while its release integration is pending:
+Build and install core from this checkout while its release integration is pending.
+On Python 3.10 the build script also needs `tomli` installed:
 
 ```shell
 python litellm/scripts/build_core_distribution.py --out-dir dist/core
