@@ -10,10 +10,10 @@ from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
 from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
-from litellm.litellm_core_utils.loaded_types import is_instance_of_loaded
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
+from litellm.litellm_core_utils.loaded_types import is_instance_of_loaded
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.rust_bridge._rust import billable_service_tier

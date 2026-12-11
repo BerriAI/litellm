@@ -34,6 +34,8 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.caching import InMemoryCache
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
@@ -97,17 +99,6 @@ from litellm.litellm_core_utils.tool_fields import (
     chat_member_name,
     qualified_member_name,
 )
-from litellm.llms.anthropic.common_utils import (
-    anthropic_server_tool_call_params,
-    anthropic_server_tool_calls,
-    supports_anthropic_cache_control,
-    validated_object_mapping,
-)
-from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-from litellm.llms.bedrock.common_utils import bedrock_declared_cache_point_support
-from litellm.llms.openrouter.chat.transformation import openrouter_model_supports_cache_control
-from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
 from litellm.responses.bridge_check import (
     chat_target_accepts_reasoning_summary,
     empty_user_turn_for_model_turn_end,
@@ -236,6 +227,11 @@ from .tool_search_results import (
     tool_search_results_by_call_id,
     with_tool_search_outputs,
 )
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 NamespaceNameMap: TypeAlias = Mapping[str, BridgedTool]
 NamespaceTool: TypeAlias = Mapping[str, object]
@@ -836,7 +832,7 @@ def _replayed_assistant_without_tool_search_uses(message: Mapping[str, object]) 
 def _server_tool_search_ids(message: object) -> frozenset[str]:
     return frozenset(
         tool_id
-        for call in anthropic_server_tool_call_params(message)
+        for call in _providers.anthropic_server_tool_call_params(message)
         if is_anthropic_tool_search_use(tool_id := call["id"] or "", call["function"].get("name") or "")
     )
 
@@ -846,11 +842,13 @@ def _holds_stored_tool_search(message: object) -> bool:
 
 
 def _provider_fields_without_tool_searches(message: object, search_ids: frozenset[str]) -> Mapping[object, object]:
-    fields: Final = validated_object_mapping(message_field(message, "provider_specific_fields")) or {}
+    fields: Final = _providers.validated_object_mapping(message_field(message, "provider_specific_fields")) or {}
     return {
         **fields,
         "server_tool_calls": [
-            call for call in anthropic_server_tool_call_params(message) if (call["id"] or "") not in search_ids
+            call
+            for call in _providers.anthropic_server_tool_call_params(message)
+            if (call["id"] or "") not in search_ids
         ],
         "tool_results": [
             result
@@ -1203,28 +1201,28 @@ _PROVIDERS_KEEPING_MESSAGE_CACHE_CONTROL: Final = frozenset(("anthropic", "dashs
 
 
 def _bedrock_target_keeps_item_marks(model: str, drop_params: bool, model_info: Mapping[str, object] | None) -> bool:
-    declared: Final = bedrock_declared_cache_point_support(model, model_info)
+    declared: Final = _providers.bedrock_declared_cache_point_support(model, model_info)
     return declared is True or (declared is None and not drop_params)
 
 
 def _target_keeps_item_marks(
     model: str, custom_llm_provider: str | None, drop_params: bool, model_info: Mapping[str, object] | None
 ) -> bool:
-    if supports_anthropic_cache_control(model, custom_llm_provider, model_info):
+    if _providers.supports_anthropic_cache_control(model, custom_llm_provider, model_info):
         return True
     if custom_llm_provider in _PROVIDERS_KEEPING_MESSAGE_CACHE_CONTROL:
         return True
     if custom_llm_provider == "openrouter":
-        return openrouter_model_supports_cache_control(model)
+        return _providers.openrouter_model_supports_cache_control(model)
     if custom_llm_provider == "snowflake":
-        return is_snowflake_claude_model(model)
+        return _providers.is_snowflake_claude_model(model)
     if custom_llm_provider == "databricks":
         return "claude" in model.lower()
     return custom_llm_provider == "bedrock" and _bedrock_target_keeps_item_marks(model, drop_params, model_info)
 
 
 def _refuses_marks_on_tool_blocks(model: str, custom_llm_provider: str | None) -> bool:
-    return custom_llm_provider == "bedrock" and BaseAWSLLM.get_bedrock_invoke_provider(model) == "nova"
+    return custom_llm_provider == "bedrock" and _providers.BaseAWSLLM.get_bedrock_invoke_provider(model) == "nova"
 
 
 def _with_cache_control_on_last_block(
@@ -2497,12 +2495,15 @@ class LiteLLMCompletionResponsesConfig:
         message_cache_control: Final = (
             None if isinstance(content, list) else new_cache_control or previous_cache_control
         )
-        new_server_tool_calls: Final = anthropic_server_tool_call_params(new_message)
+        new_server_tool_calls: Final = _providers.anthropic_server_tool_call_params(new_message)
         server_tool_call_fields: Final = (
             {
                 "provider_specific_fields": {
-                    **(validated_object_mapping(last_message.get("provider_specific_fields")) or {}),
-                    "server_tool_calls": [*anthropic_server_tool_call_params(last_message), *new_server_tool_calls],
+                    **(_providers.validated_object_mapping(last_message.get("provider_specific_fields")) or {}),
+                    "server_tool_calls": [
+                        *_providers.anthropic_server_tool_call_params(last_message),
+                        *new_server_tool_calls,
+                    ],
                 }
             }
             if new_server_tool_calls
@@ -3754,7 +3755,10 @@ class LiteLLMCompletionResponsesConfig:
         all_chat_completion_tools: Final[list[ChatCompletionMessageToolCall]] = []
         for choice in chat_completion_response.choices:
             if isinstance(choice, Choices):
-                for tool_call in (*anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())):
+                for tool_call in (
+                    *_providers.anthropic_server_tool_calls(choice.message),
+                    *(choice.message.tool_calls or ()),
+                ):
                     all_chat_completion_tools.append(tool_call)
                     TOOL_CALLS_CACHE.set_cache(
                         key=tool_call.id,
@@ -3911,7 +3915,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _is_paused_turn(choice: Choices) -> bool:
-        return anthropic_stop_reason(choice.message) == "pause_turn"
+        return _providers.anthropic_stop_reason(choice.message) == "pause_turn"
 
     @staticmethod
     def _responses_status_for_choice(choice: Choices) -> ResponsesAPIStatus:
@@ -4211,7 +4215,8 @@ class LiteLLMCompletionResponsesConfig:
         claimed_call_ids: Final = frozenset(
             tool_call.id
             for tool_call in chain.from_iterable(
-                (*anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())) for choice in choices
+                (*_providers.anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ()))
+                for choice in choices
             )
         )
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
@@ -4222,7 +4227,7 @@ class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def _server_tool_call_ids(choices: Sequence[Choices]) -> frozenset[str]:
         server_tool_calls: Final = chain.from_iterable(
-            anthropic_server_tool_calls(choice.message) for choice in choices
+            _providers.anthropic_server_tool_calls(choice.message) for choice in choices
         )
         return frozenset(tool_call.id for tool_call in server_tool_calls)
 
@@ -4420,7 +4425,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _message_output_content(message: Message) -> tuple[OutputText | ResponseOutputRefusal, ...]:
-        refusal: Final = openai_chat_refusal_text(message)
+        refusal: Final = _providers.openai_chat_refusal_text(message)
         refusal_parts: Final = (ResponseOutputRefusal(type="refusal", refusal=refusal),) if refusal is not None else ()
         has_text_part: Final = (
             bool(message.content)

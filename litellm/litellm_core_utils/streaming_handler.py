@@ -33,6 +33,8 @@ from typing_extensions import NotRequired, TypedDict
 
 import litellm
 from litellm import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm._uuid import uuid
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
@@ -76,8 +78,6 @@ from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, dro
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
-from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
@@ -101,6 +101,11 @@ from .core_helpers import map_finish_reason, process_response_headers, upstream_
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 if TYPE_CHECKING:
     from .litellm_logging import BilledRoundsSpend
@@ -711,7 +716,7 @@ class CustomStreamWrapper:
         self._response_headers = _response_headers
         self._response_cost_pending = False
         self.response_id: str | None = None
-        self._ollama_response_ids = OllamaResponseIdNormalizer()
+        self._ollama_response_ids = _providers.OllamaResponseIdNormalizer()
         self.received_model_id: str | None = None
         self.logging_loop = None
         self.rules = Rules()
@@ -1199,7 +1204,7 @@ class CustomStreamWrapper:
                 else None
             )
             normalized_usage: Final = (
-                chat_usage_with_copilot_cache(payload, copilot_usage) if payload is not None else None
+                _providers.chat_usage_with_copilot_cache(payload, copilot_usage) if payload is not None else None
             )
 
             return {

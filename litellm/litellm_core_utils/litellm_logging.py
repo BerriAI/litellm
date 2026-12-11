@@ -48,6 +48,8 @@ from litellm._logging import (
     trace_id_var,
     verbose_logger,
 )
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm._uuid import uuid
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
@@ -226,7 +228,6 @@ from litellm.litellm_core_utils.tool_fields import (
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.containers.main import ContainerObject
@@ -356,6 +357,11 @@ from .initialize_dynamic_callback_params import (
 )
 from .specialty_caches.dynamic_logging_cache import DynamicLoggingCache
 from .specialty_caches.service_trace_id_cache import in_memory_trace_id_cache
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult, EmbeddedResource, ImageContent, TextContent
@@ -2506,7 +2512,8 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
         return {
-            name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
+            name: REDACTED_HEADER_VALUE if _providers.is_vertex_labels_header(name) else value
+            for name, value in masked.items()
         }
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}):

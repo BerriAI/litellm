@@ -4,12 +4,14 @@ from dataclasses import dataclass
 from dataclasses import replace as dataclasses_replace
 from enum import Enum
 from itertools import groupby
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, model_validator
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
 from litellm.cost.chat.providers.anthropic import advisor_iterations, is_priced
 from litellm.cost.shared.utils import parse_prompt_tokens_details
@@ -19,16 +21,15 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json
 from litellm.litellm_core_utils.file_id_codec import get_original_file_id, is_base64_encoded_unified_file_id
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
-from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
-from litellm.llms.vertex_ai.batches.transformation import (
-    is_native_vertex_batch_output_row,
-    native_vertex_batch_row_model,
-    native_vertex_batch_row_stats,
-)
 from litellm.types.llms.openai import Batch, BatchInputFormat
 from litellm.types.utils import ModelInfo, Usage
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import token_counter
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +98,7 @@ def _uses_native_vertex_output(
         return False
     if model_name and litellm.disable_vertex_batch_output_transformation:
         return True
-    return first_row is not None and is_native_vertex_batch_output_row(first_row)
+    return first_row is not None and _providers.is_native_vertex_batch_output_row(first_row)
 
 
 async def calculate_batch_cost_and_usage(
@@ -534,8 +535,8 @@ def calculate_vertex_ai_batch_cost_and_usage(
 
     observations: Final = tuple(
         (
-            native_vertex_batch_row_model(row, model_name),
-            native_vertex_batch_row_stats(
+            _providers.native_vertex_batch_row_model(row, model_name),
+            _providers.native_vertex_batch_row_stats(
                 row,
                 model_name,
                 model_info=model_info,
@@ -916,7 +917,9 @@ def _get_batch_job_usage_from_response_body(
         from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
         titan_usage: Final = (
-            titan_embedding_usage_from_batch_output(response_body) if custom_llm_provider == "bedrock" else None
+            _providers.titan_embedding_usage_from_batch_output(response_body)
+            if custom_llm_provider == "bedrock"
+            else None
         )
         if titan_usage is not None:
             return titan_usage

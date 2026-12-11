@@ -13,7 +13,16 @@ from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from litellm.llms.anthropic.chat import AnthropicChatCompletion as AnthropicChatCompletion
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo as AnthropicModelInfo
+    from litellm.llms.anthropic.common_utils import (
+        anthropic_server_tool_call_params as anthropic_server_tool_call_params,
+    )
+    from litellm.llms.anthropic.common_utils import anthropic_server_tool_calls as anthropic_server_tool_calls
     from litellm.llms.anthropic.common_utils import is_claude_tool_target as is_claude_tool_target
+    from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control as supports_anthropic_cache_control
+    from litellm.llms.anthropic.common_utils import validated_object_mapping as validated_object_mapping
+    from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason as anthropic_stop_reason
+    from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text as openai_chat_refusal_text
     from litellm.llms.azure.audio_transcriptions import AzureAudioTranscription as AzureAudioTranscription
     from litellm.llms.azure.azure import AzureChatCompletion as AzureChatCompletion
     from litellm.llms.azure.azure import check_dynamic_azure_params as check_dynamic_azure_params
@@ -29,7 +38,23 @@ if TYPE_CHECKING:
     from litellm.llms.azure_ai.anthropic.transformation import (
         azure_anthropic_messages_url as azure_anthropic_messages_url,
     )
+    from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config as AzureAIGPT5Config
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig as AzureAIStudioConfig
+    from litellm.llms.azure_ai.common_utils import (
+        AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY as AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY,
+    )
+    from litellm.llms.azure_ai.common_utils import (
+        azure_ai_supports_native_responses as azure_ai_supports_native_responses,
+    )
+    from litellm.llms.azure_ai.common_utils import (
+        foundry_chat_rejects_function_tools_while_reasoning as foundry_chat_rejects_function_tools_while_reasoning,
+    )
+    from litellm.llms.azure_ai.common_utils import is_foundry_project_agent as is_foundry_project_agent
     from litellm.llms.azure_ai.embed import AzureAIEmbedding as AzureAIEmbedding
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM as BaseAWSLLM
+    from litellm.llms.bedrock.batches.transformation import (
+        titan_embedding_usage_from_batch_output as titan_embedding_usage_from_batch_output,
+    )
     from litellm.llms.bedrock.chat import BedrockConverseLLM as BedrockConverseLLM
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig as AmazonConverseConfig
     from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
@@ -45,6 +70,9 @@ if TYPE_CHECKING:
     from litellm.llms.bedrock.common_utils import BedrockError as BedrockError
     from litellm.llms.bedrock.common_utils import BedrockModelInfo as BedrockModelInfo
     from litellm.llms.bedrock.common_utils import NativeOutputFallback as NativeOutputFallback
+    from litellm.llms.bedrock.common_utils import (
+        bedrock_declared_cache_point_support as bedrock_declared_cache_point_support,
+    )
     from litellm.llms.bedrock.common_utils import (
         bedrock_model_reaches_converse_by_default as bedrock_model_reaches_converse_by_default,
     )
@@ -73,6 +101,7 @@ if TYPE_CHECKING:
     from litellm.llms.deprecated_providers import aleph_alpha as aleph_alpha
     from litellm.llms.gdc.chat.transformation import GDCGeminiConfig as GDCGeminiConfig
     from litellm.llms.gemini.common_utils import get_api_key_from_env as get_api_key_from_env
+    from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache as chat_usage_with_copilot_cache
     from litellm.llms.groq.chat.handler import GroqChatCompletion as GroqChatCompletion
     from litellm.llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
     from litellm.llms.huggingface.embedding.handler import HuggingFaceEmbedding as HuggingFaceEmbedding
@@ -85,15 +114,18 @@ if TYPE_CHECKING:
     from litellm.llms.nvidia_riva.audio_transcription.transformation import (
         NvidiaRivaAudioTranscriptionConfig as NvidiaRivaAudioTranscriptionConfig,
     )
+    from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer as OllamaResponseIdNormalizer
     from litellm.llms.ollama.completion import handler as ollama
     from litellm.llms.oobabooga.chat import oobabooga as oobabooga
     from litellm.llms.openai.chat.gpt_reasoning_transformation import (
         DeferredReasoningDropWarnings as DeferredReasoningDropWarnings,
     )
     from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config as OpenAIGPT5Config
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig as OpenAIGPTConfig
     from litellm.llms.openai.common_utils import OpenAIRejectedResendError as OpenAIRejectedResendError
     from litellm.llms.openai.common_utils import get_openai_credentials as get_openai_credentials
     from litellm.llms.openai.completion.handler import OpenAITextCompletion as OpenAITextCompletion
+    from litellm.llms.openai.data_residency import infer_openai_data_residency as infer_openai_data_residency
     from litellm.llms.openai.image_variations.handler import (
         OpenAIImageVariationsHandler as OpenAIImageVariationsHandler,
     )
@@ -105,6 +137,10 @@ if TYPE_CHECKING:
     from litellm.llms.openai_like.common_utils import with_canonical_authorization as with_canonical_authorization
     from litellm.llms.openai_like.embedding.handler import OpenAILikeEmbeddingHandler as OpenAILikeEmbeddingHandler
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry as JSONProviderRegistry
+    from litellm.llms.opencode.common_utils import is_opencode_api_base as is_opencode_api_base
+    from litellm.llms.openrouter.chat.transformation import (
+        openrouter_model_supports_cache_control as openrouter_model_supports_cache_control,
+    )
     from litellm.llms.ovhcloud.chat.transformation import OVHCloudChatConfig as OVHCloudChatConfig
     from litellm.llms.petals.completion import handler as petals_handler
     from litellm.llms.predibase.chat.handler import PredibaseChatCompletion as PredibaseChatCompletion
@@ -112,9 +148,28 @@ if TYPE_CHECKING:
     from litellm.llms.sagemaker.chat.handler import SagemakerChatHandler as SagemakerChatHandler
     from litellm.llms.sagemaker.completion.handler import SagemakerLLM as SagemakerLLM
     from litellm.llms.sap.chat.handler import GenAIHubOrchestration as GenAIHubOrchestration
+    from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model as is_snowflake_claude_model
     from litellm.llms.vertex_ai import vertex_ai_non_gemini as vertex_ai_non_gemini
+    from litellm.llms.vertex_ai.batches.transformation import (
+        is_native_vertex_batch_output_row as is_native_vertex_batch_output_row,
+    )
+    from litellm.llms.vertex_ai.batches.transformation import (
+        native_vertex_batch_row_model as native_vertex_batch_row_model,
+    )
+    from litellm.llms.vertex_ai.batches.transformation import (
+        native_vertex_batch_row_stats as native_vertex_batch_row_stats,
+    )
     from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute as VertexAIModelRoute
     from litellm.llms.vertex_ai.common_utils import get_vertex_ai_model_route as get_vertex_ai_model_route
+    from litellm.llms.vertex_ai.common_utils import (
+        redact_vertex_ai_metadata_from_litellm_params as redact_vertex_ai_metadata_from_litellm_params,
+    )
+    from litellm.llms.vertex_ai.common_utils import (
+        redact_vertex_ai_metadata_from_logged_object as redact_vertex_ai_metadata_from_logged_object,
+    )
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
+        VertexGeminiConfig as VertexGeminiConfig,
+    )
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM as VertexLLM
     from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_handler import (
         GoogleBatchEmbeddings as GoogleBatchEmbeddings,
@@ -125,6 +180,8 @@ if TYPE_CHECKING:
     from litellm.llms.vertex_ai.multimodal_embeddings.embedding_handler import (
         VertexMultimodalEmbedding as VertexMultimodalEmbedding,
     )
+    from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header as is_vertex_labels_header
+    from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model as is_vertex_muse_model
     from litellm.llms.vertex_ai.vertex_ai_partner_models.main import VertexAIPartnerModels as VertexAIPartnerModels
     from litellm.llms.vertex_ai.vertex_embeddings.embedding_handler import VertexEmbedding as VertexEmbedding
     from litellm.llms.vertex_ai.vertex_gemma_models.main import VertexAIGemmaModels as VertexAIGemmaModels
@@ -177,18 +234,26 @@ if TYPE_CHECKING:
 
 PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
+        "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY": (
+            "litellm.llms.azure_ai.common_utils",
+            "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY",
+        ),
         "AmazonAnthropicClaudeConfig": (
             "litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation",
             "AmazonAnthropicClaudeConfig",
         ),
         "AmazonConverseConfig": ("litellm.llms.bedrock.chat.converse_transformation", "AmazonConverseConfig"),
         "AnthropicChatCompletion": ("litellm.llms.anthropic.chat", "AnthropicChatCompletion"),
+        "AnthropicModelInfo": ("litellm.llms.anthropic.common_utils", "AnthropicModelInfo"),
         "AzureAIEmbedding": ("litellm.llms.azure_ai.embed", "AzureAIEmbedding"),
+        "AzureAIGPT5Config": ("litellm.llms.azure_ai.chat.transformation", "AzureAIGPT5Config"),
+        "AzureAIStudioConfig": ("litellm.llms.azure_ai.chat.transformation", "AzureAIStudioConfig"),
         "AzureAnthropicChatCompletion": ("litellm.llms.azure_ai.anthropic.handler", "AzureAnthropicChatCompletion"),
         "AzureAudioTranscription": ("litellm.llms.azure.audio_transcriptions", "AzureAudioTranscription"),
         "AzureChatCompletion": ("litellm.llms.azure.azure", "AzureChatCompletion"),
         "AzureOpenAIO1ChatCompletion": ("litellm.llms.azure.chat.o_series_handler", "AzureOpenAIO1ChatCompletion"),
         "AzureTextCompletion": ("litellm.llms.azure.completion.handler", "AzureTextCompletion"),
+        "BaseAWSLLM": ("litellm.llms.bedrock.base_aws_llm", "BaseAWSLLM"),
         "BedrockConverseLLM": ("litellm.llms.bedrock.chat", "BedrockConverseLLM"),
         "BedrockEmbedding": ("litellm.llms.bedrock.embed.embedding", "BedrockEmbedding"),
         "BedrockError": ("litellm.llms.bedrock.common_utils", "BedrockError"),
@@ -228,9 +293,11 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "NvidiaRivaAudioTranscriptionConfig",
         ),
         "OVHCloudChatConfig": ("litellm.llms.ovhcloud.chat.transformation", "OVHCloudChatConfig"),
+        "OllamaResponseIdNormalizer": ("litellm.llms.ollama.common_utils", "OllamaResponseIdNormalizer"),
         "OpenAIAudioTranscription": ("litellm.llms.openai.transcriptions.handler", "OpenAIAudioTranscription"),
         "OpenAIChatCompletion": ("litellm.llms.openai.openai", "OpenAIChatCompletion"),
         "OpenAIGPT5Config": ("litellm.llms.openai.chat.gpt_reasoning_transformation", "OpenAIGPT5Config"),
+        "OpenAIGPTConfig": ("litellm.llms.openai.chat.gpt_transformation", "OpenAIGPTConfig"),
         "OpenAIImageVariationsHandler": (
             "litellm.llms.openai.image_variations.handler",
             "OpenAIImageVariationsHandler",
@@ -247,6 +314,10 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "VertexAIModelRoute": ("litellm.llms.vertex_ai.common_utils", "VertexAIModelRoute"),
         "VertexAIPartnerModels": ("litellm.llms.vertex_ai.vertex_ai_partner_models.main", "VertexAIPartnerModels"),
         "VertexEmbedding": ("litellm.llms.vertex_ai.vertex_embeddings.embedding_handler", "VertexEmbedding"),
+        "VertexGeminiConfig": (
+            "litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini",
+            "VertexGeminiConfig",
+        ),
         "VertexImageGeneration": (
             "litellm.llms.vertex_ai.image_generation.image_generation_handler",
             "VertexImageGeneration",
@@ -258,9 +329,23 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         ),
         "WatsonXChatHandler": ("litellm.llms.watsonx.chat.handler", "WatsonXChatHandler"),
         "aleph_alpha": ("litellm.llms.deprecated_providers", "aleph_alpha"),
+        "anthropic_server_tool_call_params": (
+            "litellm.llms.anthropic.common_utils",
+            "anthropic_server_tool_call_params",
+        ),
+        "anthropic_server_tool_calls": ("litellm.llms.anthropic.common_utils", "anthropic_server_tool_calls"),
+        "anthropic_stop_reason": ("litellm.llms.anthropic.messages.native.utils", "anthropic_stop_reason"),
+        "azure_ai_supports_native_responses": (
+            "litellm.llms.azure_ai.common_utils",
+            "azure_ai_supports_native_responses",
+        ),
         "azure_anthropic_messages_url": (
             "litellm.llms.azure_ai.anthropic.transformation",
             "azure_anthropic_messages_url",
+        ),
+        "bedrock_declared_cache_point_support": (
+            "litellm.llms.bedrock.common_utils",
+            "bedrock_declared_cache_point_support",
         ),
         "bedrock_mantle_chat_config": (
             "litellm.llms.bedrock_mantle.chat.claude_transformation",
@@ -283,11 +368,16 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "litellm.llms.bedrock.chat.unresolved_arn_thinking_hint",
             "call_with_unresolved_arn_thinking_hint",
         ),
+        "chat_usage_with_copilot_cache": ("litellm.llms.github_copilot.usage", "chat_usage_with_copilot_cache"),
         "check_dynamic_azure_params": ("litellm.llms.azure.azure", "check_dynamic_azure_params"),
         "cohere_embed": ("litellm.llms.cohere.embed", "handler"),
         "default_azure_api_version": ("litellm.llms.azure.common_utils", "default_azure_api_version"),
         "deployment_model_info": ("litellm.llms.bedrock.common_utils", "deployment_model_info"),
         "for_bedrock_json_tool_retry": ("litellm.llms.bedrock.common_utils", "for_bedrock_json_tool_retry"),
+        "foundry_chat_rejects_function_tools_while_reasoning": (
+            "litellm.llms.azure_ai.common_utils",
+            "foundry_chat_rejects_function_tools_while_reasoning",
+        ),
         "get_api_key_from_env": ("litellm.llms.gemini.common_utils", "get_api_key_from_env"),
         "get_openai_credentials": ("litellm.llms.openai.common_utils", "get_openai_credentials"),
         "get_vertex_ai_model_route": ("litellm.llms.vertex_ai.common_utils", "get_vertex_ai_model_route"),
@@ -295,18 +385,55 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "litellm.llms.azure.common_utils",
             "has_explicit_azure_entra_credentials",
         ),
+        "infer_openai_data_residency": ("litellm.llms.openai.data_residency", "infer_openai_data_residency"),
         "is_bedrock_service_tier_rejection": ("litellm.llms.bedrock.common_utils", "is_bedrock_service_tier_rejection"),
         "is_claude_tool_target": ("litellm.llms.anthropic.common_utils", "is_claude_tool_target"),
+        "is_foundry_project_agent": ("litellm.llms.azure_ai.common_utils", "is_foundry_project_agent"),
+        "is_native_vertex_batch_output_row": (
+            "litellm.llms.vertex_ai.batches.transformation",
+            "is_native_vertex_batch_output_row",
+        ),
+        "is_opencode_api_base": ("litellm.llms.opencode.common_utils", "is_opencode_api_base"),
+        "is_snowflake_claude_model": ("litellm.llms.snowflake.chat.transformation", "is_snowflake_claude_model"),
+        "is_vertex_labels_header": ("litellm.llms.vertex_ai.request_labels", "is_vertex_labels_header"),
+        "is_vertex_muse_model": ("litellm.llms.vertex_ai.responses.transformation", "is_vertex_muse_model"),
         "minimax_safety_error": ("litellm.llms.minimax.common_utils", "minimax_safety_error"),
         "missing_json_provider_key_error": ("litellm.llms.openai_like.common_utils", "missing_json_provider_key_error"),
+        "native_vertex_batch_row_model": (
+            "litellm.llms.vertex_ai.batches.transformation",
+            "native_vertex_batch_row_model",
+        ),
+        "native_vertex_batch_row_stats": (
+            "litellm.llms.vertex_ai.batches.transformation",
+            "native_vertex_batch_row_stats",
+        ),
         "nlp_cloud_chat_completion": ("litellm.llms.nlp_cloud.chat.handler", "completion"),
         "ollama": ("litellm.llms.ollama.completion", "handler"),
         "oobabooga": ("litellm.llms.oobabooga.chat", "oobabooga"),
+        "openai_chat_refusal_text": ("litellm.llms.anthropic.messages.native.utils", "openai_chat_refusal_text"),
+        "openrouter_model_supports_cache_control": (
+            "litellm.llms.openrouter.chat.transformation",
+            "openrouter_model_supports_cache_control",
+        ),
         "petals_handler": ("litellm.llms.petals.completion", "handler"),
         "raise_bigmodel_business_error": ("litellm.llms.bigmodel.common_utils", "raise_bigmodel_business_error"),
+        "redact_vertex_ai_metadata_from_litellm_params": (
+            "litellm.llms.vertex_ai.common_utils",
+            "redact_vertex_ai_metadata_from_litellm_params",
+        ),
+        "redact_vertex_ai_metadata_from_logged_object": (
+            "litellm.llms.vertex_ai.common_utils",
+            "redact_vertex_ai_metadata_from_logged_object",
+        ),
         "replicate_chat_completion": ("litellm.llms.replicate.chat.handler", "completion"),
         "resolve_azure_api_key": ("litellm.llms.azure.common_utils", "resolve_azure_api_key"),
+        "supports_anthropic_cache_control": ("litellm.llms.anthropic.common_utils", "supports_anthropic_cache_control"),
+        "titan_embedding_usage_from_batch_output": (
+            "litellm.llms.bedrock.batches.transformation",
+            "titan_embedding_usage_from_batch_output",
+        ),
         "uses_azure_entra_id_auth": ("litellm.llms.azure.common_utils", "uses_azure_entra_id_auth"),
+        "validated_object_mapping": ("litellm.llms.anthropic.common_utils", "validated_object_mapping"),
         "vertex_ai_non_gemini": ("litellm.llms.vertex_ai", "vertex_ai_non_gemini"),
         "vllm_handler": ("litellm.llms.vllm.completion", "handler"),
         "with_canonical_authorization": ("litellm.llms.openai_like.common_utils", "with_canonical_authorization"),

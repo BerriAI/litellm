@@ -8,13 +8,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, NoReturn, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
@@ -27,7 +29,6 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extr
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
-from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.databricks import DatabricksTool
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
@@ -65,6 +66,11 @@ from litellm.types.utils import (
 from litellm.types.utils import Logprobs as TextCompletionLogprobs
 
 from .get_headers import get_response_headers
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())
@@ -1080,7 +1086,7 @@ def convert_to_model_response_object(
                 if k not in _MODEL_RESPONSE_FIELDS:
                     setattr(model_response_object, k, v)
 
-            ollama_ids: Final = OllamaResponseIdNormalizer()
+            ollama_ids: Final = _providers.OllamaResponseIdNormalizer()
             ollama_ids.observe(model_response_object)
             return ollama_ids.apply(model_response_object)
         elif response_type == "embedding" and (

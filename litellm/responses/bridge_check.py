@@ -1,12 +1,14 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
+from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
@@ -23,21 +25,16 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_chat_reasoning,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy
-from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
-from litellm.llms.azure_ai.common_utils import (
-    azure_ai_supports_native_responses,
-    foundry_chat_rejects_function_tools_while_reasoning,
-    is_foundry_project_agent,
-)
-from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
-from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
-from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_helper, model_cost_registration_row
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")
@@ -237,9 +234,9 @@ def _checks_chat_reasoning_object(custom_llm_provider: str, api_base: str | None
 def _chat_refuses_effort_level(model: str, level: str) -> bool:
     if "reasoning_effort" not in (get_supported_openai_params(model=model, custom_llm_provider="openai") or ()):
         return True
-    return OpenAIGPT5Config.is_model_gpt_5_model(model) and OpenAIGPT5Config.refuses_reasoning_effort_level(
-        model, level
-    )
+    return _providers.OpenAIGPT5Config.is_model_gpt_5_model(
+        model
+    ) and _providers.OpenAIGPT5Config.refuses_reasoning_effort_level(model, level)
 
 
 def _without_refused_effort(
@@ -289,7 +286,7 @@ class _OpenAIReasoningJudge:
             nested,
             model=self.model,
             deployment_model_info=self.deployment_model_info,
-            refuses_level=OpenAIGPT5Config.row_disables_reasoning_effort_level,
+            refuses_level=_providers.OpenAIGPT5Config.row_disables_reasoning_effort_level,
         )
 
     def cleaned(self, body: Mapping[str, object], keys: Sequence[str] = _REASONING_OBJECT_KEYS) -> Mapping[str, object]:
@@ -474,13 +471,13 @@ def _chat_gate_refuses_reasoning_effort_none(model: str, custom_llm_provider: st
         case "azure":
             return litellm.AzureOpenAIGPT5Config.refuses_reasoning_effort_level(model, "none")
         case "azure_ai":
-            return AzureAIGPT5Config.refuses_reasoning_effort_level(model, "none")
+            return _providers.AzureAIGPT5Config.refuses_reasoning_effort_level(model, "none")
         case _:
-            return OpenAIGPT5Config.refuses_reasoning_effort_level(model, "none")
+            return _providers.OpenAIGPT5Config.refuses_reasoning_effort_level(model, "none")
 
 
 def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
-    return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
+    return custom_llm_provider == LlmProviders.VERTEX_AI.value and _providers.is_vertex_muse_model(model)
 
 
 def responses_api_bridge_check(
@@ -521,7 +518,7 @@ def responses_api_bridge_check(
     elif pinned_mode == "chat" and backend_serves_chat_completions(model_info):
         model_info["mode"] = "chat"
 
-    if custom_llm_provider == LlmProviders.AZURE_AI.value and is_foundry_project_agent(model):
+    if custom_llm_provider == LlmProviders.AZURE_AI.value and _providers.is_foundry_project_agent(model):
         model_info["mode"] = "responses"
 
     if serves_only_responses(model, custom_llm_provider):
@@ -549,7 +546,7 @@ def responses_api_bridge_check(
         for tool in (tools or ())
     )
     series_model: Final = (
-        AzureAIStudioConfig.gpt_5_base_model(model, base_model) or model
+        _providers.AzureAIStudioConfig.gpt_5_base_model(model, base_model) or model
         if custom_llm_provider == LlmProviders.AZURE_AI.value
         else model
     )
@@ -566,8 +563,8 @@ def responses_api_bridge_check(
     # exactly as the chat handler does, so a custom base set via litellm.api_base or
     # OPENAI_BASE_URL/OPENAI_API_BASE isn't misread as the default and bridged to a /responses route it
     # lacks. A whitespace-only base collapses to the default too.
-    on_foundry_openai_endpoint: Final = custom_llm_provider == "azure_ai" and azure_ai_supports_native_responses(
-        model, api_base
+    on_foundry_openai_endpoint: Final = (
+        custom_llm_provider == "azure_ai" and _providers.azure_ai_supports_native_responses(model, api_base)
     )
     mantle_series_name: Final = (
         _mantle_responses_series_name(model) if custom_llm_provider == "bedrock_mantle" else None
@@ -586,15 +583,15 @@ def responses_api_bridge_check(
         has_function_tool
         and reasoning_active
         and (
-            foundry_chat_rejects_function_tools_while_reasoning(series_model, reasoning_effort)
+            _providers.foundry_chat_rejects_function_tools_while_reasoning(series_model, reasoning_effort)
             if on_foundry_openai_endpoint
             else (
-                OpenAIGPT5Config.is_model_gpt_5_4_plus_model(gpt_series_name)
+                _providers.OpenAIGPT5Config.is_model_gpt_5_4_plus_model(gpt_series_name)
                 and (
                     reasoning_effort is not None
                     or (
                         on_constraint_enforcing_endpoint
-                        and OpenAIGPT5Config.is_model_gpt_5_6_plus_model(gpt_series_name)
+                        and _providers.OpenAIGPT5Config.is_model_gpt_5_6_plus_model(gpt_series_name)
                         and model_info.get("default_reasoning_effort") != "none"
                     )
                 )
@@ -615,11 +612,11 @@ def responses_api_bridge_check(
         (custom_llm_provider in ("openai", "azure") or on_foundry_openai_endpoint or on_mantle_responses_endpoint)
         and model_info.get("mode") != "responses"
         and (
-            OpenAIGPT5Config.is_openai_gpt_5_model(gpt_series_name)
+            _providers.OpenAIGPT5Config.is_openai_gpt_5_model(gpt_series_name)
             if custom_llm_provider == "openai"
-            else OpenAIGPT5Config.is_model_gpt_5_model(gpt_series_name)
+            else _providers.OpenAIGPT5Config.is_model_gpt_5_model(gpt_series_name)
         )
-        and not OpenAIGPT5Config.is_model_gpt_5_search_model(gpt_series_name)
+        and not _providers.OpenAIGPT5Config.is_model_gpt_5_search_model(gpt_series_name)
         and (
             (reasoning_effort is not None and summary_requested)
             or chat_rejects_function_tools
@@ -758,10 +755,11 @@ def _with_deployment_base_model(litellm_params: Mapping[str, object]) -> Mapping
 def _uses_gemini_converter(model: str, provider: LlmProviders, litellm_params: Mapping[str, object]) -> bool:
     if provider == LlmProviders.VERTEX_AI:
         return (
-            get_vertex_ai_model_route(model, _with_deployment_base_model(litellm_params)) == VertexAIModelRoute.GEMINI
+            _providers.get_vertex_ai_model_route(model, _with_deployment_base_model(litellm_params))
+            == _providers.VertexAIModelRoute.GEMINI
         )
     return isinstance(
-        ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), VertexGeminiConfig
+        ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), _providers.VertexGeminiConfig
     )
 
 

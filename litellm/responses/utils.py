@@ -26,6 +26,8 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire pay
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     as_object_list,
@@ -45,7 +47,6 @@ from litellm.llms.base_llm.responses.transformation import (
     ReasoningFieldValues,
     ReasoningSummaryLevel,
 )
-from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import (
     AllMessageValues,
     InputTokensDetails,
@@ -68,6 +69,11 @@ from litellm.types.utils import (
     Usage,
     text_tokens_without_nested_reasoning,
 )
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -1702,12 +1708,12 @@ def _hyphen_runs_longest_first(name: str) -> Iterator[str]:
 
 def _openai_catalog_family(name: str) -> str | None:
     runs: Final = _hyphen_runs_longest_first(name)
-    return next((run for run in runs if OpenAIGPTConfig.is_openai_catalog_model(run)), None)
+    return next((run for run in runs if _providers.OpenAIGPTConfig.is_openai_catalog_model(run)), None)
 
 
 def _openai_catalog_name(name: str) -> str | None:
     last_segment: Final = name.rsplit("/", 1)[-1]
-    return last_segment if OpenAIGPTConfig.is_openai_catalog_model(last_segment) else None
+    return last_segment if _providers.OpenAIGPTConfig.is_openai_catalog_model(last_segment) else None
 
 
 def _openai_catalog_model(model: str, base_model: str | None, names_wrap_models: bool) -> str | None:

@@ -27,10 +27,12 @@ it above.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias, get_args
+from typing import TYPE_CHECKING, Final, TypeAlias, get_args
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm._providers import BoundProviders
+from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.reasoning_effort_strength import (
@@ -40,10 +42,14 @@ from litellm.litellm_core_utils.reasoning_effort_strength import (
     nearest_declared_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_silently
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo, validated_object_mapping
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.utils import catalog_with_runtime_registrations
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)
 
 RequestedReasoningEffort: TypeAlias = str | Mapping[str, object] | None
 
@@ -151,7 +157,7 @@ def with_adaptive_thinking_as_effort(
     params: Mapping[str, object], *, model: str, custom_llm_provider: str, drop_params: bool
 ) -> Mapping[str, object]:
     translated: Final = dict(params)
-    AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
+    _providers.AnthropicModelInfo.translate_legacy_thinking_for_adaptive_model_silently(
         model=model, optional_params=translated, custom_llm_provider=custom_llm_provider, drop_params=drop_params
     )
     return translated
@@ -198,7 +204,7 @@ def adaptive_thinking_beside_effort(
     )
     if "output_config" not in translated:
         return None
-    return thinking if effort is not None else validated_object_mapping(translated.get("thinking"))
+    return thinking if effort is not None else _providers.validated_object_mapping(translated.get("thinking"))
 
 
 def adaptive_thinking_without_effort(
@@ -207,7 +213,9 @@ def adaptive_thinking_without_effort(
     translated: Final = with_adaptive_thinking_as_effort(
         {"thinking": thinking}, model=model, custom_llm_provider=custom_llm_provider, drop_params=drop_params
     )
-    adaptive: Final = validated_object_mapping(translated.get("thinking")) if "output_config" in translated else None
+    adaptive: Final = (
+        _providers.validated_object_mapping(translated.get("thinking")) if "output_config" in translated else None
+    )
     return thinking if adaptive is None else adaptive
 
 
