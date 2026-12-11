@@ -180,7 +180,18 @@ def _requests_recorded() -> float:
     return sum(s.value for s in family.samples if s.name.endswith("_total")) if family is not None else 0.0
 
 
-@pytest.mark.parametrize("call_type", ["aget_interaction", "adelete_interaction", "avideo_content"])
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "aget_interaction",
+        "adelete_interaction",
+        "avideo_content",
+        "aget_responses",
+        "adelete_responses",
+        "acancel_responses",
+        "alist_input_items",
+    ],
+)
 async def test_a_success_event_without_a_logging_payload_is_skipped(
     prometheus_logger: PrometheusLogger, call_type: str
 ):
