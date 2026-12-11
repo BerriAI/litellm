@@ -572,7 +572,7 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
                         assert listing.ok, listing
                         upstream_tools: Final = {"allowed-add0", "allowed-add1", "allowed-add2"}
                         expected: Final = upstream_tools | ARTIFACT_TOOL_NAMES if entry == "mcp" else upstream_tools
-                        assert set(listing.tools) == expected, listing
+                        assert sorted(listing.tools) == sorted(expected), listing
                         name = next(name for name in listing.tools if name.endswith("add2"))
                         called = caller.call(name, {"a": 3, "b": 4})
                         assert called.ok and called.text == "7", called
