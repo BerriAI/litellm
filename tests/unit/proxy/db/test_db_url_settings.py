@@ -1128,6 +1128,23 @@ def test_bundle_without_the_servers_root_is_passed_through_unchanged(rds_like_pk
     assert ("sslcert", str(rds_like_pki.wrong_bundle)) in _params(translated)
 
 
+@pytest.mark.parametrize("ca_key", ["sslrootcert", "sslcert"])
+def test_a_relative_bundle_path_is_pinned_from_the_working_directory_prisma_reads_it_from(
+    monkeypatch: pytest.MonkeyPatch, rds_like_pki: _RdsLikePki, tmp_path: Path, ca_key: str
+):
+    """Prisma opens a relative ``sslcert`` from the process's working directory and cannot read a bundle of
+    several roots, so the bundle found there must still be narrowed to the server's root."""
+    (tmp_path / "bundle.pem").write_bytes(rds_like_pki.bundle.read_bytes())
+    monkeypatch.chdir(tmp_path)
+
+    translated: Final = translate_libpq_ssl_params(
+        _database_url(f"localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&{ca_key}=bundle.pem")
+    )
+
+    sslcert: Final = dict(_params(translated))["sslcert"]
+    assert Path(sslcert).is_absolute() and Path(sslcert).read_bytes() == rds_like_pki.root.read_bytes()
+
+
 def test_pgbouncer_keeps_every_root_of_a_bundle_since_its_ca_file_holds_many(rds_like_pki: _RdsLikePki):
     plan: Final = plan_pgbouncer(
         f"postgresql://u@localhost:{rds_like_pki.port}/litellm_db?sslmode=verify-full&sslrootcert={rds_like_pki.bundle}",
@@ -1175,11 +1192,7 @@ def test_pinned_prisma_ssl_params_win_over_libpq_translation():
         "?sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/pinned.pem&sslaccept=accept_invalid_certs"
     )
 
-    assert _query(translated) == {
-        "sslmode": ["require"],
-        "sslcert": ["/pinned.pem"],
-        "sslaccept": ["accept_invalid_certs"],
-    }
+    assert _query(translated) == {"sslmode": ["require"], "sslaccept": ["accept_invalid_certs"]}
 
 
 def test_prisma_native_ssl_url_reads_the_same(monkeypatch):

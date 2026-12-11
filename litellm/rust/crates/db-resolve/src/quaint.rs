@@ -9,7 +9,7 @@ use crate::{
     endpoint::{Rule, fold, setting},
     render,
     source::{Authority, DEFAULT_PORT, DatabaseUrl, Key, Query, Setting, SslModeText},
-    tls::{Requested, SslAccept, Tls},
+    tls::{Requested, Roots, SslAccept, Tls, Verify},
 };
 
 /// Prisma's pool settings a host sets on a url: pairs over or under what the url pins, and the server timeouts
@@ -74,12 +74,66 @@ pub struct RootCert {
     pub port: u16,
 }
 
-/// What the rewrite adds after the url's own pairs: one `sslcert` per CA the host pinned and the `sslaccept`
-/// quaint verifies under.
-#[derive(Debug, Default)]
+/// The modes quaint reads from `sslmode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+}
+
+/// The TLS keys quaint reads, written from the `Requested` a url means so that quaint verifies what the Rust
+/// pool verifies.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct QuaintTls {
-    sslcerts: Vec<String>,
-    accept: Option<SslAccept>,
+    sslmode: SslMode,
+    sslaccept: Option<SslAccept>,
+    sslcert: Option<String>,
+}
+
+impl From<&Requested> for QuaintTls {
+    fn from(request: &Requested) -> Self {
+        let (sslmode, verify) = match request {
+            Requested::Tls(Tls::Off) => {
+                return Self {
+                    sslmode: SslMode::Disable,
+                    sslaccept: None,
+                    sslcert: None,
+                };
+            }
+            Requested::Tls(Tls::IfOffered) => (SslMode::Prefer, None),
+            Requested::Tls(Tls::Required(verify)) => (SslMode::Require, verify.as_ref()),
+            Requested::QuaintVerifyIfOffered(verify) => (SslMode::Prefer, Some(verify)),
+        };
+        let sslcert = match verify {
+            Some(Verify::Chain(file) | Verify::ChainAndHost(Roots::File(file))) => {
+                Some(file.0.to_string_lossy().into_owned())
+            }
+            _ => None,
+        };
+        Self {
+            sslmode,
+            sslaccept: Some(if verify.is_some() {
+                SslAccept::Strict
+            } else {
+                SslAccept::AcceptInvalidCerts
+            }),
+            sslcert,
+        }
+    }
+}
+
+impl QuaintTls {
+    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        [
+            (Key::Sslmode, Some(<&'static str>::from(self.sslmode))),
+            (Key::Sslcert, self.sslcert.as_deref()),
+            (Key::Sslaccept, self.sslaccept.map(<&'static str>::from)),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((<&'static str>::from(key), value?)))
+    }
 }
 
 /// What quaint connects with, rendered as its url by `Display`.
@@ -87,26 +141,15 @@ struct QuaintTls {
 pub struct ConnectOptions {
     authority: Authority,
     pairs: Vec<(String, String)>,
-    tls: QuaintTls,
+    tls: Option<QuaintTls>,
 }
 
 impl ConnectOptions {
     fn query_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        let added = self
-            .tls
-            .sslcerts
-            .iter()
-            .map(|path| (Key::Sslcert, path.as_str()))
-            .chain(
-                self.tls
-                    .accept
-                    .map(|accept| (Key::Sslaccept, accept.into())),
-            )
-            .map(|(key, value)| (<&'static str>::from(key), value));
         self.pairs
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
-            .chain(added)
+            .chain(self.tls.iter().flat_map(|tls| tls.pairs()))
     }
 
     /// The url quaint connects with, read back as a `DatabaseUrl` for a reader that knows only Prisma's keys.
@@ -125,109 +168,69 @@ impl fmt::Display for ConnectOptions {
     }
 }
 
-/// The options before the host pins its CAs. `root_certs` are the CAs a host may narrow down before handing
-/// them to quaint, which loads one certificate from `sslcert`.
+/// The options before the host pins its CA. `root_cert` is the CA a host may narrow down before handing it to
+/// quaint, which loads one certificate from `sslcert`.
 #[derive(Debug)]
 pub struct Unpinned {
     options: ConnectOptions,
-    pub root_certs: Vec<RootCert>,
+    pub root_cert: Option<RootCert>,
 }
 
 impl Unpinned {
-    /// One `sslcert` per entry of `root_certs`, as the host resolved it.
-    pub fn pin(self, sslcerts: Vec<String>) -> ConnectOptions {
+    /// `sslcert` as the host resolved `root_cert`.
+    pub fn pin(self, sslcert: Option<String>) -> ConnectOptions {
         ConnectOptions {
-            tls: QuaintTls {
-                sslcerts,
-                ..self.options.tls
-            },
+            tls: self
+                .options
+                .tls
+                .map(|tls| QuaintTls { sslcert, ..tls }),
             ..self.options
         }
     }
 }
 
-/// A url that asks for no libpq verification keeps its pairs as written. Otherwise every `verify-*` mode
-/// becomes `require`, every `sslrootcert` becomes an `sslcert` unless the url pins one, `sslaccept=strict` is
-/// added unless the url pins an `sslaccept`. A chain-only check also covers the hostname in quaint, which
-/// cannot check only the chain. Every other pair is kept as it is.
+/// A url that asks libpq for no check quaint would skip keeps its pairs as written. Otherwise the keys that
+/// name the server's trust are dropped and written again as `QuaintTls` from the TLS the url means. A
+/// chain-only check also covers the hostname in quaint, which cannot check only the chain. Every other pair is
+/// kept as it is.
 pub fn connect_options(url: &DatabaseUrl) -> Unpinned {
     let query = &url.query;
-    let names = |key: Key| query.pairs().any(|(name, _)| name.parse() == Ok(key));
-    let pairs = query
-        .pairs()
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-    if !query.pairs().any(|pair| libpq_check(pair).is_some()) && !names(Key::Sslrootcert) {
-        return Unpinned {
-            options: ConnectOptions {
-                authority: url.authority.clone(),
-                pairs: pairs.collect(),
-                tls: QuaintTls::default(),
-            },
-            root_certs: Vec::new(),
-        };
-    }
-    // The old writer rewrites every verifying pair, even an earlier duplicate overridden by disable.
-    let (mode, accept) = match query.ssl_mode() {
-        SslModeText::VerifyCa | SslModeText::VerifyFull => quaint_tls(&url.tls),
-        _ => (SslModeText::Require, Some(SslAccept::Strict)),
-    };
+    let tls = spelled_for_libpq(query).then(|| QuaintTls::from(&url.tls));
     let port = url
         .authority
         .port
         .filter(|port| *port != 0)
         .unwrap_or(DEFAULT_PORT);
-    let root_certs = query
-        .pairs()
-        .filter(|(name, _)| name.parse() == Ok(Key::Sslrootcert) && !names(Key::Sslcert))
-        .map(|(_, path)| RootCert {
-            path: path.to_owned(),
+    let root_cert = tls
+        .as_ref()
+        .and_then(|tls| tls.sslcert.clone())
+        .map(|path| RootCert {
+            path,
             host: url.authority.host.clone(),
             port,
-        })
-        .collect();
-    let kept = query
+        });
+    let pairs = query
         .pairs()
-        .filter(|(name, _)| name.parse() != Ok(Key::Sslrootcert))
-        .map(|(name, value)| match libpq_check((name, value)) {
-            Some(_) => (name.to_owned(), <&str>::from(mode).to_owned()),
-            None => (name.to_owned(), value.to_owned()),
-        })
+        .filter(|(name, _)| tls.is_none() || !name.parse().is_ok_and(Key::names_server_trust))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     Unpinned {
         options: ConnectOptions {
             authority: url.authority.clone(),
-            pairs: kept,
-            tls: QuaintTls {
-                sslcerts: Vec::new(),
-                accept: accept.filter(|_| !names(Key::Sslaccept)),
-            },
+            pairs,
+            tls,
         },
-        root_certs,
+        root_cert,
     }
 }
 
-/// Quaint verifies either always or only if the server offers TLS. Chain-only verification narrows to a
-/// hostname check because quaint cannot check only the chain.
-fn quaint_tls(requested: &Requested) -> (SslModeText, Option<SslAccept>) {
-    match requested {
-        Requested::Tls(Tls::Off) => (SslModeText::Disable, None),
-        Requested::Tls(Tls::IfOffered) => {
-            (SslModeText::Prefer, Some(SslAccept::AcceptInvalidCerts))
-        }
-        Requested::Tls(Tls::Required(None)) => {
-            (SslModeText::Require, Some(SslAccept::AcceptInvalidCerts))
-        }
-        Requested::Tls(Tls::Required(Some(_))) => (SslModeText::Require, Some(SslAccept::Strict)),
-        Requested::QuaintVerifyIfOffered(_) => (SslModeText::Prefer, Some(SslAccept::Strict)),
-    }
-}
-
-/// The verifying mode an `sslmode` pair spells, which only libpq reads as one.
-fn libpq_check((name, value): (&str, &str)) -> Option<SslModeText> {
-    let mode = (name.parse() == Ok(Key::Sslmode))
-        .then(|| value.parse().ok())
-        .flatten()?;
-    matches!(mode, SslModeText::VerifyCa | SslModeText::VerifyFull).then_some(mode)
+/// Whether the url asks libpq for a check quaint would not make: a verifying mode or a root certificate.
+fn spelled_for_libpq(query: &Query) -> bool {
+    let verifying = matches!(
+        query.ssl_mode(),
+        SslModeText::VerifyCa | SslModeText::VerifyFull
+    );
+    verifying || query.get(Key::Sslrootcert).is_some()
 }
 
 #[cfg(test)]
@@ -248,8 +251,8 @@ mod tests {
 
     fn rendered(url: &str) -> String {
         let rewrite = connect_options(url);
-        let sslcerts = vec!["/pinned.pem".to_owned(); rewrite.root_certs.len()];
-        rewrite.pin(sslcerts).to_string()
+        let sslcert = rewrite.root_cert.as_ref().map(|_| "/pinned.pem".to_owned());
+        rewrite.pin(sslcert).to_string()
     }
 
     fn quaint_checks_the_host_too(tls: Requested) -> Requested {
@@ -281,7 +284,9 @@ mod tests {
     #[case::no_tls("?connection_limit=5")]
     #[case::quaint_strict("?sslmode=require&sslcert=/ca.pem&sslaccept=strict")]
     #[case::a_mode_spelled_in_another_case("?sslmode=VERIFY-FULL")]
-    fn a_url_quaint_already_reads_keeps_its_pairs(#[case] query: &str) {
+    #[case::a_verifying_mode_a_later_mode_replaces("?sslmode=verify-full&sslmode=allow")]
+    #[case::an_empty_root_cert("?sslmode=require&sslrootcert=")]
+    fn a_url_that_asks_libpq_for_no_check_keeps_its_pairs(#[case] query: &str) {
         let url = format!("{BASE}{query}");
 
         assert_eq!(read(&rendered(&url)), read(&url));
@@ -290,37 +295,53 @@ mod tests {
     #[rstest]
     #[case::verify_full_with_root_cert(
         "?schema=tenant&sslmode=verify-full&sslrootcert=/bundle.pem&connection_limit=5",
-        "?schema=tenant&sslmode=require&connection_limit=5&sslcert=%2Fpinned.pem&sslaccept=strict"
+        "?schema=tenant&connection_limit=5&sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict"
     )]
     #[case::verify_ca_checks_the_hostname_too(
         "?sslmode=verify-ca",
         "?sslmode=require&sslaccept=strict"
     )]
-    #[case::root_cert_alone_verifies(
+    #[case::root_cert_alone_verifies_if_tls_is_offered(
         "?sslrootcert=/bundle.pem",
-        "?sslcert=%2Fpinned.pem&sslaccept=strict"
+        "?sslmode=prefer&sslcert=%2Fpinned.pem&sslaccept=strict"
     )]
-    #[case::pinned_quaint_keys_win(
+    #[case::the_last_root_cert_is_the_one_read(
+        "?sslrootcert=/a.pem&sslrootcert=/b.pem",
+        "?sslmode=prefer&sslcert=%2Fpinned.pem&sslaccept=strict"
+    )]
+    #[case::the_system_roots_are_not_a_file(
+        "?sslmode=verify-full&sslrootcert=system",
+        "?sslmode=require&sslaccept=strict"
+    )]
+    #[case::the_system_roots_without_a_mode_require_tls(
+        "?sslrootcert=system",
+        "?sslmode=require&sslaccept=strict"
+    )]
+    #[case::the_system_roots_under_prefer_require_tls(
+        "?sslmode=prefer&sslrootcert=system",
+        "?sslmode=require&sslaccept=strict"
+    )]
+    #[case::a_pinned_accept_mode_wins_and_needs_no_ca(
         "?sslmode=verify-full&sslrootcert=/ignored.pem&sslcert=/operator.pem&sslaccept=accept_invalid_certs",
-        "?sslmode=require&sslcert=%2Foperator.pem&sslaccept=accept_invalid_certs"
+        "?sslmode=require&sslaccept=accept_invalid_certs"
+    )]
+    #[case::a_mode_neither_format_knows_requires_tls_to_verify(
+        "?sslmode=allow&sslrootcert=/bundle.pem",
+        "?sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict"
+    )]
+    #[case::disabled_tls_carries_no_check(
+        "?sslmode=disable&sslrootcert=/bundle.pem",
+        "?sslmode=disable"
     )]
     #[case::a_trailing_newline_is_not_part_of_the_mode(
         "?sslmode=verify-full\n",
         "?sslmode=require&sslaccept=strict"
     )]
-    #[case::every_repeated_mode_is_rewritten(
-        "?sslmode=verify-full&sslmode=allow",
-        "?sslmode=require&sslmode=allow&sslaccept=strict"
+    #[case::a_trailing_space_is_not_part_of_the_mode(
+        "?sslmode=verify-full ",
+        "?sslmode=require&sslaccept=strict"
     )]
-    #[case::every_root_cert_becomes_a_cert(
-        "?sslrootcert=/a.pem&sslrootcert=/b.pem",
-        "?sslcert=%2Fpinned.pem&sslcert=%2Fpinned.pem&sslaccept=strict"
-    )]
-    #[case::an_empty_root_cert_still_verifies(
-        "?sslmode=require&sslrootcert=",
-        "?sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict"
-    )]
-    fn libpq_tls_is_rewritten_into_quaint_keys(#[case] query: &str, #[case] expected: &str) {
+    fn tls_is_written_again_in_the_keys_quaint_reads(#[case] query: &str, #[case] expected: &str) {
         assert_eq!(
             read(&rendered(&format!("{BASE}{query}"))),
             read(&format!("{BASE}{expected}"))
@@ -330,7 +351,7 @@ mod tests {
     #[rstest]
     #[case::libpq_dialect(
         "postgresql://u:p@DB.example.com:6543/litellm?sslmode=verify-full&sslrootcert=/ca.pem&schema=s",
-        "postgresql://u:p@db.example.com:6543/litellm?sslmode=require&schema=s&sslcert=%2Fpinned.pem&sslaccept=strict"
+        "postgresql://u:p@db.example.com:6543/litellm?schema=s&sslmode=require&sslcert=%2Fpinned.pem&sslaccept=strict"
     )]
     #[case::quaint_dialect(
         "postgres://u:p@db/litellm?sslmode=require&sslcert=/ca.pem&sslaccept=strict",
@@ -342,7 +363,7 @@ mod tests {
     )]
     #[case::socket_host(
         "postgresql://u@localhost/x?host=/run/postgresql&sslrootcert=/ca.pem",
-        "postgresql://u@localhost/x?host=%2Frun%2Fpostgresql&sslcert=%2Fpinned.pem&sslaccept=strict"
+        "postgresql://u@localhost/x?host=%2Frun%2Fpostgresql&sslmode=prefer&sslcert=%2Fpinned.pem&sslaccept=strict"
     )]
     #[case::tcp_host(
         "postgresql://u@ignored:5433/x?host=10.0.0.1&sslmode=disable",
@@ -358,7 +379,7 @@ mod tests {
     )]
     #[case::repeated_keys(
         "postgresql://u@db/x?schema=a&schema=b&sslmode=verify-full&sslmode=verify-full",
-        "postgresql://u@db/x?schema=a&schema=b&sslmode=require&sslmode=require&sslaccept=strict"
+        "postgresql://u@db/x?schema=a&schema=b&sslmode=require&sslaccept=strict"
     )]
     #[case::empty_values(
         "postgresql://u:@db/?schema=&sslmode=",
@@ -385,20 +406,38 @@ mod tests {
         #[case] host: &str,
         #[case] port: u16,
     ) {
-        let rewrite = connect_options(&format!("{url}?sslrootcert=/bundle.pem"));
-
         assert_eq!(
-            rewrite.root_certs,
-            vec![RootCert {
+            connect_options(&format!("{url}?sslrootcert=/bundle.pem")).root_cert,
+            Some(RootCert {
                 path: "/bundle.pem".to_owned(),
                 host: host.to_owned(),
                 port,
-            }]
+            })
+        );
+    }
+
+    #[test]
+    fn the_ca_quaint_spells_wins() {
+        assert_eq!(
+            connect_options(&format!(
+                "{BASE}?sslmode=verify-full&sslrootcert=/b.pem&sslcert=/operator.pem"
+            ))
+            .root_cert
+            .map(|root| root.path),
+            Some("/operator.pem".to_owned())
         );
     }
 
     #[rstest]
-    fn the_rewrite_reads_the_same_and_carries_only_keys_quaint_reads(
+    #[case::no_check("?sslmode=verify-full&sslaccept=accept_invalid_certs")]
+    #[case::the_system_roots("?sslmode=verify-full")]
+    #[case::disabled_tls("?sslmode=disable&sslrootcert=/b.pem")]
+    fn a_url_that_verifies_against_no_file_hands_the_host_no_root_cert(#[case] query: &str) {
+        assert_eq!(connect_options(&format!("{BASE}{query}")).root_cert, None);
+    }
+
+    #[rstest]
+    fn the_rewrite_reads_the_same_but_for_the_hostname_and_carries_only_keys_quaint_reads(
         #[values(
             None,
             Some("disable"),
@@ -429,12 +468,8 @@ mod tests {
                 .finish()
         );
         let rewrite = connect_options(&original);
-        let sslcerts = rewrite
-            .root_certs
-            .iter()
-            .map(|root| root.path.clone())
-            .collect();
-        let rendered = rewrite.pin(sslcerts).to_string();
+        let sslcert = rewrite.root_cert.as_ref().map(|root| root.path.clone());
+        let rendered = rewrite.pin(sslcert).to_string();
 
         assert_eq!(tls(&rendered), quaint_checks_the_host_too(tls(&original)));
         assert!(
