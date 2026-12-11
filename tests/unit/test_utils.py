@@ -29,8 +29,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
-from openai import OpenAI
 from jsonschema import Draft7Validator, validate
+from openai import OpenAI
 
 import litellm
 from litellm._internal_context import is_internal_call
@@ -49,6 +49,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, Patch, on
+from litellm.integrations.custom_logger_v2.enums import CallOutcome
 from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
@@ -58,10 +59,10 @@ from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
 )
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
 from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
@@ -3680,7 +3681,9 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
                 False,
                 id="dropped-thinking-takes-the-edit",
             ),
-            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"),
+            pytest.param(
+                "claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"
+            ),
             pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
         ],
     )
@@ -6458,22 +6461,24 @@ def _masking_patch(view: object, word: str) -> Patch | None:
 
 
 class _ParisMaskingDeploymentV2(CustomLoggerV2):
-    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
+    @on(Hook.post_deployment_call, on=CallOutcome.success, reads={Field.response}, writes={Field.response})
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
         return _masking_patch(view, "Paris")
 
 
 class _RomeMaskingDeploymentV2(CustomLoggerV2):
-    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
+    @on(Hook.post_deployment_call, on=CallOutcome.success, reads={Field.response}, writes={Field.response})
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
         return _masking_patch(view, "Rome")
 
 
 class _RomeReaskingDeploymentV2(CustomLoggerV2):
-    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
+    @on(Hook.post_deployment_call, on=CallOutcome.success, reads={Field.response}, writes={Field.response})
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
         rome: Final = await _ReaskingDeploymentHook().async_post_call_success_deployment_hook(
-            {}, getattr(view, "response"), None  # noqa: B009  # the view's declared field
+            {},
+            getattr(view, "response"),
+            None,  # noqa: B009  # the view's declared field
         )
         return None if rome is None else Patch().set(Field.response, rome)
 
@@ -9548,7 +9553,11 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         ),
         pytest.param({"max_tokens": 4096}, None, id="unpriced"),
         pytest.param(
-            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
             "cache_read_input_token_cost",
             id="cache-write-priced",
         ),
@@ -9625,7 +9634,9 @@ def test_router_deployment_with_custom_token_prices_on_a_builtin_model_with_a_ca
                     }
                 ]
             )
-        assert [record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()] == []
+        assert [
+            record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()
+        ] == []
     finally:
         publish(litellm.model_cost)
 
@@ -10685,7 +10696,10 @@ def _wav_clip(seconds: int) -> dict[str, object]:
         wav.setsampwidth(2)
         wav.setframerate(8000)
         wav.writeframes(b"\x00\x00" * 8000 * seconds)
-    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"}}
+    return {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
 
 
 def test_trimming_shortens_an_older_turn_with_text_and_an_image_instead_of_dropping_it() -> None:
@@ -11033,7 +11047,9 @@ def test_validate_environment_takes_any_together_ai_key_name_for_bare_and_prefix
 def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_shares_with_together_ai(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    shared_bare_ids: Final = tuple(sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model)))
+    shared_bare_ids: Final = tuple(
+        sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model))
+    )
     monkeypatch.setattr(
         litellm,
         "together_ai_models",
@@ -12323,7 +12339,8 @@ def test_check_valid_key_never_counts_a_global_fallback_answer_as_a_valid_key(
 
     with respx.mock(assert_all_called=False) as upstream:
         _ = upstream.post("https://api.openai.com/v1/chat/completions").respond(
-            401, json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+            401,
+            json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
         )
         fallback_route: Final = upstream.post("https://api.anthropic.com/v1/messages").respond(
             200,
@@ -13322,14 +13339,20 @@ class _DeploymentV2(CustomLoggerV2):
         self.journal.append(("v2", getattr(view, "model")))  # noqa: B009  # the view's declared field
         return self.outcome
 
-    @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response}, may_abort=True)
+    @on(
+        Hook.post_deployment_call,
+        on=CallOutcome.success,
+        reads={Field.response},
+        writes={Field.response},
+        may_abort=True,
+    )
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
         self.journal.append(("v2", getattr(view, "response")))  # noqa: B009  # see above
         if self.outcome is not None:
             return self.outcome
         return None if self.replacement is None else Patch().set(Field.response, self.replacement)
 
-    @on(Hook.post_deployment_failure, reads={Field.error}, may_abort=True)
+    @on(Hook.post_deployment_call, on=CallOutcome.failure, reads={Field.error}, may_abort=True)
     async def post_failure(self, view: object, ctx: CallContext[object]) -> Abort | None:
         self.journal.append(("v2", str(getattr(view, "error"))))  # noqa: B009  # see above
         return self.outcome
@@ -13571,9 +13594,9 @@ class _PostDeploymentFailureRecorder(CustomLogger):
         self.failures = (*self.failures, exception)
 
 
-def _deployment_gate(hook: Hook, seen: list[str]) -> CustomLoggerV2:
+def _deployment_gate(hook: Hook, seen: list[str], outcome: CallOutcome | None) -> CustomLoggerV2:
     class Gate(CustomLoggerV2):
-        @on(hook, may_abort=True)
+        @on(hook, on=outcome, may_abort=True)
         async def gate(self, view: object, ctx: CallContext[object]) -> None:
             seen.append("v2")
 
@@ -13581,9 +13604,13 @@ def _deployment_gate(hook: Hook, seen: list[str]) -> CustomLoggerV2:
 
 
 def _install_deployment_hook(
-    monkeypatch: pytest.MonkeyPatch, legacy: CustomLogger, v2_hook: Hook | None, seen: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: CustomLogger,
+    v2_hook: Hook | None,
+    seen: list[str],
+    outcome: CallOutcome | None = None,
 ) -> None:
-    gate: Final = [] if v2_hook is None else [_deployment_gate(v2_hook, seen)]
+    gate: Final = [] if v2_hook is None else [_deployment_gate(v2_hook, seen, outcome)]
     monkeypatch.setattr(litellm, "callbacks", [*gate, legacy])
 
 
@@ -13611,7 +13638,11 @@ async def test_post_deployment_success_returns_what_the_legacy_hook_returned(
 ) -> None:
     seen: Final[list[str]] = []
     _install_deployment_hook(
-        monkeypatch, _PostDeploymentSuccessRewriter(seen), Hook.post_deployment_success if with_v2 else None, seen
+        monkeypatch,
+        _PostDeploymentSuccessRewriter(seen),
+        Hook.post_deployment_call if with_v2 else None,
+        seen,
+        CallOutcome.success,
     )
 
     response: Final = await litellm.acompletion(
@@ -13628,7 +13659,9 @@ async def test_post_deployment_failure_reaches_the_legacy_hook_and_keeps_the_rea
 ) -> None:
     seen: Final[list[str]] = []
     recorder: Final = _PostDeploymentFailureRecorder(seen)
-    _install_deployment_hook(monkeypatch, recorder, Hook.post_deployment_failure if with_v2 else None, seen)
+    _install_deployment_hook(
+        monkeypatch, recorder, Hook.post_deployment_call if with_v2 else None, seen, CallOutcome.failure
+    )
     error: Final = litellm.AuthenticationError(message="bad key", llm_provider="openai", model="gpt-4o-mini")
 
     with pytest.raises(litellm.AuthenticationError, match="bad key") as raised:
@@ -13721,7 +13754,6 @@ def test_completion_sends_tool_calls_given_as_a_generator() -> None:
     assert _sent_body(openai_api)["messages"][1]["tool_calls"] == [tool_call]
 
 
-
 def test_completion_cuts_signatures_from_tool_calls_given_as_a_generator() -> None:
     openai_api: Final = Mock(side_effect=_chat_completion_response)
     signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
@@ -13738,7 +13770,10 @@ def test_completion_cuts_signatures_from_tool_calls_given_as_a_generator() -> No
     )
 
     sent_body: Final = _sent_body(openai_api)
-    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == ["call_1", "call_1"]
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [
+        "call_1",
+        "call_1",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -13782,7 +13817,10 @@ def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
-    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [
+        sent_id,
+        sent_id,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -13839,4 +13877,7 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
 
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
-    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [
+        sent_id,
+        sent_id,
+    ]

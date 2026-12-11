@@ -13,8 +13,9 @@ from pydantic import TypeAdapter
 from litellm._internal_context import in_post_response_phase, service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger_v2.call import CallContext
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
+from litellm.integrations.custom_logger_v2.hooks import HookEvent
 from litellm.integrations.custom_logger_v2.legacy import Admit, hook_subscribers
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import RustHandle, RustLogger, rust_logger
@@ -349,17 +350,17 @@ class SpendLogHost:
             return await counter.async_increment(key, units, ttl=ttl)  # pyright: ignore[reportUnknownMemberType]  # RedisCache leaves its key parameter untyped
 
 
-def _on_async_line(hook: Hook) -> bool:
+def _on_async_line(event: HookEvent | None) -> bool:
     from litellm.litellm_core_utils.litellm_logging import V2_ASYNC_LOGGING_LINE
 
-    return hook is not Hook.attempt_ended or V2_ASYNC_LOGGING_LINE.get()
+    return event is not LifecycleKind.attempt_ended or V2_ASYNC_LOGGING_LINE.get()
 
 
 class _SpendLogRustLogger(RustLogger):
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:
-        if not _on_async_line(hook):
+        if not _on_async_line(ctx.event):
             return None
         call: Final = getattr(view, Field.spend_log_input.value, None)
         token: Final = _SPEND_LOG_CALL.set(call if isinstance(call, SpendLogCall) else None)
@@ -369,16 +370,21 @@ class _SpendLogRustLogger(RustLogger):
             _SPEND_LOG_CALL.reset(token)
 
     async def _handled(
-        self, hook: Hook, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object
+        self,
+        hook: Hook,
+        event: HookEvent | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
     ) -> object:
         start: Final = super()._handled
         if not in_post_response_phase():
-            return await start(hook, fields, call, state)
+            return await start(hook, event, fields, call, state)
         report_context: Final = copy_context()
         scopes: Final = ExitStack()
         report_context.run(scopes.enter_context, background_job_span("spend_log", detached=True))
         try:
-            return await report_context.run(start, hook, fields, call, state)
+            return await report_context.run(start, hook, event, fields, call, state)
         finally:
             report_context.run(scopes.close)
 
@@ -398,17 +404,30 @@ class _OnRequestBatch:
         return self.callback.request_state()
 
     def handle(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        /,
     ) -> Awaitable[object]:
-        return self.callback.handle(hook, fields, call, state)
+        return self.callback.handle(hook, event, fields, call, state)
 
     def start(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, host: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        host: object,
+        /,
     ) -> Execution:
         from litellm.proxy.proxy_server import spend_counter_store
 
         return self.spend_log.start(
-            hook, fields, call, host, post_call_request() if spend_counter_store.has_redis else None
+            hook, event, fields, call, host, post_call_request() if spend_counter_store.has_redis else None
         )
 
 
@@ -458,7 +477,7 @@ async def bill_failure_in_rust(
     if logger is None:
         return
     await run_hook_subscribers(
-        hook_subscribers(Hook.post_call_failure, [logger], admit=Admit.every_entry),
+        hook_subscribers(Hook.post_call, [logger], event=CallOutcome.failure, admit=Admit.every_entry),
         with_sources(
             hook_fields(request_data, HookRun(response=exception), Field.error),
             DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,

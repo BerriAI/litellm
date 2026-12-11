@@ -14,9 +14,9 @@ use futures_util::{
 };
 use litellm_auth_aws::AwsAuthService;
 use litellm_callbacks::{
-    Activation, Callback, Field, FieldError, FieldSet, FieldValues, Hook, HookInput, HookOutput,
-    LoggedKeyIdentity, Manifest, MetadataKind, OptOutBy, PayloadRef, RenderOptions, Scalar,
-    Selection, Subscription, typed,
+    Activation, Callback, Field, FieldError, FieldSet, FieldValues, HookInput, HookOutput,
+    LifecycleKind, LoggedKeyIdentity, Manifest, MetadataKind, OptOutBy, PayloadRef, RenderOptions,
+    Scalar, Selection, Subscription, typed,
 };
 use litellm_tracing::Logger;
 use serde_json::Value;
@@ -137,7 +137,7 @@ fn manifest() -> Manifest {
                 Field::AttemptTiming,
             ]),
             awaited: true,
-            ..Subscription::on(Hook::AttemptEnded)
+            ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
         }],
         has_request_state: false,
     }
@@ -653,7 +653,7 @@ impl Callback for S3Log {
         _state: Option<&'a ()>,
     ) -> BoxFuture<'a, HookOutput> {
         Box::pin(async move {
-            if input.hook == Hook::AttemptEnded {
+            if input.event == Some(litellm_callbacks::HookEvent::ATTEMPT_ENDED) {
                 self.logger.instrument(self.submit(&input.fields)).await?;
             }
             Ok(None)

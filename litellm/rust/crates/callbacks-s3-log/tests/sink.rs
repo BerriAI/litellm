@@ -189,7 +189,8 @@ impl Event {
             fields.set_payload(payload);
         }
         HookInput {
-            hook: Hook::AttemptEnded,
+            hook: Hook::LifecycleEvent,
+            event: Some(litellm_callbacks::HookEvent::ATTEMPT_ENDED),
             fields,
             call: None,
         }

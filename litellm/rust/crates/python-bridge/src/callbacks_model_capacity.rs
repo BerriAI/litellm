@@ -7,7 +7,7 @@ use litellm_callbacks_model_capacity::{
     SharedStash, SocketTurn, StoreLimiter, UsageTokens,
 };
 use litellm_callbacks_parallel_request_limiter::{Engine, Settings};
-use litellm_callbacks_python::RustCallback;
+use litellm_callbacks_python::{RustCallback, hook_event};
 use litellm_host_python::{Pythonized, from_py, json_from_py, to_py};
 use litellm_redis_store::rate_limits::RateLimits;
 use pyo3::{
@@ -123,12 +123,13 @@ impl PyModelCapacity {
         ModelCapacityState(SharedStash::default())
     }
 
-    #[pyo3(signature = (hook, fields, call, state, facts, /, request = None))]
+    #[pyo3(signature = (hook, event, fields, call, state, facts, /, request = None))]
     #[allow(clippy::too_many_arguments)]
     fn handle<'py>(
         &self,
         py: Python<'py>,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         state: Option<PyRef<'py, ModelCapacityState>>,
@@ -136,16 +137,19 @@ impl PyModelCapacity {
         request: Option<PyRef<'py, PyRequestRedis>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let facts = self::facts(facts)?;
-        let hook = named(hook)?;
+        let (hook, event) = hook_event(hook, event)?;
         let subscription = Callback::manifest(&*self.inner)
-            .subscription(hook)
-            .ok_or_else(|| PyValueError::new_err(format!("{hook:?} has no subscription")))?;
+            .subscription(hook, event)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("{hook:?} on {event:?} has no subscription"))
+            })?;
         let mut values = FieldValues::new(subscription.reads);
         for (name, value) in fields {
             values.insert(named(&name.extract::<String>()?)?, json_from_py(&value)?);
         }
         let input = HookInput {
             hook,
+            event,
             fields: values,
             call: call.map(from_py::<CallFacts>).transpose()?,
         };

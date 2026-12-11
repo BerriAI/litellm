@@ -21,8 +21,9 @@ from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.exceptions import ServiceUnavailableError
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.derivations import key_identity, mapping, member
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
+from litellm.integrations.custom_logger_v2.hooks import Point
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import (
     RustHandle,
@@ -100,13 +101,22 @@ RATE_LIMIT_KIND: Final = "model_capacity_rate_limit"
 RERAISE_KIND: Final = "model_capacity_reraise"
 _TOKENS: Final = count(1)
 MediaModelResolver = Callable[[str, str | None], tuple[str, ...]]
-_TARGETED_HOOKS: Final = frozenset({Hook.pre_call, Hook.post_call_success, Hook.post_call_failure})
-_SETTLING_HOOKS: Final = frozenset({Hook.post_call_failure.value, Hook.attempt_ended.value})
+_PRE_CALL: Final = Point(Hook.pre_call)
+_POST_CALL_SUCCESS: Final = Point(Hook.post_call, CallOutcome.success)
+_POST_CALL_FAILURE: Final = Point(Hook.post_call, CallOutcome.failure)
+_ATTEMPT_ENDED: Final = Point(Hook.lifecycle_event, LifecycleKind.attempt_ended)
+_TARGETED_POINTS: Final = frozenset({_PRE_CALL, _POST_CALL_SUCCESS, _POST_CALL_FAILURE})
+_SETTLING_POINTS: Final = frozenset(
+    {
+        (_POST_CALL_FAILURE.hook.value, CallOutcome.failure.value),
+        (_ATTEMPT_ENDED.hook.value, LifecycleKind.attempt_ended.value),
+    }
+)
 
 
 @dataclass(slots=True)
 class LiveRequest:
-    hook: Hook | None = None
+    point: Point | None = None
     data: Mapping[str, object] | None = None
     auth: UserAPIKeyAuth | None = None
     stash: RequestRateLimiterStash | None = None
@@ -273,13 +283,12 @@ def _attempt_gaps(raw: object) -> Mapping[str, object]:
 
 def _project_kwargs(raw: object) -> object:
     live: Final = _LIVE.get()
-    match None if live is None else live.hook:
-        case Hook.pre_call:
-            return key_gaps(REQUEST_AUTH.get())
-        case Hook.attempt_ended:
-            return _attempt_gaps(raw)
-        case _:
-            return None
+    point: Final = None if live is None else live.point
+    if point == _PRE_CALL:
+        return key_gaps(REQUEST_AUTH.get())
+    if point == _ATTEMPT_ENDED:
+        return _attempt_gaps(raw)
+    return None
 
 
 PROJECTIONS: Final[Mapping[Field, Callable[[object], object]]] = {
@@ -452,14 +461,14 @@ class CapacityHost:
             {} if self.media_model_resolver is None else {"media_model_resolver": self.media_model_resolver}
         )
         rate_limit_type: Final = token_rate_limit_type()
-        if live.hook is not Hook.attempt_ended and rate_limit_type != "input":
+        if live.point != _ATTEMPT_ENDED and rate_limit_type != "input":
             cap_output_for_limit(as_dispatched, tpm_share, call_type)
         dispatched_model: Final = as_dispatched.get("model")
         remembered: Final = None if stash is None else stash.token_estimate
         try:
             estimate: Final = (
                 remembered.estimate
-                if live.hook is Hook.attempt_ended and remembered is not None and remembered.model == dispatched_model
+                if live.point == _ATTEMPT_ENDED and remembered is not None and remembered.model == dispatched_model
                 else await offload_token_count(dispatched_token_estimate)(
                     data=as_dispatched,
                     min_configured_tpm_limit=tpm_share,
@@ -475,11 +484,11 @@ class CapacityHost:
                 "Dynamic rate limiter: token estimate failed for %s, holding one token: %s", model, error
             )
             return {"kind": "failed"}
-        if stash is not None and live.hook is not Hook.attempt_ended:
+        if stash is not None and live.point != _ATTEMPT_ENDED:
             stash.token_estimate = RememberedTokenEstimate(
                 dispatched_model if isinstance(dispatched_model, str) else None, estimate
             )
-        if live.hook is Hook.attempt_ended and estimate.unpriced_media:
+        if live.point == _ATTEMPT_ENDED and estimate.unpriced_media:
             return {"kind": "unpriced"}
         held: Final = socket_turn_estimate(estimate, data) if live.socket_turn else estimate
         return {"kind": "tokens", "tokens": held.charged(rate_limit_type)}
@@ -642,46 +651,51 @@ class _CapacityHandle:
         return None
 
     def handle(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, _state: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        _state: object,
+        /,
     ) -> Awaitable[object]:
         live: Final = _LIVE.get()
         pre_call: Final = hook == Hook.pre_call.value
         model: Final = fields.get(Field.model.value) if pre_call else None
         return self.capacity.handle(
             hook,
+            event,
             fields,
             call,
             None if live is None else live.state,
             self.delegate.facts(model if isinstance(model, str) else None),
-            request=self._request(hook),
+            request=self._request(hook, event),
         )
 
-    def _request(self, hook: str) -> "RequestRedis | None":
+    def _request(self, hook: str, event: str | None) -> "RequestRedis | None":
         if hook == Hook.pre_call.value:
             return pre_call_request()
-        if hook in _SETTLING_HOOKS and self.rate_limits.has_redis:
+        if (hook, event) in _SETTLING_POINTS and self.rate_limits.has_redis:
             return post_call_request()
         return None
 
 
-def _request_stash(hook: Hook, data: Mapping[str, object] | None) -> RequestRateLimiterStash | None:
-    if hook is Hook.post_call_failure:
+def _request_stash(point: Point, data: Mapping[str, object] | None) -> RequestRateLimiterStash | None:
+    if point == _POST_CALL_FAILURE:
         return get_request_stash()
     if data is None:
         return None
-    match hook:
-        case Hook.pre_call:
-            return claim_request_stash_for_data(data) if "model" in data else None
-        case Hook.attempt_ended:
-            return request_stash_for_callback(callback_kwargs_mapping(data))
-        case _:
-            return None
+    if point == _PRE_CALL:
+        return claim_request_stash_for_data(data) if "model" in data else None
+    if point == _ATTEMPT_ENDED:
+        return request_stash_for_callback(callback_kwargs_mapping(data))
+    return None
 
 
-def _targeted(hook: Hook, view: object) -> bool:
-    if hook is Hook.attempt_ended:
+def _targeted(point: Point, view: object) -> bool:
+    if point == _ATTEMPT_ENDED:
         return attribute_or_none(view, Field.outcome.value) == AttemptOutcome.success
-    return hook in _TARGETED_HOOKS
+    return point in _TARGETED_POINTS
 
 
 class NativeDynamicRateLimiter(RustLogger):
@@ -757,27 +771,28 @@ class NativeDynamicRateLimiter(RustLogger):
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:
-        if hook is Hook.post_call_failure and reporting_nested_tool_call_failure():
+        point: Final = Point(hook, ctx.event)
+        if point == _POST_CALL_FAILURE and reporting_nested_tool_call_failure():
             return None
         data: Final = as_str_mapping(getattr(view, Field.deprecated_kwargs.value, None))
-        stash: Final = _request_stash(hook, data)
-        auth: Final = (REQUEST_AUTH.get() or auth_from_request(data)) if hook is not Hook.attempt_ended else None
-        if hook is Hook.pre_call and stash is not None:
+        stash: Final = _request_stash(point, data)
+        auth: Final = (REQUEST_AUTH.get() or auth_from_request(data)) if point != _ATTEMPT_ENDED else None
+        if point == _PRE_CALL and stash is not None:
             stash.request_body = data
             stash.request_team_id = None if auth is None else auth.team_id
         live: Final = LiveRequest(
-            hook=hook,
-            data=data if hook is not Hook.attempt_ended else None if stash is None else stash.request_body,
+            point=point,
+            data=data if point != _ATTEMPT_ENDED else None if stash is None else stash.request_body,
             auth=auth,
             stash=stash,
             response=getattr(view, Field.deprecated_response_obj.value, None),
-            kwargs=data if hook is Hook.attempt_ended else None,
+            kwargs=data if point == _ATTEMPT_ENDED else None,
             state=self._state_for(stash),
         )
         token: Final = _LIVE.set(live)
         try:
-            with service_target(RATE_LIMITS_TARGET) if _targeted(hook, view) else nullcontext():
-                if hook is Hook.post_call_success:
+            with service_target(RATE_LIMITS_TARGET) if _targeted(point, view) else nullcontext():
+                if point == _POST_CALL_SUCCESS:
                     identity: Final = getattr(view, Field.key_identity.value, None)
                     headers: Final = self.capacity.post_call_headers(
                         {
@@ -796,12 +811,12 @@ class NativeDynamicRateLimiter(RustLogger):
                             "Error in dynamic rate limiter v3 post-call hook: %s", error, exc_info=error
                         )
                     return None
-                if hook is Hook.attempt_ended:
+                if point == _ATTEMPT_ENDED:
                     try:
                         return await super().run_rust(hook, reads, view, ctx)
                     finally:
                         await self._refund_turn_after_its_usage(data, live.state)
-                if hook is not Hook.pre_call:
+                if point != _PRE_CALL:
                     return await super().run_rust(hook, reads, view, ctx)
                 return self._capped(await super().run_rust(hook, reads, view, ctx), live)
         finally:
@@ -831,10 +846,10 @@ class NativeDynamicRateLimiter(RustLogger):
         auth_token: Final = REQUEST_AUTH.set(user_api_key_dict)
         try:
             await self.run_rust(
-                Hook.post_call_failure,
+                Hook.post_call,
                 frozenset(),
                 None,
-                CallContext(hook=Hook.post_call_failure, call=None, state=None),
+                CallContext(hook=Hook.post_call, event=CallOutcome.failure, call=None, state=None),
             )
         finally:
             REQUEST_AUTH.reset(auth_token)

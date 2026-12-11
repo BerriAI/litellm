@@ -7,8 +7,9 @@ import litellm
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2.call import CallFacts
-from litellm.integrations.custom_logger_v2.host import reset_host_for_tests
+from litellm.integrations.custom_logger_v2.enums import CallOutcome
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
+from litellm.integrations.custom_logger_v2.host import reset_host_for_tests
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.v2_proxy_fields import limiter_request, output_cap
@@ -161,13 +162,13 @@ class _PostCall(CustomLoggerV2):
     def __init__(self) -> None:
         self.seen: list[tuple[Hook, object, CallFacts | None]] = []
 
-    @on(Hook.post_call_success, reads={Field.key_identity}, awaited=True)
+    @on(Hook.post_call, on=CallOutcome.success, reads={Field.key_identity}, awaited=True)
     async def post_call_success(self, view: object, ctx: CallContext[object]) -> None:
-        self.seen.append((ctx.hook, _seen(view, Field.key_identity), ctx.call))
+        self.seen.append((ctx.event, _seen(view, Field.key_identity), ctx.call))
 
-    @on(Hook.post_call_failure, reads={Field.key_identity}, awaited=True)
+    @on(Hook.post_call, on=CallOutcome.failure, reads={Field.key_identity}, awaited=True)
     async def post_call_failure(self, view: object, ctx: CallContext[object]) -> None:
-        self.seen.append((ctx.hook, _seen(view, Field.key_identity), ctx.call))
+        self.seen.append((ctx.event, _seen(view, Field.key_identity), ctx.call))
 
 
 async def test_post_call_hooks_get_call_facts_and_the_identity_of_the_auth_object(
@@ -185,9 +186,9 @@ async def test_post_call_hooks_get_call_facts_and_the_identity_of_the_auth_objec
     )
 
     identity: Final = KeyIdentity(key_hash=auth.token, api_key=auth.api_key, user_id="real-user")
-    assert [(hook, seen) for hook, seen, _ in recorder.seen] == [
-        (Hook.post_call_success, identity),
-        (Hook.post_call_failure, identity),
+    assert [(event, seen) for event, seen, _ in recorder.seen] == [
+        (CallOutcome.success, identity),
+        (CallOutcome.failure, identity),
     ]
     assert [
         (call.ids.call_id, call.kind.route, call.target.model) for _, _, call in recorder.seen if call is not None

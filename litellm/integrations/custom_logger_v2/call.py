@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from litellm.integrations.custom_logger_v2.enums import Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Hook, LifecycleKind
 
 StateT = TypeVar("StateT")
 
@@ -57,3 +57,4 @@ class CallContext(Generic[StateT]):
     hook: Hook
     call: CallFacts | None
     state: StateT
+    event: CallOutcome | LifecycleKind | None = None

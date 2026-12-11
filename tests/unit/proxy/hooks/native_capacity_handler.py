@@ -13,7 +13,7 @@ from litellm import DualCache, Router
 from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.derivations import DERIVED_ATTEMPT_FIELDS
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
 from litellm.integrations.custom_logger_v2.legacy import (
     PROXY_REQUEST_KEYS,
@@ -370,7 +370,7 @@ class NativeDynamicRateLimitHandler:
         auth_token: Final = REQUEST_AUTH.set(user_api_key_dict)
         try:
             await run_subscribers(
-                hook_subscribers(Hook.post_call_success, self.callbacks),
+                hook_subscribers(Hook.post_call, self.callbacks, event=CallOutcome.success),
                 with_sources(
                     hook_fields(data, HookRun(response=response), Field.response),
                     DERIVED_POST_CALL_SUCCESS_FIELDS,
@@ -408,7 +408,7 @@ class NativeDynamicRateLimitHandler:
         auth_token: Final = REQUEST_AUTH.set(user_api_key_dict)
         try:
             await run_subscribers(
-                hook_subscribers(Hook.post_call_failure, self.callbacks, admit=Admit.every_entry),
+                hook_subscribers(Hook.post_call, self.callbacks, event=CallOutcome.failure, admit=Admit.every_entry),
                 with_sources(
                     hook_fields(request_data, HookRun(response=original_exception), Field.error),
                     DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
@@ -423,7 +423,9 @@ class NativeDynamicRateLimitHandler:
         self._touched = True  # rebind-ok: the handler has counted on its store
         call_type: Final = kwargs.get("call_type")
         await run_subscribers(
-            hook_subscribers(Hook.attempt_ended, self.callbacks, admit=Admit.every_entry),
+            hook_subscribers(
+                Hook.lifecycle_event, self.callbacks, event=LifecycleKind.attempt_ended, admit=Admit.every_entry
+            ),
             with_sources(
                 KwargsFields(kwargs, LOGGING_KEYS),
                 DERIVED_ATTEMPT_FIELDS,

@@ -66,6 +66,7 @@ from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, OptOutBy, Patch, on
 from litellm.integrations.custom_logger_v2.call import CallFacts
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
 from litellm.integrations.custom_logger_v2.host import V2Outcome, get_dispatcher
 from litellm.integrations.custom_logger_v2.offpath import InProcessSink
 from litellm.integrations.custom_logger_v2.selection import RequestSelection, Selection
@@ -15667,14 +15668,12 @@ def test_cost_breakdown_in_standard_logging_payload():
     Test that cost breakdown fields are properly included in StandardLoggingPayload.
     Tests input_cost, output_cost, tool_usage_cost, and total_cost fields.
     """
-    import time
     from datetime import datetime as datetime_standard_logging
 
     from litellm.litellm_core_utils.litellm_logging import (
         Logging,
         get_standard_logging_object_payload,
     )
-    from litellm.types.utils import Usage
 
     # Create a mock logging object with cost breakdown
     logging_obj = Logging(
@@ -17667,11 +17666,11 @@ _PromptResult: TypeAlias = tuple[str, list[AllMessageValues], dict[str, object]]
 
 
 class _Inert(CustomLoggerV2):
-    @on(Hook.provider_request_sent)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.provider_request_sent,))
     def provider_request_sent(self, view: object, ctx: CallContext[object]) -> None:
         return None
 
-    @on(Hook.provider_response_received)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.provider_response_received,))
     def provider_response_received(self, view: object, ctx: CallContext[object]) -> None:
         return None
 
@@ -17679,7 +17678,7 @@ class _Inert(CustomLoggerV2):
     def log_prepare(self, view: object, ctx: CallContext[object]) -> None:
         return None
 
-    @on(Hook.attempt_ended)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,))
     def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
         return None
 
@@ -17697,15 +17696,15 @@ class _Observer(CustomLoggerV2):
         self.journal.append("v2")
         self.done.set()
 
-    @on(Hook.provider_request_sent)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.provider_request_sent,))
     def provider_request_sent(self, view: object, ctx: CallContext[object]) -> None:
         self._note()
 
-    @on(Hook.provider_response_received)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.provider_response_received,))
     def provider_response_received(self, view: object, ctx: CallContext[object]) -> None:
         self._note()
 
-    @on(Hook.attempt_ended, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), awaited=True)
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
         self._note()
 
@@ -17820,9 +17819,9 @@ def _ran(journal: Sequence[object], event: str) -> list[object]:
     return [entry for entry in journal if isinstance(entry, tuple) and entry[1] == event]
 
 
-def _fire_provider_event(logging_obj: LitellmLogging, hook: Hook) -> None:
+def _fire_provider_event(logging_obj: LitellmLogging, kind: LifecycleKind) -> None:
     logging_obj.update_environment_variables(litellm_params={}, optional_params={})
-    if hook is Hook.provider_request_sent:
+    if kind is LifecycleKind.provider_request_sent:
         logging_obj.pre_call(input="", api_key="")
     else:
         logging_obj.post_call(original_response="ok", input="", api_key="")
@@ -17830,32 +17829,33 @@ def _fire_provider_event(logging_obj: LitellmLogging, hook: Hook) -> None:
 
 @pytest.mark.parametrize("inert", [False, True])
 @pytest.mark.parametrize(
-    ("hook", "event"), [(Hook.provider_request_sent, "pre"), (Hook.provider_response_received, "post")]
+    ("kind", "event"),
+    [(LifecycleKind.provider_request_sent, "pre"), (LifecycleKind.provider_response_received, "post")],
 )
 def test_provider_events_reach_every_input_callback_in_order_past_a_failing_one(
-    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, hook: Hook, event: str, inert: bool
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, kind: LifecycleKind, event: str, inert: bool
 ) -> None:
     journal: Final[list[object]] = []
     failing: Final = _Entry("failing", journal, error=RuntimeError("logger down"))
     second: Final = _Entry("second", journal)
     _plane_lists(monkeypatch, input_callback=_with_inert([failing, second], inert))
 
-    _fire_provider_event(logging_obj, hook)
+    _fire_provider_event(logging_obj, kind)
 
     assert journal == [("failing", event, None), ("second", event, None)]
     assert failing.kwargs[0] is logging_obj.model_call_details
     assert second.kwargs[0] is logging_obj.model_call_details
 
 
-@pytest.mark.parametrize("hook", [Hook.provider_request_sent, Hook.provider_response_received])
+@pytest.mark.parametrize("kind", [LifecycleKind.provider_request_sent, LifecycleKind.provider_response_received])
 def test_a_v2_callback_input_callback_observes_provider_events_after_the_legacy_ones(
-    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, hook: Hook
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, kind: LifecycleKind
 ) -> None:
     journal: Final[list[object]] = []
     observer: Final = _Observer(journal)
     _plane_lists(monkeypatch, input_callback=[_Entry("first", journal), observer, _Entry("second", journal)])
 
-    _fire_provider_event(logging_obj, hook)
+    _fire_provider_event(logging_obj, kind)
 
     assert observer.done.wait(timeout=30)
     assert [entry[0] if isinstance(entry, tuple) else entry for entry in journal] == ["first", "second", "v2"]
@@ -18157,7 +18157,7 @@ class _EndedRecorder(CustomLoggerV2):
         self.journal = journal
         self.done = threading.Event()
 
-    @on(Hook.attempt_ended, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), awaited=True)
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
         self.journal.append("v2")
         self.done.set()
@@ -18189,7 +18189,8 @@ class _AttemptReader(CustomLoggerV2):
         self.done = threading.Event()
 
     @on(
-        Hook.attempt_ended,
+        Hook.lifecycle_event,
+        kinds=(LifecycleKind.attempt_ended,),
         reads={Field.outcome, Field.usage, Field.log_id, Field.standard_logging_payload_ref},
         awaited=True,
     )
@@ -18242,7 +18243,12 @@ class _IdentityReader(CustomLoggerV2):
         self.seen: list[tuple[object, object]] = []
         self.done = threading.Event()
 
-    @on(Hook.attempt_ended, reads={Field.logged_key_identity, Field.key_identity}, awaited=True)
+    @on(
+        Hook.lifecycle_event,
+        kinds=(LifecycleKind.attempt_ended,),
+        reads={Field.logged_key_identity, Field.key_identity},
+        awaited=True,
+    )
     async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
         if ctx.call is None or ctx.call.ids.call_id != self.call_id:
             return
@@ -18376,7 +18382,7 @@ class _AwaitedSent(CustomLoggerV2):
         self.journal = journal
         self.done = threading.Event()
 
-    @on(Hook.provider_request_sent, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.provider_request_sent,), awaited=True)
     async def provider_request_sent(self, view: object, ctx: CallContext[object]) -> None:
         self.journal.append("v2")
         self.done.set()
@@ -18391,9 +18397,9 @@ async def test_an_awaited_v2_provider_request_sent_subscriber_keeps_every_legacy
     _plane_lists(monkeypatch, input_callback=[_Entry("first", journal), sent, _Entry("last", journal)])
 
     if on_loop:
-        _fire_provider_event(logging_obj, Hook.provider_request_sent)
+        _fire_provider_event(logging_obj, LifecycleKind.provider_request_sent)
     else:
-        await asyncio.to_thread(_fire_provider_event, logging_obj, Hook.provider_request_sent)
+        await asyncio.to_thread(_fire_provider_event, logging_obj, LifecycleKind.provider_request_sent)
 
     assert await asyncio.to_thread(sent.done.wait, 30)
     assert [entry[0] if isinstance(entry, tuple) else entry for entry in journal] == ["first", "last", "v2"]

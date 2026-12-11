@@ -2955,13 +2955,17 @@ async def test_constructor_flush_interval_drives_the_periodic_flush(
 async def test_the_declared_subscription_matches_the_rust_manifest(
     monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket
 ) -> None:
-    from litellm.integrations.custom_logger_v2.rust import WireManifest
+    from litellm.integrations.custom_logger_v2.rust import WireKindsFilter, WireManifest
 
     logger: Final = _logger(monkeypatch, bucket)
     manifest: Final = WireManifest.model_validate_json(logger.rust.manifest())
 
-    assert {(s.hook, s.reads, s.writes, s.may_abort, s.parallel, s.awaited) for s in manifest.subscriptions} == {
-        (hook, s.reads, s.writes, s.may_abort, s.parallel, s.awaited) for hook, s in S3Logger.subscriptions.items()
+    assert {
+        (s.hook, s.filter.kinds if isinstance(s.filter, WireKindsFilter) else s.filter, s.reads, s.writes)
+        for s in manifest.subscriptions
+    } == {(s.hook, s.filter, s.reads, s.writes) for s in S3Logger.subscriptions}
+    assert {(s.may_abort, s.parallel, s.awaited) for s in manifest.subscriptions} == {
+        (s.may_abort, s.parallel, s.awaited) for s in S3Logger.subscriptions
     }
     assert logger.selection is not None
     assert manifest.selection.name == logger.selection.name

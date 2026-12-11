@@ -28,7 +28,7 @@ use litellm_callbacks_prometheus::services::Services;
 
 use axum::http::StatusCode;
 use litellm_callbacks::{
-    Abort, Callback, CallbackError, ErasedCallback, Hook, ManifestError, RequestState,
+    Abort, Callback, CallbackError, ErasedCallback, Hook, HookEvent, ManifestError, RequestState,
     Subscription, Verdict, Violation,
 };
 use litellm_error::{Report, Source};
@@ -77,10 +77,18 @@ impl Point {
     const fn hook(self) -> Hook {
         match self {
             Self::PreCall => Hook::PreCall,
-            Self::PostCallSuccess => Hook::PostCallSuccess,
+            Self::PostCallSuccess | Self::PostCallFailure => Hook::PostCall,
             Self::ResponseHeaders => Hook::ResponseHeaders,
-            Self::PostCallFailure => Hook::PostCallFailure,
-            Self::AttemptEnded => Hook::AttemptEnded,
+            Self::AttemptEnded => Hook::LifecycleEvent,
+        }
+    }
+
+    const fn event(self) -> Option<HookEvent> {
+        match self {
+            Self::PreCall | Self::ResponseHeaders => None,
+            Self::PostCallSuccess => Some(HookEvent::SUCCESS),
+            Self::PostCallFailure => Some(HookEvent::FAILURE),
+            Self::AttemptEnded => Some(HookEvent::ATTEMPT_ENDED),
         }
     }
 
@@ -215,13 +223,12 @@ impl Callbacks {
             let aborting = Point::VARIANTS
                 .iter()
                 .filter(|point| point.ending() == Ending::Told)
-                .map(|point| point.hook())
-                .find(|hook| {
+                .find(|point| {
                     manifest
-                        .subscription(*hook)
+                        .subscription(point.hook(), point.event())
                         .is_some_and(|subscription| subscription.may_abort)
                 });
-            if let Some(hook) = aborting {
+            if let Some(hook) = aborting.map(|point| point.hook()) {
                 return Err(Unregistrable::Abort {
                     name: manifest.selection.name.clone(),
                     hook,
@@ -316,7 +323,7 @@ impl Call {
         for (registered, state) in self.callbacks.callbacks.iter().zip(&self.states) {
             let callback = &registered.callback;
             let manifest = callback.manifest();
-            let Some(subscription) = manifest.subscription(hook) else {
+            let Some(subscription) = manifest.subscription(hook, point.event()) else {
                 continue;
             };
             let name = &manifest.selection.name;
@@ -329,7 +336,14 @@ impl Call {
                     .as_ref(),
             };
             let turned = Instant::now();
-            let turn = self.turn(registered, name, subscription, state.as_ref(), payload);
+            let turn = self.turn(
+                registered,
+                name,
+                subscription,
+                point.event(),
+                state.as_ref(),
+                payload,
+            );
             let ended = match turn.await {
                 Ok(None) => {
                     if point == Point::PreCall && !registered.is_python_auth_check {
@@ -363,6 +377,7 @@ impl Call {
         registered: &Registered,
         name: &str,
         subscription: &Subscription,
+        event: Option<HookEvent>,
         state: Option<&RequestState>,
         payload: Option<&StandardLoggingPayload>,
     ) -> Result<Option<Abort>, Cause> {
@@ -372,7 +387,7 @@ impl Call {
             host: self.callbacks.payloads.host(),
         });
         let input =
-            record::read(|entries| fields::input(entries, hook, subscription.reads, logged))
+            record::read(|entries| fields::input(entries, hook, event, subscription.reads, logged))
                 .ok_or(Cause::NoRecord)?;
         let output = match &registered.host {
             Some(host) => {
@@ -460,8 +475,8 @@ mod tests {
 
     use futures_util::future::BoxFuture;
     use litellm_callbacks::{
-        Callback, Field, FieldSet, HookInput, HookOutput, Manifest, Patch, RenderOptions,
-        Selection, typed,
+        CallOutcome, Callback, Field, FieldSet, HookInput, HookOutput, LifecycleKind, Manifest,
+        Patch, RenderOptions, Selection, typed,
     };
     use litellm_gateway_inference::{Charge, ServedCall};
     use rstest::rstest;
@@ -523,13 +538,22 @@ mod tests {
             let nth = state.map(|seen| seen.fetch_add(1, Ordering::SeqCst) + 1);
             let statuses = input.fields.raw(Field::RateLimitStatuses).ok().flatten();
             self.log.lock().push(format!(
-                "{}:{:?}:{}:{}",
+                "{}:{}:{}:{}",
                 self.manifest.selection.name,
-                input.hook,
+                point(input),
                 nth.unwrap_or(0),
                 statuses.map_or_else(|| "-".to_owned(), ToString::to_string),
             ));
             Box::pin(async move { (self.behavior)(input) })
+        }
+    }
+
+    /// The hook the gateway ran, named as the point it ran it for.
+    fn point(input: &HookInput) -> String {
+        match input.event {
+            Some(HookEvent::Lifecycle(kind)) => format!("{kind:?}"),
+            Some(HookEvent::Outcome(outcome)) => format!("{:?}{outcome:?}", input.hook),
+            None => format!("{:?}", input.hook),
         }
     }
 
@@ -545,7 +569,7 @@ mod tests {
     fn ended() -> Subscription {
         Subscription {
             reads: FieldSet::of(&[Field::RateLimitStatuses]),
-            ..Subscription::on(Hook::AttemptEnded)
+            ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
         }
     }
 
@@ -851,7 +875,7 @@ mod tests {
                 selection: Selection::with_name(name),
                 subscriptions: vec![Subscription {
                     reads: FROM_THE_PAYLOAD,
-                    ..Subscription::on(Hook::AttemptEnded)
+                    ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                 }],
                 has_request_state: false,
             },
@@ -991,7 +1015,7 @@ mod tests {
         let log = Log::default();
         let aborting = Subscription {
             may_abort: true,
-            ..Subscription::on(Hook::PostCallFailure)
+            ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure)
         };
         let registered = Callbacks::new(vec![registered(scripted(
             "wrong",
@@ -1003,7 +1027,7 @@ mod tests {
             registered.err(),
             Some(Unregistrable::Abort {
                 name: "wrong".to_owned(),
-                hook: Hook::PostCallFailure
+                hook: Hook::PostCall
             })
         );
     }

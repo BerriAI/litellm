@@ -21,6 +21,7 @@ from litellm.integrations.custom_logger_v2 import (
     Dispatcher,
     Field,
     Hook,
+    LifecycleKind,
     InProcessSink,
     RequestSelection,
     build_manifest,
@@ -118,9 +119,9 @@ class Host:
         return "delivered"
 
 
-def plan(logger, hook=Hook.pre_call):
+def plan(logger, hook=Hook.pre_call, event=None):
     manifest = build_manifest(logger)
-    return plan_hook((Entry(0, manifest, manifest.subscriptions[hook]),))
+    return plan_hook((Entry(0, manifest, manifest.subscription(hook, event)),))
 
 
 def ignore(logger, kwargs):
@@ -274,7 +275,7 @@ def no_host_call():
     async def main():
         hosted = await pre_call("none", Host())
         unhosted = await pre_call("none", None)
-        step = rust.start("pre_call", {"model": "none"}, None, None, Host()).send(None)
+        step = rust.start("pre_call", None, {"model": "none"}, None, None, Host()).send(None)
         return hosted, unhosted, step
 
     hosted, unhosted, step = asyncio.run(main())
@@ -285,7 +286,7 @@ def no_host_call():
 
 def detached():
     async def main():
-        return await rust.handle("pre_call", {"model": "plain"}, None, None)
+        return await rust.handle("pre_call", None, {"model": "plain"}, None, None)
 
     try:
         asyncio.run(main())
@@ -310,7 +311,14 @@ def off_path_without_a_loop():
     VAR.set("set before the off-path line")
     logger = rust_logger(rust, host=host)
     scope = fresh_scope()
-    scope.run_plan_sync(Hook.attempt_ended, plan(logger, Hook.attempt_ended), {Field.model: "attempt"}, None, ignore)
+    scope.run_plan_sync(
+        Hook.lifecycle_event,
+        plan(logger, Hook.lifecycle_event, LifecycleKind.attempt_ended),
+        {Field.model: "attempt"},
+        None,
+        ignore,
+        event=LifecycleKind.attempt_ended,
+    )
     for _ in range(400):
         if host.delivered:
             break
@@ -322,10 +330,10 @@ def sync_driver():
     def streamless(execution, head):
         raise AssertionError("no stream")
 
-    assert model_of(run(rust.start("pre_call", {"model": "plain"}, None, None, Host()), streamless)) == "plain"
+    assert model_of(run(rust.start("pre_call", None, {"model": "plain"}, None, None, Host()), streamless)) == "plain"
     host = AwaitingHost()
     try:
-        run(rust.start("pre_call", {"model": "plain"}, None, None, host), streamless)
+        run(rust.start("pre_call", None, {"model": "plain"}, None, None, host), streamless)
     except RuntimeError as error:
         assert str(error) == "sync call suspended"
     else:

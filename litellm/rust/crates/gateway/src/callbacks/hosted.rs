@@ -43,8 +43,8 @@ pub(crate) async fn turn(
 #[cfg(test)]
 mod tests {
     use litellm_callbacks::{
-        Callback, Field, FieldSet, FieldValues, Hook, Host, HostCall, HostFault, Manifest, Patch,
-        Selection, Subscription, Verdict,
+        Callback, Field, FieldSet, FieldValues, Hook, HookEvent, Host, HostCall, HostFault,
+        LifecycleKind, Manifest, Patch, Selection, Subscription, Verdict,
     };
     use rstest::rstest;
     use serde::Serialize;
@@ -125,7 +125,8 @@ mod tests {
 
     fn input() -> HookInput {
         HookInput {
-            hook: Hook::AttemptEnded,
+            hook: Hook::LifecycleEvent,
+            event: Some(HookEvent::ATTEMPT_ENDED),
             fields: FieldValues::new(FieldSet::of(&[])),
             call: None,
         }
@@ -134,7 +135,7 @@ mod tests {
     fn spend_summing() -> Arc<dyn ErasedCallback> {
         Arc::new(SpendSumming(Manifest {
             selection: Selection::with_name("spend_summing"),
-            subscriptions: vec![Subscription::on(Hook::AttemptEnded)],
+            subscriptions: vec![Subscription::on_kinds(&[LifecycleKind::AttemptEnded])],
             has_request_state: false,
         }))
     }

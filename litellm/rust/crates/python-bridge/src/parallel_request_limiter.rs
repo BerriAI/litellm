@@ -5,7 +5,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    CallFacts, Callback, Field, FieldValues, Hook, HookInput, HookOutput, Host, Manifest, Verdict,
+    CallFacts, Callback, Field, FieldValues, HookInput, HookOutput, Host, Manifest, Verdict,
 };
 use litellm_callbacks_parallel_request_limiter::{
     Backend, CapSettings, Ctx, Descriptor, Engine, EnqueuedReservation, EnqueuedScope,
@@ -14,7 +14,7 @@ use litellm_callbacks_parallel_request_limiter::{
     SlotAcquisition, SocketClose, Stash, TokenRateLimitType, Unverifiable, WindowIdentity,
     input_and_output_tokens, process_monotonic, tokens_for_request,
 };
-use litellm_callbacks_python::RustCallback;
+use litellm_callbacks_python::{RustCallback, hook_event};
 use litellm_host_python::{
     Pythonized, from_py, json_from_py, json_loads, poll_async_value, ready_future, run_async_value,
     to_py,
@@ -484,12 +484,13 @@ impl PyParallelRequestLimiter {
         ParallelRequestLimiterState(Arc::new(LimiterState::default()))
     }
 
-    #[pyo3(signature = (hook, fields, call, state, /, request = None, inputs = None))]
+    #[pyo3(signature = (hook, event, fields, call, state, /, request = None, inputs = None))]
     #[allow(clippy::too_many_arguments)]
     fn handle<'py>(
         &self,
         py: Python<'py>,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         state: Option<PyRef<'py, ParallelRequestLimiterState>>,
@@ -497,12 +498,14 @@ impl PyParallelRequestLimiter {
         inputs: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inputs: Value = inputs.map(json_from_py).transpose()?.unwrap_or(Value::Null);
-        let hook: Hook = named(hook)?;
+        let (hook, event) = hook_event(hook, event)?;
         let subscription = self
             .limiter
             .manifest()
-            .subscription(hook)
-            .ok_or_else(|| PyValueError::new_err(format!("{hook:?} has no subscription")))?;
+            .subscription(hook, event)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("{hook:?} on {event:?} has no subscription"))
+            })?;
         let mut values = FieldValues::new(subscription.reads);
         for (name, value) in fields {
             let field: Field = named(&name.extract::<String>()?)?;
@@ -514,6 +517,7 @@ impl PyParallelRequestLimiter {
         }
         let input = HookInput {
             hook,
+            event,
             fields: values,
             call: call.map(from_py::<CallFacts>).transpose()?,
         };
@@ -527,12 +531,13 @@ impl PyParallelRequestLimiter {
         })
     }
 
-    #[pyo3(signature = (hook, fields, call, state, host, /, request = None, inputs = None, body = None))]
+    #[pyo3(signature = (hook, event, fields, call, state, host, /, request = None, inputs = None, body = None))]
     #[allow(clippy::too_many_arguments)]
     fn start<'py>(
         &self,
         py: Python<'py>,
         hook: &str,
+        event: Option<&str>,
         fields: &Bound<'py, PyDict>,
         call: Option<&Bound<'py, PyAny>>,
         state: PyRef<'py, ParallelRequestLimiterState>,
@@ -555,7 +560,8 @@ impl PyParallelRequestLimiter {
             run: Mutex::new(Some((inputs, body))),
             logger: crate::logger::capture(py),
         }))?;
-        Bound::new(py, callback)?.call_method1("start", (hook, fields, call, py.None(), host))
+        Bound::new(py, callback)?
+            .call_method1("start", (hook, event, fields, call, py.None(), host))
     }
 
     fn lock_memory(&self, py: Python<'_>) {

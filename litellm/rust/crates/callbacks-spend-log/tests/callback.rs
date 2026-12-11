@@ -12,8 +12,8 @@ use std::{
 };
 
 use litellm_callbacks::{
-    BudgetReservation, Callback, Field, FieldSet, FieldValues, Hook, HookInput, HostRequest,
-    PatchOp, ReservationEntry, Verdict, hosted_coroutine,
+    BudgetReservation, Callback, Field, FieldSet, FieldValues, Hook, HookEvent, HookInput,
+    HostRequest, PatchOp, ReservationEntry, Verdict, hosted_coroutine,
 };
 use litellm_callbacks_budgets::{Budgets, CounterStep, charge_counters};
 use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
@@ -161,7 +161,7 @@ fn reads() -> FieldSet {
 }
 
 fn input(
-    hook: Hook,
+    event: HookEvent,
     spend_log_input: Json,
     cost: Json,
     reservation: Option<BudgetReservation>,
@@ -177,7 +177,11 @@ fn input(
         );
     }
     HookInput {
-        hook,
+        hook: match event {
+            HookEvent::Outcome(_) => Hook::PostCall,
+            HookEvent::Lifecycle(_) => Hook::LifecycleEvent,
+        },
+        event: Some(event),
         fields,
         call: None,
     }
@@ -369,7 +373,7 @@ async fn a_priced_success_queues_one_ledger_row_under_the_typed_request_id(golde
     let ran = run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             success(&config, row),
             priced(0.25),
             None,
@@ -420,7 +424,7 @@ async fn spend_logs_off_queue_only_the_charge(golden: (Json, Json)) {
 
     run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(0.25), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(0.25), None),
         false,
     )
     .await;
@@ -452,7 +456,7 @@ async fn a_free_response_read_under_the_creation_id_queues_only_its_charge(
 
     let ran = run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(cost), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(cost), None),
         false,
     )
     .await;
@@ -480,7 +484,7 @@ async fn a_charged_reservation_is_settled_and_written_back(golden: (Json, Json))
     let ran = run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             success(&config, row),
             priced(0.5),
             Some(reservation()),
@@ -509,7 +513,7 @@ async fn disabled_spend_updates_skip_the_row_and_release_the_reservation(golden:
     let ran = run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             request,
             priced(0.25),
             Some(reservation()),
@@ -544,7 +548,7 @@ async fn an_uncharged_success_releases_or_keeps_the_reservation(
 
     run(
         &harness,
-        input(Hook::AttemptEnded, request, cost, Some(reservation())),
+        input(HookEvent::ATTEMPT_ENDED, request, cost, Some(reservation())),
         false,
     )
     .await;
@@ -566,7 +570,7 @@ async fn an_unpriced_success_raises_the_failed_tracking_alert_and_fails_the_batc
     let ran = run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             request,
             json!({"response_cost_failure_debug_info": "no price for the model"}),
             Some(reservation()),
@@ -601,7 +605,7 @@ async fn a_charged_success_without_a_reservation_starts_the_batch_write(golden: 
 
     let ran = run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(0.25), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(0.25), None),
         false,
     )
     .await;
@@ -636,7 +640,7 @@ async fn grounding_under_the_free_allowance_is_not_charged(golden: (Json, Json))
 
     let ran = run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(1.0), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(1.0), None),
         false,
     )
     .await;
@@ -679,7 +683,7 @@ async fn a_finalized_cost_does_not_draw_from_the_allowance_again(golden: (Json, 
     let ran = run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             request,
             json!({"response_cost": 1.0, "cost_finalized": true}),
             None,
@@ -702,7 +706,7 @@ async fn a_responses_turn_the_next_turn_reads_back_requests_a_flush(golden: (Jso
     run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             success(&config, row),
             priced(0.25),
             None,
@@ -725,7 +729,7 @@ async fn a_request_with_no_identity_is_not_charged(golden: (Json, Json)) {
 
     let ran = run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(0.25), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(0.25), None),
         false,
     )
     .await;
@@ -740,7 +744,7 @@ async fn a_failed_attempt_is_left_to_the_fallback(golden: (Json, Json)) {
     let (config, row) = golden;
     let harness = harness(Store::default());
     let mut hook = input(
-        Hook::AttemptEnded,
+        HookEvent::ATTEMPT_ENDED,
         success(&config, row),
         priced(0.25),
         None,
@@ -769,7 +773,7 @@ async fn an_integer_beyond_64_bits_in_the_request_body_is_stored_as_the_number_t
     run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             success(&config, row),
             priced(0.25),
             None,
@@ -796,7 +800,7 @@ async fn enrichment_fills_the_row_metadata_the_key_left_empty(golden: (Json, Jso
 
     let ran = run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(0.25), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(0.25), None),
         false,
     )
     .await;
@@ -821,7 +825,7 @@ async fn a_row_that_fails_to_build_keeps_its_counters(golden: (Json, Json)) {
 
     let ran = run(
         &harness,
-        input(Hook::AttemptEnded, request, priced(0.25), None),
+        input(HookEvent::ATTEMPT_ENDED, request, priced(0.25), None),
         false,
     )
     .await;
@@ -859,7 +863,7 @@ async fn a_settle_once_job_row_is_claimed_through_the_ledger_store(
     });
     let mut request = success(&config, job_row(&row));
     request["call_type"] = json!("aretrieve_batch");
-    let mut hook = input(Hook::AttemptEnded, request, priced(0.5), None);
+    let mut hook = input(HookEvent::ATTEMPT_ENDED, request, priced(0.5), None);
     hook.fields
         .insert(Field::SpendLogId, json!({"id": "batch_abc_batch_cost"}));
 
@@ -904,7 +908,7 @@ async fn a_repeat_video_poll_charges_its_guardrails_under_its_own_id(golden: (Js
     video["standard_logging_object"]["guardrail_information"] = json!([{"guardrail_cost": 0.25}]);
     let mut request = success(&config, video);
     request["call_type"] = json!("avideo_status");
-    let mut hook = input(Hook::AttemptEnded, request, priced(1.0), None);
+    let mut hook = input(HookEvent::ATTEMPT_ENDED, request, priced(1.0), None);
     hook.fields
         .insert(Field::SpendLogId, json!({"id": "video_abc_video_cost"}));
 
@@ -939,7 +943,7 @@ async fn a_claimed_job_row_keeps_the_metadata_fields_of_its_request_settings(
     if let Some(fields) = fields {
         request["settings"]["spend_logs_metadata_fields"] = fields;
     }
-    let mut hook = input(Hook::AttemptEnded, request, priced(0.5), None);
+    let mut hook = input(HookEvent::ATTEMPT_ENDED, request, priced(0.5), None);
     hook.fields
         .insert(Field::SpendLogId, json!({"id": "batch_abc_batch_cost"}));
 
@@ -990,7 +994,7 @@ fn failure_input(
     attempts: Json,
     reservation: Option<BudgetReservation>,
 ) -> HookInput {
-    let mut hook = input(Hook::PostCallFailure, request, cost, reservation);
+    let mut hook = input(HookEvent::FAILURE, request, cost, reservation);
     if !attempts.is_null() {
         hook.fields.insert(Field::BilledRetryAttempts, attempts);
     }
@@ -1175,7 +1179,7 @@ async fn an_untracked_failure_only_releases(golden: (Json, Json)) {
 #[tokio::test]
 async fn a_run_without_the_host_is_refused() {
     let harness = harness(Store::default());
-    let hook = input(Hook::AttemptEnded, json!({}), json!({}), None);
+    let hook = input(HookEvent::ATTEMPT_ENDED, json!({}), json!({}), None);
 
     assert!(harness.callback.handle(&hook, None).await.is_err());
 }
@@ -1212,7 +1216,7 @@ async fn a_customer_success_is_charged_with_its_surcharge(
     let ran = run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             request,
             json!({"response_cost": cost}),
             Some(reservation()),
@@ -1265,7 +1269,7 @@ async fn a_finalized_success_cost_is_not_surcharged_again(golden: (Json, Json)) 
     run(
         &harness,
         input(
-            Hook::AttemptEnded,
+            HookEvent::ATTEMPT_ENDED,
             request,
             json!({"response_cost": 0.25, "cost_finalized": true}),
             None,
@@ -1429,7 +1433,7 @@ async fn a_success_charge_waits_on_the_requests_post_call_batch_which_tracks_it(
 
     run_on(
         &harness,
-        input(Hook::AttemptEnded, charged, priced(0.25), None),
+        input(HookEvent::ATTEMPT_ENDED, charged, priced(0.25), None),
         false,
         Some(request.clone()),
     )

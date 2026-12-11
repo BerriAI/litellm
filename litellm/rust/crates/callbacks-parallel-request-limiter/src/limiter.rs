@@ -5,9 +5,9 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Abort, Activation, CallFacts, Callback, CallbackError, Field, FieldSet, Hook, HookInput,
-    HookOutput, Host, KeyIdentity, KeyLimits, Manifest, Patch, Scalar, Selection, Subscription,
-    Verdict, typed,
+    Abort, Activation, CallFacts, CallOutcome, Callback, CallbackError, Field, FieldSet, Hook,
+    HookEvent, HookInput, HookOutput, Host, KeyIdentity, KeyLimits, Manifest, Patch, Scalar,
+    Selection, Subscription, Verdict, typed,
 };
 use litellm_redis_store::{
     RequestRedis,
@@ -578,12 +578,12 @@ pub fn manifest() -> Manifest {
             Subscription {
                 reads: FieldSet::of(&[Field::DeprecatedKwargs, Field::DeprecatedResponseObj]),
                 awaited: true,
-                ..Subscription::on(Hook::PostCallSuccess)
+                ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Success)
             },
             Subscription {
                 reads: FieldSet::of(&[Field::DeprecatedKwargs, Field::Usage, Field::Error]),
                 awaited: true,
-                ..Subscription::on(Hook::PostCallFailure)
+                ..Subscription::on_outcome(Hook::PostCall, CallOutcome::Failure)
             },
             Subscription {
                 reads: FieldSet::of(&[Field::DeprecatedKwargs, Field::StandardLoggingPayload]),
@@ -1917,8 +1917,8 @@ impl ParallelRequestLimiter {
         } else {
             inputs
         };
-        match input.hook {
-            Hook::PreCall => {
+        match (input.hook, input.event) {
+            (Hook::PreCall, _) => {
                 let inputs: PreCallInputs = port_inputs(input.hook, inputs)?;
                 let held = LimiterState::default();
                 let facts = match self.pre_call_facts(state, &held, input, inputs)? {
@@ -1957,7 +1957,7 @@ impl ParallelRequestLimiter {
                         .map(Verdict::Abort),
                 )
             }
-            Hook::PostCallSuccess => {
+            (Hook::PostCall, Some(HookEvent::SUCCESS)) => {
                 let inputs: PostCallSuccessInputs = port_inputs(input.hook, inputs)?;
                 let facts = PostCallSuccessFacts {
                     call_id: inputs.call_id,
@@ -1966,7 +1966,7 @@ impl ParallelRequestLimiter {
                 self.post_call_success(state, facts).await;
                 Ok(None)
             }
-            Hook::PostCallFailure => {
+            (Hook::PostCall, Some(HookEvent::FAILURE)) => {
                 // The dispatcher only logs a failure on this hook, as it does for a Python callback, so say here
                 // that the request's slot and reservation stay held until their TTL.
                 let facts = port_inputs::<PostCallFailureInputs>(input.hook, inputs)
@@ -1977,7 +1977,7 @@ impl ParallelRequestLimiter {
                 self.post_call_failure(state, facts).await;
                 Ok(None)
             }
-            Hook::LogPrepare => {
+            (Hook::LogPrepare, _) => {
                 let inputs: LogPrepareInputs = port_inputs(input.hook, inputs)?;
                 self.log_prepare(state, input, inputs.call_id)
             }
@@ -2458,7 +2458,8 @@ mod failure_facts_tests {
 
     fn refused_without_output() -> HookInput {
         HookInput {
-            hook: Hook::PostCallFailure,
+            hook: Hook::PostCall,
+            event: Some(HookEvent::FAILURE),
             fields: FieldValues::new(FieldSet::of(&[Field::Usage])).with(
                 Field::Usage,
                 json!({"combined": {"prompt_tokens": 777, "completion_tokens": 0, "total_tokens": 777}}),

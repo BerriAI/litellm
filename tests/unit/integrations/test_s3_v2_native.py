@@ -22,12 +22,14 @@ from pydantic import BaseModel
 
 import litellm
 from litellm.integrations import s3_v2
+from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.derivations import DERIVED_ATTEMPT_FIELDS
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import Field, Hook, LifecycleKind
+from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
+from litellm.integrations.custom_logger_v2.hooks import Point
 from litellm.integrations.custom_logger_v2.host import request_scope
 from litellm.integrations.custom_logger_v2.legacy import KwargsFields
-from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.integrations.s3_v2 import S3Logger
 from litellm.litellm_core_utils.litellm_logging import LOGGING_KEYS, V2_ASYNC_LOGGING_LINE
@@ -197,7 +199,7 @@ async def _log_native(logger: S3Logger, kwargs: Mapping[str, object], start_time
     try:
         await logger.on_attempt_ended(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # generated from the native manifest with its declared reads
             _attempt_ended_view(kwargs, start_time),
-            SimpleNamespace(call=None, state=None),
+            CallContext(Hook.lifecycle_event, None, None, LifecycleKind.attempt_ended),
         )
     finally:
         V2_ASYNC_LOGGING_LINE.reset(line)
@@ -663,7 +665,7 @@ async def test_the_native_logger_answers_the_python_helpers(
     selection: Final = type(logger).selection
     assert selection is not None
     assert selection.name == "s3_v2"
-    assert json.loads(logger.sink.callback().manifest())["subscriptions"][0]["hook"] == "attempt_ended"
+    assert json.loads(logger.sink.callback().manifest())["subscriptions"][0]["filter"] == {"kinds": ["attempt_ended"]}
 
 
 @pytest.mark.asyncio
@@ -1076,10 +1078,10 @@ async def test_a_sync_line_delivery_is_skipped_by_the_native_logger(
 ) -> None:
     logger = await _logger(monkeypatch, bucket, {})
     await logger.run_rust(
-        Hook.attempt_ended,
+        Hook.lifecycle_event,
         frozenset({Field.deprecated_kwargs}),
         SimpleNamespace(deprecated_kwargs={"standard_logging_object": _payload()}),
-        SimpleNamespace(call=None, state=None),  # pyright: ignore[reportArgumentType]  # run_rust reads only call and state
+        CallContext(Hook.lifecycle_event, None, None, LifecycleKind.attempt_ended),
     )
     assert logger.sink.queued_keys() == []
     assert logger.sink.held_count() == 0
@@ -1436,7 +1438,7 @@ async def test_the_dispatched_native_strips_the_messages_before_the_payload_is_c
     )
     kwargs: Final = {"standard_logging_object": copy.deepcopy(payload)}
     await litellm_logging._run_callbacks(
-        Hook.attempt_ended,
+        Point(Hook.lifecycle_event, LifecycleKind.attempt_ended),
         [logger],
         kwargs,
         lambda _callback, _kwargs: None,

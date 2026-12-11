@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+import datetime
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from typing import Final
 
 import pytest
@@ -8,9 +9,9 @@ from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm.caching import DualCache
+from litellm.exceptions import RejectedRequestError, SensitiveDataRouteException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.exceptions import RejectedRequestError, SensitiveDataRouteException
 from litellm.integrations.custom_logger_v2 import (
     Abort,
     CallContext,
@@ -21,6 +22,7 @@ from litellm.integrations.custom_logger_v2 import (
     Respond,
     on,
 )
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, LifecycleKind
 from litellm.integrations.custom_logger_v2.host import V2Outcome, reset_host_for_tests
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -720,11 +722,11 @@ async def test_during_call_v2_callback_between_legacy_runs_with_them_and_its_abo
 
 
 class _Inert(CustomLoggerV2):
-    @on(Hook.post_call_success, may_abort=True)
+    @on(Hook.post_call, on=CallOutcome.success, may_abort=True)
     async def post_call_success(self, view: object, ctx: CallContext[object]) -> None:
         return None
 
-    @on(Hook.post_call_failure, may_abort=True)
+    @on(Hook.post_call, on=CallOutcome.failure, may_abort=True)
     async def post_call_failure(self, view: object, ctx: CallContext[object]) -> None:
         return None
 
@@ -761,11 +763,11 @@ class _Patcher(CustomLoggerV2):
             return self.outcome
         return None if self.replacement is None else Patch().set(field, self.replacement)
 
-    @on(Hook.post_call_success, reads={Field.response}, writes={Field.response}, may_abort=True)
+    @on(Hook.post_call, on=CallOutcome.success, reads={Field.response}, writes={Field.response}, may_abort=True)
     async def post_call_success(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
         return self._answer(Field.response, _read(view, "response"))
 
-    @on(Hook.post_call_failure, reads={Field.error}, writes={Field.error}, may_abort=True)
+    @on(Hook.post_call, on=CallOutcome.failure, reads={Field.error}, writes={Field.error}, may_abort=True)
     async def post_call_failure(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
         return self._answer(Field.error, _read(view, "error"))
 
@@ -1222,7 +1224,7 @@ async def test_deferred_stream_v2_callback_between_two_guardrails_patches_what_t
 
 
 class _Responder(CustomLoggerV2):
-    @on(Hook.post_call_success, may_abort=True)
+    @on(Hook.post_call, on=CallOutcome.success, may_abort=True)
     async def post_call_success(self, view: object, ctx: CallContext[object]) -> Respond:
         return Respond(response={"answer": "from the v2 callback"})
 
@@ -1290,11 +1292,11 @@ class _DeploymentAbort(CustomLoggerV2):
     async def pre_deployment_call(self, view: object, ctx: CallContext[object]) -> Abort:
         return self.outcome
 
-    @on(Hook.post_deployment_success, may_abort=True)
+    @on(Hook.post_deployment_call, on=CallOutcome.success, may_abort=True)
     async def post_deployment_success(self, view: object, ctx: CallContext[object]) -> Abort:
         return self.outcome
 
-    @on(Hook.post_deployment_failure, may_abort=True)
+    @on(Hook.post_deployment_call, on=CallOutcome.failure, may_abort=True)
     async def post_deployment_failure(self, view: object, ctx: CallContext[object]) -> Abort:
         return self.outcome
 
@@ -1306,7 +1308,7 @@ def _deployment_hook(hook: Hook) -> Awaitable[object]:
     return async_post_call_success_deployment_hook(request, ModelResponse(), "acompletion", include_v2=True)
 
 
-@pytest.mark.parametrize("hook", [Hook.pre_deployment_call, Hook.post_deployment_success])
+@pytest.mark.parametrize("hook", [Hook.pre_deployment_call, Hook.post_deployment_call])
 async def test_a_v2_abort_at_a_deployment_hook_raises_the_exception_it_carries(
     monkeypatch: pytest.MonkeyPatch, hook: Hook
 ) -> None:
@@ -1320,7 +1322,7 @@ async def test_a_v2_abort_at_a_deployment_hook_raises_the_exception_it_carries(
 
 
 class _FailingAtDeploymentFailure(CustomLoggerV2):
-    @on(Hook.post_deployment_failure, may_abort=True)
+    @on(Hook.post_deployment_call, on=CallOutcome.failure, may_abort=True)
     async def post_deployment_failure(self, view: object, ctx: CallContext[object]) -> None:
         raise KeyError("usage")
 
@@ -1342,3 +1344,122 @@ async def test_a_v2_abort_or_error_at_post_deployment_failure_keeps_the_original
     )
 
     assert returned is None
+
+
+class _EveryLegacyHook(CustomLogger):
+    def __init__(self, journal: list[tuple[str, object]]) -> None:
+        super().__init__()
+        self.journal = journal
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        self.journal.append(("pre_call", data["model"]))
+        return {**data, "model": "rewritten by v1"}
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        self.journal.append(("post_call_success", response))
+        return None
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.journal.append(("post_call_failure", original_exception))
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: object, request_data: dict[str, object]
+    ) -> AsyncGenerator[object]:
+        assert isinstance(response, AsyncIterator)
+        async for chunk in response:
+            self.journal.append(("stream_chunk", chunk))
+            yield f"{chunk} seen by v1"
+
+    async def async_log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object):
+        self.journal.append(("log_success", response_obj))
+
+    async def async_log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object):
+        self.journal.append(("log_failure", type(kwargs).__name__))
+
+
+class _EveryEventObserver(CustomLoggerV2):
+    def __init__(self, journal: list[tuple[str, object]]) -> None:
+        self.journal = journal
+
+    @on(Hook.pre_call, awaited=True)
+    async def pre_call(self, view: object, ctx: CallContext[object]) -> None:
+        self.journal.append(("v2", ctx.hook))
+
+    @on(Hook.post_call, awaited=True)
+    async def post_call(self, view: object, ctx: CallContext[object]) -> None:
+        self.journal.append(("v2", ctx.event))
+
+    @on(Hook.lifecycle_event, kinds={LifecycleKind.attempt_ended}, awaited=True)
+    async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
+        self.journal.append(("v2", ctx.event))
+
+
+async def _chunks() -> AsyncGenerator[str]:
+    for chunk in ("first", "second"):
+        yield chunk
+
+
+async def test_a_v1_logger_beside_a_v2_callback_fires_each_of_its_hooks_once_on_the_outcome_it_handles(
+    monkeypatch: pytest.MonkeyPatch, proxy_logging: ProxyLogging
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+
+    journal: Final[list[tuple[str, object]]] = []
+    legacy: Final = _EveryLegacyHook(journal)
+    observer: Final = _EveryEventObserver(journal)
+    monkeypatch.setattr(litellm, "callbacks", [legacy, observer])
+    monkeypatch.setattr(litellm, "_async_success_callback", [legacy, observer])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [legacy, observer])
+    response: Final = ModelResponse(id="chatcmpl-v1-regression")
+    error: Final = RuntimeError("upstream down")
+
+    data: Final = await proxy_logging.pre_call_hook(user_api_key_dict=AUTH, data={"model": "m"}, call_type="completion")
+    _ = await proxy_logging.post_call_success_hook(data={"model": "m"}, response=response, user_api_key_dict=AUTH)
+    _ = await proxy_logging.post_call_failure_hook(
+        request_data={"model": "m"}, original_exception=error, user_api_key_dict=AUTH
+    )
+    streamed: Final = [
+        chunk async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(_chunks(), AUTH, {"model": "m"})
+    ]
+    logging_obj: Final = LitellmLogging(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="call-v1-regression",
+        function_id="f",
+    )
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={})
+    now: Final = datetime.datetime.now()
+    await logging_obj.async_success_handler(response, now, now)
+    await logging_obj.async_failure_handler(error, "traceback", now, now)
+
+    assert data == {"model": "rewritten by v1"}
+    assert streamed == ["first seen by v1", "second seen by v1"]
+    assert [entry for entry in journal if entry[0] != "v2"] == [
+        ("pre_call", "m"),
+        ("post_call_success", response),
+        ("post_call_failure", error),
+        ("stream_chunk", "first"),
+        ("stream_chunk", "second"),
+        ("log_success", response),
+        ("log_failure", "dict"),
+    ]
+    assert [entry for entry in journal if entry[0] == "v2"] == [
+        ("v2", Hook.pre_call),
+        ("v2", CallOutcome.success),
+        ("v2", CallOutcome.failure),
+        ("v2", LifecycleKind.attempt_ended),
+        ("v2", LifecycleKind.attempt_ended),
+    ]

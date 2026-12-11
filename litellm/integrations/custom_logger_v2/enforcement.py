@@ -1,8 +1,8 @@
 from collections.abc import Mapping
 from typing import Final, Protocol
 
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
-from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS, Subscription
+from litellm.integrations.custom_logger_v2.enums import Field
+from litellm.integrations.custom_logger_v2.hooks import Subscription, allowed_outcomes
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch, Reroute, Respond
 
 
@@ -62,11 +62,11 @@ class Unchecked:
         return None
 
 
-def _outcome_problem(hook: Hook, subscription: Subscription, outcome: Abort | Respond | Reroute) -> str | None:
+def _outcome_problem(subscription: Subscription, outcome: Abort | Respond | Reroute) -> str | None:
     if not subscription.may_abort:
         return f"returned {type(outcome).__name__} without may_abort"
-    if type(outcome) not in HOOK_SPECS[hook].outcomes:
-        return f"returned {type(outcome).__name__}, which {hook.value} does not allow"
+    if type(outcome) not in allowed_outcomes(subscription.hook, subscription.filter):
+        return f"returned {type(outcome).__name__}, which {subscription.hook.value} does not allow"
     return None
 
 
@@ -80,7 +80,7 @@ def _result_problem(subscription: Subscription, result: object) -> str | None:
                 return None
             return f"patched {', '.join(sorted(field.value for field in undeclared))} outside its declared writes"
         case Abort() | Respond() | Reroute():
-            return _outcome_problem(subscription.hook, subscription, result)
+            return _outcome_problem(subscription, result)
         case _:
             return f"returned {type(result).__name__}, which is neither None, a Patch nor an outcome"
 

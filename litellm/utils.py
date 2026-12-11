@@ -90,7 +90,7 @@ from litellm.constants import (
     TOGETHER_AI_API_KEY_ENV_VARS,
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     HOSTED_TOOL_CHOICE_TYPES,
@@ -2267,8 +2267,12 @@ async def _post_call_success_deployment_response(
     callbacks: Final = litellm.callbacks
     if (
         include_v2
-        and Hook.post_deployment_success in CustomLoggerV2.declared_hooks
-        and (subscribers := hook_subscribers(Hook.post_deployment_success, callbacks, admit=Admit.every_logger)).has_v2
+        and Hook.post_deployment_call in CustomLoggerV2.declared_hooks
+        and (
+            subscribers := hook_subscribers(
+                Hook.post_deployment_call, callbacks, event=CallOutcome.success, admit=Admit.every_logger
+            )
+        ).has_v2
     ):
         from litellm.litellm_core_utils.redact_messages import TokenDataCheckedFields
 
@@ -2368,8 +2372,12 @@ async def async_post_call_failure_deployment_hook(
     callbacks: Final = litellm.callbacks
     if (
         include_v2
-        and Hook.post_deployment_failure in CustomLoggerV2.declared_hooks
-        and (subscribers := hook_subscribers(Hook.post_deployment_failure, callbacks, admit=Admit.every_logger)).has_v2
+        and Hook.post_deployment_call in CustomLoggerV2.declared_hooks
+        and (
+            subscribers := hook_subscribers(
+                Hook.post_deployment_call, callbacks, event=CallOutcome.failure, admit=Admit.every_logger
+            )
+        ).has_v2
     ):
         fields: Final = ResultFields(safe_request_data, PROXY_REQUEST_KEYS, Field.error, safe_exception)
         result: Final = await run_subscribers(

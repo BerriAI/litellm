@@ -48,6 +48,7 @@ import math
 async def handle():
     return await rust.handle(
         "pre_call",
+        None,
         {"budget_reservation": {"reserved_cost": float("inf"), "entries": [{"applied_adjustment": float("nan")}]}},
         None,
         None,

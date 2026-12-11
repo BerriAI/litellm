@@ -87,7 +87,7 @@ from litellm.google_genai.streaming_iterator import (
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
 from litellm.integrations.otel.runtime import phase_event
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -5803,7 +5803,7 @@ class ProxyBaseLLMRequestProcessing:
             )
             stream_gated: Final = stream_gated_guardrail_names(captured_data, captured_user_api_key_dict)
             await run_hook_subscribers(
-                hook_subscribers(Hook.post_call_success, litellm.callbacks, parallel=False),
+                hook_subscribers(Hook.post_call, litellm.callbacks, event=CallOutcome.success, parallel=False),
                 hook_fields(guardrail_data, run, Field.response),
                 partial(
                     ProxyBaseLLMRequestProcessing._deferred_stream_guardrail,

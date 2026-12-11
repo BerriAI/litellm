@@ -17,6 +17,7 @@ import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
+from litellm.integrations.custom_logger_v2.enums import CallOutcome
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -42,7 +43,9 @@ def _make_guardrail(name="g", should_run=True, override=None):
 
 
 @pytest.mark.asyncio
-async def test_post_call_success_hook_returns_response_when_no_callbacks(proxy_logging, make_user_api_key_auth, mock_callbacks_disabled):
+async def test_post_call_success_hook_returns_response_when_no_callbacks(
+    proxy_logging, make_user_api_key_auth, mock_callbacks_disabled
+):
     response = {"original": True, "model": "m", "choices": []}
     out = await proxy_logging.post_call_success_hook(
         data={}, response=response, user_api_key_dict=make_user_api_key_auth()
@@ -82,9 +85,7 @@ async def test_post_call_success_hook_guardrail_should_not_run_skipped(
 
 
 @pytest.mark.asyncio
-async def test_post_call_success_hook_guardrail_error_raises(
-    proxy_logging, make_user_api_key_auth, monkeypatch
-):
+async def test_post_call_success_hook_guardrail_error_raises(proxy_logging, make_user_api_key_auth, monkeypatch):
     g = _make_guardrail()
     g.async_post_call_success_hook = AsyncMock(side_effect=RuntimeError("blocked"))
     monkeypatch.setattr(litellm, "callbacks", [g])
@@ -244,7 +245,6 @@ async def test_post_call_success_hook_drops_token_data_only_from_choices_a_guard
     assert served is response
     assert token_ids_of(served) == kept
     assert (getattr(served.choices[0], "logprobs", None) is None) is (kept is None)
-
 
 
 _LOOKUP_TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
@@ -510,7 +510,9 @@ async def test_post_call_success_hook_keeps_token_data_only_when_a_callback_appe
 
     choice = served["choices"][0]
     assert choice["message"]["content"] == edit(content)
-    assert (choice["provider_specific_fields"]["token_ids"] == [785, 6722, 315, 9625, 374, 12095, 13]) is keeps_token_data
+    assert (
+        choice["provider_specific_fields"]["token_ids"] == [785, 6722, 315, 9625, 374, 12095, 13]
+    ) is keeps_token_data
     assert (choice["logprobs"] is not None) is keeps_token_data
 
 
@@ -794,7 +796,7 @@ async def test_post_call_success_hook_drops_logprobs_when_a_callback_masks_the_s
 
 
 class _SerializedAnswerMaskingV2Callback(CustomLoggerV2):
-    @on(Hook.post_call_success, reads={Field.response}, writes={Field.response})
+    @on(Hook.post_call, on=CallOutcome.success, reads={Field.response}, writes={Field.response})
     async def post_call_success(self, view: object, ctx: CallContext[object]) -> Patch:
         return Patch().set(Field.response, json.loads(_masked(json.dumps(getattr(view, "response")))))  # noqa: B009  # the view's declared field
 
@@ -818,7 +820,7 @@ async def test_post_call_success_hook_drops_token_data_when_a_v2_callback_masks_
 
 
 class _ParisReaskingV2Callback(CustomLoggerV2):
-    @on(Hook.post_call_success, reads={Field.response}, writes={Field.response})
+    @on(Hook.post_call, on=CallOutcome.success, reads={Field.response}, writes={Field.response})
     async def post_call_success(self, view: object, ctx: CallContext[object]) -> Patch:
         return Patch().set(Field.response, _vllm_chat_response("The capital of France is Paris.").model_dump())
 
@@ -843,7 +845,9 @@ async def test_post_call_success_hook_checks_token_data_of_a_new_answer_after_ea
 
     served = await proxy_logging.post_call_success_hook(
         data={"model": "m", "messages": [{"role": "user", "content": "capital of Italy?"}]},
-        response=_vllm_chat_response("The capital of Italy is Rome.", token_ids=_ROME_TOKEN_IDS, logprob=-0.3).model_dump(),
+        response=_vllm_chat_response(
+            "The capital of Italy is Rome.", token_ids=_ROME_TOKEN_IDS, logprob=-0.3
+        ).model_dump(),
         user_api_key_dict=make_user_api_key_auth(),
     )
 
@@ -858,7 +862,9 @@ def _responses_output_text(text: str, logprobs_requested: bool) -> ResponseOutpu
         type="output_text",
         text=text,
         annotations=[],
-        logprobs=[Logprob(token=text, logprob=-len(text) / 100, bytes=[], top_logprobs=[])] if logprobs_requested else [],
+        logprobs=[Logprob(token=text, logprob=-len(text) / 100, bytes=[], top_logprobs=[])]
+        if logprobs_requested
+        else [],
     )
 
 
@@ -926,7 +932,9 @@ async def test_post_call_success_hook_drops_logprobs_only_from_responses_output_
     )
 
     served = await proxy_logging.post_call_success_hook(
-        data={"model": "m", "input": "capital of France?"}, response=response, user_api_key_dict=make_user_api_key_auth()
+        data={"model": "m", "input": "capital of France?"},
+        response=response,
+        user_api_key_dict=make_user_api_key_auth(),
     )
 
     (message,) = (item for item in served.output if item.id == "msg_1")

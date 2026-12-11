@@ -5,16 +5,16 @@ from typing import Final
 import pytest
 
 from litellm.integrations.custom_logger_v2 import Field, Hook, InvalidDeclarationError, InvalidPatchError, Patch
-from litellm.integrations.custom_logger_v2.hooks import Subscription
 from litellm.integrations.custom_logger_v2.field_sources import (
-    HookArgs,
     FieldSource,
+    HookArgs,
     SourcedFields,
     derived,
     mapped,
     source_table_problem,
     with_sources,
 )
+from litellm.integrations.custom_logger_v2.hooks import Subscription
 
 INNER: Final = MappingProxyType({Field.model: "gpt"})
 ARGS: Final = HookArgs(request={"model": "gpt"})
@@ -108,7 +108,7 @@ def test_no_sources_hands_back_the_inner_fields_unwrapped() -> None:
 @pytest.mark.parametrize(
     ("hook", "writes", "expected"),
     [
-        (Hook.attempt_ended, frozenset({Field.usage}), "usage"),
+        (Hook.lifecycle_event, frozenset({Field.usage}), "usage"),
         (Hook.pre_call, frozenset({Field.key_identity, Field.budget_plan}), "budget_plan, key_identity"),
         (Hook.log_prepare, frozenset({Field.standard_logging_payload_ref}), "standard_logging_payload_ref"),
     ],

@@ -6,8 +6,9 @@ use std::time::SystemTime;
 
 use litellm_callbacks::{
     AttemptTiming, CallFacts, CallIds, CallKind, CallTarget, CallTiming, Cost, Deployment, Field,
-    FieldSet, FieldValues, Hook, HookInput, KeyIdentity, LoggedKeyIdentity, LoggedModelGroup,
-    MetadataKind, ModelInfo, Moment, Outcome, PatchOp, Scalar, SpendLogId, Usage, UsageRecord,
+    FieldSet, FieldValues, Hook, HookEvent, HookInput, KeyIdentity, LoggedKeyIdentity,
+    LoggedModelGroup, MetadataKind, ModelInfo, Moment, Outcome, PatchOp, Scalar, SpendLogId, Usage,
+    UsageRecord,
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
@@ -443,6 +444,7 @@ fn from_the_payload(fields: &mut FieldValues, reads: FieldSet, logged: &Logged<'
 pub fn input(
     entries: &CallState,
     hook: Hook,
+    event: Option<HookEvent>,
     reads: FieldSet,
     logged: Option<Logged<'_>>,
 ) -> HookInput {
@@ -458,6 +460,7 @@ pub fn input(
     }
     HookInput {
         hook,
+        event,
         fields,
         call: Some(facts(entries)),
     }
@@ -670,8 +673,12 @@ mod tests {
 
     /// What a callback that reads the model is told of the call: the field, and the model and
     /// the stream flag among the call's facts.
-    fn told(entries: &CallState, hook: Hook) -> (Option<Value>, String, bool) {
-        let input = input(entries, hook, FieldSet::of(&[Field::Model]), None);
+    fn told(
+        entries: &CallState,
+        hook: Hook,
+        event: Option<HookEvent>,
+    ) -> (Option<Value>, String, bool) {
+        let input = input(entries, hook, event, FieldSet::of(&[Field::Model]), None);
         let call = input.call.unwrap();
         (
             input.fields.raw(Field::Model).unwrap().cloned(),
@@ -701,12 +708,16 @@ mod tests {
     ) {
         let (on_the_same_hook, model, after) = on_a_call(|entries| {
             write(entries, op).unwrap();
-            let on_the_same_hook = told(entries, Hook::PreCall);
+            let on_the_same_hook = told(entries, Hook::PreCall, None);
             let body = entries.release();
             (
                 on_the_same_hook,
                 body.get(MODEL).cloned(),
-                told(entries, Hook::AttemptEnded),
+                told(
+                    entries,
+                    Hook::LifecycleEvent,
+                    Some(HookEvent::ATTEMPT_ENDED),
+                ),
             )
         });
         assert_eq!(
@@ -760,7 +771,8 @@ mod tests {
             }
             input(
                 entries,
-                Hook::AttemptEnded,
+                Hook::LifecycleEvent,
+                Some(HookEvent::ATTEMPT_ENDED),
                 FieldSet::of(&[Field::SpendLogInput]),
                 None,
             )
@@ -781,7 +793,13 @@ mod tests {
                 payload: &built,
                 host: payloads.host(),
             };
-            let input = input(entries, Hook::AttemptEnded, FROM_THE_PAYLOAD, Some(logged));
+            let input = input(
+                entries,
+                Hook::LifecycleEvent,
+                Some(HookEvent::ATTEMPT_ENDED),
+                FROM_THE_PAYLOAD,
+                Some(logged),
+            );
             (built, input)
         });
         let rendered = input
@@ -809,7 +827,8 @@ mod tests {
 
     #[rstest]
     fn a_call_with_no_payload_hands_none_of_its_fields() {
-        let input = on_a_call(|entries| input(entries, Hook::PreCall, FROM_THE_PAYLOAD, None));
+        let input =
+            on_a_call(|entries| input(entries, Hook::PreCall, None, FROM_THE_PAYLOAD, None));
         assert_eq!(
             (
                 input.fields.payload().unwrap(),
@@ -1050,7 +1069,8 @@ mod tests {
             entries.charged = to_charged(&member());
             input(
                 entries,
-                Hook::AttemptEnded,
+                Hook::LifecycleEvent,
+                Some(HookEvent::ATTEMPT_ENDED),
                 FieldSet::of(&[Field::KeyIdentity, Field::LoggedKeyIdentity]),
                 None,
             )

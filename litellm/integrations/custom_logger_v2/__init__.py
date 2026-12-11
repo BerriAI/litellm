@@ -1,9 +1,20 @@
 from litellm.integrations.custom_logger_v2.call import CallContext, CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import Dispatcher, HookResult, RequestScope
 from litellm.integrations.custom_logger_v2.enforcement import ContractViolation, UndeclaredReadError
-from litellm.integrations.custom_logger_v2.enums import Activation, Field, FieldTier, Hook, OptOutBy
+from litellm.integrations.custom_logger_v2.enums import (
+    Activation,
+    CallOutcome,
+    Field,
+    FieldTier,
+    Hook,
+    LifecycleKind,
+    OptOutBy,
+    RetiredHook,
+)
 from litellm.integrations.custom_logger_v2.hooks import (
     HOOK_SPECS,
+    EventSpec,
+    HookEvent,
     HookSpec,
     InvalidDeclarationError,
     Subscription,
@@ -35,6 +46,7 @@ __all__ = [
     "CallFacts",
     "CallIds",
     "CallKind",
+    "CallOutcome",
     "CallTarget",
     "CallTiming",
     "CallbackManifest",
@@ -42,9 +54,11 @@ __all__ = [
     "ContractViolation",
     "CustomLoggerV2",
     "Dispatcher",
+    "EventSpec",
     "Field",
     "FieldTier",
     "Hook",
+    "HookEvent",
     "HookPlan",
     "HookResult",
     "HookSpec",
@@ -52,6 +66,7 @@ __all__ = [
     "InvalidDeclarationError",
     "InvalidPatchError",
     "JsonValue",
+    "LifecycleKind",
     "MergeField",
     "OffPathSink",
     "OptOutBy",
@@ -61,6 +76,7 @@ __all__ = [
     "RequestSelection",
     "Reroute",
     "Respond",
+    "RetiredHook",
     "Selection",
     "SetField",
     "Subscription",

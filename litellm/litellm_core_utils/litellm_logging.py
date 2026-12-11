@@ -120,8 +120,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import NO_SOURCES, FieldSource, HookArgs, with_sources
+from litellm.integrations.custom_logger_v2.hooks import Point
 from litellm.integrations.custom_logger_v2.host import get_dispatcher
 from litellm.integrations.custom_logger_v2.legacy import (
     Admit,
@@ -932,17 +933,20 @@ def _holds_v2(callbacks: Iterable[object]) -> bool:
 V2_ASYNC_LOGGING_LINE: Final[ContextVar[bool]] = ContextVar("v2_async_logging_line", default=False)
 
 
-_HOOK_DERIVED_FIELDS: Final[Mapping[Hook, Mapping[Field, FieldSource]]] = MappingProxyType(
-    {Hook.log_prepare: v2_derive.DERIVED_LOGGING_FIELDS, Hook.attempt_ended: v2_derive.DERIVED_ATTEMPT_FIELDS}
+_LOG_PREPARE: Final = Point(Hook.log_prepare)
+_ATTEMPT_ENDED: Final = Point(Hook.lifecycle_event, LifecycleKind.attempt_ended)
+
+_HOOK_DERIVED_FIELDS: Final[Mapping[Point, Mapping[Field, FieldSource]]] = MappingProxyType(
+    {_LOG_PREPARE: v2_derive.DERIVED_LOGGING_FIELDS, _ATTEMPT_ENDED: v2_derive.DERIVED_ATTEMPT_FIELDS}
 )
 
 
 def _logging_fields(
-    hook: Hook, kwargs: object, args: HookArgs | None, owner: "Logging | None"
+    point: Point, kwargs: object, args: HookArgs | None, owner: "Logging | None"
 ) -> Mapping[Field, object]:
     return with_sources(
         KwargsFields(kwargs, LOGGING_KEYS),
-        _HOOK_DERIVED_FIELDS.get(hook, NO_SOURCES),
+        _HOOK_DERIVED_FIELDS.get(point, NO_SOURCES),
         args or HookArgs(request=kwargs, logging_obj=owner),
     )
 
@@ -956,7 +960,7 @@ def _v2_call(owner: "Logging | None", args: HookArgs | None) -> CallFacts | None
 # delivered once at the end), so a V2 callback isn't sent the same event twice or once per chunk. Legacy callbacks
 # keep their old behaviour there.
 def _run_callbacks_sync(
-    hook: Hook,
+    point: Point,
     callbacks: Sequence[object],
     kwargs: object,
     binding: SyncLegacyBinding,
@@ -966,8 +970,8 @@ def _run_callbacks_sync(
 ) -> None:
     if include_v2 and _holds_v2(callbacks):
         _ = run_subscribers_sync(
-            hook_subscribers(hook, callbacks, admit=Admit.every_entry),
-            _logging_fields(hook, kwargs, args, owner),
+            hook_subscribers(point.hook, callbacks, event=point.event, admit=Admit.every_entry),
+            _logging_fields(point, kwargs, args, owner),
             binding,
             call=_v2_call(owner, args),
             scope=None if owner is None else owner.v2_logging_scope(),
@@ -979,7 +983,7 @@ def _run_callbacks_sync(
 
 
 async def _run_callbacks(
-    hook: Hook,
+    point: Point,
     callbacks: Sequence[object],
     kwargs: object,
     binding: LegacyBinding,
@@ -992,8 +996,8 @@ async def _run_callbacks(
         try:
             _ = kwargs_after(
                 await run_subscribers(
-                    hook_subscribers(hook, callbacks, admit=Admit.every_entry),
-                    _logging_fields(hook, kwargs, args, owner),
+                    hook_subscribers(point.hook, callbacks, event=point.event, admit=Admit.every_entry),
+                    _logging_fields(point, kwargs, args, owner),
                     binding,
                     call=_v2_call(owner, args),
                     scope=None if owner is None else owner.v2_logging_scope(),
@@ -1019,20 +1023,16 @@ async def _deliver_attempt_ended(
     args: HookArgs,
 ) -> None:
     if not settles_socket_turn():
-        await _run_callbacks(
-            Hook.attempt_ended, callbacks, kwargs, binding, include_v2=include_v2, owner=owner, args=args
-        )
+        await _run_callbacks(_ATTEMPT_ENDED, callbacks, kwargs, binding, include_v2=include_v2, owner=owner, args=args)
         return
     reservers: Final = tuple(callback for callback in callbacks if isinstance(callback, ResponsesWsTurnTokenReserver))
     try:
-        await _run_callbacks(
-            Hook.attempt_ended, reservers, kwargs, binding, include_v2=include_v2, owner=owner, args=args
-        )
+        await _run_callbacks(_ATTEMPT_ENDED, reservers, kwargs, binding, include_v2=include_v2, owner=owner, args=args)
         await flush_post_call_redis_batches()
     finally:
         socket_turn_settled()
     await _run_callbacks(
-        Hook.attempt_ended,
+        _ATTEMPT_ENDED,
         tuple(callback for callback in callbacks if not isinstance(callback, ResponsesWsTurnTokenReserver)),
         kwargs,
         binding,
@@ -2355,7 +2355,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     self.model_call_details["first_api_call_start_time"] = api_call_start_time
             # Input Integration Logging -> If you want to log the fact that an attempt to call the model was made
             _run_callbacks_sync(
-                Hook.provider_request_sent,
+                Point(Hook.lifecycle_event, LifecycleKind.provider_request_sent),
                 self._input_callbacks(),
                 self.model_call_details,
                 self._log_provider_request_sent,
@@ -2551,7 +2551,7 @@ class Logging(LiteLLMLoggingBaseClass):
             # Input Integration Logging -> If you want to log the fact that an attempt to call the model was made
 
             _run_callbacks_sync(
-                Hook.provider_response_received,
+                Point(Hook.lifecycle_event, LifecycleKind.provider_response_received),
                 self._input_callbacks(),
                 self.model_call_details,
                 self._log_provider_response_received,
@@ -2641,7 +2641,7 @@ class Logging(LiteLLMLoggingBaseClass):
             global_callbacks=litellm.success_callback,
         )
         await _run_callbacks(
-            Hook.mcp_tool_result, callbacks, run.kwargs, functools.partial(self._post_mcp_tool_call_start, run)
+            Point(Hook.mcp_tool_result), callbacks, run.kwargs, functools.partial(self._post_mcp_tool_call_start, run)
         )
         return response_obj
 
@@ -4904,7 +4904,7 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             prepared: Final = _LogHookRun(details=call_details, result=self._with_full_tool_names(result))
             _run_callbacks_sync(
-                Hook.log_prepare,
+                _LOG_PREPARE,
                 hook_callbacks,
                 call_details,
                 functools.partial(self._sync_logging_hook, prepared, for_async_request),
@@ -4930,7 +4930,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 call_details_view=MappingProxyType(prepared.details),
             )
             _run_callbacks_sync(
-                Hook.attempt_ended,
+                _ATTEMPT_ENDED,
                 delivery_callbacks,
                 prepared.details,
                 functools.partial(self._deliver_sync_success, run),
@@ -5585,7 +5585,7 @@ class Logging(LiteLLMLoggingBaseClass):
         include_v2: Final = self.stream is not True or delivers_final_stream_log
         prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
         await _run_callbacks(
-            Hook.log_prepare,
+            _LOG_PREPARE,
             hook_callbacks,
             self.model_call_details,
             functools.partial(self._async_logging_hook_start, prepared),
@@ -6119,7 +6119,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 for_async_request=for_async_request,
             )
             _run_callbacks_sync(
-                Hook.attempt_ended,
+                _ATTEMPT_ENDED,
                 callbacks,
                 self.model_call_details,
                 functools.partial(self._deliver_sync_failure, run),

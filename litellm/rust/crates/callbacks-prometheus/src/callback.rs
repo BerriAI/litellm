@@ -316,13 +316,14 @@ mod tests {
         }
     }
 
-    fn input(hook: Hook, values: Vec<(Field, Value)>) -> HookInput {
+    fn input(values: Vec<(Field, Value)>) -> HookInput {
         let mut fields = FieldValues::new(FieldSet::of(&READS));
         for (field, value) in values {
             fields.insert(field, value);
         }
         HookInput {
-            hook,
+            hook: Hook::LifecycleEvent,
+            event: Some(litellm_callbacks::HookEvent::ATTEMPT_ENDED),
             fields,
             call: None,
         }
@@ -330,8 +331,8 @@ mod tests {
 
     /// `None` when the input ends no attempt the logger records.
     fn handled(prometheus: &Prometheus, values: Vec<(Field, Value)>) -> Option<Result<(), Stop>> {
-        let (outcome, facts) = AttemptFacts::read(&input(Hook::AttemptEnded, values), host())
-            .unwrap_or_else(|error| panic!("{error}"))?;
+        let (outcome, facts) =
+            AttemptFacts::read(&input(values), host()).unwrap_or_else(|error| panic!("{error}"))?;
         let event = Event::of(outcome)?;
         Some(prometheus.run(&Attempt { event, facts }))
     }
@@ -423,13 +424,10 @@ mod tests {
     #[rstest]
     fn a_malformed_field_is_an_error() {
         let read = AttemptFacts::read(
-            &input(
-                Hook::AttemptEnded,
-                vec![
-                    (Field::Outcome, json!("success")),
-                    (Field::Cost, json!({"event": "nope"})),
-                ],
-            ),
+            &input(vec![
+                (Field::Outcome, json!("success")),
+                (Field::Cost, json!({"event": "nope"})),
+            ]),
             host(),
         );
         assert!(

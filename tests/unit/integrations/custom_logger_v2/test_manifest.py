@@ -14,8 +14,20 @@ from litellm.integrations.custom_logger_v2 import (
     build_manifest,
     on,
 )
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, LifecycleKind
+from litellm.integrations.custom_logger_v2.hooks import Filter, Subscription
 
 F = Field
+ATTEMPT_ENDED = frozenset({LifecycleKind.attempt_ended})
+CALL_ENDED = frozenset({LifecycleKind.call_ended})
+
+
+def _keys(subscriptions: tuple[Subscription, ...]) -> set[tuple[Hook, Filter | None]]:
+    return {subscription.key for subscription in subscriptions}
+
+
+def _sub(subscriptions: tuple[Subscription, ...], hook: Hook, filter: Filter | None = None) -> Subscription:
+    return next(subscription for subscription in subscriptions if subscription.key == (hook, filter))
 
 
 class ContentGuardrail(CustomLoggerV2):
@@ -32,7 +44,13 @@ class ContentGuardrail(CustomLoggerV2):
     @on(Hook.pre_call, reads={F.messages}, may_abort=True)
     async def check_input(self, view: object, ctx: CallContext[None]) -> Abort | None: ...
 
-    @on(Hook.post_call_success, reads={F.response}, writes={F.response, F.guardrail_info}, may_abort=True)
+    @on(
+        Hook.post_call,
+        on=CallOutcome.success,
+        reads={F.response},
+        writes={F.response, F.guardrail_info},
+        may_abort=True,
+    )
     async def check_output(self, view: object, ctx: CallContext[None]) -> Patch | Abort | None: ...
 
     @on(Hook.log_prepare, reads={F.standard_logging_payload}, writes={F.standard_logging_payload})
@@ -40,21 +58,21 @@ class ContentGuardrail(CustomLoggerV2):
 
 
 class PureLogger(CustomLoggerV2):
-    @on(Hook.attempt_ended, reads={F.standard_logging_payload})
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), reads={F.standard_logging_payload})
     async def export(self, view: object, ctx: CallContext[None]) -> None: ...
 
-    @on(Hook.call_ended, reads={F.key_identity}, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.call_ended,), reads={F.key_identity}, awaited=True)
     async def settle(self, view: object, ctx: CallContext[None]) -> None: ...
 
 
 def test_manifest_keeps_only_the_hooks_the_instance_enables() -> None:
     manifest = build_manifest(ContentGuardrail(Selection("input-only"), enabled_hooks=frozenset({Hook.pre_call})))
-    assert dict(manifest.subscriptions) == {Hook.pre_call: ContentGuardrail.subscriptions[Hook.pre_call]}
+    assert manifest.subscriptions == (_sub(ContentGuardrail.subscriptions, Hook.pre_call),)
 
 
 def test_manifest_defaults_to_every_declared_hook_and_the_class_name() -> None:
     manifest = build_manifest(PureLogger())
-    assert set(manifest.subscriptions) == {Hook.attempt_ended, Hook.call_ended}
+    assert _keys(manifest.subscriptions) == {(Hook.lifecycle_event, ATTEMPT_ENDED), (Hook.lifecycle_event, CALL_ENDED)}
     assert manifest.selection == Selection("PureLogger")
 
 
@@ -62,7 +80,7 @@ def test_two_instances_of_one_class_get_independent_manifests() -> None:
     first = build_manifest(ContentGuardrail(Selection("a", activation=Activation.opt_in)))
     second = build_manifest(ContentGuardrail(Selection("b"), enabled_hooks=frozenset({Hook.log_prepare})))
     assert (first.selection.name, first.selection.activation) == ("a", Activation.opt_in)
-    assert (second.selection.name, set(second.subscriptions)) == ("b", {Hook.log_prepare})
+    assert (second.selection.name, _keys(second.subscriptions)) == ("b", {(Hook.log_prepare, None)})
 
 
 def test_manifest_is_frozen_against_later_instance_changes() -> None:
@@ -71,7 +89,11 @@ def test_manifest_is_frozen_against_later_instance_changes() -> None:
     guardrail.selection = Selection("after")
     guardrail.enabled_hooks = frozenset()
     assert manifest.selection.name == "before"
-    assert set(manifest.subscriptions) == {Hook.pre_call, Hook.post_call_success, Hook.log_prepare}
+    assert _keys(manifest.subscriptions) == {
+        (Hook.pre_call, None),
+        (Hook.post_call, CallOutcome.success),
+        (Hook.log_prepare, None),
+    }
 
 
 def test_enabling_a_hook_the_class_does_not_implement_is_rejected() -> None:
@@ -85,13 +107,13 @@ def test_instance_parallel_flag_applies_to_its_abort_only_subscriptions() -> Non
         Selection("g"), enabled_hooks=frozenset({Hook.pre_call, Hook.log_prepare}), parallel=True
     )
     manifest = build_manifest(guardrail)
-    assert manifest.subscriptions[Hook.pre_call].parallel is True
-    assert manifest.subscriptions[Hook.log_prepare].parallel is False
-    assert ContentGuardrail.subscriptions[Hook.pre_call].parallel is False
+    assert _sub(manifest.subscriptions, Hook.pre_call).parallel is True
+    assert _sub(manifest.subscriptions, Hook.log_prepare).parallel is False
+    assert _sub(ContentGuardrail.subscriptions, Hook.pre_call).parallel is False
 
 
 def test_instance_parallel_flag_on_an_abortable_writer_is_rejected() -> None:
-    guardrail = ContentGuardrail(Selection("g"), enabled_hooks=frozenset({Hook.post_call_success}), parallel=True)
+    guardrail = ContentGuardrail(Selection("g"), enabled_hooks=frozenset({Hook.post_call}), parallel=True)
     with pytest.raises(InvalidDeclarationError, match="parallel is only for"):
         build_manifest(guardrail)
 
@@ -100,8 +122,8 @@ def test_logging_only_step_can_be_required_while_the_instance_is_opt_in() -> Non
     guardrail = ContentGuardrail(Selection("g", activation=Activation.opt_in))
     guardrail.activation_overrides = {Hook.log_prepare: Activation.required}
     manifest = build_manifest(guardrail)
-    assert manifest.subscriptions[Hook.log_prepare].activation is Activation.required
-    assert manifest.subscriptions[Hook.pre_call].activation is None
+    assert _sub(manifest.subscriptions, Hook.log_prepare).activation is Activation.required
+    assert _sub(manifest.subscriptions, Hook.pre_call).activation is None
     assert manifest.selection.activation is Activation.opt_in
 
 

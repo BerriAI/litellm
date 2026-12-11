@@ -6,8 +6,8 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    BudgetReservation, Callback, Field, FieldSet, Hook, HookInput, HookOutput, LoggedKeyIdentity,
-    Manifest, ReservationEntry, Scalar, Selection, Subscription, typed,
+    BudgetReservation, Callback, Field, FieldSet, HookInput, HookOutput, LifecycleKind,
+    LoggedKeyIdentity, Manifest, ReservationEntry, Scalar, Selection, Subscription, typed,
 };
 use litellm_callbacks_python::RustCallback;
 use pyo3::{prelude::*, types::PyDict};
@@ -62,7 +62,7 @@ for name, path in (("litellm", repo / "litellm"), ("litellm.integrations", repo 
         stub.__path__ = [str(path)]
         sys.modules[name] = stub
 
-from litellm.integrations.custom_logger_v2 import Field, Hook
+from litellm.integrations.custom_logger_v2 import Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.derivations import budget_reservation, logged_key_identity, request_tags
 from litellm.integrations.custom_logger_v2.rust import rust_logger
@@ -91,10 +91,10 @@ view = types.SimpleNamespace(
 )
 asyncio.run(
     rust_logger(globals()["rust"]).run_rust(
-        Hook.attempt_ended,
+        Hook.lifecycle_event,
         frozenset({Field.logged_key_identity, Field.request_tags, Field.budget_reservation}),
         view,
-        CallContext(hook=Hook.attempt_ended, call=None, state=None),
+        CallContext(hook=Hook.lifecycle_event, event=LifecycleKind.attempt_ended, call=None, state=None),
     )
 )
 "#;
@@ -126,7 +126,7 @@ fn values_python_derives_reach_rust_as_their_str_text_truthiness_and_iteration()
                     Field::RequestTags,
                     Field::BudgetReservation,
                 ]),
-                ..Subscription::on(Hook::AttemptEnded)
+                ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
             }],
             has_request_state: false,
         },

@@ -30,6 +30,7 @@ from litellm.integrations.custom_logger_v2 import (
 )
 from litellm.integrations.custom_logger_v2.call import CallContext
 from litellm.integrations.custom_logger_v2.dispatcher import HookResult
+from litellm.integrations.custom_logger_v2.enums import LifecycleKind
 from litellm.integrations.custom_logger_v2.host import (
     current_scope,
     get_dispatcher,
@@ -46,16 +47,16 @@ from litellm.integrations.custom_logger_v2.legacy import (
     run_subscribers,
 )
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
+from litellm.integrations.custom_logger_v2.offpath import InProcessSink
 from litellm.integrations.custom_logger_v2.rust import (
     ABORT_ERRORS,
     RustLogger,
     WireAbort,
     contract_table,
-    rust_logger,
     register_abort_error,
+    rust_logger,
     verdict,
 )
-from litellm.integrations.custom_logger_v2.offpath import InProcessSink
 from litellm.litellm_core_utils.litellm_logging import LOGGING_KEYS, Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.litellm_pre_call_utils import bind_v2_request_scope
@@ -94,6 +95,7 @@ def fresh_host() -> Generator[None]:
 class Handle:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Mapping[str, object], Mapping[str, object] | None, object]] = []
+        self.events: list[str | None] = []
         self.states: list[dict[str, object]] = []
 
     def manifest(self) -> str:
@@ -105,9 +107,16 @@ class Handle:
         return state
 
     def handle(
-        self, hook: str, fields: Mapping[str, object], call: Mapping[str, object] | None, state: object, /
+        self,
+        hook: str,
+        event: str | None,
+        fields: Mapping[str, object],
+        call: Mapping[str, object] | None,
+        state: object,
+        /,
     ) -> Awaitable[object]:
         self.calls.append((hook, fields, call, state))
+        self.events.append(event)
         return self._answer(hook, fields, state)
 
     async def _answer(self, hook: str, fields: Mapping[str, object], state: object) -> object:
@@ -156,8 +165,11 @@ def test_a_rust_logger_takes_its_declarations_from_the_rust_manifest() -> None:
     assert isinstance(logger, CustomLoggerV2)
     assert manifest.selection.name == "rust_example"
     assert manifest.selection.activation is Activation.required
-    assert set(manifest.subscriptions) == {Hook.pre_call, Hook.attempt_ended}
-    pre_call: Final = manifest.subscriptions[Hook.pre_call]
+    assert {subscription.key for subscription in manifest.subscriptions} == {
+        (Hook.pre_call, None),
+        (Hook.lifecycle_event, frozenset({LifecycleKind.attempt_ended})),
+    }
+    pre_call: Final = manifest.subscriptions[0]
     assert (pre_call.reads, pre_call.writes, pre_call.may_abort) == (
         frozenset({Field.model}),
         frozenset({Field.model}),
@@ -302,14 +314,17 @@ async def test_an_off_path_rust_hook_sees_the_state_its_pre_call_wrote_in_the_sa
             hook_subscribers(Hook.pre_call, callbacks), KwargsFields({"model": "gpt"}, PROXY_REQUEST_KEYS), _binding([])
         )
         _ = await run_subscribers(
-            hook_subscribers(Hook.attempt_ended, callbacks, admit=Admit.every_entry),
+            hook_subscribers(
+                Hook.lifecycle_event, callbacks, event=LifecycleKind.attempt_ended, admit=Admit.every_entry
+            ),
             KwargsFields({"model": "rust/gpt"}, LOGGING_KEYS),
             _binding([]),
         )
     assert isinstance(sink, InProcessSink)
     await sink.drain()
 
-    assert [hook for hook, *_ in handle.calls] == ["pre_call", "attempt_ended"]
+    assert [hook for hook, *_ in handle.calls] == ["pre_call", "lifecycle_event"]
+    assert handle.events == [None, "attempt_ended"]
     assert handle.calls[1][3] is handle.calls[0][3]
     assert handle.states == [{"model": "gpt"}]
 
@@ -371,7 +386,7 @@ def test_a_messages_call_is_synchronous_only_outside_a_proxy_request(
     )
     logging_obj.update_environment_variables(litellm_params={}, optional_params={})
     if proxied:
-        _ = _bound(monkeypatch, frozenset({Hook.attempt_ended}), {"litellm_logging_obj": logging_obj})
+        _ = _bound(monkeypatch, frozenset({Hook.lifecycle_event}), {"litellm_logging_obj": logging_obj})
 
     assert logging_obj.v2_call_facts().kind.synchronous is synchronous
 
@@ -388,10 +403,10 @@ async def test_typed_records_reach_the_rust_with_the_python_values_json_mode_wou
     )
 
     _ = await logger.run_rust(
-        Hook.attempt_ended,
+        Hook.lifecycle_event,
         frozenset({Field.cost, Field.key_identity, Field.guardrail_info, Field.outcome}),
         view,
-        CallContext(hook=Hook.attempt_ended, call=None, state=None),
+        CallContext(hook=Hook.lifecycle_event, event=LifecycleKind.attempt_ended, call=None, state=None),
     )
 
     fields: Final = handle.calls[0][1]

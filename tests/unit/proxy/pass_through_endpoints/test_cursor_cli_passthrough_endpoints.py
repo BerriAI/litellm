@@ -22,6 +22,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.enterprise.enterprise_hooks.openai_moderation import ENTERPRISE_OpenAI_Moderation
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, LifecycleKind
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
@@ -562,12 +563,12 @@ def test_v2_content_callbacks_cannot_be_silently_bypassed(
     from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, on
 
     class ContentFilter(CustomLoggerV2):
-        @on(Hook.post_call_success, reads={Field.response}, may_abort=True)
+        @on(Hook.post_call, on=CallOutcome.success, reads={Field.response}, may_abort=True)
         async def filter_content(self, view: object, ctx: CallContext[object]) -> Abort:
             return Abort(status_code=403, detail="Content requires inspection")
 
     class TransportLogger(CustomLoggerV2):
-        @on(Hook.call_ended, reads={Field.outcome})
+        @on(Hook.lifecycle_event, kinds=(LifecycleKind.call_ended,), reads={Field.outcome})
         async def record(self, view: object, ctx: CallContext[object]) -> None:
             return None
 

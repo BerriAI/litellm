@@ -10,8 +10,9 @@
 > | `pre_call` patches to `metadata`, `optional_params`, `request_headers`, `guardrail_info` | Allowed by the declaration, `InvalidPatchError` when applied on the proxy | Patch only `model`, `messages`, `input`, `tools` |
 > | `must_deliver` | Not implemented. Off-path delivery is in-process and best effort. | `awaited=True` plus your own durable write |
 > | `StreamTransformer` and `stream_chunk` | Not implemented, not subscribable | Keep chunk logic in a legacy logger |
-> | `call_ended` | Subscribable, never dispatched | Use `attempt_ended` |
-> | `prompt_resolve`, `pre_route`, `audit_event` | In the enum, no V2 call site | Keep on `CustomLogger` |
+> | `lifecycle_event` kind `call_ended` | Subscribable, never dispatched | Use kind `attempt_ended` |
+> | `lifecycle_event` kinds `success_fallback`, `failure_fallback`, `customer_budget`, `batch_line_items`, `model_group_rate_limit_error` | In the enum, never dispatched yet | Use kind `router_event` |
+> | `prompt_resolve`, `pre_route`, `lifecycle_event` kind `audit_event` | In the enum, no V2 call site | Keep on `CustomLogger` |
 > | `opt_in` activation and admin opt-out | The proxy never fills in the names | Use `default_on` or `required` |
 > | Config registration | `litellm_settings.callbacks` should accept a V2 instance; not run in a live proxy | Verify before relying on it |
 
@@ -27,11 +28,11 @@ Subclass `CustomLoggerV2`, mark each handler with `@on`, and put an instance in 
 
 ```python
 import litellm
-from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, LifecycleKind, on
 
 
 class UsageLog(CustomLoggerV2):
-    @on(Hook.attempt_ended, reads={Field.model, Field.outcome, Field.usage, Field.cost})
+    @on(Hook.lifecycle_event, kinds={LifecycleKind.attempt_ended}, reads={Field.model, Field.outcome, Field.usage, Field.cost})
     def record(self, view, ctx: CallContext[None]) -> None:
         print(ctx.call.ids.call_id, view.model, view.outcome, view.cost.response_cost)
 
@@ -72,32 +73,36 @@ Request state only spans hooks that run inside the proxy's request scope. Outsid
 
 A hook is a named point in a request's life. Request-path hooks run before the caller gets a response and can change or stop the request. Logging hooks run on the logging plane and can never fail the request.
 
-| Hook | When it runs | May write | Outcomes allowed |
+| Hook (filter) | When it runs | May write | Outcomes allowed |
 | --- | --- | --- | --- |
 | `pre_call` | Proxy, after auth, before routing | `messages`, `input`, `tools`, `model`, `optional_params`, `metadata`, `request_headers`, `guardrail_info`, `budget_reservation`, `rate_limit_statuses` | Abort, Respond, Reroute |
 | `during_call` | Proxy, concurrently with the provider call | none | Abort, Respond |
 | `filter_deployments` | Router, when candidates are chosen | `candidate_deployments` (narrow only) | Abort |
 | `pre_deployment_call` | SDK, just before the provider request | `provider_request_body`, `request_headers` | Abort, Respond |
-| `post_deployment_success` | SDK, after a deployment answers | `response` | Abort, Respond |
-| `post_deployment_failure` | SDK, after a deployment fails | `error` | Abort |
-| `post_call_success` | Proxy, before the response is returned | `response`, `guardrail_info` | Abort, Respond |
-| `post_call_failure` | Proxy, after the request failed | `error`, `budget_reservation` (settle stamps only) | Abort |
+| `post_deployment_call` (`on=success`) | SDK, after a deployment answers | `response` | Abort, Respond |
+| `post_deployment_call` (`on=failure`) | SDK, after a deployment fails | `error` | Abort |
+| `post_call` (`on=success`) | Proxy, before the response is returned | `response`, `guardrail_info` | Abort, Respond |
+| `post_call` (`on=failure`) | Proxy, after the request failed | `error`, `budget_reservation` (settle stamps only) | Abort |
 | `response_headers` | Proxy, when response headers are built | `response_headers` | none |
 | `list_models` | Proxy, on `/models` | `model_list` | Abort |
 | `mcp_tool_result` | After an MCP tool call | `tool_result` | Abort, Respond |
 | `log_prepare` | Logging, before success loggers, success only | `standard_logging_payload` | none |
-| `provider_request_sent` | Logging, when the provider request goes out | none | none |
-| `provider_response_received` | Logging, when the provider answers | none | none |
-| `attempt_ended` | Logging, once per attempt, success or failure | `budget_reservation` (settle stamps only) | none |
-| `router_event` | Logging, on fallback and group rate limit events | none | none |
+| `lifecycle_event` (`kinds={provider_request_sent}`) | Logging, when the provider request goes out | none | none |
+| `lifecycle_event` (`kinds={provider_response_received}`) | Logging, when the provider answers | none | none |
+| `lifecycle_event` (`kinds={attempt_ended}`) | Logging, once per attempt, success or failure | `budget_reservation` (settle stamps only) | none |
+| `lifecycle_event` (`kinds={router_event}`) | Logging, on fallback and group rate limit events | none | none |
+
+`post_call` and `post_deployment_call` take `on=CallOutcome.success` or `on=CallOutcome.failure`, and `lifecycle_event` takes `kinds={...}` of `LifecycleKind`. A filter on any other hook fails when the class is defined. A handler runs only on the events its filter matches and sees the one that fired in `ctx.event`. Without a filter it runs on every event of its hook and may write and return only what all of them allow, so an unfiltered `post_call` handler may abort but writes nothing. One class may hold several handlers for one hook when their filters share no event, such as one on success and one on failure.
+
+The hook names from earlier releases, such as `Hook.post_call_success` or `Hook.call_ended`, still work in `on(...)`, `enabled_hooks`, and `activation_overrides`. Each one stands for its new hook with the matching filter, so it takes no `on=` or `kinds=` of its own.
 
 The table is `HOOK_SPECS` in `hooks.py`. Declaring a write the hook does not allow, or `may_abort=True` on a hook that allows no outcome, fails when the class is defined. Returning an outcome type the hook does not allow is caught only at runtime, by a dispatcher built with `enforce=True`.
 
-On `attempt_ended` and `post_call_failure` a `budget_reservation` write settles the reservation the request holds. It stamps `finalized` and each entry's `applied_adjustment` in place and changes nothing else, so the proxy's later release sees the request as settled
+On `attempt_ended` and `post_call` failure a `budget_reservation` write settles the reservation the request holds. It stamps `finalized` and each entry's `applied_adjustment` in place and changes nothing else, so the proxy's later release sees the request as settled
 
-Five hooks are in the `Hook` enum but should not be used yet. `stream_chunk` rejects subscriptions. `call_ended` accepts them but is never dispatched, so settle on `attempt_ended`. `prompt_resolve`, `pre_route` and `audit_event` have no V2 call site on `main`.
+Some hooks and kinds are in the enums but should not be used yet. `stream_chunk` rejects subscriptions. The `call_ended` kind is never dispatched, so settle on `attempt_ended`. `prompt_resolve`, `pre_route` and the `audit_event` kind have no V2 call site on `main`.
 
-For a logger that only records what happened, `attempt_ended` is the hook to use. It replaces both the success and the failure event, and `view.outcome` tells them apart.
+For a logger that only records what happened, `lifecycle_event` with `kinds={LifecycleKind.attempt_ended}` is the subscription to use. It replaces both the success and the failure event, and `view.outcome` tells them apart.
 
 ## Declarations
 
@@ -127,8 +132,8 @@ A field is one named piece of request data, a member of the `Field` enum. Which 
 | Where | Fields with a value |
 | --- | --- |
 | Proxy `pre_call` | `model`, `messages`, `input`, `tools` when the request has them, `key_identity`, `key_limits` |
-| Proxy `post_call_success` | the request fields above, `response`, `key_identity` |
-| Proxy `post_call_failure` | the request fields, `error`, `key_identity`, `usage`, `cost`, `spend_log_id`, `billed_retry_attempts`, `budget_reservation` |
+| Proxy `post_call` success | the request fields above, `response`, `key_identity` |
+| Proxy `post_call` failure | the request fields, `error`, `key_identity`, `usage`, `cost`, `spend_log_id`, `billed_retry_attempts`, `budget_reservation` |
 | Proxy `response_headers` | `response_headers`, `key_identity` |
 | Logging hooks | `model`, `messages`, `input`, `optional_params`, `standard_logging_payload`, plus the typed records below |
 | `attempt_ended` only | `outcome`, `input_sequence_length`, `budget_reservation` |
@@ -183,7 +188,7 @@ A patch applied at `log_prepare` is seen by every later logger, legacy ones incl
 
 An outcome requires `may_abort=True` and must be one the hook allows. `Abort` and `Respond` may carry a `patch`, limited to `guardrail_info` and `metadata`.
 
-On the three failure-side hooks (`post_call_failure`, `post_deployment_failure`, `response_headers`) an exception raised by a handler is swallowed and counted. On every other request-path hook it propagates to the caller, so raise only when you mean to fail the request.
+On the three failure-side points (`post_call` failure, `post_deployment_call` failure, `response_headers`) an exception raised by a handler is swallowed and counted. On every other request-path hook it propagates to the caller, so raise only when you mean to fail the request.
 
 ### What the proxy cannot apply yet
 
@@ -247,21 +252,21 @@ You do not have to migrate. A legacy `CustomLogger` is wrapped automatically, ke
 
 | Legacy method | V2 hook |
 | --- | --- |
-| `log_success_event`, `async_log_success_event`, `log_failure_event`, `async_log_failure_event` | `attempt_ended` (check `view.outcome`) |
+| `log_success_event`, `async_log_success_event`, `log_failure_event`, `async_log_failure_event` | `lifecycle_event`, kind `attempt_ended` (check `view.outcome`) |
 | `logging_hook`, `async_logging_hook` | `log_prepare` |
-| `log_pre_api_call` | `provider_request_sent` |
-| `log_post_api_call` | `provider_response_received` |
+| `log_pre_api_call` | `lifecycle_event`, kind `provider_request_sent` |
+| `log_post_api_call` | `lifecycle_event`, kind `provider_response_received` |
 | `async_pre_call_hook` | `pre_call` |
 | `async_moderation_hook` | `during_call` |
-| `async_post_call_success_hook` | `post_call_success` |
-| `async_post_call_failure_hook` | `post_call_failure` |
+| `async_post_call_success_hook` | `post_call`, `on=success` |
+| `async_post_call_failure_hook` | `post_call`, `on=failure` |
 | `async_post_call_response_headers_hook` | `response_headers` |
 | `async_filter_deployments` | `filter_deployments` |
 | `async_pre_call_deployment_hook`, `async_pre_request_hook` | `pre_deployment_call` |
-| `async_post_call_success_deployment_hook` | `post_deployment_success` |
-| `async_post_call_failure_deployment_hook` | `post_deployment_failure` |
+| `async_post_call_success_deployment_hook` | `post_deployment_call`, `on=success` |
+| `async_post_call_failure_deployment_hook` | `post_deployment_call`, `on=failure` |
 | `async_post_mcp_tool_call_hook` | `mcp_tool_result` |
-| `log_success_fallback_event`, `log_failure_fallback_event`, `log_model_group_rate_limit_error` | `router_event` |
+| `log_success_fallback_event`, `log_failure_fallback_event`, `log_model_group_rate_limit_error` | `lifecycle_event`, kind `router_event` |
 | `async_filter_listed_models` | `list_models` |
 | streaming hooks, `async_pre_routing_hook`, prompt management hooks, audit log hooks | stay on `CustomLogger` for now |
 
@@ -276,7 +281,7 @@ class SpendLog(CustomLogger):
 
 # after
 class SpendLog(CustomLoggerV2):
-    @on(Hook.attempt_ended, reads={Field.model, Field.outcome, Field.usage, Field.cost})
+    @on(Hook.lifecycle_event, kinds={LifecycleKind.attempt_ended}, reads={Field.model, Field.outcome, Field.usage, Field.cost})
     async def record(self, view, ctx):
         if view.outcome.value != "success" or view.usage.logged is None:
             return
@@ -300,7 +305,7 @@ Build a private dispatcher with `enforce=True` and call `run_hook` with the fiel
 ```python
 import pytest
 from litellm.integrations.custom_logger_v2 import (
-    Abort, CallbackRegistry, Dispatcher, Field, Hook, InProcessSink, RequestSelection, build_manifest,
+    Abort, CallbackRegistry, Dispatcher, Field, Hook, InProcessSink, LifecycleKind, RequestSelection, build_manifest,
 )
 
 
@@ -308,7 +313,7 @@ class RecordingLog(CustomLoggerV2):
     def __init__(self):
         self.rows = []
 
-    @on(Hook.attempt_ended, reads={Field.model, Field.outcome})
+    @on(Hook.lifecycle_event, kinds={LifecycleKind.attempt_ended}, reads={Field.model, Field.outcome})
     def record(self, view, ctx):
         self.rows.append((view.model, view.outcome))
 
@@ -337,7 +342,8 @@ async def test_off_path_reader_is_delivered():
     log = RecordingLog()
     d, sink = dispatcher(log)
     with d.open_scope(RequestSelection()) as scope:
-        await scope.run_hook(Hook.attempt_ended, {Field.model: "gpt-4o-mini", Field.outcome: "success"}, None)
+        fields = {Field.model: "gpt-4o-mini", Field.outcome: "success"}
+        await scope.run_hook(Hook.lifecycle_event, fields, None, LifecycleKind.attempt_ended)
         assert log.rows == []
         await sink.drain()
         assert log.rows == [("gpt-4o-mini", "success")]

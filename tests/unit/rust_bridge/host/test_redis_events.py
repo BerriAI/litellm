@@ -29,7 +29,7 @@ from litellm._internal_context import (
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger_v2.call import CallContext
-from litellm.integrations.custom_logger_v2.enums import Hook
+from litellm.integrations.custom_logger_v2.enums import Hook, LifecycleKind
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.integrations.otel import OpenTelemetryV2Config
 from litellm.integrations.otel.logger import OpenTelemetryV2
@@ -251,7 +251,10 @@ async def test_spend_redis_leaves_the_request_trace_only_after_the_response(
         ):
             with post_response_phase() if post_response else nullcontext():
                 _ = await logger.run_rust(
-                    Hook.attempt_ended, frozenset(), object(), CallContext(Hook.attempt_ended, None, None)
+                    Hook.lifecycle_event,
+                    frozenset(),
+                    object(),
+                    CallContext(Hook.lifecycle_event, None, None, LifecycleKind.attempt_ended),
                 )
             assert trace.get_current_span() is request
     finally:

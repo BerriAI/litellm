@@ -18,7 +18,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import BATCH_TPD_DESCRIPTOR_SUFFIX
 from litellm.integrations.custom_logger_v2.call import CallContext
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import (
     RustLogger,
@@ -343,15 +343,15 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]
     ) -> Patch | Abort | None:
         data: Final = _request_data(_member(view, Field.deprecated_kwargs.value))
-        match hook:
-            case Hook.pre_call:
+        match (hook, ctx.event):
+            case (Hook.pre_call, _):
                 return await self._pre_call(data, reads, view, ctx)
-            case Hook.post_call_success:
+            case (Hook.post_call, CallOutcome.success):
                 response: Final = _member(view, Field.deprecated_response_obj.value)
                 return await self._call(
                     hook, reads, view, ctx, {"call_id": _call_id(data), "batch": _batch_response(response)}
                 )
-            case Hook.post_call_failure:
+            case (Hook.post_call, CallOutcome.failure):
                 if reporting_nested_tool_call_failure():
                     return None
                 return await self._call(
@@ -365,7 +365,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                         "token_rate_limit_type": _general_setting("token_rate_limit_type", "total"),
                     },
                 )
-            case Hook.log_prepare:
+            case (Hook.log_prepare, _):
                 return await self._call(hook, reads, view, ctx, {"call_id": _call_id(data)})
             case _:
                 return None
@@ -385,7 +385,13 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             return None
         call: Final = None if ctx.call is None else dataclasses.asdict(ctx.call)
         returned: Final = await self.bridge.handle(
-            hook.value, _fields(view, ctx, reads), call, handle, request=request, inputs=inputs
+            hook.value,
+            None if ctx.event is None else ctx.event.value,
+            _fields(view, ctx, reads),
+            call,
+            handle,
+            request=request,
+            inputs=inputs,
         )
         return verdict(returned)
 
@@ -491,6 +497,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         call: Final = None if ctx.call is None else dataclasses.asdict(ctx.call)
         execution: Final = self.bridge.start(
             Hook.pre_call.value,
+            None,
             _fields(view, ctx, reads),
             call,
             state,

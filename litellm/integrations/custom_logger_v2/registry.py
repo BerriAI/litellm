@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -11,11 +12,15 @@ from litellm.integrations.custom_logger_v2.planner import Entry, HookPlan, plan_
 DEFAULT_PLAN_CACHE_SIZE: Final = 256
 
 
+def _manifest_entries(position: int, manifest: CallbackManifest, hook: Hook) -> tuple[Entry, ...]:
+    return tuple(
+        Entry(position, manifest, subscription) for subscription in manifest.subscriptions if subscription.hook is hook
+    )
+
+
 def _hook_entries(manifests: tuple[CallbackManifest, ...], hook: Hook) -> tuple[Entry, ...]:
     return tuple(
-        Entry(position, manifest, manifest.subscriptions[hook])
-        for position, manifest in enumerate(manifests)
-        if hook in manifest.subscriptions
+        chain.from_iterable(_manifest_entries(position, manifest, hook) for position, manifest in enumerate(manifests))
     )
 
 

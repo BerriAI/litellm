@@ -29,7 +29,7 @@ from litellm.integrations.custom_logger_v2.derivations import (
     mapping,
     payload_copy,
 )
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2, on
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
@@ -390,9 +390,9 @@ class S3Logger(RustLogger):
             else None
         )
 
-    @on(Hook.attempt_ended, reads=_ATTEMPT_ENDED_READS, awaited=True)
+    @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), reads=_ATTEMPT_ENDED_READS, awaited=True)
     async def on_attempt_ended(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
-        return await self.run_rust(Hook.attempt_ended, _ATTEMPT_ENDED_READS, view, ctx)
+        return await self.run_rust(Hook.lifecycle_event, _ATTEMPT_ENDED_READS, view, ctx)
 
     async def run_rust(
         self, hook: Hook, reads: frozenset[Field], view: object, ctx: CallContext[object]

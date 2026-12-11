@@ -11,8 +11,9 @@ import pytest
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import Field, Hook, LifecycleKind
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
+from litellm.integrations.custom_logger_v2.hooks import Point
 from litellm.integrations.custom_logger_v2.manifest import build_manifest
 from litellm.integrations.s3_v2 import STRIP_CALLBACK_NAME, S3Logger, S3StripBase64Files
 from litellm.litellm_core_utils import litellm_logging
@@ -155,14 +156,14 @@ def _prepared(_callback: object, _kwargs: object) -> None:
 async def _run_line(callbacks: Sequence[object], kwargs: dict[str, object], outcome: Outcome = Outcome.success) -> None:
     if outcome is Outcome.success:
         await litellm_logging._run_callbacks(
-            Hook.log_prepare,
+            Point(Hook.log_prepare),
             callbacks,
             kwargs,
             _prepared,
             args=HookArgs(request=kwargs, start_time=START, end_time=START),
         )
     await litellm_logging._run_callbacks(
-        Hook.attempt_ended,
+        Point(Hook.lifecycle_event, LifecycleKind.attempt_ended),
         callbacks,
         kwargs,
         _deliver,
@@ -304,7 +305,7 @@ async def test_the_writer_patches_nothing_on_the_sync_line(bucket: ScriptedBucke
 
     await asyncio.to_thread(
         litellm_logging._run_callbacks_sync,
-        Hook.log_prepare,
+        Point(Hook.log_prepare),
         [writer, s3],
         kwargs,
         lambda _callback, _kwargs: None,
@@ -434,12 +435,14 @@ async def test_the_writer_manifest_builds_as_a_blocking_log_prepare_writer(bucke
     assert isinstance(writer, S3StripBase64Files)
 
     manifest: Final = build_manifest(writer)
-    subscription: Final = manifest.subscriptions[Hook.log_prepare]
+    subscription: Final = manifest.subscriptions[0]
 
     assert manifest.selection.name == STRIP_CALLBACK_NAME
     assert manifest.selection.honors_no_log is False
-    assert set(manifest.subscriptions) == {Hook.log_prepare}
+    assert [subscription.key for subscription in manifest.subscriptions] == [(Hook.log_prepare, None)]
     assert subscription.writes == frozenset({Field.standard_logging_payload})
     assert subscription.reads == frozenset({Field.deprecated_kwargs, Field.standard_logging_payload})
     assert build_manifest(s3).selection.honors_no_log is True
-    assert [entry["hook"] for entry in json.loads(s3.sink.callback().manifest())["subscriptions"]] == ["attempt_ended"]
+    assert [
+        (entry["hook"], entry["filter"]) for entry in json.loads(s3.sink.callback().manifest())["subscriptions"]
+    ] == [("lifecycle_event", {"kinds": ["attempt_ended"]})]

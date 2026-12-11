@@ -25,8 +25,9 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
-    Abort, Activation, Callback, Field, FieldSet, Hook, HookInput, HookOutput, Manifest, Outcome,
-    Patch, Scalar, Selection, Subscription, UsageRecord, Verdict, typed,
+    Abort, Activation, CallOutcome, Callback, Field, FieldSet, Hook, HookEvent, HookInput,
+    HookOutput, LifecycleKind, Manifest, Outcome, Patch, Scalar, Selection, Subscription,
+    UsageRecord, Verdict, typed,
 };
 use litellm_callbacks_model_capacity::{
     CapacityError, Charge, ClassShareEntity, Engine, Fact, Facts, GroupInfo, KeyFacts, LoggedGroup,
@@ -153,14 +154,14 @@ fn manifest() -> Manifest {
                 may_abort: true,
                 ..Subscription::on(Hook::PreCall)
             },
-            Subscription::on(Hook::PostCallSuccess),
+            Subscription::on_outcome(Hook::PostCall, CallOutcome::Success),
             Subscription {
                 writes: FieldSet::of(&[Field::ResponseHeaders]),
                 ..Subscription::on(Hook::ResponseHeaders)
             },
             Subscription {
                 reads: FieldSet::of(&[Field::Outcome, Field::Usage, Field::LoggedModelGroup]),
-                ..Subscription::on(Hook::AttemptEnded)
+                ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
             },
         ],
         has_request_state: true,
@@ -394,19 +395,21 @@ impl Callback for ModelCapacity {
             let Some(counted) = state else {
                 return Ok(None);
             };
-            match input.hook {
-                Hook::PreCall => self.pre_call(input, counted).await,
-                Hook::PostCallSuccess => {
+            match (input.hook, input.event) {
+                (Hook::PreCall, _) => self.pre_call(input, counted).await,
+                (Hook::PostCall, Some(HookEvent::SUCCESS)) => {
                     counted.complete.store(true, Ordering::Release);
                     Ok(None)
                 }
-                Hook::ResponseHeaders if counted.complete.load(Ordering::Acquire) => {
+                (Hook::ResponseHeaders, _) if counted.complete.load(Ordering::Acquire) => {
                     Ok(Some(Verdict::Patch(Patch::default().merge(
                         Field::ResponseHeaders,
                         Self::priority_headers(counted),
                     ))))
                 }
-                Hook::AttemptEnded => self.log(input, counted).await,
+                (Hook::LifecycleEvent, Some(HookEvent::ATTEMPT_ENDED)) => {
+                    self.log(input, counted).await
+                }
                 _ => Ok(None),
             }
         })

@@ -20,15 +20,18 @@ from litellm.integrations.custom_logger_v2 import (
     Dispatcher,
     Field,
     Hook,
+    InvalidDeclarationError,
     Patch,
     RequestSelection,
     Reroute,
     Respond,
+    RetiredHook,
     Selection,
     UndeclaredReadError,
     build_manifest,
     on,
 )
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, LifecycleKind
 
 F = Field
 Behaviour = Callable[[object, CallContext[object]], Awaitable[object]]
@@ -48,6 +51,8 @@ def v2_callback(
     hook: Hook = Hook.pre_call,
     behaviour: Behaviour = _nothing,
     *,
+    outcome: CallOutcome | None = None,
+    kinds: Set[LifecycleKind] | None = None,
     reads: Set[Field] = frozenset(),
     writes: Set[Field] = frozenset(),
     may_abort: bool = False,
@@ -59,7 +64,16 @@ def v2_callback(
     async def handle(self: CustomLoggerV2, view: object, ctx: CallContext[object]) -> object:
         return await behaviour(view, ctx)
 
-    decorated = on(hook, reads=reads, writes=writes, may_abort=may_abort, parallel=parallel, awaited=awaited)(handle)
+    decorated = on(
+        hook,
+        on=outcome,
+        kinds=kinds,
+        reads=reads,
+        writes=writes,
+        may_abort=may_abort,
+        parallel=parallel,
+        awaited=awaited,
+    )(handle)
     namespace = {"handle": decorated, "selection": selection or Selection(name), "request_state": state}
     return build_manifest(type(name, (CustomLoggerV2,), namespace)())
 
@@ -97,7 +111,9 @@ FIELDS: Mapping[Field, object] = MappingProxyType({F.messages: MESSAGES, F.metad
 
 
 async def test_v2_callbacks_on_other_hooks_leave_this_hook_a_passthrough() -> None:
-    elsewhere = v2_callback("elsewhere", Hook.post_call_success, returning(Patch()), writes={F.response})
+    elsewhere = v2_callback(
+        "elsewhere", Hook.post_call, returning(Patch()), outcome=CallOutcome.success, writes={F.response}
+    )
 
     result = await dispatcher(elsewhere).open_scope(RequestSelection()).run_hook(Hook.pre_call, FIELDS, None)
 
@@ -437,7 +453,7 @@ def test_sync_off_path_handler_runs_on_a_worker_thread() -> None:
     threads: list[int] = []
 
     class SyncLogger(CustomLoggerV2):
-        @on(Hook.attempt_ended, reads={F.usage})
+        @on(Hook.lifecycle_event, kinds=(LifecycleKind.attempt_ended,), reads={F.usage})
         def ended(self, view: object, ctx: CallContext[object]) -> None:
             threads.append(threading.get_ident())
 
@@ -445,7 +461,7 @@ def test_sync_off_path_handler_runs_on_a_worker_thread() -> None:
     scope = dispatcher(build_manifest(SyncLogger()), sink=sink).open_scope(RequestSelection())
 
     async def run() -> None:
-        await scope.run_hook(Hook.attempt_ended, {F.usage: 3}, None)
+        await scope.run_hook(Hook.lifecycle_event, {F.usage: 3}, None, LifecycleKind.attempt_ended)
         await sink.run_all()
 
     asyncio.run(run())
@@ -471,14 +487,14 @@ async def test_request_state_is_shared_across_hooks_per_request_and_freed_on_clo
         async def mask(self, view: object, ctx: CallContext[object]) -> None:
             await remember(view, ctx)
 
-        @on(Hook.post_call_success, writes={F.response})
+        @on(Hook.post_call, on=CallOutcome.success, writes={F.response})
         async def unmask(self, view: object, ctx: CallContext[object]) -> None:
             await remember(view, ctx)
 
     owner = dispatcher(build_manifest(PiiMask()))
     with owner.open_scope(RequestSelection()) as first:
         await first.run_hook(Hook.pre_call, FIELDS, None)
-        await first.run_hook(Hook.post_call_success, {}, None)
+        await first.run_hook(Hook.post_call, {}, None, CallOutcome.success)
     with owner.open_scope(RequestSelection()) as second:
         await second.run_hook(Hook.pre_call, FIELDS, None)
 
@@ -570,3 +586,168 @@ async def test_enforced_mode_accepts_declared_behaviour() -> None:
     result = await scope.run_hook(Hook.pre_call, FIELDS, None)
 
     assert result.fields[F.messages] == (*MESSAGES, "extra")
+
+
+def _recording(journal: list[tuple[str, object]], name: str) -> Behaviour:
+    async def behaviour(view: object, ctx: CallContext[object]) -> object:
+        journal.append((name, ctx.event))
+        return None
+
+    return behaviour
+
+
+@pytest.mark.parametrize(
+    ("fired", "ran"),
+    [
+        (CallOutcome.success, [("on_success", CallOutcome.success), ("on_both", CallOutcome.success)]),
+        (CallOutcome.failure, [("on_failure", CallOutcome.failure), ("on_both", CallOutcome.failure)]),
+    ],
+)
+async def test_an_outcome_filtered_subscription_runs_only_when_the_call_ends_that_way(
+    fired: CallOutcome, ran: list[tuple[str, object]]
+) -> None:
+    journal: list[tuple[str, object]] = []
+    on_success = v2_callback(
+        "on_success", Hook.post_call, _recording(journal, "on_success"), outcome=CallOutcome.success, awaited=True
+    )
+    on_failure = v2_callback(
+        "on_failure", Hook.post_call, _recording(journal, "on_failure"), outcome=CallOutcome.failure, awaited=True
+    )
+    on_both = v2_callback("on_both", Hook.post_call, _recording(journal, "on_both"), awaited=True)
+
+    _ = (
+        await dispatcher(on_success, on_failure, on_both)
+        .open_scope(RequestSelection())
+        .run_hook(Hook.post_call, {}, None, fired)
+    )
+
+    assert journal == ran
+
+
+async def test_one_callback_may_hold_a_success_and_a_failure_handler_for_post_call() -> None:
+    journal: list[str] = []
+
+    class Settles(CustomLoggerV2):
+        @on(Hook.post_call, on=CallOutcome.success, awaited=True)
+        async def succeeded(self, view: object, ctx: CallContext[object]) -> None:
+            journal.append("succeeded")
+
+        @on(Hook.post_call, on=CallOutcome.failure, writes={F.error})
+        async def failed(self, view: object, ctx: CallContext[object]) -> None:
+            journal.append("failed")
+
+    scope = dispatcher(build_manifest(Settles())).open_scope(RequestSelection())
+    _ = await scope.run_hook(Hook.post_call, {}, None, CallOutcome.failure)
+    _ = await scope.run_hook(Hook.post_call, {}, None, CallOutcome.success)
+
+    assert journal == ["failed", "succeeded"]
+
+
+@pytest.mark.parametrize(
+    ("fired", "ran"),
+    [
+        (LifecycleKind.attempt_ended, ["ended"]),
+        (LifecycleKind.router_event, ["ended"]),
+        (LifecycleKind.call_ended, []),
+        (LifecycleKind.provider_request_sent, []),
+    ],
+)
+async def test_a_kinds_filtered_lifecycle_subscription_runs_only_on_its_kinds(
+    fired: LifecycleKind, ran: list[str]
+) -> None:
+    journal: list[tuple[str, object]] = []
+    ended = v2_callback(
+        "ended",
+        Hook.lifecycle_event,
+        _recording(journal, "ended"),
+        kinds={LifecycleKind.attempt_ended, LifecycleKind.router_event},
+        awaited=True,
+    )
+
+    _ = await dispatcher(ended).open_scope(RequestSelection()).run_hook(Hook.lifecycle_event, {}, None, fired)
+
+    assert journal == [(name, fired) for name in ran]
+
+
+@pytest.mark.parametrize(
+    ("hook", "event"),
+    [
+        (Hook.post_call, None),
+        (Hook.post_call, LifecycleKind.attempt_ended),
+        (Hook.lifecycle_event, CallOutcome.success),
+        (Hook.pre_call, CallOutcome.success),
+    ],
+)
+async def test_dispatching_a_hook_with_an_event_it_does_not_fire_is_refused(
+    hook: Hook, event: CallOutcome | LifecycleKind | None
+) -> None:
+    with pytest.raises(ValueError, match="does not fire with"):
+        _ = await dispatcher().open_scope(RequestSelection()).run_hook(hook, {}, None, event)
+
+
+RELEASED_NAME_CASES = [
+    (Hook.post_call_success, Hook.post_call, CallOutcome.success, CallOutcome.failure),
+    (Hook.post_call_failure, Hook.post_call, CallOutcome.failure, CallOutcome.success),
+    (Hook.post_deployment_success, Hook.post_deployment_call, CallOutcome.success, CallOutcome.failure),
+    (Hook.post_deployment_failure, Hook.post_deployment_call, CallOutcome.failure, CallOutcome.success),
+    (Hook.provider_request_sent, Hook.lifecycle_event, LifecycleKind.provider_request_sent, LifecycleKind.call_ended),
+    (
+        Hook.provider_response_received,
+        Hook.lifecycle_event,
+        LifecycleKind.provider_response_received,
+        LifecycleKind.call_ended,
+    ),
+    (Hook.attempt_ended, Hook.lifecycle_event, LifecycleKind.attempt_ended, LifecycleKind.call_ended),
+    (Hook.call_ended, Hook.lifecycle_event, LifecycleKind.call_ended, LifecycleKind.attempt_ended),
+    (Hook.router_event, Hook.lifecycle_event, LifecycleKind.router_event, LifecycleKind.audit_event),
+    (Hook.audit_event, Hook.lifecycle_event, LifecycleKind.audit_event, LifecycleKind.router_event),
+]
+
+
+@pytest.mark.parametrize(("released", "hook", "event", "other_event"), RELEASED_NAME_CASES)
+async def test_a_callback_written_against_a_released_hook_name_runs_only_on_that_event(
+    released: RetiredHook,
+    hook: Hook,
+    event: CallOutcome | LifecycleKind,
+    other_event: CallOutcome | LifecycleKind,
+) -> None:
+    journal: list[str] = []
+
+    class Released(CustomLoggerV2):
+        enabled_hooks = frozenset({released})
+
+        @on(released, awaited=True)
+        async def handle(self, view: object, ctx: CallContext[object]) -> None:
+            journal.append(f"{ctx.event}")
+
+    scope = dispatcher(build_manifest(Released())).open_scope(RequestSelection())
+    _ = await scope.run_hook(hook, {}, None, other_event)
+    _ = await scope.run_hook(hook, {}, None, event)
+
+    assert journal == [f"{event}"]
+
+
+def test_every_released_hook_name_still_resolves() -> None:
+    assert {case[0] for case in RELEASED_NAME_CASES} == set(RetiredHook)
+
+
+def test_a_released_hook_name_already_carries_its_filter() -> None:
+    with pytest.raises(InvalidDeclarationError, match="implies its filter"):
+        _ = on(Hook.post_call_success, on=CallOutcome.failure)
+
+
+async def test_an_activation_override_keyed_by_a_released_hook_name_applies_to_its_hook() -> None:
+    class Auditor(CustomLoggerV2):
+        selection = Selection("auditor", activation=Activation.opt_in)
+        activation_overrides = MappingProxyType({Hook.call_ended: Activation.required})
+
+        @on(Hook.pre_call, may_abort=True)
+        async def check(self, view: object, ctx: CallContext[object]) -> None: ...
+
+        @on(Hook.call_ended, awaited=True)
+        async def record(self, view: object, ctx: CallContext[object]) -> None: ...
+
+    scope = dispatcher(build_manifest(Auditor())).open_scope(RequestSelection(admin_opt_outs=frozenset({"auditor"})))
+
+    assert scope.plan(Hook.pre_call).stages == ()
+    assert len(scope.plan(Hook.lifecycle_event, LifecycleKind.call_ended).awaited) == 1

@@ -8,7 +8,8 @@ use std::{
 use futures_util::future::BoxFuture;
 use litellm_callbacks::{
     Activation, Callback, CallbackError, Field, FieldSet, Hook, HookInput, HookOutput, Host,
-    HostCall, HostCallError, Manifest, Patch, Selection, Subscription, Verdict, typed,
+    HostCall, HostCallError, LifecycleKind, Manifest, Patch, Selection, Subscription, Verdict,
+    typed,
 };
 use litellm_callbacks_python::RustCallback;
 use pyo3::{prelude::*, types::PyDict};
@@ -81,7 +82,7 @@ impl Scripted {
                 },
                 Subscription {
                     reads: FieldSet::of(&[Field::Model]),
-                    ..Subscription::on(Hook::AttemptEnded)
+                    ..Subscription::on_kinds(&[LifecycleKind::AttemptEnded])
                 },
             ],
             has_request_state: false,

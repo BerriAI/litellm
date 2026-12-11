@@ -175,7 +175,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import HookResult
-from litellm.integrations.custom_logger_v2.enums import Field, Hook
+from litellm.integrations.custom_logger_v2.enums import CallOutcome, Field, Hook
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
 from litellm.integrations.custom_logger_v2.legacy import (
     PROXY_REQUEST_KEYS,
@@ -5009,7 +5009,7 @@ class ProxyLogging:
                 )
             return run.transformed
         await run_hook_subscribers(
-            hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
+            hook_subscribers(Hook.post_call, callbacks, event=CallOutcome.failure, admit=Admit.every_entry),
             with_sources(
                 hook_fields(request_data, run, Field.error),
                 DERIVED_POST_CALL_FAILURE_PROXY_FIELDS,
@@ -5361,14 +5361,14 @@ class ProxyLogging:
         )
         facts: Final = partial(post_call_facts, data, user_api_key_dict)
         await run_hook_subscribers(
-            hook_subscribers(Hook.post_call_success, guardrail_callbacks),
+            hook_subscribers(Hook.post_call, guardrail_callbacks, event=CallOutcome.success),
             fields,
             partial(self._post_call_guardrail_start, run, guardrails),
             call=facts,
         )
         run.raise_flow_change()
         await run_hook_subscribers(
-            hook_subscribers(Hook.post_call_success, other_callbacks),
+            hook_subscribers(Hook.post_call, other_callbacks, event=CallOutcome.success),
             fields,
             partial(self._post_call_logger, run, data, user_api_key_dict),
             call=facts,
