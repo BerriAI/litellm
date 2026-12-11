@@ -73,6 +73,7 @@ CONNECTION_NAMES: Final = (
     "provider_specific_header",
     "client",
     "shared_session",
+    "keepalive_timeout",
     "ssl_verify",
     "request_timeout",
     "force_timeout",
