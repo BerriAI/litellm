@@ -119,7 +119,10 @@ def _is_parent_implementation_of_logged_call(guardrail: object, method: object, 
 
 
 def _error_is_already_logged(error: Exception) -> bool:
-    return _guardrail_self_recorded.get() or _guardrail_logged_by_parent.get() is error
+    logged_by_parent: Final = _guardrail_logged_by_parent.get()
+    return _guardrail_self_recorded.get() or (
+        isinstance(logged_by_parent, BaseException) and logged_by_parent in (error, error.__cause__, error.__context__)
+    )
 
 
 def _tell_child_call_its_parent_logged(is_parent_call: bool) -> None:
