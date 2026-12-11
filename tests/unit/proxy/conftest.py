@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from types import ModuleType
-from typing import Dict, Final, Optional
+from typing import TYPE_CHECKING, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,6 +38,10 @@ from tests._master_key import MASTER_KEY
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_budgets_enabled
 from tests.unit.proxy.rust_auth_stores import audit_log_store, rust_auth_stores  # noqa: F401  # fixtures
 from tests._module_state import collect_flushable_caches, flush_caches, restore_mutable_state, snapshot_mutable_state
+
+
+if TYPE_CHECKING:
+    import respx
 
 
 class StubClientNotConnectedError(ClientNotConnectedError):
@@ -561,6 +565,92 @@ def import_without_redis_installed(monkeypatch: pytest.MonkeyPatch) -> Callable[
         return importlib.import_module(module_name)
 
     return _import
+
+
+@pytest.fixture
+def failed_spend_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: "respx.MockRouter"
+) -> Iterator[Callable[[], tuple[str, str]]]:
+    """Route tts-1, whisper-1, omni-moderation and the assistants API to an OpenAI deployment whose provider
+    answers 400 to every request, and return a reader for the (status, call_type) of the spend row the failure
+    wrote."""
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.proxy.utils import ProxyLogging
+
+    api_base: Final = "https://failing-provider.example/v1"
+    respx_mock.route(url__startswith=api_base).respond(
+        400, json={"error": {"message": "rejected by the provider", "type": "invalid_request_error"}}
+    )
+    provider_params: Final = {"api_base": api_base, "api_key": "provider-key", "max_retries": 0}
+    router: Final = Router(
+        model_list=[
+            {"model_name": model_name, "litellm_params": {"model": f"openai/{provider_model}", **provider_params}}
+            for model_name, provider_model in (
+                ("tts-1", "tts-1"),
+                ("whisper-1", "whisper-1"),
+                ("omni-moderation", "omni-moderation-latest"),
+            )
+        ],
+        assistants_config={"custom_llm_provider": "openai", "litellm_params": provider_params},
+        num_retries=0,
+    )
+    cache: Final = UserApiKeyCache()
+    spend_writer: Final = MagicMock(update_database=AsyncMock())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)])
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+        ("proxy_config", ProxyConfig()),
+        ("proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)),
+        ("user_api_key_cache", cache),
+        ("version", "test-version"),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+
+    def last_row() -> tuple[str, str]:
+        db_call: Final = spend_writer.update_database.call_args.kwargs
+        payload: Final = get_logging_payload(
+            kwargs=db_call["kwargs"],
+            response_obj=db_call["completion_response"],
+            start_time=db_call["start_time"],
+            end_time=db_call["end_time"],
+        )
+        return payload["status"], payload["call_type"]
+
+    yield last_row
+    ProxyLogging._callback_capabilities_cache.clear()
+
+
+@pytest.fixture
+def admin_proxy_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """A client for the proxy app whose requests authenticate as a proxy admin key, carrying the request route
+    the way ``user_api_key_auth`` stamps it."""
+    from fastapi import Request
+
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import get_request_route, normalize_request_route
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.proxy_server import app
+
+    async def authenticated(request: Request) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            api_key="sk-test-key",
+            user_id="test-user-id",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+            request_route=normalize_request_route(get_request_route(request=request)),
+        )
+
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, authenticated)
+    return TestClient(app, raise_server_exceptions=False)
 
 
 @pytest.fixture(autouse=True)

@@ -313,3 +313,30 @@ def test_threads_routes_keep_the_mapped_provider_status(
         "param": None,
         "code": "404",
     }
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "call_type"),
+    [
+        ("GET", "/v1/assistants", None, "aget_assistants"),
+        ("POST", "/v1/assistants", {"model": "gpt-5.4-mini"}, "acreate_assistants"),
+        ("DELETE", "/v1/assistants/asst_1", None, "adelete_assistant"),
+        ("POST", "/v1/threads", {}, "acreate_thread"),
+        ("GET", "/v1/threads/thr_1", None, "aget_thread"),
+        ("POST", "/v1/threads/thr_1/messages", {"role": "user", "content": "hi"}, "a_add_message"),
+        ("GET", "/v1/threads/thr_1/messages", None, "aget_messages"),
+        ("POST", "/v1/threads/thr_1/runs", {"assistant_id": "asst_1"}, "arun_thread"),
+        ("POST", "/v1/threads/thr_1/runs", {"assistant_id": "asst_1", "stream": True}, "arun_thread"),
+    ],
+)
+def test_a_provider_rejection_logs_the_assistants_api_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    payload: dict[str, str | bool] | None,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.request(method, path, json=payload)
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

@@ -320,14 +320,9 @@ async def ocr(
         version,
     )
 
-    data: dict[str, object] = {}
+    processor: Final = ProxyBaseLLMRequestProcessing(data={}, route_type="aocr")
     try:
-        # Parse request body (JSON or multipart form)
-        data = dict(await _parse_ocr_request(request))
-
-        # Process request using ProxyBaseLLMRequestProcessing
-        processor = ProxyBaseLLMRequestProcessing(data=data)
-
+        processor.data = dict(await _parse_ocr_request(request))
         response: Final[object] = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
@@ -349,7 +344,6 @@ async def ocr(
 
         return _native_response(response, fastapi_response) or response
     except Exception as e:
-        processor = ProxyBaseLLMRequestProcessing(data=data)
         raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
