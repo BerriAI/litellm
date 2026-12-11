@@ -10,6 +10,8 @@ from typing import Final
 
 from pydantic import BaseModel
 
+from litellm.proxy._types import UserAPIKeyAuth
+
 GOLDEN_PATH: Final = (
     Path(__file__).resolve().parents[1] / "unit" / "proxy" / "hooks" / "parallel_request_limiter_v3_golden.json"
 )
@@ -68,7 +70,8 @@ def plain(value: object, origin: float) -> object:
         case BaseException():
             return {"__error__": type(value).__name__, "text": _text(str(value), origin)}
         case BaseModel():
-            return {"__model__": type(value).__name__, **_mapping(value.model_dump(mode="json"), origin)}
+            exclude: Final = {"allowed_ips"} if isinstance(value, UserAPIKeyAuth) and value.allowed_ips is None else None
+            return {"__model__": type(value).__name__, **_mapping(value.model_dump(mode="json", exclude=exclude), origin)}
         case SimpleNamespace():
             return {"__namespace__": _mapping(vars(value), origin)}
         case Mapping():

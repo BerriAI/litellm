@@ -10676,8 +10676,8 @@ class TestContextAwareClassifier:
     def test_only_text_reminder_tails_are_ignored_for_new_asks(
         self, tail: list[dict[str, object]], expected: bool
     ) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _newest_turn_is_human_ask,
         )
 
@@ -10899,8 +10899,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_envelopes_preserve_delegated_task_and_prior_context(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _extract_current_ask_and_system_prompt,
             _extract_prior_turns,
             _newest_turn_ask,
@@ -10927,8 +10927,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_marker_override_and_incomplete_blocks_preserve_text(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _strip_reminder_blocks,
         )
 
@@ -13603,7 +13603,7 @@ class TestTierDefinitions:
                     "tiers": {"ONLY": "gpt-4o-mini"},
                     "fallback_tier": "ONLY",
                 },
-                "between 2 and 8",
+                "between 2 and 32",
             ),
             (
                 {
@@ -13629,6 +13629,20 @@ class TestTierDefinitions:
         tier set, must fail at config write rather than misroute silently at request time."""
         with pytest.raises(ValidationError, match=error_match):
             ComplexityRouterConfig(**{**_custom_tier_config(), **patch})
+
+    @pytest.mark.parametrize("count,accepted", [(19, True), (32, True), (33, False)])
+    def test_custom_tier_count_limit(self, count: int, accepted: bool) -> None:
+        names: Final = tuple(f"WORK_{index}" for index in range(count))
+        config: Final = _custom_tier_config(
+            tier_definitions=[{"name": name, "description": f"work type {name}"} for name in names],
+            tiers={name: "gpt-4o-mini" for name in names},
+            fallback_tier=names[0],
+        )
+        if not accepted:
+            with pytest.raises(ValidationError, match="between 2 and 32"):
+                ComplexityRouterConfig(**config)
+            return
+        assert ComplexityRouterConfig(**config).tier_names() == names
 
     def test_custom_tier_companion_fields_require_tier_definitions(self):
         with pytest.raises(ValidationError, match="fallback_tier requires tier_definitions"):
