@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final
 
@@ -47,7 +48,7 @@ def _pusher(store: PushedSeriesStore, exporter: RecordingExporter) -> OtlpMetric
 
 
 @pytest.fixture(autouse=True)
-def _unregister_test_metrics():
+def _unregister_test_metrics() -> Iterator[None]:
     before: Final = set(REGISTRY._collector_to_names)
     yield
     for collector in set(REGISTRY._collector_to_names) - before:
@@ -55,18 +56,18 @@ def _unregister_test_metrics():
 
 
 @pytest.mark.parametrize(("configured", "expected"), [(None, "prometheus"), ("otlp", "otlp"), ("both", "both")])
-def test_export_mode_defaults_to_the_prometheus_scrape(configured, expected):
+def test_export_mode_defaults_to_the_prometheus_scrape(configured: object, expected: str) -> None:
     assert metrics_export_mode(configured) == expected
     assert settings_export_mode({"prometheus_metrics_export_mode": configured}) == expected
 
 
 @pytest.mark.parametrize("configured", ["OTLP", "push", True, 1])
-def test_unknown_export_mode_is_refused_with_the_allowed_values(configured):
+def test_unknown_export_mode_is_refused_with_the_allowed_values(configured: object) -> None:
     with pytest.raises(ValueError, match="prometheus, otlp, both"):
         metrics_export_mode(configured)
 
 
-def test_counter_is_pushed_as_a_delta_and_the_next_push_holds_only_new_increments():
+def test_counter_is_pushed_as_a_delta_and_the_next_push_holds_only_new_increments() -> None:
     store: Final = PushedSeriesStore()
     exporter: Final = RecordingExporter()
     pusher: Final = _pusher(store, exporter)
@@ -96,7 +97,7 @@ def test_counter_is_pushed_as_a_delta_and_the_next_push_holds_only_new_increment
     assert second["data_points"][0]["start_time_unix_nano"] == first["data_points"][0]["time_unix_nano"]
 
 
-def test_pushed_only_counter_keeps_no_series_after_a_push_and_is_absent_from_the_scrape():
+def test_pushed_only_counter_keeps_no_series_after_a_push_and_is_absent_from_the_scrape() -> None:
     store: Final = PushedSeriesStore()
     requests: Final = PushedCounter("t_drained", "d", labelnames=["user"], push_store=store, keeps_prometheus=False)
     latency: Final = PushedHistogram("t_drained_s", "d", labelnames=["user"], push_store=store, keeps_prometheus=False)
@@ -110,7 +111,7 @@ def test_pushed_only_counter_keeps_no_series_after_a_push_and_is_absent_from_the
     assert b"t_drained" not in generate_latest(REGISTRY)
 
 
-def test_histogram_is_pushed_as_delta_buckets_matching_prometheus_boundaries():
+def test_histogram_is_pushed_as_delta_buckets_matching_prometheus_boundaries() -> None:
     store: Final = PushedSeriesStore()
     exporter: Final = RecordingExporter()
     latency: Final = PushedHistogram(
@@ -131,7 +132,7 @@ def test_histogram_is_pushed_as_delta_buckets_matching_prometheus_boundaries():
     assert point["attributes"] == {"model": "gpt"}
 
 
-def test_gauge_is_pushed_as_its_current_value_on_every_push_until_removed():
+def test_gauge_is_pushed_as_its_current_value_on_every_push_until_removed() -> None:
     store: Final = PushedSeriesStore()
     exporter: Final = RecordingExporter()
     pusher: Final = _pusher(store, exporter)
@@ -158,7 +159,7 @@ def test_gauge_is_pushed_as_its_current_value_on_every_push_until_removed():
     assert values(exporter.pushes[2], "t_budget") == {'{"team": "red"}': 40.0}
 
 
-def test_gauge_idle_past_the_ttl_stops_being_pushed_and_frees_its_series():
+def test_gauge_idle_past_the_ttl_stops_being_pushed_and_frees_its_series() -> None:
     now: Final = [1_000.0]
     store: Final = PushedSeriesStore(gauge_ttl_seconds=60, clock=lambda: now[0])
     budget: Final = PushedGauge("t_ttl", "budget", labelnames=["key"], push_store=store, keeps_prometheus=False)
@@ -175,7 +176,7 @@ def test_gauge_idle_past_the_ttl_stops_being_pushed_and_frees_its_series():
     assert store.drain().gauges == {}
 
 
-def test_both_mode_writes_the_same_values_to_the_scrape_and_the_push():
+def test_both_mode_writes_the_same_values_to_the_scrape_and_the_push() -> None:
     store: Final = PushedSeriesStore()
     requests: Final = PushedCounter("t_both", "b", labelnames=["user"], push_store=store, keeps_prometheus=True)
     latency: Final = PushedHistogram(
@@ -199,7 +200,7 @@ def test_both_mode_writes_the_same_values_to_the_scrape_and_the_push():
     assert second.gauges == {"t_both_budget": {("alice",): 12.0}}
 
 
-def test_each_push_names_the_worker_and_service_on_the_resource(monkeypatch):
+def test_each_push_names_the_worker_and_service_on_the_resource(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OTEL_SERVICE_NAME", "gateway")
     store: Final = PushedSeriesStore()
     exporter: Final = RecordingExporter()
@@ -216,7 +217,9 @@ def test_each_push_names_the_worker_and_service_on_the_resource(monkeypatch):
     "exporter",
     [RecordingExporter(result=MetricExportResult.FAILURE), RecordingExporter(error=ConnectionError("refused"))],
 )
-def test_failed_push_is_reported_and_its_window_is_dropped_instead_of_kept_in_memory(exporter):
+def test_failed_push_is_reported_and_its_window_is_dropped_instead_of_kept_in_memory(
+    exporter: RecordingExporter,
+) -> None:
     store: Final = PushedSeriesStore()
     counter: Final = PushedCounter("t_failed", "f", labelnames=["user"], push_store=store, keeps_prometheus=False)
     counter.labels("alice").inc()
@@ -225,7 +228,7 @@ def test_failed_push_is_reported_and_its_window_is_dropped_instead_of_kept_in_me
     assert store.drain().series_count == 0
 
 
-def test_stop_pushes_the_last_window_once_and_shuts_the_exporter_down():
+def test_stop_pushes_the_last_window_once_and_shuts_the_exporter_down() -> None:
     store: Final = PushedSeriesStore()
     exporter: Final = RecordingExporter()
     pusher: Final = _pusher(store, exporter)
@@ -238,7 +241,7 @@ def test_stop_pushes_the_last_window_once_and_shuts_the_exporter_down():
     assert exporter.shutdowns == 1
 
 
-def test_negative_counter_increment_is_refused_like_prometheus():
+def test_negative_counter_increment_is_refused_like_prometheus() -> None:
     store: Final = PushedSeriesStore()
     counter: Final = PushedCounter("t_negative", "n", push_store=store, keeps_prometheus=False)
     with pytest.raises(ValueError, match="non-negative"):
@@ -259,7 +262,7 @@ def test_negative_counter_increment_is_refused_like_prometheus():
         ({"OTEL_METRIC_EXPORT_INTERVAL": "soon"}, DEFAULT_PUSH_INTERVAL_SECONDS),
     ],
 )
-def test_push_interval_reads_the_standard_variable_in_milliseconds(environ, seconds):
+def test_push_interval_reads_the_standard_variable_in_milliseconds(environ: dict[str, str], seconds: float) -> None:
     assert push_interval_seconds(environ) == seconds
 
 

@@ -117,10 +117,9 @@ class BoundedPrometheusSeriesTracker:
         now: Final = time.monotonic()
         with self.lock:
             for metric_name, expired_series in expired.items():
-                series = self._series.get(metric_name, OrderedDict())
                 for label_values in expired_series:
-                    if now - series.get(label_values, now) > idle_for_seconds:
-                        del series[label_values]
+                    if now - self._series.get(metric_name, OrderedDict()).get(label_values, now) > idle_for_seconds:
+                        del self._series[metric_name][label_values]
 
     def remove_series(self, metric: _RemovableMetric, label_values: tuple[str | None, ...]) -> bool:
         """Drop one child series, True when it is gone (removed or never existed)."""

@@ -2,7 +2,9 @@
 
 import json
 import time
-from typing import Final
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Final, TypeAlias
 
 import pytest
 from fastapi import FastAPI
@@ -38,13 +40,16 @@ class RecordingExporter:
         pass
 
 
+PushingLogger: TypeAlias = Callable[[str], tuple[PrometheusLogger, RecordingExporter]]
+
+
 def _unregister_everything() -> None:
     for collector in list(REGISTRY._collector_to_names):
         REGISTRY.unregister(collector)
 
 
 @pytest.fixture(autouse=True)
-def isolated_registry_and_settings(monkeypatch):
+def isolated_registry_and_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     collectors_before: Final = tuple(REGISTRY._collector_to_names)
     _unregister_everything()
     monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
@@ -57,7 +62,7 @@ def isolated_registry_and_settings(monkeypatch):
 
 
 @pytest.fixture
-def pushing_logger(monkeypatch):
+def pushing_logger(monkeypatch: pytest.MonkeyPatch) -> Iterator[PushingLogger]:
     loggers: Final[list[PrometheusLogger]] = []
 
     def build(mode: str) -> tuple[PrometheusLogger, RecordingExporter]:
@@ -81,7 +86,7 @@ def _label_values(logger: PrometheusLogger, metric_name: str, **overrides: str) 
     return {name: overrides.get(name, f"{name}-value") for name in logger.get_labels_for_metric(metric_name)}
 
 
-def test_default_mode_creates_no_pusher_and_serves_the_scrape():
+def test_default_mode_creates_no_pusher_and_serves_the_scrape() -> None:
     logger: Final = PrometheusLogger()
     labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
 
@@ -91,7 +96,9 @@ def test_default_mode_creates_no_pusher_and_serves_the_scrape():
     assert REGISTRY.get_sample_value("litellm_proxy_total_requests_metric_total", labels) == 1.0
 
 
-def test_otlp_mode_pushes_the_operational_metrics_with_every_label_and_leaves_the_scrape_empty(pushing_logger):
+def test_otlp_mode_pushes_the_operational_metrics_with_every_label_and_leaves_the_scrape_empty(
+    pushing_logger: PushingLogger,
+) -> None:
     logger, exporter = pushing_logger("otlp")
     labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric", user="alice", hashed_api_key="key-a")
     budget_labels: Final = _label_values(logger, "litellm_remaining_api_key_budget_metric")
@@ -109,7 +116,7 @@ def test_otlp_mode_pushes_the_operational_metrics_with_every_label_and_leaves_th
     assert b"litellm_remaining_api_key_budget_metric" not in generate_latest(REGISTRY)
 
 
-def test_both_mode_pushes_and_serves_the_same_count(pushing_logger):
+def test_both_mode_pushes_and_serves_the_same_count(pushing_logger: PushingLogger) -> None:
     logger, exporter = pushing_logger("both")
     labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
 
@@ -120,7 +127,9 @@ def test_both_mode_pushes_and_serves_the_same_count(pushing_logger):
     assert REGISTRY.get_sample_value("litellm_proxy_total_requests_metric_total", labels) == 2.0
 
 
-def test_otlp_mode_series_cap_counts_one_push_window_and_overflow_keeps_totals_exact(monkeypatch, pushing_logger):
+def test_otlp_mode_series_cap_counts_one_push_window_and_overflow_keeps_totals_exact(
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
+) -> None:
     monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
     logger, exporter = pushing_logger("otlp")
     name: Final = "litellm_proxy_total_requests_metric"
@@ -142,7 +151,9 @@ def test_otlp_mode_series_cap_counts_one_push_window_and_overflow_keeps_totals_e
     )
 
 
-def test_otlp_mode_series_cap_bounds_gauges_which_are_held_between_pushes(monkeypatch, pushing_logger):
+def test_otlp_mode_series_cap_bounds_gauges_which_are_held_between_pushes(
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
+) -> None:
     monkeypatch.setattr(litellm, "prometheus_metrics_max_series_per_metric", 2)
     logger, exporter = pushing_logger("otlp")
     name: Final = "litellm_remaining_api_key_budget_metric"
@@ -154,7 +165,7 @@ def test_otlp_mode_series_cap_bounds_gauges_which_are_held_between_pushes(monkey
     assert sorted(attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[-1], name)) == ["a", "b"]
 
 
-def test_otlp_mode_honors_excluded_labels(monkeypatch, pushing_logger):
+def test_otlp_mode_honors_excluded_labels(monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger) -> None:
     monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["user"])
     logger, exporter = pushing_logger("otlp")
     labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")
@@ -167,14 +178,16 @@ def test_otlp_mode_honors_excluded_labels(monkeypatch, pushing_logger):
     assert (attributes, value) == (labels, 1.0)
 
 
-def test_unknown_export_mode_fails_logger_startup_naming_the_setting(monkeypatch):
+def test_unknown_export_mode_fails_logger_startup_naming_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", "push")
     with pytest.raises(ValueError, match="prometheus_metrics_export_mode"):
         PrometheusLogger()
 
 
 @pytest.mark.parametrize(("mode", "is_mounted"), [("prometheus", True), ("both", True), ("otlp", False)])
-def test_metrics_endpoint_is_mounted_unless_metrics_are_only_pushed(monkeypatch, mode, is_mounted):
+def test_metrics_endpoint_is_mounted_unless_metrics_are_only_pushed(
+    monkeypatch: pytest.MonkeyPatch, mode: str, is_mounted: bool
+) -> None:
     app: Final = FastAPI()
     monkeypatch.setattr(proxy_server, "app", app)
     monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", mode)
@@ -194,8 +207,8 @@ def test_metrics_endpoint_is_mounted_unless_metrics_are_only_pushed(monkeypatch,
     ],
 )
 def test_multiprocess_directory_is_prepared_only_when_a_scrape_reads_it(
-    monkeypatch, tmp_path, litellm_settings, is_scraped
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, litellm_settings: dict[str, object], is_scraped: bool
+) -> None:
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     config: Final = tmp_path / "config.yaml"
     config.write_text(json.dumps({"litellm_settings": litellm_settings}))
@@ -212,7 +225,7 @@ def test_multiprocess_directory_is_prepared_only_when_a_scrape_reads_it(
     assert ("PROMETHEUS_MULTIPROC_DIR" in supervisor_environ) is is_scraped
 
 
-def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monkeypatch):
+def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "prometheus_metrics_export_mode", "prometheus")
 
     store_export_mode_setting({"callbacks": ["prometheus"], "prometheus_metrics_export_mode": "otlp"})
@@ -226,7 +239,9 @@ def test_export_mode_is_stored_before_callbacks_whatever_the_yaml_key_order(monk
 
 
 @pytest.mark.parametrize("mode", ["otlp", "both"])
-def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(monkeypatch, pushing_logger, mode):
+def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger, mode: str
+) -> None:
     monkeypatch.setattr(litellm, "prometheus_end_user_metrics_max_series_per_metric", 2)
     logger, exporter = pushing_logger(mode)
     name: Final = "litellm_proxy_total_requests_metric"
@@ -247,7 +262,13 @@ def test_end_user_series_evicted_by_the_end_user_cap_are_not_pushed(monkeypatch,
     ("mode", "configured_ttl", "gauge_ttl"),
     [("otlp", None, 3600.0), ("otlp", 120, 120.0), ("both", None, None), ("both", 120, 120.0)],
 )
-def test_pushed_only_gauges_expire_by_default(monkeypatch, pushing_logger, mode, configured_ttl, gauge_ttl) -> None:
+def test_pushed_only_gauges_expire_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    pushing_logger: PushingLogger,
+    mode: str,
+    configured_ttl: int | None,
+    gauge_ttl: float | None,
+) -> None:
     """A pushed-only worker resends every gauge it holds, so without a TTL the budget gauges of every key it has
     ever seen would stay. ``both`` keeps the scrape's behavior, where nothing expires unless a TTL is set."""
     monkeypatch.setattr(litellm, "prometheus_metrics_ttl_seconds", configured_ttl)
@@ -258,7 +279,7 @@ def test_pushed_only_gauges_expire_by_default(monkeypatch, pushing_logger, mode,
 
 
 def test_a_gauge_expired_by_the_default_ttl_leaves_the_push_and_frees_its_series_slot(
-    monkeypatch, pushing_logger
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
 ) -> None:
     """The series cap counts a gauge until its TTL passes, so the default TTL has to reach the cap as well, or the
     gauges that left the push would keep new keys out."""
@@ -288,7 +309,9 @@ def test_a_gauge_expired_by_the_default_ttl_leaves_the_push_and_frees_its_series
     assert pushed_keys() == ["c"]
 
 
-def test_a_gauge_the_push_expired_frees_its_series_slot_before_the_next_idle_check(monkeypatch, pushing_logger) -> None:
+def test_a_gauge_the_push_expired_frees_its_series_slot_before_the_next_idle_check(
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
+) -> None:
     """The series cap checks for idle series once per cleanup interval, so a gauge the push dropped has to give its
     slot back at that push, or a new key is refused while the push is under the cap."""
     from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
@@ -316,7 +339,7 @@ def test_a_gauge_the_push_expired_frees_its_series_slot_before_the_next_idle_che
     assert [attributes["hashed_api_key"] for attributes, _ in _points(exporter.pushes[-1], name)] == ["c"]
 
 
-def test_a_gauge_refreshed_after_the_push_expired_it_keeps_its_series_slot(monkeypatch) -> None:
+def test_a_gauge_refreshed_after_the_push_expired_it_keeps_its_series_slot(monkeypatch: pytest.MonkeyPatch) -> None:
     """A request can set a gauge between the push expiring it and the push telling the series cap, so the cap keeps
     the slot of a series admitted again, or one more series than the cap gets in."""
     from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
@@ -341,7 +364,9 @@ def test_a_gauge_refreshed_after_the_push_expired_it_keeps_its_series_slot(monke
     assert not tracker.admit_series(gauge, "g", ("d",), limits)
 
 
-def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(monkeypatch, pushing_logger) -> None:
+def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
+) -> None:
     """A pushed-only counter series lives one push window, so the TTL that expires idle gauges must not drop a
     count that has not been pushed yet."""
     from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
