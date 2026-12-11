@@ -3438,7 +3438,7 @@ def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(
     }
 
 
-def test_text_completion_integer_logprobs_reaches_databricks_in_the_chat_shape(respx_mock: respx.MockRouter) -> None:
+def test_text_completion_integer_logprobs_is_never_sent_to_databricks(respx_mock: respx.MockRouter) -> None:
     upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
         return_value=httpx.Response(
             status_code=200,
@@ -3453,17 +3453,20 @@ def test_text_completion_integer_logprobs_reaches_databricks_in_the_chat_shape(r
         )
     )
 
-    litellm.text_completion(
-        model="databricks/databricks-meta-llama-3-3-70b-instruct",
-        prompt="Say hi",
-        api_base="https://example.databricks.test/serving-endpoints",
-        api_key="<DATABRICKS_API_KEY>",
-        num_retries=0,
-        logprobs=2,
-    )
+    def send(drop_params: bool) -> None:
+        litellm.text_completion(
+            model="databricks/databricks-meta-llama-3-3-70b-instruct",
+            prompt="Say hi",
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            logprobs=2,
+            drop_params=drop_params,
+        )
 
-    request_body: Final = json.loads(upstream.calls[0].request.read())
-    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {
-        "logprobs": True,
-        "top_logprobs": 2,
-    }
+    with pytest.raises(litellm.UnsupportedParamsError, match="logprobs"):
+        send(drop_params=False)
+    assert upstream.call_count == 0
+
+    send(drop_params=True)
+    assert "logprobs" not in json.loads(upstream.calls[0].request.read())

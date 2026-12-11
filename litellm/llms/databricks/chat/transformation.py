@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
@@ -87,11 +88,19 @@ def _serves_logprobs(model: str) -> bool:
     return supports_factory(model=model, custom_llm_provider="databricks", key="supports_logprobs")
 
 
-def _text_completion_logprobs_in_chat_shape(params: Mapping[str, object]) -> Mapping[str, object]:
+def _without_text_completion_logprobs(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
     count: Final = params.get("logprobs")
     if not isinstance(count, int) or isinstance(count, bool):
-        return {}
-    return {"logprobs": True, **({"top_logprobs": count} if count > 0 and "top_logprobs" not in params else {})}
+        return params
+    if not drop_params:
+        raise litellm.UnsupportedParamsError(
+            status_code=400,
+            message=f"databricks takes a boolean logprobs, not the text completion style integer, for model={model}. "
+            + "To drop it, set `litellm.drop_params=True`.",
+        )
+    return {key: value for key, value in params.items() if key != "logprobs"}
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
@@ -619,7 +628,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             handling=self.hosted_mcp_tool_handling(model),
         )
         mapped_params: Final = super().map_openai_params(
-            {**request_params, **_text_completion_logprobs_in_chat_shape(request_params)},
+            dict(_without_text_completion_logprobs(request_params, model, drop_params)),
             optional_params,
             model,
             drop_params,
