@@ -5496,8 +5496,6 @@ dependencies = [
 name = "litellm-standard-logging"
 version = "0.1.0"
 dependencies = [
- "litellm-inference-messages",
- "litellm-llms-types",
  "litellm-python-compat",
  "regex",
  "rstest",
