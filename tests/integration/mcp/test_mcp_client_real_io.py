@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import httpx2
 import pytest
+import uvloop
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import Context
@@ -227,8 +228,7 @@ def _diagnostic_transport(transport: MCPTransport, mode: str, failure_method: st
     return sse_client("https://example.com/sse", httpx_client_factory=factory)
 
 
-@pytest.mark.asyncio
-async def test_stdio_server_started_from_a_script_with_no_shebang_lists_its_tools(tmp_path: Path) -> None:
+def test_stdio_server_started_from_a_script_with_no_shebang_lists_its_tools_on_uvloop(tmp_path: Path) -> None:
     server: Final = tmp_path / "diagnostic_server.py"
     server.write_text(_DIAGNOSTIC_STDIO_SERVER)
     script: Final = tmp_path / "start-diagnostic-server"
@@ -238,7 +238,7 @@ async def test_stdio_server_started_from_a_script_with_no_shebang_lists_its_tool
         transport_type=MCPTransport.stdio, stdio_config=MCPStdioConfig(command=str(script), args=[]), timeout=10
     )
 
-    tools: Final = await asyncio.wait_for(client.list_tools(raise_on_error=True), timeout=30)
+    tools: Final = uvloop.run(asyncio.wait_for(client.list_tools(raise_on_error=True), timeout=30))
 
     assert [tool.name for tool in tools] == ["ping"]
 

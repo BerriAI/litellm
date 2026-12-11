@@ -62,7 +62,7 @@ async def _enter_stdio_client(stack: AsyncExitStack, server_params: StdioServerP
     try:
         return await stack.enter_async_context(stdio_client(server_params))
     except OSError as error:
-        if not is_exec_format_error(error):
+        if not should_retry_through_posix_shell(error):
             raise
     search_path: Final = (get_default_environment() | (server_params.env or {})).get("PATH")
     shell_argv: Final = through_posix_shell((server_params.command, *server_params.args), search_path)
@@ -134,7 +134,7 @@ from litellm.constants import (
     MCP_TOOL_LISTING_MAX_PAGES,
     MCP_TOOL_LISTING_TIMEOUT,
 )
-from litellm.litellm_core_utils.exec_fallback import is_exec_format_error, through_posix_shell
+from litellm.litellm_core_utils.exec_fallback import should_retry_through_posix_shell, through_posix_shell
 from litellm.llms.custom_httpx.http_handler import get_ssl_configuration
 from litellm.mcp_client.tools import list_tools_result_with_pagination, list_tools_with_pagination
 from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx

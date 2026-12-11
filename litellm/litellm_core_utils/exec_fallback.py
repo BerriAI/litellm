@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import shutil
 from collections.abc import Sequence
@@ -6,8 +7,9 @@ from typing import Final
 POSIX_SHELL: Final = "/bin/sh"
 
 
-def is_exec_format_error(error: OSError) -> bool:
-    return error.errno == errno.ENOEXEC
+def should_retry_through_posix_shell(error: OSError) -> bool:
+    # uvloop < 0.24 spawned through glibc execvp, which runs an ENOEXEC file with /bin/sh. Stdlib asyncio never did.
+    return error.errno == errno.ENOEXEC and type(asyncio.get_running_loop()).__module__ == "uvloop"
 
 
 def through_posix_shell(argv: Sequence[str], search_path: str | None) -> tuple[str, ...]:

@@ -97,21 +97,6 @@ async def test_cancelled_run_stops_its_command() -> None:
     assert proc.killed
 
 
-@pytest.mark.parametrize("command", ["./greet", "greet"])
-async def test_run_starts_a_script_with_no_shebang_through_sh(sbx, command):
-    bin_dir: Final = os.path.join(sbx.workdir, "bin")
-    os.mkdir(bin_dir)
-    for directory in (sbx.workdir, bin_dir):
-        script = os.path.join(directory, "greet")
-        with open(script, "w") as handle:
-            handle.write('echo "hello $1"\n')
-        os.chmod(script, 0o755)
-
-    result: Final = await sbx.run([command, "world"], env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
-
-    assert (result.exit_code, result.stdout) == (0, "hello world\n")
-
-
 async def test_missing_binary_raises(sbx):
     with pytest.raises(SandboxError):
         await sbx.run(["definitely-not-a-binary-xyz"])
