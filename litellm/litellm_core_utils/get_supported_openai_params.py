@@ -1,18 +1,19 @@
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal
 
 import litellm
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
-from litellm.litellm_core_utils.loaded_types import is_instance_of_loaded
+from litellm.litellm_core_utils.loaded_types import is_azure_ai_studio_config
 from litellm.types.utils import LlmProviders, LlmProvidersSet
 
 if TYPE_CHECKING:
     from litellm import _providers
-    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def get_supported_openai_params(
@@ -67,11 +68,7 @@ def get_supported_openai_params(
 
     if provider_config and request_type == "chat_completion":
         azure_ai_gpt_5_base_model: Final = (
-            cast("AzureAIStudioConfig", provider_config).gpt_5_base_model(model, base_model)
-            if is_instance_of_loaded(
-                provider_config, "litellm.llms.azure_ai.chat.transformation", "AzureAIStudioConfig"
-            )
-            else None
+            provider_config.gpt_5_base_model(model, base_model) if is_azure_ai_studio_config(provider_config) else None
         )
         supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)
         if azure_ai_gpt_5_base_model is None and base_model and base_model != model:

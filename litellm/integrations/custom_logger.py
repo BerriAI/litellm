@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
     from litellm.types.prompts.init_prompts import PromptSpec as PromptSpec
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from fastapi import APIRouter, HTTPException

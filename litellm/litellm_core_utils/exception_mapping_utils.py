@@ -21,7 +21,9 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._providers import BoundProviders, ProviderNotInstalledError
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.litellm_core_utils.agentic_followup_failure import carry_agentic_followup_mark
 from litellm.litellm_core_utils.bug_report import (
@@ -64,7 +66,7 @@ from ..exceptions import (
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 class ExceptionCheckers:
@@ -2960,7 +2962,9 @@ def exception_type(
     if isinstance(original_exception, tuple(litellm.LITELLM_EXCEPTION_TYPES)):
         _attach_debug_info(original_exception, request_debug_info)
         return original_exception
-    if _is_guardrail_block(original_exception) or isinstance(original_exception, ProviderNotInstalledError):
+    if _is_guardrail_block(original_exception):
+        return original_exception
+    if isinstance(original_exception, ProviderNotInstalledError):
         return original_exception
     if isinstance(original_exception, ImportError) and (
         original_exception.name in ("boto3", "botocore") or custom_llm_provider in ("bedrock", "bedrock_mantle")
@@ -3221,12 +3225,16 @@ def exception_type(
                 )
             if custom_llm_provider == "bigmodel":
                 _providers.raise_bigmodel_business_error(
-                    model, f"{exception_provider} - {error_str}", original_exception
-                )  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                    model,  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                    f"{exception_provider} - {error_str}",
+                    original_exception,  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                )
             if custom_llm_provider == "minimax" and (
                 safety_error := _providers.minimax_safety_error(
-                    model, f"{exception_provider} - {error_str}", original_exception
-                )  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                    model,  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                    f"{exception_provider} - {error_str}",
+                    original_exception,  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+                )
             ):
                 raise safety_error
             if custom_llm_provider == "openrouter":

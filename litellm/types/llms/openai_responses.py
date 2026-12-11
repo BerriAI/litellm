@@ -1,9 +1,9 @@
 import builtins
 import math
-from collections.abc import ItemsView, Mapping
+from collections.abc import ItemsView, Mapping, Sequence
 from enum import Enum
 from types import MappingProxyType
-from typing import Final, Literal, Optional, TypeAlias, Union
+from typing import Final, Literal, Optional, Protocol, TypeAlias, Union
 
 from openai.types.responses.response import (
     IncompleteDetails,
@@ -53,11 +53,6 @@ from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject, LiteLLMBase
 from litellm.types.llms.openai import (
     OpenAIChatCompletionLogprobsContent,
     PromptCacheOptions,
-    _as_json_array,
-    _as_json_object,
-    _JsonValue,
-    _ModelDumpable,
-    _serialized_by,
 )
 from litellm.types.responses.main import (
     CustomToolCallOutputItem,
@@ -70,6 +65,29 @@ from litellm.types.responses.main import (
 )
 
 from .base import CachedTokensDetails
+
+_JsonValue: TypeAlias = object
+"""Alias for ``object``, usable inside model bodies that declare a field named ``object``."""
+
+
+class _ModelDumpable(Protocol):
+    def model_dump(self) -> object: ...
+
+
+class _SerializeHandler(Protocol):
+    def __call__(self, value: object, /) -> object: ...
+
+
+def _serialized_by(handler: _SerializeHandler, value: object) -> object:
+    return handler(value)
+
+
+def _as_json_object(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _as_json_array(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, list) else None
 
 
 class ComputerToolParam(TypedDict, total=False):
@@ -103,7 +121,7 @@ class OpenAIToolSearchToolParam(TypedDict, total=False):
     execution: ReadOnly[str]
 
 
-ALL_RESPONSES_API_TOOL_PARAMS = ToolParam | ComputerToolParam | ShellToolParam | OpenAIToolSearchToolParam
+ALL_RESPONSES_API_TOOL_PARAMS: TypeAlias = ToolParam | ComputerToolParam | ShellToolParam | OpenAIToolSearchToolParam
 
 
 class PromptObject(TypedDict, total=False):
@@ -907,4 +925,83 @@ ResponsesAPIStreamingResponse = Annotated[
     | GenericEvent
     | BaseLiteLLMOpenAIResponseObject,
     Discriminator("type"),
+]
+
+__all__ = [
+    "ALL_RESPONSES_API_TOOL_PARAMS",
+    "PART_UNION_TYPES",
+    "_NO_EXTRAS",
+    "_NULL_DROPPED_REASONING_ITEM_KEYS",
+    "BaseResponsesStreamEvent",
+    "CacheWriteTokensDetails",
+    "ComputerToolParam",
+    "ContentPartAddedEvent",
+    "ContentPartDoneEvent",
+    "ContentPartDonePartOutputText",
+    "ContentPartDonePartReasoningText",
+    "ContentPartDonePartRefusal",
+    "ContextManagementEntry",
+    "ErrorEvent",
+    "ErrorEventError",
+    "FileSearchCallCompletedEvent",
+    "FileSearchCallInProgressEvent",
+    "FileSearchCallSearchingEvent",
+    "FunctionCallArgumentsDeltaEvent",
+    "FunctionCallArgumentsDoneEvent",
+    "GenericEvent",
+    "ImageGenTokenDetails",
+    "ImageGenToolUsage",
+    "ImageGenerationPartialImageEvent",
+    "InputTokensDetails",
+    "MCPCallArgumentsDeltaEvent",
+    "MCPCallArgumentsDoneEvent",
+    "MCPCallCompletedEvent",
+    "MCPCallFailedEvent",
+    "MCPCallInProgressEvent",
+    "MCPListToolsCompletedEvent",
+    "MCPListToolsFailedEvent",
+    "MCPListToolsInProgressEvent",
+    "OpenAIToolSearchToolParam",
+    "OutputItemAddedEvent",
+    "OutputItemDoneEvent",
+    "OutputTextAnnotationAddedEvent",
+    "OutputTextDeltaEvent",
+    "OutputTextDoneEvent",
+    "OutputTokensDetails",
+    "PromptObject",
+    "ReasoningSummaryPartDoneEvent",
+    "ReasoningSummaryTextDeltaEvent",
+    "ReasoningSummaryTextDoneEvent",
+    "RefusalDeltaEvent",
+    "RefusalDoneEvent",
+    "ResponseAPIUsage",
+    "ResponseCompletedEvent",
+    "ResponseCreatedEvent",
+    "ResponseFailedEvent",
+    "ResponseInProgressEvent",
+    "ResponseIncompleteEvent",
+    "ResponsePartAddedEvent",
+    "ResponsesAPIBackgroundOptions",
+    "ResponsesAPIModeration",
+    "ResponsesAPIOptionalRequestParams",
+    "ResponsesAPIRequestParams",
+    "ResponsesAPIResponse",
+    "ResponsesAPIStatus",
+    "ResponsesAPIStreamEvents",
+    "ResponsesAPIStreamOptions",
+    "ResponsesAPIStreamingResponse",
+    "ResponsesTerminalEvent",
+    "ResponsesToolUsage",
+    "ShellToolParam",
+    "WebSearchCallCompletedEvent",
+    "WebSearchCallInProgressEvent",
+    "WebSearchCallSearchingEvent",
+    "WebSearchToolUsage",
+    "_drops",
+    "_drops_created_by",
+    "_is_none",
+    "_replayable_output_value",
+    "_without_created_by",
+    "replayable_responses_input",
+    "replayable_responses_item",
 ]

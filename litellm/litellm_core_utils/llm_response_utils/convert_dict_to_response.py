@@ -16,7 +16,9 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
@@ -70,7 +72,7 @@ from .get_headers import get_response_headers
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())

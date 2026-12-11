@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Final
 import litellm
 from litellm._logging import print_verbose, verbose_logger
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     length_of,
@@ -21,7 +23,7 @@ from litellm.utils import get_optional_params
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def batch_completion(
@@ -126,7 +128,7 @@ def batch_completion(
                     kwargs_modified.pop("max_workers")
                     kwargs_modified["messages"] = message_list
                     del kwargs_modified["kwargs"]
-                    future = executor.submit(litellm.completion, **kwargs_modified, **kwargs)
+                    future = executor.submit(litellm.completion, **kwargs_modified, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards the caller's keyword arguments unchanged
                     completions.append(future)
 
         # Retrieve the results from the futures
@@ -178,10 +180,10 @@ async def acompletion_from_deployments(
     *earlier, last = deployments
     for deployment in earlier:
         try:
-            return await litellm.acompletion(**{**request, **deployment, **nested_kwargs})
+            return await litellm.acompletion(**{**request, **deployment, **nested_kwargs})  # pyright: ignore[reportArgumentType]  # forwards the caller's keyword arguments unchanged
         except Exception as error:  # noqa: BLE001  # a failed deployment moves the call on to the next one
             verbose_logger.exception("model_list deployment %s failed: %s", deployment["model"], error)
-    return await litellm.acompletion(**{**request, **last, **nested_kwargs})
+    return await litellm.acompletion(**{**request, **last, **nested_kwargs})  # pyright: ignore[reportArgumentType]  # forwards the caller's keyword arguments unchanged
 
 
 # send one request to multiple models
@@ -230,7 +232,7 @@ def batch_completion_models(*args: object, **kwargs: object):
             for index, deployment in enumerate(iter_items(deployments)):
                 futures[index] = executor.submit(
                     litellm.completion,
-                    **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},
+                    **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},  # pyright: ignore[reportArgumentType]  # forwards the caller's keyword arguments unchanged
                 )
 
             while futures:

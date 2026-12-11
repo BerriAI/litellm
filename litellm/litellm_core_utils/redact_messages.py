@@ -19,7 +19,9 @@ from pydantic_core import PydanticSerializationError, to_json, to_jsonable_pytho
 
 import litellm
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import (
     JSON_MODE_PREAMBLE_TEXT_KEY,
     REDACTED_BY_LITELLM,
@@ -53,7 +55,7 @@ from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (

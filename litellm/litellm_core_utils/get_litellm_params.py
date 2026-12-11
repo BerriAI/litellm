@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Final, cast
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import CONTROL_OPTIONS_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
 from litellm.types.generic_litellm_params import CustomPricingLiteLLMParams
@@ -18,7 +20,7 @@ from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WI
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 AWS_CREDENTIAL_KWARGS_KEYS: Final = frozenset(
     {

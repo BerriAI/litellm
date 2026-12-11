@@ -5,7 +5,9 @@ from pydantic import ValidationError
 
 import litellm
 from litellm._providers import BoundProviders, ProviderNotInstalledError
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import (
     NADIR_DEFAULT_API_BASE,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
@@ -24,7 +26,7 @@ from litellm.types.generic_litellm_params import GenericLiteLLMParams, LiteLLM_P
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def _get_together_ai_api_key() -> str | None:

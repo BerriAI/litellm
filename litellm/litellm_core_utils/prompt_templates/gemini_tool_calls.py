@@ -6,12 +6,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import (
     Final,
-    cast,
+    cast,  # noqa: TID251  # moved here unchanged from factory.py with the Gemini helpers that use it
 )
 
+from pydantic import TypeAdapter
+
 import litellm
-import litellm.types
-import litellm.types.llms
 from litellm import verbose_logger
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
 from litellm.litellm_core_utils.core_helpers import (
@@ -19,7 +19,6 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
-    _DECODED_JSON,
     THOUGHT_SIGNATURE_SEPARATOR,
     convert_generic_image_chunk_to_openai_image_obj,
     convert_to_anthropic_image_obj,
@@ -41,6 +40,8 @@ from .common_utils import (
     as_openai_image_part,
     parse_tool_call_arguments,
 )
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
@@ -827,3 +828,45 @@ def convert_to_gemini_tool_call_result(
         return [_part]
 
     return _part
+
+
+__all__ = [
+    "VERTEX_CREDENTIALS_TYPES",
+    "_MAX_VIDEO_DOWNLOAD_BYTES",
+    "_REF_CHAR_ESCAPE",
+    "FunctionResponsePartType",
+    "GeminiMediaSource",
+    "VertexFunctionCall",
+    "VertexFunctionResponse",
+    "VertexPartType",
+    "_called_tool_name",
+    "_contains_part_reference",
+    "_encode_tool_call_id_with_signature",
+    "_function_response_part",
+    "_gemini_function_call",
+    "_gemini_inline_url",
+    "_gemini_media_format",
+    "_gemini_tool_call_invoke_helper",
+    "_gemini_tool_media_part",
+    "_gemini_url_media_source",
+    "_gemini_video_url_source",
+    "_get_thought_signature_from_tool",
+    "_is_part_reference",
+    "_is_strict_base64",
+    "_json_children",
+    "_malformed_slices",
+    "_may_spell_ref_key",
+    "_next_json_level",
+    "_parsed_gemini_function_call",
+    "_tool_call_id_prefix",
+    "checked_gemini_video_part",
+    "convert_to_gemini_tool_call_invoke",
+    "convert_to_gemini_tool_call_result",
+    "encode_tool_call_id_with_signature",
+    "gemini_media_source",
+    "gemini_tool_media_needs_download",
+    "get_dummy_thought_signature",
+    "get_thought_signature_from_tool",
+    "require_well_formed_slices",
+    "skip_unfetched_media",
+]

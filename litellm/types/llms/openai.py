@@ -1,67 +1,101 @@
 import builtins
 import math
-from collections.abc import ItemsView, Iterable, Mapping, Sequence
+from collections.abc import ItemsView as ItemsView
+from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from os import PathLike
-from types import MappingProxyType
-from typing import IO, TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
+from types import MappingProxyType as MappingProxyType
+from typing import (
+    IO,
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Generic,
+    Literal,
+    Protocol,
+    TypeAlias,
+)
+from typing import Annotated as Annotated
+from typing import (
+    Optional as Optional,
+)
+from typing import (
+    Union as Union,
+)
 
 import httpx
-from openai import Omit
+from openai import Omit as Omit
 from openai._legacy_response import (
     HttpxBinaryResponseContent as _HttpxBinaryResponseContent,
 )
 from openai._types import Response as SDKResponse
-from openai.pagination import AsyncCursorPage, SyncCursorPage
-from openai.types import Batch, EmbeddingCreateParams, FileObject
+from openai.pagination import AsyncCursorPage as AsyncCursorPage
+from openai.pagination import SyncCursorPage as SyncCursorPage
+from openai.types import Batch as Batch
+from openai.types import EmbeddingCreateParams as EmbeddingCreateParams
+from openai.types import FileObject as FileObject
 from openai.types.chat import ChatCompletionChunk
-from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam
-from openai.types.chat.chat_completion_modality import ChatCompletionModality
+from openai.types.chat.chat_completion_audio_param import ChatCompletionAudioParam as ChatCompletionAudioParam
+from openai.types.chat.chat_completion_modality import ChatCompletionModality as ChatCompletionModality
 from openai.types.chat.chat_completion_prediction_content_param import (
-    ChatCompletionPredictionContentParam,
+    ChatCompletionPredictionContentParam as ChatCompletionPredictionContentParam,
 )
 from openai.types.embedding import Embedding as OpenAIEmbedding
 from openai.types.responses.response import (
-    IncompleteDetails,
-    Response,
-    ResponseOutputItem,
-    Tool,
+    IncompleteDetails as IncompleteDetails,
 )
-
-# Handle OpenAI SDK version compatibility for Text type
-try:
-    from openai.types.responses.response_create_params import Text as ResponseText  # fmt: skip # isort: skip
-except (ImportError, AttributeError):
-    # Fall back to the concrete config type available in all SDK versions
-    from openai.types.responses.response_text_config_param import (
-        ResponseTextConfigParam as ResponseText,
-    )
-
-from typing import Annotated
-
-from openai.types.responses.response_compaction_item import ResponseCompactionItem
+from openai.types.responses.response import (
+    Response as Response,
+)
+from openai.types.responses.response import (
+    ResponseOutputItem as ResponseOutputItem,
+)
+from openai.types.responses.response import (
+    Tool as Tool,
+)
+from openai.types.responses.response_compaction_item import ResponseCompactionItem as ResponseCompactionItem
 from openai.types.responses.response_create_params import (
-    Reasoning,
-    ResponseIncludable,
-    ResponseInputParam,
-    ToolChoice,
-    ToolParam,
+    Reasoning as Reasoning,
 )
-from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
-from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from openai.types.responses.response_create_params import (
+    ResponseIncludable as ResponseIncludable,
+)
+from openai.types.responses.response_create_params import (
+    ResponseInputParam as ResponseInputParam,
+)
+from openai.types.responses.response_create_params import (
+    ToolChoice as ToolChoice,
+)
+from openai.types.responses.response_create_params import (
+    ToolParam as ToolParam,
+)
+from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall as ResponseFunctionToolCall
+from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch as ResponseFunctionWebSearch
 from pydantic import (
-    ConfigDict,
-    Discriminator,
+    ConfigDict as ConfigDict,
+)
+from pydantic import (
+    Discriminator as Discriminator,
+)
+from pydantic import (
     Field,
-    FieldSerializationInfo,
-    NonNegativeInt,
     PrivateAttr,
-    SerializeAsAny,
     SerializerFunctionWrapHandler,
     TypeAdapter,
-    field_serializer,
     field_validator,
     model_serializer,
+)
+from pydantic import (
+    FieldSerializationInfo as FieldSerializationInfo,
+)
+from pydantic import (
+    NonNegativeInt as NonNegativeInt,
+)
+from pydantic import (
+    SerializeAsAny as SerializeAsAny,
+)
+from pydantic import (
+    field_serializer as field_serializer,
 )
 from typing_extensions import (
     NotRequired,
@@ -72,274 +106,58 @@ from typing_extensions import (
     override,
 )
 
-from litellm._logging import verbose_logger
+from litellm._logging import verbose_logger as verbose_logger
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject, LiteLLMBaseModel
 from litellm.types.responses.main import (
-    CustomToolCallOutputItem,
-    GenericResponseOutputItem,
-    OutputCodeInterpreterCall,
-    OutputFunctionToolCall,
-    OutputImageGenerationCall,
-    OutputToolSearchCall,
-    OutputToolSearchOutput,
+    CustomToolCallOutputItem as CustomToolCallOutputItem,
+)
+from litellm.types.responses.main import (
+    GenericResponseOutputItem as GenericResponseOutputItem,
+)
+from litellm.types.responses.main import (
+    OutputCodeInterpreterCall as OutputCodeInterpreterCall,
+)
+from litellm.types.responses.main import (
+    OutputFunctionToolCall as OutputFunctionToolCall,
+)
+from litellm.types.responses.main import (
+    OutputImageGenerationCall as OutputImageGenerationCall,
+)
+from litellm.types.responses.main import (
+    OutputToolSearchCall as OutputToolSearchCall,
+)
+from litellm.types.responses.main import (
+    OutputToolSearchOutput as OutputToolSearchOutput,
 )
 
-from .base import CachedTokensDetails
+from .base import CachedTokensDetails as CachedTokensDetails
 
 if TYPE_CHECKING:
     from openai.lib.streaming._assistants import (
-        AssistantEventHandler,
-        AssistantStreamManager,
-        AsyncAssistantEventHandler,
-        AsyncAssistantStreamManager,
+        AssistantEventHandler as AssistantEventHandler,
     )
-    from openai.types.beta.assistant import Assistant
-    from openai.types.beta.assistant_tool_param import AssistantToolParam
+    from openai.lib.streaming._assistants import (
+        AssistantStreamManager as AssistantStreamManager,
+    )
+    from openai.lib.streaming._assistants import (
+        AsyncAssistantEventHandler as AsyncAssistantEventHandler,
+    )
+    from openai.lib.streaming._assistants import (
+        AsyncAssistantStreamManager as AsyncAssistantStreamManager,
+    )
+    from openai.types.beta.assistant import Assistant as Assistant
+    from openai.types.beta.assistant_tool_param import AssistantToolParam as AssistantToolParam
     from openai.types.beta.thread_create_params import (
         Message as OpenAICreateThreadParamsMessage,
     )
     from openai.types.beta.threads.message import Message as OpenAIMessage
-    from openai.types.beta.threads.message_content import MessageContent
-    from openai.types.beta.threads.run import Run
+    from openai.types.beta.threads.message_content import MessageContent as MessageContent
+    from openai.types.beta.threads.run import Run as Run
     from openai.types.fine_tuning.fine_tuning_job import FineTuningJob as FineTuningJob
+    from openai.types.responses.response_text_config_param import ResponseTextConfigParam as ResponseText
 
-    from litellm.types.fine_tuning_job import (
-        FineTuningJobCreate as FineTuningJobCreate,
-    )
-    from litellm.types.fine_tuning_job import (
-        Hyperparameters as Hyperparameters,
-    )
-    from litellm.types.fine_tuning_job import (
-        LiteLLMFineTuningJobCreate as LiteLLMFineTuningJobCreate,
-    )
-    from litellm.types.llms.openai_responses import (
-        _NO_EXTRAS as _NO_EXTRAS,
-    )
-    from litellm.types.llms.openai_responses import (
-        _NULL_DROPPED_REASONING_ITEM_KEYS as _NULL_DROPPED_REASONING_ITEM_KEYS,
-    )
-    from litellm.types.llms.openai_responses import (
-        ALL_RESPONSES_API_TOOL_PARAMS as ALL_RESPONSES_API_TOOL_PARAMS,
-    )
-    from litellm.types.llms.openai_responses import (
-        PART_UNION_TYPES as PART_UNION_TYPES,
-    )
-    from litellm.types.llms.openai_responses import (
-        BaseResponsesStreamEvent as BaseResponsesStreamEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        CacheWriteTokensDetails as CacheWriteTokensDetails,
-    )
-    from litellm.types.llms.openai_responses import (
-        ComputerToolParam as ComputerToolParam,
-    )
-    from litellm.types.llms.openai_responses import (
-        ContentPartAddedEvent as ContentPartAddedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ContentPartDoneEvent as ContentPartDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ContentPartDonePartOutputText as ContentPartDonePartOutputText,
-    )
-    from litellm.types.llms.openai_responses import (
-        ContentPartDonePartReasoningText as ContentPartDonePartReasoningText,
-    )
-    from litellm.types.llms.openai_responses import (
-        ContentPartDonePartRefusal as ContentPartDonePartRefusal,
-    )
-    from litellm.types.llms.openai_responses import (
-        ContextManagementEntry as ContextManagementEntry,
-    )
-    from litellm.types.llms.openai_responses import (
-        ErrorEvent as ErrorEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ErrorEventError as ErrorEventError,
-    )
-    from litellm.types.llms.openai_responses import (
-        FileSearchCallCompletedEvent as FileSearchCallCompletedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        FileSearchCallInProgressEvent as FileSearchCallInProgressEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        FileSearchCallSearchingEvent as FileSearchCallSearchingEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        FunctionCallArgumentsDeltaEvent as FunctionCallArgumentsDeltaEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        FunctionCallArgumentsDoneEvent as FunctionCallArgumentsDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        GenericEvent as GenericEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ImageGenerationPartialImageEvent as ImageGenerationPartialImageEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ImageGenTokenDetails as ImageGenTokenDetails,
-    )
-    from litellm.types.llms.openai_responses import (
-        ImageGenToolUsage as ImageGenToolUsage,
-    )
-    from litellm.types.llms.openai_responses import (
-        InputTokensDetails as InputTokensDetails,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPCallArgumentsDeltaEvent as MCPCallArgumentsDeltaEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPCallArgumentsDoneEvent as MCPCallArgumentsDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPCallCompletedEvent as MCPCallCompletedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPCallFailedEvent as MCPCallFailedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPCallInProgressEvent as MCPCallInProgressEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPListToolsCompletedEvent as MCPListToolsCompletedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPListToolsFailedEvent as MCPListToolsFailedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        MCPListToolsInProgressEvent as MCPListToolsInProgressEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        OpenAIToolSearchToolParam as OpenAIToolSearchToolParam,
-    )
-    from litellm.types.llms.openai_responses import (
-        OutputItemAddedEvent as OutputItemAddedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        OutputItemDoneEvent as OutputItemDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        OutputTextAnnotationAddedEvent as OutputTextAnnotationAddedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        OutputTextDeltaEvent as OutputTextDeltaEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        OutputTextDoneEvent as OutputTextDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        OutputTokensDetails as OutputTokensDetails,
-    )
-    from litellm.types.llms.openai_responses import (
-        PromptObject as PromptObject,
-    )
-    from litellm.types.llms.openai_responses import (
-        ReasoningSummaryPartDoneEvent as ReasoningSummaryPartDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ReasoningSummaryTextDeltaEvent as ReasoningSummaryTextDeltaEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ReasoningSummaryTextDoneEvent as ReasoningSummaryTextDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        RefusalDeltaEvent as RefusalDeltaEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        RefusalDoneEvent as RefusalDoneEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponseAPIUsage as ResponseAPIUsage,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponseCompletedEvent as ResponseCompletedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponseCreatedEvent as ResponseCreatedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponseFailedEvent as ResponseFailedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponseIncompleteEvent as ResponseIncompleteEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponseInProgressEvent as ResponseInProgressEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsePartAddedEvent as ResponsePartAddedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIBackgroundOptions as ResponsesAPIBackgroundOptions,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIModeration as ResponsesAPIModeration,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIOptionalRequestParams as ResponsesAPIOptionalRequestParams,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIRequestParams as ResponsesAPIRequestParams,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIResponse as ResponsesAPIResponse,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIStatus as ResponsesAPIStatus,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIStreamEvents as ResponsesAPIStreamEvents,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIStreamingResponse as ResponsesAPIStreamingResponse,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesAPIStreamOptions as ResponsesAPIStreamOptions,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesTerminalEvent as ResponsesTerminalEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        ResponsesToolUsage as ResponsesToolUsage,
-    )
-    from litellm.types.llms.openai_responses import (
-        ShellToolParam as ShellToolParam,
-    )
-    from litellm.types.llms.openai_responses import (
-        WebSearchCallCompletedEvent as WebSearchCallCompletedEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        WebSearchCallInProgressEvent as WebSearchCallInProgressEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        WebSearchCallSearchingEvent as WebSearchCallSearchingEvent,
-    )
-    from litellm.types.llms.openai_responses import (
-        WebSearchToolUsage as WebSearchToolUsage,
-    )
-    from litellm.types.llms.openai_responses import (
-        _drops as _drops,
-    )
-    from litellm.types.llms.openai_responses import (
-        _drops_created_by as _drops_created_by,
-    )
-    from litellm.types.llms.openai_responses import (
-        _is_none as _is_none,
-    )
-    from litellm.types.llms.openai_responses import (
-        _replayable_output_value as _replayable_output_value,
-    )
-    from litellm.types.llms.openai_responses import (
-        _without_created_by as _without_created_by,
-    )
-    from litellm.types.llms.openai_responses import (
-        replayable_responses_input as replayable_responses_input,
-    )
-    from litellm.types.llms.openai_responses import (
-        replayable_responses_item as replayable_responses_item,
-    )
+    from litellm.types.fine_tuning_job import *
+    from litellm.types.llms.openai_responses import *
     from litellm.types.utils import Usage
 
 
@@ -656,10 +474,6 @@ _JsonValue: TypeAlias = object
 """Alias for ``object``, usable inside model bodies that declare a field named ``object``."""
 
 _ATTRIBUTE_VALUE: Final = TypeAdapter(_JsonValue)
-
-
-class _ModelDumpable(Protocol):
-    def model_dump(self) -> builtins.object: ...
 
 
 BATCH_GUARDRAIL_RESPONSE_FIELD: Final = "litellm_batch_guardrail"
@@ -1569,10 +1383,6 @@ OpenAIImageEditOptionalParams = Literal[
 
 def _as_json_object(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, dict) else None
-
-
-def _as_json_array(value: object) -> Sequence[object] | None:
-    return value if isinstance(value, list) else None
 
 
 class OpenAIChatCompletionLogprobsContentTopLogprobs(TypedDict, total=False):

@@ -8,7 +8,9 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
@@ -34,7 +36,7 @@ from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_h
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 _OPENAI_DEFAULT_API_BASE: Final = "https://api.openai.com/v1"
 _REASONING_OBJECT_KEYS: Final = ("reasoning_effort", "reasoning")

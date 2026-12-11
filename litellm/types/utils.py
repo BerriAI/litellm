@@ -120,7 +120,7 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import FineTuningJob as FineTuningJob
     from litellm.types.llms.openai import ResponsesAPIResponse as ResponsesAPIResponse
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 
 def _nested_selector(

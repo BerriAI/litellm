@@ -15,8 +15,8 @@ if TYPE_CHECKING:
     from litellm.types.decisions import DecisionsCallParams
     from litellm.types.extraction import ExtractionCallParams
 
-    DECISIONS_CALL_PARAMS: Final[TypeAdapter[DecisionsCallParams]]
-    EXTRACTION_CALL_PARAMS: Final[TypeAdapter[ExtractionCallParams]]
+    DECISIONS_CALL_PARAMS: TypeAdapter[DecisionsCallParams]
+    EXTRACTION_CALL_PARAMS: TypeAdapter[ExtractionCallParams]
 
 OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 

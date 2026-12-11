@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Final, Literal
 
 from openai.types.fine_tuning.fine_tuning_job import FineTuningJob
 from pydantic import ConfigDict
@@ -51,8 +51,12 @@ class LiteLLMFineTuningJobCreate(FineTuningJobCreate):
     model_config = ConfigDict(extra="allow")  # This allows the model to accept additional fields
 
 
+def _as_json_object(value: object) -> dict[str, object] | None:  # mutable-ok: the caller's own dict is kept
+    return value if isinstance(value, dict) else None
+
+
 class LiteLLMFineTuningJob(FineTuningJob):
-    _hidden_params: dict = {}
+    _hidden_params: dict[str, object] = {}
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -62,12 +66,19 @@ class LiteLLMFineTuningJob(FineTuningJob):
     def hidden_params(self, hidden_params: dict[str, object]) -> None:  # mutable-ok: API requires mutation
         self._hidden_params = hidden_params
 
-    seed: int | None = None
+    seed: int | None = None  # pyright: ignore[reportIncompatibleVariableOverride]  # providers other than OpenAI return no seed
 
-    def __init__(self, **kwargs) -> None:
-        if "error" in kwargs and kwargs["error"] is not None:
-            # check if error is all None - if so, set error to None
-            if all(value is None for value in kwargs["error"].values()):
-                kwargs["error"] = None
-        super().__init__(**kwargs)
-        self._hidden_params = kwargs.get("_hidden_params", {})
+    def __init__(self, **kwargs: object) -> None:
+        error: Final = _as_json_object(kwargs.get("error"))
+        every_error_field_is_unset: Final = error is not None and all(value is None for value in error.values())
+        fields: Final = {**kwargs, "error": None} if every_error_field_is_unset else kwargs
+        super().__init__(**fields)  # pyright: ignore[reportArgumentType]  # pydantic validates the caller's fields
+        self._hidden_params = _as_json_object(kwargs.get("_hidden_params")) or {}
+
+
+__all__ = [
+    "FineTuningJobCreate",
+    "Hyperparameters",
+    "LiteLLMFineTuningJob",
+    "LiteLLMFineTuningJobCreate",
+]

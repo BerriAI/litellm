@@ -28,7 +28,6 @@ from litellm._logging import verbose_logger
 from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import as_object_list as as_object_list
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
-from litellm.litellm_core_utils.env_flags import _LAX_BOOL as _LAX_BOOL
 from litellm.litellm_core_utils.env_flags import DROP_PARAMS_ENV_VAR as DROP_PARAMS_ENV_VAR
 from litellm.litellm_core_utils.env_flags import drop_params_env_flag as drop_params_env_flag
 from litellm.litellm_core_utils.env_flags import env_flag as env_flag

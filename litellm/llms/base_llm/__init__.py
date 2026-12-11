@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from litellm._lazy_imports import lazy_names, resolve_lazy_attribute
@@ -27,5 +28,5 @@ def __getattr__(name: str) -> object:
     return resolve_lazy_attribute(__name__, name)
 
 
-def __dir__() -> list[str]:
+def __dir__() -> Sequence[str]:
     return sorted(set(globals()) | lazy_names(__name__))

@@ -46,12 +46,14 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import assert_never, overload
 
 import litellm
-from litellm._providers import BoundProviders, provider_names
+from litellm._providers import BoundProviders, provider_attribute
 
 if TYPE_CHECKING:
     from litellm import _providers
+
+    encoding: "Tokenizer"
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 # client must be imported from litellm as it's a decorator used at function definition time
 from litellm import client
@@ -10411,6 +10413,4 @@ def __getattr__(name: str) -> object:
         global _encoding_cache
         _encoding_cache = _encoding
         return _encoding
-    if name in provider_names():
-        return getattr(_providers, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return provider_attribute(name)

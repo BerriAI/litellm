@@ -31,10 +31,10 @@ if TYPE_CHECKING:
     import litellm.llms.bedrock.common_utils as _lazy
     from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter as BedrockTokenCounter
     from litellm.types.llms.bedrock import BedrockCreateBatchRequest
-else:
-    _lazy = sys.modules[__name__]
 
     from .base_aws_llm import BaseAWSLLM
+else:
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError

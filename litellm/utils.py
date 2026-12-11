@@ -171,7 +171,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig as BaseSkillsAPIConfig
     from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 _CachingHandlerResponse = None
 _LLMCachingHandler = None
@@ -9321,7 +9321,7 @@ def validate_environment(
 
 
 def acreate(*args: object, **kwargs: object):  ## Thin client to handle the acreate langchain call
-    return litellm.acompletion(*args, **kwargs)
+    return litellm.acompletion(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards the caller's keyword arguments unchanged
 
 
 def valid_model(model: str):

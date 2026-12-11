@@ -676,7 +676,6 @@ _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "RouterWeights",
             "RoutingStrategyName",
             "SPECIAL_MODEL_INFO_PARAMS",
-            "StrictInt",
             "TYPE_CHECKING",
             "VALID_LITELLM_ENVIRONMENTS",
             "arerank",
@@ -685,6 +684,7 @@ _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "together_rerank",
         ),
         **_from("litellm.rerank_api.rerank_utils", "get_optional_rerank_params"),
+        **_from("pydantic", "StrictInt"),
         **_from(
             "litellm.responses.bridge_check",
             "bridge_reasoning_effort",
@@ -1279,6 +1279,7 @@ _LITELLM_EXPORTS: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
 
 LAZY_MODULES: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
     {
+        "litellm.types.router": MappingProxyType({"datetime": "datetime", "re": "re"}),
         "litellm": MappingProxyType(
             {
                 "additional_logging_utils": "litellm.integrations.additional_logging_utils",
@@ -2678,6 +2679,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         ),
         "litellm.types.llms.openai": MappingProxyType(
             {
+                "ResponseText": ("litellm.types.llms.openai_responses", "ResponseText"),
                 **_OPENAI_ASSISTANTS_SDK_TYPES,
                 **_OPENAI_RESPONSES_TYPES,
                 "FineTuningJob": ("openai.types.fine_tuning.fine_tuning_job", "FineTuningJob"),
@@ -2725,6 +2727,28 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
         "litellm.types.router": MappingProxyType(
             {
                 "_AdminApiKeySecretReference": ("litellm.types.utils", "AdminApiKeySecretReference"),
+                "Container": ("collections.abc", "Container"),
+                "ClassVar": ("typing", "ClassVar"),
+                "ZoneInfo": ("zoneinfo", "ZoneInfo"),
+                "ZoneInfoNotFoundError": ("zoneinfo", "ZoneInfoNotFoundError"),
+                "BeforeValidator": ("pydantic", "BeforeValidator"),
+                "StrictInt": ("pydantic", "StrictInt"),
+                "TypeAdapter": ("pydantic", "TypeAdapter"),
+                "ValidationError": ("pydantic", "ValidationError"),
+                "ValidationInfo": ("pydantic", "ValidationInfo"),
+                "ValidatorFunctionWrapHandler": ("pydantic", "ValidatorFunctionWrapHandler"),
+                "WrapValidator": ("pydantic", "WrapValidator"),
+                "verbose_logger": ("litellm._logging", "verbose_logger"),
+                "uuid": ("litellm._uuid", "uuid"),
+                "CompletionTimeout": ("litellm.litellm_core_utils.completion_timeout", "CompletionTimeout"),
+                "normalize_drop_params": ("litellm.litellm_core_utils.core_helpers", "normalize_drop_params"),
+                "validate_provider_affinity_header_name": (
+                    "litellm.litellm_core_utils.provider_affinity",
+                    "validate_provider_affinity_header_name",
+                ),
+                "AwsSessionTag": ("litellm.types.llms.bedrock", "AwsSessionTag"),
+                "CooldownDeploymentInfo": ("litellm.types.utils", "CooldownDeploymentInfo"),
+                "CustomPricingLiteLLMParams": ("litellm.types.utils", "CustomPricingLiteLLMParams"),
                 "_OIDC_SECRET_REFERENCE_PREFIX": ("litellm.types.utils", "OIDC_SECRET_REFERENCE_PREFIX"),
             }
         ),

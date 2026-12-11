@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from litellm.caching.redis_semantic_cache import RedisSemanticCache as RedisSemanticCache
     from litellm.caching.s3_cache import S3Cache as S3Cache
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)

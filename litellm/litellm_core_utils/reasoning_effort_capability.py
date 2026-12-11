@@ -32,7 +32,9 @@ from typing import TYPE_CHECKING, Final, TypeAlias, get_args
 import litellm
 from litellm._logging import verbose_logger
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.reasoning_effort_strength import (
@@ -49,7 +51,7 @@ from litellm.utils import catalog_with_runtime_registrations
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 RequestedReasoningEffort: TypeAlias = str | Mapping[str, object] | None
 

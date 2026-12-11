@@ -17,6 +17,19 @@ external = [
 ]
 
 [lint.per-file-ignores]
+# PLC0414: `from x import y as y` is how these modules keep serving a name that moved to another module.
+"litellm/caching/caching.py" = ["PLC0414"]
+"litellm/exceptions.py" = ["PLC0414"]
+"litellm/integrations/custom_logger.py" = ["PLC0414"]
+"litellm/litellm_core_utils/core_helpers.py" = ["PLC0414"]
+"litellm/llms/azure/common_utils.py" = ["PLC0414"]
+"litellm/llms/azure_ai/common_utils.py" = ["PLC0414"]
+"litellm/llms/base_llm/guardrail_translation/utils.py" = ["PLC0414"]
+"litellm/llms/bedrock/common_utils.py" = ["PLC0414"]
+"litellm/llms/custom_httpx/llm_http_handler.py" = ["PLC0414"]
+"litellm/types/guardrails.py" = ["PLC0414"]
+"litellm/types/llms/openai.py" = ["PLC0414"]
+"litellm/types/utils.py" = ["PLC0414"]
 # ANN401 (explicit `Any` disallowed) has no per-line/function-level ignore mechanism
 # in ruff, only file-level. These two files each have a handful of parameters that
 # are genuinely heterogeneous with no fitting concrete type: a response object that
@@ -24,8 +37,8 @@ external = [
 # return a different shape), and *args/**kwargs forwarded verbatim with no fixed
 # shape. Tried the closest existing union (CostResponseTypes) first; basedpyright
 # caught a real mismatch, confirming Any is correct here, not a shortcut.
-"litellm/litellm_core_utils/litellm_logging.py" = ["ANN401"]
-"litellm/utils.py" = ["ANN401"]
+"litellm/litellm_core_utils/litellm_logging.py" = ["ANN401", "PLC0414"]
+"litellm/utils.py" = ["ANN401", "PLC0414"]
 # `**kwargs` forwards verbatim to CustomGuardrail.__init__, whose param list is wide and
 # grows over time; typing it concretely (`object`) broke that forwarding call outright —
 # basedpyright turned every named param into a reportArgumentType error. Any is correct here.

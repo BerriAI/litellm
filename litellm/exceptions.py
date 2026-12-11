@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     import litellm.exceptions as _lazy
     from litellm.types.vector_stores import VectorStoreSearchFailure as VectorStoreSearchFailure
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 
 class RateLimitErrorCategory(str, enum.Enum):

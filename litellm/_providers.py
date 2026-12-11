@@ -3,8 +3,6 @@ module is imported the first time the name is read, as in `_providers.anthropic_
 
 A provider whose code is not installed raises `ProviderNotInstalledError` when it is first read."""
 
-import importlib
-import importlib.util
 import sys
 import threading
 from collections.abc import Mapping
@@ -12,195 +10,174 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._lazy_imports import BoundAttributes
-from litellm._provider_install import ProviderNotInstalledError as ProviderNotInstalledError
-from litellm._provider_install import import_provider_module as import_provider_module
-from litellm._provider_install import provider_of as provider_of
+from litellm._provider_install import ProviderNotInstalledError, import_provider_module, provider_of
 
 if TYPE_CHECKING:
-    from litellm.llms.anthropic.chat import AnthropicChatCompletion as AnthropicChatCompletion
-    from litellm.llms.anthropic.common_utils import AnthropicModelInfo as AnthropicModelInfo
+    from litellm.llms.anthropic.chat import AnthropicChatCompletion
     from litellm.llms.anthropic.common_utils import (
-        anthropic_server_tool_call_params as anthropic_server_tool_call_params,
+        AnthropicModelInfo,
+        anthropic_server_tool_call_params,
+        anthropic_server_tool_calls,
+        is_claude_tool_target,
+        merge_anthropic_beta_headers,
+        supports_anthropic_cache_control,
+        validated_object_mapping,
     )
-    from litellm.llms.anthropic.common_utils import anthropic_server_tool_calls as anthropic_server_tool_calls
-    from litellm.llms.anthropic.common_utils import is_claude_tool_target as is_claude_tool_target
-    from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers as merge_anthropic_beta_headers
-    from litellm.llms.anthropic.common_utils import supports_anthropic_cache_control as supports_anthropic_cache_control
-    from litellm.llms.anthropic.common_utils import validated_object_mapping as validated_object_mapping
-    from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason as anthropic_stop_reason
-    from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text as openai_chat_refusal_text
-    from litellm.llms.azure.audio_transcriptions import AzureAudioTranscription as AzureAudioTranscription
-    from litellm.llms.azure.azure import AzureChatCompletion as AzureChatCompletion
-    from litellm.llms.azure.azure import check_dynamic_azure_params as check_dynamic_azure_params
-    from litellm.llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion as AzureOpenAIO1ChatCompletion
-    from litellm.llms.azure.common_utils import default_azure_api_version as default_azure_api_version
+    from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
+    from litellm.llms.azure.audio_transcriptions import AzureAudioTranscription
+    from litellm.llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
+    from litellm.llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
     from litellm.llms.azure.common_utils import (
-        has_explicit_azure_entra_credentials as has_explicit_azure_entra_credentials,
+        default_azure_api_version,
+        has_explicit_azure_entra_credentials,
+        resolve_azure_api_key,
+        uses_azure_entra_id_auth,
     )
-    from litellm.llms.azure.common_utils import resolve_azure_api_key as resolve_azure_api_key
-    from litellm.llms.azure.common_utils import uses_azure_entra_id_auth as uses_azure_entra_id_auth
-    from litellm.llms.azure.completion.handler import AzureTextCompletion as AzureTextCompletion
-    from litellm.llms.azure_ai.anthropic.handler import AzureAnthropicChatCompletion as AzureAnthropicChatCompletion
+    from litellm.llms.azure.completion.handler import AzureTextCompletion
+    from litellm.llms.azure_ai.anthropic.handler import AzureAnthropicChatCompletion
     from litellm.llms.azure_ai.anthropic.transformation import (
-        azure_anthropic_messages_url as azure_anthropic_messages_url,
+        azure_anthropic_messages_url,
     )
-    from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config as AzureAIGPT5Config
-    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig as AzureAIStudioConfig
+    from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
     from litellm.llms.azure_ai.common_utils import (
-        AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY as AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY,
+        AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY,
+        azure_ai_supports_native_responses,
+        foundry_chat_rejects_function_tools_while_reasoning,
+        is_foundry_project_agent,
     )
-    from litellm.llms.azure_ai.common_utils import (
-        azure_ai_supports_native_responses as azure_ai_supports_native_responses,
-    )
-    from litellm.llms.azure_ai.common_utils import (
-        foundry_chat_rejects_function_tools_while_reasoning as foundry_chat_rejects_function_tools_while_reasoning,
-    )
-    from litellm.llms.azure_ai.common_utils import is_foundry_project_agent as is_foundry_project_agent
-    from litellm.llms.azure_ai.embed import AzureAIEmbedding as AzureAIEmbedding
-    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM as BaseAWSLLM
-    from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS as SignsRequestsWithAWS
-    from litellm.llms.bedrock.base_aws_llm import run_aws_signing as run_aws_signing
-    from litellm.llms.bedrock.base_aws_llm import run_off_loop_if_aws as run_off_loop_if_aws
+    from litellm.llms.azure_ai.embed import AzureAIEmbedding
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS, run_aws_signing, run_off_loop_if_aws
     from litellm.llms.bedrock.batches.transformation import (
-        titan_embedding_usage_from_batch_output as titan_embedding_usage_from_batch_output,
+        titan_embedding_usage_from_batch_output,
     )
-    from litellm.llms.bedrock.chat import BedrockConverseLLM as BedrockConverseLLM
-    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig as AmazonConverseConfig
+    from litellm.llms.bedrock.chat import BedrockConverseLLM
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeConfig as AmazonAnthropicClaudeConfig,
+        AmazonAnthropicClaudeConfig,
     )
-    from litellm.llms.bedrock.chat.native_output_fallback import NativeOutputAttemptResult as NativeOutputAttemptResult
     from litellm.llms.bedrock.chat.native_output_fallback import (
-        call_with_native_output_fallback as call_with_native_output_fallback,
+        NativeOutputAttemptResult,
+        call_with_native_output_fallback,
     )
     from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import (
-        call_with_unresolved_arn_thinking_hint as call_with_unresolved_arn_thinking_hint,
-    )
-    from litellm.llms.bedrock.common_utils import BedrockError as BedrockError
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo as BedrockModelInfo
-    from litellm.llms.bedrock.common_utils import NativeOutputFallback as NativeOutputFallback
-    from litellm.llms.bedrock.common_utils import (
-        bedrock_declared_cache_point_support as bedrock_declared_cache_point_support,
+        call_with_unresolved_arn_thinking_hint,
     )
     from litellm.llms.bedrock.common_utils import (
-        bedrock_model_reaches_converse_by_default as bedrock_model_reaches_converse_by_default,
+        BedrockError,
+        BedrockModelInfo,
+        NativeOutputFallback,
+        bedrock_declared_cache_point_support,
+        bedrock_model_reaches_converse_by_default,
+        bedrock_price_region,
+        bedrock_route_for_request,
+        bedrock_served_endpoint,
+        bedrock_strict_tools_fallback,
+        deployment_model_info,
+        for_bedrock_json_tool_retry,
+        is_bedrock_service_tier_rejection,
+        without_bedrock_route_prefix,
     )
-    from litellm.llms.bedrock.common_utils import bedrock_price_region as bedrock_price_region
-    from litellm.llms.bedrock.common_utils import bedrock_route_for_request as bedrock_route_for_request
-    from litellm.llms.bedrock.common_utils import bedrock_served_endpoint as bedrock_served_endpoint
-    from litellm.llms.bedrock.common_utils import bedrock_strict_tools_fallback as bedrock_strict_tools_fallback
-    from litellm.llms.bedrock.common_utils import deployment_model_info as deployment_model_info
-    from litellm.llms.bedrock.common_utils import for_bedrock_json_tool_retry as for_bedrock_json_tool_retry
-    from litellm.llms.bedrock.common_utils import is_bedrock_service_tier_rejection as is_bedrock_service_tier_rejection
-    from litellm.llms.bedrock.common_utils import without_bedrock_route_prefix as without_bedrock_route_prefix
-    from litellm.llms.bedrock.embed.embedding import BedrockEmbedding as BedrockEmbedding
-    from litellm.llms.bedrock.image_edit.handler import BedrockImageEdit as BedrockImageEdit
-    from litellm.llms.bedrock.image_generation.image_handler import BedrockImageGeneration as BedrockImageGeneration
+    from litellm.llms.bedrock.embed.embedding import BedrockEmbedding
+    from litellm.llms.bedrock.image_edit.handler import BedrockImageEdit
+    from litellm.llms.bedrock.image_generation.image_handler import BedrockImageGeneration
     from litellm.llms.bedrock_mantle.chat.claude_transformation import (
-        bedrock_mantle_chat_config as bedrock_mantle_chat_config,
+        bedrock_mantle_chat_config,
     )
-    from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error as raise_bigmodel_business_error
-    from litellm.llms.bytez.chat.transformation import BytezChatConfig as BytezChatConfig
-    from litellm.llms.clarifai.chat.transformation import ClarifaiConfig as ClarifaiConfig
-    from litellm.llms.codestral.completion.handler import CodestralTextCompletion as CodestralTextCompletion
-    from litellm.llms.cohere.common_utils import CohereModelInfo as CohereModelInfo
+    from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
+    from litellm.llms.bytez.chat.transformation import BytezChatConfig
+    from litellm.llms.clarifai.chat.transformation import ClarifaiConfig
+    from litellm.llms.codestral.completion.handler import CodestralTextCompletion
+    from litellm.llms.cohere.common_utils import CohereModelInfo
     from litellm.llms.cohere.embed import handler as cohere_embed
-    from litellm.llms.databricks.common_utils import DatabricksBase as DatabricksBase
-    from litellm.llms.databricks.embed.handler import DatabricksEmbeddingHandler as DatabricksEmbeddingHandler
-    from litellm.llms.deprecated_providers import aleph_alpha as aleph_alpha
-    from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model as get_fireworks_served_model
-    from litellm.llms.gdc.chat.transformation import GDCGeminiConfig as GDCGeminiConfig
-    from litellm.llms.gemini.common_utils import get_api_key_from_env as get_api_key_from_env
-    from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache as chat_usage_with_copilot_cache
-    from litellm.llms.groq.chat.handler import GroqChatCompletion as GroqChatCompletion
-    from litellm.llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
-    from litellm.llms.huggingface.embedding.handler import HuggingFaceEmbedding as HuggingFaceEmbedding
-    from litellm.llms.lemonade.chat.transformation import LemonadeChatConfig as LemonadeChatConfig
-    from litellm.llms.minimax.common_utils import minimax_safety_error as minimax_safety_error
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+    from litellm.llms.databricks.common_utils import DatabricksBase
+    from litellm.llms.databricks.embed.handler import DatabricksEmbeddingHandler
+    from litellm.llms.deprecated_providers import aleph_alpha
+    from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
+    from litellm.llms.gdc.chat.transformation import GDCGeminiConfig
+    from litellm.llms.gemini.common_utils import get_api_key_from_env
+    from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
+    from litellm.llms.groq.chat.handler import GroqChatCompletion
+    from litellm.llms.heroku.chat.transformation import HerokuChatConfig
+    from litellm.llms.huggingface.embedding.handler import HuggingFaceEmbedding
+    from litellm.llms.lemonade.chat.transformation import LemonadeChatConfig
+    from litellm.llms.minimax.common_utils import minimax_safety_error
     from litellm.llms.nlp_cloud.chat.handler import completion as nlp_cloud_chat_completion
     from litellm.llms.nvidia_riva.audio_transcription.handler import (
-        NvidiaRivaAudioTranscription as NvidiaRivaAudioTranscription,
+        NvidiaRivaAudioTranscription,
     )
     from litellm.llms.nvidia_riva.audio_transcription.transformation import (
-        NvidiaRivaAudioTranscriptionConfig as NvidiaRivaAudioTranscriptionConfig,
+        NvidiaRivaAudioTranscriptionConfig,
     )
-    from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer as OllamaResponseIdNormalizer
+    from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
     from litellm.llms.ollama.completion import handler as ollama
-    from litellm.llms.oobabooga.chat import oobabooga as oobabooga
+    from litellm.llms.oobabooga.chat import oobabooga
     from litellm.llms.openai.chat.gpt_reasoning_transformation import (
-        DeferredReasoningDropWarnings as DeferredReasoningDropWarnings,
+        DeferredReasoningDropWarnings,
+        OpenAIGPT5Config,
     )
-    from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config as OpenAIGPT5Config
-    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig as OpenAIGPTConfig
-    from litellm.llms.openai.common_utils import OpenAIRejectedResendError as OpenAIRejectedResendError
-    from litellm.llms.openai.common_utils import get_openai_credentials as get_openai_credentials
-    from litellm.llms.openai.completion.handler import OpenAITextCompletion as OpenAITextCompletion
-    from litellm.llms.openai.data_residency import infer_openai_data_residency as infer_openai_data_residency
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+    from litellm.llms.openai.common_utils import OpenAIRejectedResendError, get_openai_credentials
+    from litellm.llms.openai.completion.handler import OpenAITextCompletion
+    from litellm.llms.openai.data_residency import infer_openai_data_residency
     from litellm.llms.openai.image_variations.handler import (
-        OpenAIImageVariationsHandler as OpenAIImageVariationsHandler,
+        OpenAIImageVariationsHandler,
     )
-    from litellm.llms.openai.openai import OpenAIChatCompletion as OpenAIChatCompletion
-    from litellm.llms.openai.transcriptions.handler import OpenAIAudioTranscription as OpenAIAudioTranscription
-    from litellm.llms.openai.workload_identity import build_openai_client as build_openai_client
-    from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler as OpenAILikeChatHandler
-    from litellm.llms.openai_like.common_utils import missing_json_provider_key_error as missing_json_provider_key_error
-    from litellm.llms.openai_like.common_utils import with_canonical_authorization as with_canonical_authorization
-    from litellm.llms.openai_like.embedding.handler import OpenAILikeEmbeddingHandler as OpenAILikeEmbeddingHandler
-    from litellm.llms.openai_like.json_loader import JSONProviderRegistry as JSONProviderRegistry
-    from litellm.llms.opencode.common_utils import is_opencode_api_base as is_opencode_api_base
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+    from litellm.llms.openai.transcriptions.handler import OpenAIAudioTranscription
+    from litellm.llms.openai.workload_identity import build_openai_client
+    from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler
+    from litellm.llms.openai_like.common_utils import missing_json_provider_key_error, with_canonical_authorization
+    from litellm.llms.openai_like.embedding.handler import OpenAILikeEmbeddingHandler
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+    from litellm.llms.opencode.common_utils import is_opencode_api_base
     from litellm.llms.openrouter.chat.transformation import (
-        openrouter_model_supports_cache_control as openrouter_model_supports_cache_control,
+        openrouter_model_supports_cache_control,
     )
-    from litellm.llms.ovhcloud.chat.transformation import OVHCloudChatConfig as OVHCloudChatConfig
+    from litellm.llms.ovhcloud.chat.transformation import OVHCloudChatConfig
     from litellm.llms.petals.completion import handler as petals_handler
-    from litellm.llms.predibase.chat.handler import PredibaseChatCompletion as PredibaseChatCompletion
+    from litellm.llms.predibase.chat.handler import PredibaseChatCompletion
     from litellm.llms.replicate.chat.handler import completion as replicate_chat_completion
-    from litellm.llms.sagemaker.chat.handler import SagemakerChatHandler as SagemakerChatHandler
-    from litellm.llms.sagemaker.completion.handler import SagemakerLLM as SagemakerLLM
-    from litellm.llms.sap.chat.handler import GenAIHubOrchestration as GenAIHubOrchestration
-    from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model as is_snowflake_claude_model
-    from litellm.llms.vertex_ai import vertex_ai_non_gemini as vertex_ai_non_gemini
+    from litellm.llms.sagemaker.chat.handler import SagemakerChatHandler
+    from litellm.llms.sagemaker.completion.handler import SagemakerLLM
+    from litellm.llms.sap.chat.handler import GenAIHubOrchestration
+    from litellm.llms.snowflake.chat.transformation import is_snowflake_claude_model
+    from litellm.llms.vertex_ai import vertex_ai_non_gemini
     from litellm.llms.vertex_ai.batches.transformation import (
-        is_native_vertex_batch_output_row as is_native_vertex_batch_output_row,
-    )
-    from litellm.llms.vertex_ai.batches.transformation import (
-        native_vertex_batch_row_model as native_vertex_batch_row_model,
-    )
-    from litellm.llms.vertex_ai.batches.transformation import (
-        native_vertex_batch_row_stats as native_vertex_batch_row_stats,
-    )
-    from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute as VertexAIModelRoute
-    from litellm.llms.vertex_ai.common_utils import get_vertex_ai_model_route as get_vertex_ai_model_route
-    from litellm.llms.vertex_ai.common_utils import (
-        redact_vertex_ai_metadata_from_litellm_params as redact_vertex_ai_metadata_from_litellm_params,
+        is_native_vertex_batch_output_row,
+        native_vertex_batch_row_model,
+        native_vertex_batch_row_stats,
     )
     from litellm.llms.vertex_ai.common_utils import (
-        redact_vertex_ai_metadata_from_logged_object as redact_vertex_ai_metadata_from_logged_object,
+        VertexAIModelRoute,
+        get_vertex_ai_model_route,
+        redact_vertex_ai_metadata_from_litellm_params,
+        redact_vertex_ai_metadata_from_logged_object,
     )
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-        VertexGeminiConfig as VertexGeminiConfig,
+        VertexGeminiConfig,
+        VertexLLM,
     )
-    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM as VertexLLM
     from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_handler import (
-        GoogleBatchEmbeddings as GoogleBatchEmbeddings,
+        GoogleBatchEmbeddings,
     )
     from litellm.llms.vertex_ai.image_generation.image_generation_handler import (
-        VertexImageGeneration as VertexImageGeneration,
+        VertexImageGeneration,
     )
     from litellm.llms.vertex_ai.multimodal_embeddings.embedding_handler import (
-        VertexMultimodalEmbedding as VertexMultimodalEmbedding,
+        VertexMultimodalEmbedding,
     )
-    from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header as is_vertex_labels_header
-    from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model as is_vertex_muse_model
-    from litellm.llms.vertex_ai.vertex_ai_partner_models.main import VertexAIPartnerModels as VertexAIPartnerModels
-    from litellm.llms.vertex_ai.vertex_embeddings.embedding_handler import VertexEmbedding as VertexEmbedding
-    from litellm.llms.vertex_ai.vertex_gemma_models.main import VertexAIGemmaModels as VertexAIGemmaModels
-    from litellm.llms.vertex_ai.vertex_model_garden.main import VertexAIModelGardenModels as VertexAIModelGardenModels
+    from litellm.llms.vertex_ai.request_labels import is_vertex_labels_header
+    from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
+    from litellm.llms.vertex_ai.vertex_ai_partner_models.main import VertexAIPartnerModels
+    from litellm.llms.vertex_ai.vertex_embeddings.embedding_handler import VertexEmbedding
+    from litellm.llms.vertex_ai.vertex_gemma_models.main import VertexAIGemmaModels
+    from litellm.llms.vertex_ai.vertex_model_garden.main import VertexAIModelGardenModels
     from litellm.llms.vllm.completion import handler as vllm_handler
-    from litellm.llms.watsonx.chat.handler import WatsonXChatHandler as WatsonXChatHandler
-    from litellm.llms.watsonx.common_utils import IBMWatsonXMixin as IBMWatsonXMixin
+    from litellm.llms.watsonx.chat.handler import WatsonXChatHandler
+    from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
     from litellm.responses.litellm_completion_transformation.transformation import (
-        LiteLLMCompletionResponsesConfig as LiteLLMCompletionResponsesConfig,
+        LiteLLMCompletionResponsesConfig,
     )
 
     anthropic_chat_completions: AnthropicChatCompletion
@@ -244,6 +221,9 @@ if TYPE_CHECKING:
     vertex_multimodal_embedding: VertexMultimodalEmbedding
     vertex_partner_models_chat_completion: VertexAIPartnerModels
     watsonx_chat_completion: WatsonXChatHandler
+
+    base_llm_http_handler: BaseLLMHTTPHandler
+
 
 PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
@@ -532,7 +512,8 @@ def _load(name: str) -> object:
     module: Final = import_provider_module(module_path)
     if not hasattr(module, attribute):
         return _keep(name, import_provider_module(f"{module_path}.{attribute}"))
-    return _keep(name, getattr(module, attribute))
+    value: Final[object] = getattr(module, attribute)
+    return _keep(name, value)
 
 
 def _keep(name: str, value: object) -> object:
@@ -563,3 +544,144 @@ def provider_attribute(name: str) -> object:
 
 def provider_names() -> frozenset[str]:
     return frozenset(PROVIDER_ATTRIBUTES) | frozenset(PROVIDER_INSTANCES)
+
+
+__all__ = [
+    "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY",
+    "PROVIDER_ATTRIBUTES",
+    "PROVIDER_INSTANCES",
+    "AmazonAnthropicClaudeConfig",
+    "AmazonConverseConfig",
+    "AnthropicChatCompletion",
+    "AnthropicModelInfo",
+    "AzureAIEmbedding",
+    "AzureAIGPT5Config",
+    "AzureAIStudioConfig",
+    "AzureAnthropicChatCompletion",
+    "AzureAudioTranscription",
+    "AzureChatCompletion",
+    "AzureOpenAIO1ChatCompletion",
+    "AzureTextCompletion",
+    "BaseAWSLLM",
+    "BedrockConverseLLM",
+    "BedrockEmbedding",
+    "BedrockError",
+    "BedrockImageEdit",
+    "BedrockImageGeneration",
+    "BedrockModelInfo",
+    "BoundProviders",
+    "BytezChatConfig",
+    "ClarifaiConfig",
+    "CodestralTextCompletion",
+    "CohereModelInfo",
+    "DatabricksBase",
+    "DatabricksEmbeddingHandler",
+    "DeferredReasoningDropWarnings",
+    "GDCGeminiConfig",
+    "GenAIHubOrchestration",
+    "GoogleBatchEmbeddings",
+    "GroqChatCompletion",
+    "HerokuChatConfig",
+    "HuggingFaceEmbedding",
+    "IBMWatsonXMixin",
+    "JSONProviderRegistry",
+    "LemonadeChatConfig",
+    "LiteLLMCompletionResponsesConfig",
+    "NativeOutputAttemptResult",
+    "NativeOutputFallback",
+    "NvidiaRivaAudioTranscription",
+    "NvidiaRivaAudioTranscriptionConfig",
+    "OVHCloudChatConfig",
+    "OllamaResponseIdNormalizer",
+    "OpenAIAudioTranscription",
+    "OpenAIChatCompletion",
+    "OpenAIGPT5Config",
+    "OpenAIGPTConfig",
+    "OpenAIImageVariationsHandler",
+    "OpenAILikeChatHandler",
+    "OpenAILikeEmbeddingHandler",
+    "OpenAIRejectedResendError",
+    "OpenAITextCompletion",
+    "PredibaseChatCompletion",
+    "ProviderNotInstalledError",
+    "SagemakerChatHandler",
+    "SagemakerLLM",
+    "SignsRequestsWithAWS",
+    "VertexAIGemmaModels",
+    "VertexAIModelGardenModels",
+    "VertexAIModelRoute",
+    "VertexAIPartnerModels",
+    "VertexEmbedding",
+    "VertexGeminiConfig",
+    "VertexImageGeneration",
+    "VertexLLM",
+    "VertexMultimodalEmbedding",
+    "WatsonXChatHandler",
+    "aleph_alpha",
+    "anthropic_server_tool_call_params",
+    "anthropic_server_tool_calls",
+    "anthropic_stop_reason",
+    "azure_ai_supports_native_responses",
+    "azure_anthropic_messages_url",
+    "bedrock_declared_cache_point_support",
+    "bedrock_mantle_chat_config",
+    "bedrock_model_reaches_converse_by_default",
+    "bedrock_price_region",
+    "bedrock_route_for_request",
+    "bedrock_served_endpoint",
+    "bedrock_strict_tools_fallback",
+    "build_openai_client",
+    "call_with_native_output_fallback",
+    "call_with_unresolved_arn_thinking_hint",
+    "chat_usage_with_copilot_cache",
+    "check_dynamic_azure_params",
+    "cohere_embed",
+    "default_azure_api_version",
+    "deployment_model_info",
+    "for_bedrock_json_tool_retry",
+    "foundry_chat_rejects_function_tools_while_reasoning",
+    "get_api_key_from_env",
+    "get_fireworks_served_model",
+    "get_openai_credentials",
+    "get_vertex_ai_model_route",
+    "has_explicit_azure_entra_credentials",
+    "import_provider_module",
+    "infer_openai_data_residency",
+    "is_bedrock_service_tier_rejection",
+    "is_claude_tool_target",
+    "is_foundry_project_agent",
+    "is_native_vertex_batch_output_row",
+    "is_opencode_api_base",
+    "is_snowflake_claude_model",
+    "is_vertex_labels_header",
+    "is_vertex_muse_model",
+    "merge_anthropic_beta_headers",
+    "minimax_safety_error",
+    "missing_json_provider_key_error",
+    "native_vertex_batch_row_model",
+    "native_vertex_batch_row_stats",
+    "nlp_cloud_chat_completion",
+    "ollama",
+    "oobabooga",
+    "openai_chat_refusal_text",
+    "openrouter_model_supports_cache_control",
+    "petals_handler",
+    "provider_attribute",
+    "provider_names",
+    "provider_of",
+    "raise_bigmodel_business_error",
+    "redact_vertex_ai_metadata_from_litellm_params",
+    "redact_vertex_ai_metadata_from_logged_object",
+    "replicate_chat_completion",
+    "resolve_azure_api_key",
+    "run_aws_signing",
+    "run_off_loop_if_aws",
+    "supports_anthropic_cache_control",
+    "titan_embedding_usage_from_batch_output",
+    "uses_azure_entra_id_auth",
+    "validated_object_mapping",
+    "vertex_ai_non_gemini",
+    "vllm_handler",
+    "with_canonical_authorization",
+    "without_bedrock_route_prefix",
+]

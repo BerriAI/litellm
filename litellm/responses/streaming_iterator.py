@@ -34,7 +34,9 @@ from typing_extensions import TypeIs
 
 import litellm
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_MAX_STREAMING_DURATION_SECONDS,
@@ -111,7 +113,7 @@ from litellm.utils import async_post_call_success_deployment_hook, responses_inp
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler

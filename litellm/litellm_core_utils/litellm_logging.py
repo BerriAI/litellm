@@ -318,7 +318,7 @@ if TYPE_CHECKING:
     from litellm.types.llms.vertex_ai import GenerateContentResponseBody as GenerateContentResponseBody
     from litellm.types.llms.vertex_ai import UsageMetadata as UsageMetadata
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from litellm import _logging_integrations as _integrations
@@ -328,7 +328,8 @@ else:
 
 def __getattr__(name: str) -> object:
     if name in INTEGRATION_ATTRIBUTES:
-        return getattr(_integrations, name)
+        integration: Final[object] = getattr(_integrations, name)
+        return integration
     if name in lazy_names(__name__):
         return resolve_lazy_attribute(__name__, name)
     return provider_attribute(name)
@@ -337,7 +338,7 @@ def __getattr__(name: str) -> object:
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult, EmbeddedResource, ImageContent, TextContent

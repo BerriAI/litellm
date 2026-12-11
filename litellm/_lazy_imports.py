@@ -1,9 +1,9 @@
 """Resolve the attributes of the modules in `LAZY_ATTRIBUTES` and `LAZY_MODULES` that are imported on first access."""
 
-import importlib
 import importlib.util
 import sys
 from collections.abc import Callable, Mapping
+from itertools import chain
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final
 
@@ -192,12 +192,12 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
 
 def lazy_names(module_name: str) -> frozenset[str]:
     """Every name `module_name.__getattr__` resolves, for its `__dir__` and `__all__`."""
-    factories: Final = _LITELLM_FACTORIES if module_name == "litellm" else {}
-    return frozenset(
-        name
-        for host in (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
-        for name in (*LAZY_ATTRIBUTES.get(host, ()), *LAZY_MODULES.get(host, ()))
-    ) | frozenset(factories)
+    factories: Final[frozenset[str]] = frozenset(_LITELLM_FACTORIES) if module_name == "litellm" else frozenset()
+    hosts: Final = (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
+    return (
+        frozenset(chain.from_iterable((*LAZY_ATTRIBUTES.get(host, ()), *LAZY_MODULES.get(host, ())) for host in hosts))
+        | factories
+    )
 
 
 _ABSENT_SUBMODULES: Final[set[str]] = set()  # mutable-ok: remembers the submodule names that do not exist
@@ -228,7 +228,7 @@ def _give_lazy_submodules(value: object, full_name: str) -> None:
         and value.__name__ == full_name
         and hasattr(value, "__path__")
     ):
-        value.__class__ = PackageWithLazySubmodules
+        value.__class__ = PackageWithLazySubmodules  # rebind-ok: a bound subpackage serves its submodules lazily too
 
 
 class LitellmModule(PackageWithLazySubmodules):
@@ -268,4 +268,5 @@ class BoundAttributes:
     def __getattr__(self, name: str) -> object:
         if name in self._module_attributes:
             return self._module_attributes[name]
-        return getattr(sys.modules[self._registry_name], name)
+        value: Final[object] = getattr(sys.modules[self._registry_name], name)
+        return value

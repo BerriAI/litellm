@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, model_valida
 import litellm
 from litellm._logging import verbose_logger
 from litellm._providers import BoundProviders
-from litellm._providers import provider_attribute as __getattr__  # noqa: F401
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
 from litellm.cost.chat.providers.anthropic import advisor_iterations, is_priced
 from litellm.cost.shared.utils import parse_prompt_tokens_details
@@ -29,7 +31,7 @@ from litellm.utils import token_counter
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 @dataclass(frozen=True, slots=True)

@@ -282,12 +282,12 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.realtime_errors import realtime_error_event as realtime_error_event
     from litellm.litellm_core_utils.realtime_errors import websocket_close_reason as websocket_close_reason
 else:
-    _lazy = sys.modules[__name__]
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from litellm import _providers
 else:
-    _providers = BoundProviders(__name__)
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def _merge_headers_case_insensitive(
