@@ -667,11 +667,17 @@ async def test_get_email_params_default_templates(monkeypatch):
     ],
 )
 async def test_key_identity_in_budget_email(
-    base_email_logger, mock_send_email, delivery, scope, alias, token, identity
-):
-    recipient = "alerts@example.com"
-    recipients = [recipient, "finance@example.com"] if delivery == "threshold" else [recipient]
-    event = WebhookEvent(
+    base_email_logger: BaseEmailLogger,
+    mock_send_email: mock.AsyncMock,
+    delivery: str,
+    scope: Litellm_EntityType,
+    alias: str | None,
+    token: str,
+    identity: str,
+) -> None:
+    recipient: Final = "alerts@example.com"
+    recipients: Final = [recipient, "finance@example.com"] if delivery == "threshold" else [recipient]
+    event: Final = WebhookEvent(
         event="soft_budget_crossed" if delivery == "soft" else "max_budget_alert",
         event_message="Budget update",
         event_group=scope,
@@ -689,11 +695,13 @@ async def test_key_identity_in_budget_email(
     else:
         await base_email_logger.send_max_budget_alert_email(event)
 
-    sent = mock_send_email.await_args.kwargs
+    mock_send_email.assert_awaited_once()
+    assert mock_send_email.await_args is not None
+    sent: Final = mock_send_email.await_args.kwargs
     assert sent["to_email"] == recipients
     assert sent["subject"] == "LiteLLM: Budget update"
-    body = sent["html_body"]
-    greeting = "Hi there," if delivery == "threshold" else f"Hi {recipient},"
+    body: Final = sent["html_body"]
+    greeting: Final = "Hi there," if delivery == "threshold" else f"Hi {recipient},"
     assert greeting in body
     assert token not in body
     assert ("<b>Key alias:" in body) == ("Key alias:" in identity)
