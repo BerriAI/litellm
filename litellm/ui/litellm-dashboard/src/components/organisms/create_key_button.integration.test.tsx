@@ -1428,6 +1428,41 @@ describe("CreateKey", () => {
       await waitFor(() => expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument());
     });
 
+    it("keeps a project's access group names when an earlier lookup answers late", async () => {
+      state.projects = [
+        {
+          project_id: "project-remote",
+          project_alias: "Remote Project",
+          team_id: "team-remote",
+          models: ["gpt-4", "beta-models"],
+        },
+      ];
+      type Listing = Awaited<ReturnType<ReturnType<typeof listModelsOrAccessGroups>>>;
+      const earlier: { answer: (listing: Listing) => void } = { answer: () => undefined };
+      const earlierLookup = new Promise<Listing>((resolve) => {
+        earlier.answer = resolve;
+      });
+      vi.mocked(modelAvailableCall).mockImplementation(async (...args: Parameters<typeof modelAvailableCall>) =>
+        args[6] === true && args[4] !== "team-remote"
+          ? earlierLookup
+          : listModelsOrAccessGroups(["gpt-4"], ["beta-models"])(...args),
+      );
+      await openModal({ teams: [] });
+      await userEvent.click(await screen.findByLabelText("Project"));
+      await userEvent.click(await screen.findByRole("option", { name: /Remote Project/ }));
+      await userEvent.click(await screen.findByLabelText("Disallowed Models"));
+      expect(await screen.findByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument());
+
+      await act(async () => {
+        earlier.answer({ data: [] });
+        await earlierLookup;
+      });
+
+      expect(screen.getByRole("option", { name: "gpt-4" })).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: "beta-models" })).not.toBeInTheDocument();
+    });
+
     it("keeps the schema-driven Advanced Settings from rendering a second disallowed models control", async () => {
       await openModal();
       await openSection(/Optional Settings/i);

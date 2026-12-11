@@ -632,6 +632,13 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   // Note: Model prefill from URL params is handled by the useEffect below, which
   // watches for pendingPrefillModels + modelsToPick to both be populated.
   useEffect(() => {
+    let current = true;
+    const keepAccessGroupNames = (names: string[]) => {
+      if (current) setModelAccessGroupNames(names);
+    };
+    const supersede = () => {
+      current = false;
+    };
     if (selectedProjectId) {
       // When a project is selected, use the project's models
       const project = projects?.find((p) => p.project_id === selectedProjectId);
@@ -639,13 +646,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
       // eslint-disable-next-line react-hooks/set-state-in-effect -- Sync project model options when the project query resolves.
       setModelsToPick(projectModels);
       if (userID && userRole && accessToken) {
-        fetchModelAccessGroupNames(userID, userRole, accessToken, project?.team_id ?? null).then(
-          setModelAccessGroupNames,
-        );
+        fetchModelAccessGroupNames(userID, userRole, accessToken, project?.team_id ?? null).then(keepAccessGroupNames);
       }
       form.setValue("models", []);
       form.setValue("disallowed_models", []);
-      return;
+      return supersede;
     }
     if (userID && userRole && accessToken) {
       fetchTeamModels(userID, userRole, accessToken, selectedCreateKeyTeam?.team_id ?? null).then((models) => {
@@ -655,7 +660,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         setModelsToPick(allModels);
       });
       fetchModelAccessGroupNames(userID, userRole, accessToken, selectedCreateKeyTeam?.team_id ?? null).then(
-        setModelAccessGroupNames,
+        keepAccessGroupNames,
       );
     }
     // Only clear models if we don't have pending prefill models
@@ -666,6 +671,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
     // Clear MCP server selection when team changes (available servers may differ)
     form.setValue("allowed_mcp_servers_and_groups", { servers: [], accessGroups: [] });
     form.setValue("mcp_tool_permissions", {});
+    return supersede;
   }, [selectedCreateKeyTeam, selectedProjectId, accessToken, userID, userRole, form]);
 
   // Apply deferred model prefill once the available model list arrives.
