@@ -17088,7 +17088,7 @@ async def test_callback_missing_cookie_for_state_handle_returns_invalid_state_wi
     monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
     handle: Final = secrets.token_urlsafe(32)
 
-    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         response: Final = await endpoints.callback(
             request=_callback_request_with_cookies(),
             code="test-upstream-code",
@@ -17119,7 +17119,7 @@ async def test_callback_idp_error_with_missing_cookie_for_state_handle_skips_dec
     monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
     handle: Final = secrets.token_urlsafe(32)
 
-    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         response: Final = await endpoints.callback(
             request=_callback_request_with_cookies(),
             state=handle,
@@ -17140,17 +17140,19 @@ async def test_callback_idp_error_with_missing_cookie_for_state_handle_skips_dec
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fail_get", "expected_warning"),
+    ("case_kind", "expected_warning"),
     [
-        (False, "mcp oauth callback: no usable Redis OAuth state"),
-        (True, "mcp oauth state: redis read failed"),
+        ("unsigned", "invalid or unsigned Redis cookie"),
+        ("no-cache", "Redis cache is not configured"),
+        ("missing-entry", "Redis entry missing, expired, already consumed, or failed to unseal"),
+        ("read-error", "mcp oauth state: redis read failed"),
     ],
-    ids=["missing-entry", "redis-read-error"],
+    ids=["unsigned-redis-cookie", "redis-not-configured", "missing-entry", "redis-read-error"],
 )
 async def test_callback_redis_cookie_failure_returns_invalid_state_without_decrypt_error(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    fail_get: bool,
+    case_kind: str,
     expected_warning: str,
 ) -> None:
     import logging
@@ -17160,15 +17162,19 @@ async def test_callback_redis_cookie_failure_returns_invalid_state_without_decry
     from litellm.proxy.mcp_server import discoverable_endpoints as endpoints
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "scope-grant-test-salt")
-    monkeypatch.setattr(proxy_server, "redis_usage_cache", _MissingEntryOAuthRedis(fail_get=fail_get))
+    cache_stub: Final = None if case_kind == "no-cache" else _MissingEntryOAuthRedis(fail_get=case_kind == "read-error")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", cache_stub)
     handle: Final = secrets.token_urlsafe(32)
-    nonce: Final = secrets.token_urlsafe(32)
-    sig: Final = endpoints._sign_oauth_state_redis_nonce(handle, nonce)
-    assert sig is not None
-    cookie_val: Final = f"{endpoints._OAUTH_STATE_REDIS_COOKIE_PREFIX}{nonce}.{sig}"
+    if case_kind == "unsigned":
+        cookie_val: Final = "redis:forged.bad-signature"
+    else:
+        nonce: Final = secrets.token_urlsafe(32)
+        sig: Final = endpoints._sign_oauth_state_redis_nonce(handle, nonce)
+        assert sig is not None
+        cookie_val = f"{endpoints._OAUTH_STATE_REDIS_COOKIE_PREFIX}{nonce}.{sig}"
     request: Final = _callback_request_with_cookies({endpoints._oauth_state_cookie_name(handle): cookie_val})
 
-    with caplog.at_level(logging.INFO, logger="LiteLLM"):
+    with caplog.at_level(logging.INFO, logger="LiteLLM"), caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
         response: Final = await endpoints.callback(
             request=request,
             code="test-upstream-code",
@@ -17178,6 +17184,7 @@ async def test_callback_redis_cookie_failure_returns_invalid_state_without_decry
     body: Final = bytes(response.body).decode()
     assert response.status_code == 400
     assert "invalid_state" in body
+    assert "set-cookie" not in response.headers
     warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any(expected_warning in msg for msg in warnings), warnings
     all_logs: Final = "\n".join(r.getMessage() for r in caplog.records)

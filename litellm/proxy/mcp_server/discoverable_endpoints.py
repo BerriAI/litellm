@@ -3102,7 +3102,7 @@ async def _handle_callback_idp_error(
         original_state_raw: Final = error_issuer_state.get("original_state")
         original_state: Final = original_state_raw if isinstance(original_state_raw, str) else None
         redirect_uri: Final = _get_validated_client_redirect_uri(request, error_issuer_state)
-    except Exception:
+    except Exception:  # noqa: BLE001  # untrusted redirect_uri or undecryptable state renders IdP error inline
         error_response: Final = _render_oauth_error_html(error, error_description)
         _clear_oauth_state_cookie_unless_retryable(error_response, request, state)
         return error_response
