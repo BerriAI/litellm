@@ -2420,10 +2420,12 @@ def _attribution_to_the_fallback_that_answered_without_an_image(
     )
 
 
-def _success_payload_not_built_yet(failure_logging_obj: object, lifted: Mapping[str, object]) -> Mapping[str, object]:
+async def _success_payload_not_built_yet(
+    failure_logging_obj: object, lifted: Mapping[str, object]
+) -> Mapping[str, object]:
     if not isinstance(failure_logging_obj, Logging) or "standard_logging_object" in lifted:
         return _EMPTY_LIFT
-    payload: Final = failure_logging_obj.success_payload_so_far()
+    payload: Final = await failure_logging_obj.success_payload_so_far()
     return _EMPTY_LIFT if payload is None else MappingProxyType({"standard_logging_object": payload})
 
 
@@ -2504,6 +2506,12 @@ def _failure_fields_to_lift(
             ),
         ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
+        (
+            "proxy_server_request",
+            _as_str_mapping(_model_call_details.get("litellm_params")).get("proxy_server_request")
+            if success_logged
+            else None,
+        ),
         ("billed_failed_attempts", _earlier_attempts or None),
         ("_accounting_pricing_snapshot", _model_call_details.get("_accounting_pricing_snapshot")),
         ("_accounting_finalized_cost", _logging_obj.finalized_cost if isinstance(_logging_obj, Logging) else None),
@@ -5072,7 +5080,7 @@ class ProxyLogging:
         failure_request.update(
             _EMPTY_LIFT
             if in_flight_logging_obj is None
-            else _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
+            else await _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
         )
 
         # Remove before callbacks iterate — not serialisable

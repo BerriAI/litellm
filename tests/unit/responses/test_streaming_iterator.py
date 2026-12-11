@@ -1944,6 +1944,9 @@ class _FakeLoggingObj:
     def track_stream_success_log(self, success_log: "asyncio.Future[object]") -> None:
         pass
 
+    def hand_off_stream_success(self, source: object) -> None:
+        pass
+
     # Signature alignment with Logging handlers
     async def dispatch_success_handlers(self, *args, **kwargs):
         kwargs.pop("prefer_async_handlers", None)

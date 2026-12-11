@@ -41,6 +41,7 @@ from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendL
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from tests.unit.proxy.db.test_db_spend_update_writer import _by_role, _SuccessLogGate, _with_only_these_callbacks
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
+from tests.unit.proxy.test_proxy_utils import _MaskingLoggedPromptsInPlace
 
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _UNREACHABLE: Final = "postgresql://litellm:secret@db.invalid:5432/proxy?pool_timeout=1"
@@ -338,6 +339,65 @@ async def test_a_chat_stream_a_hook_fails_after_writes_the_same_failure_row_whet
         ("<call id>", "failure", False),
         ("<response id>", "success", True),
     ]
+
+
+async def _logged_requests_of_a_masked_chat_stream_a_hook_crashed_after(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, success_log_held: bool
+) -> Mapping[object, object]:
+    monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": True, "store_prompts_in_spend_logs": True})
+    masking: Final = _MaskingLoggedPromptsInPlace(success_log_held)
+    _with_only_these_callbacks(monkeypatch, [masking, proxy.logger])
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": "Repeat my phone number"}]
+    logged_request: Final = {
+        "url": "http://localhost/chat/completions",
+        "method": "POST",
+        "headers": {},
+        "body": {"model": "gpt-4o", "messages": messages, "stream": True},
+    }
+    response: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=messages,
+        mock_response="hello there",
+        stream=True,
+        metadata=dict(_KEYED),
+        proxy_server_request=logged_request,
+    )
+    _ = [chunk async for chunk in response]
+    logging_obj: Final = response.logging_obj
+    if not success_log_held:
+        await logging_obj.stream_success_logged()
+    try:
+        _ = await ps.proxy_logging_obj.post_call_failure_hook(
+            request_data={
+                "model": "gpt-4o",
+                "metadata": dict(_KEYED),
+                "litellm_logging_obj": logging_obj,
+                "proxy_server_request": logged_request,
+            },
+            original_exception=RuntimeError("hook crashed"),
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="hashed-key", user_id="user-1", team_id="team-1", request_route="/chat/completions"
+            ),
+        )
+    finally:
+        masking.released.set()
+    rows: Final = [_SETTINGS.validate_python(row) for row in await proxy.rows(count=2)]
+    return {row["status"]: json.loads(str(row["proxy_server_request"])) for row in rows}
+
+
+@pytest.mark.parametrize(
+    "success_log_held", [pytest.param(True, id="success-log-held"), pytest.param(False, id="success-logged")]
+)
+@pytest.mark.asyncio
+async def test_a_masked_chat_stream_a_hook_crashes_after_stores_its_success_rows_masked_request_on_its_failure_row(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch, success_log_held: bool
+) -> None:
+    logged: Final = await _logged_requests_of_a_masked_chat_stream_a_hook_crashed_after(
+        proxy, monkeypatch, success_log_held
+    )
+
+    assert "Repeat my phone number" not in json.dumps(logged["success"])
+    assert logged["failure"] == logged["success"]
 
 
 def _status_and_charge(logged: object) -> tuple[object, object, bool]:

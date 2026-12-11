@@ -23,7 +23,7 @@ from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
 from types import CoroutineType, FunctionType, MappingProxyType, MethodType, TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast
 
 from httpx import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
@@ -796,6 +796,32 @@ class BilledRoundsSpend:
     cost_breakdown: CostBreakdown | None
 
 
+@dataclass(frozen=True, slots=True)
+class AssembledStreamSuccess:
+    result: object
+    cache_hit: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class StreamedBytesSuccess:
+    parse: "Callable[[Logging], object]"
+
+
+StreamSuccessSource: TypeAlias = AssembledStreamSuccess | StreamedBytesSuccess | BilledRoundsSpend
+
+
+def _detached_from_its_success_log(source: StreamSuccessSource) -> StreamSuccessSource:
+    match source:
+        case AssembledStreamSuccess(
+            result=ResponseCompletedEvent() | ResponseIncompleteEvent() | ResponseFailedEvent() as event
+        ):
+            response: Final = event.response.model_copy()
+            response.hidden_params = dict(event.response.hidden_params)
+            return AssembledStreamSuccess(event.model_copy(update={"response": response}), source.cache_hit)
+        case _:
+            return source
+
+
 async def _settle_when_logged(success_log: Coroutine[object, None, None], logged: "asyncio.Future[object]") -> None:
     try:
         await success_log
@@ -1428,6 +1454,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_success_refused: bool = False
         self._stream_success_claimed: bool = False
         self._stream_success_logs: tuple[asyncio.Future[object], ...] = ()
+        self._stream_success_source: StreamSuccessSource | None = None
         self._holding_stream_failure: bool = False
         self._held_stream_failure: Exception | None = None
         self._stash_owed_on_success: bool = False
@@ -3562,8 +3589,23 @@ class Logging(LiteLLMLoggingBaseClass):
         metadata: Final = params.get("metadata") if is_str_keyed_dict(params) else None
         if not is_str_keyed_dict(metadata):
             return ()
-        state: Final = metadata.setdefault("_otel_internal", {})
+        state: Final = (
+            metadata.setdefault("_otel_internal", {}) if self._emits_otel_spans() else metadata.get("_otel_internal")
+        )
         return (state,) if is_str_keyed_dict(state) else ()
+
+    def _emits_otel_spans(self) -> bool:
+        from litellm.integrations.opentelemetry import OpenTelemetry
+
+        dynamic_callbacks: Final = (
+            *(self.dynamic_success_callbacks or ()),
+            *(self.dynamic_async_success_callbacks or ()),
+            *(self.dynamic_failure_callbacks or ()),
+            *(self.dynamic_async_failure_callbacks or ()),
+        )
+        return litellm.logging_callback_manager.callback_is_active(OpenTelemetry) or any(
+            isinstance(callback, OpenTelemetry) for callback in dynamic_callbacks
+        )
 
     def failure_callbacks_blocked_for_attempt(self) -> bool:
         current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
@@ -3846,6 +3888,9 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
+
+    def hand_off_stream_success(self, source: StreamSuccessSource) -> None:
+        self._stream_success_source = source
 
     def track_stream_success_log(self, success_log: "asyncio.Future[object]") -> None:
         self._stream_success_logs = (*self._pending_stream_success_logs(), success_log)
@@ -4312,12 +4357,93 @@ class Logging(LiteLLMLoggingBaseClass):
         self.callback_duration_ms += (time.time() - _start) * 1000
         return payload
 
-    def success_payload_so_far(self) -> StandardLoggingPayload | None:
+    async def success_payload_so_far(self) -> StandardLoggingPayload | None:
+        """The payload of the stream's queued success log, priced like that log prices it, on a copy in a worker
+        thread so nothing waits on the log and the response is not parsed again on the event loop."""
+        from litellm.litellm_core_utils.token_counter import offload_token_count
+
+        source: Final = self._stream_success_source
+        if source is None:
+            return self._payload_so_far()
+        scratch: Final = self.isolated_copy()
+        return await offload_token_count(scratch._payload_priced_like_its_stream_success)(
+            _detached_from_its_success_log(source)
+        )
+
+    def _payload_priced_like_its_stream_success(self, source: StreamSuccessSource) -> StandardLoggingPayload | None:
+        try:
+            self._record_stream_success_spend(source)
+        except Exception:  # noqa: BLE001  # a failure hook still gets the payload when the stream cannot be priced
+            verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] could not price a stream's success log")
+        return self._payload_so_far()
+
+    def _record_stream_success_spend(self, source: StreamSuccessSource) -> None:
+        match source:
+            case BilledRoundsSpend():
+                self.record_billed_rounds_for_failure(source)
+            case AssembledStreamSuccess():
+                self._record_assembled_stream_spend(source.result, source.cache_hit)
+            case StreamedBytesSuccess():
+                parsed: Final = source.parse(self)
+                self._record_assembled_stream_spend(parsed, self.model_call_details.get("cache_hit") is True)
+
+    def _record_assembled_stream_spend(self, result: object, cache_hit: bool | None) -> None:
+        start_time, end_time, logged_result, _ = self.prepare_success_logging(
+            result=result,
+            start_time=None,
+            end_time=None,
+            cache_hit=cache_hit,
+            standard_logging_object=None,
+            build_logging_payload=False,
+            publish_logging_payload=False,
+        )
+        complete: Final = self._get_assembled_streaming_response(
+            result=logged_result,
+            start_time=start_time,
+            end_time=end_time,
+            is_async=True,
+            streaming_chunks=self.streaming_chunks,
+        )
+        if complete is not None:
+            self._price_complete_streaming_response(complete, provider_transcription=None)
+        if isinstance(self.model_call_details.get("combined_usage_object"), Usage):
+            return
+        own_usage: Final = _billed_usage(logged_result if complete is None else complete)
+        if own_usage is not None:
+            self.model_call_details["combined_usage_object"] = own_usage
+
+    def _payload_so_far(self) -> StandardLoggingPayload | None:
         return self._build_standard_logging_payload(
             init_response_obj=None,
             start_time=self.start_time,
             end_time=datetime.datetime.now(self.start_time.tzinfo),
         )
+
+    def _price_complete_streaming_response(
+        self, complete_streaming_response: object, provider_transcription: TranscriptionResponse | None
+    ) -> None:
+        try:
+            if self.model_call_details.get("cache_hit", False) is True:
+                self.model_call_details["response_cost"] = 0.0
+            else:
+                get_base_model_from_metadata(model_call_details=self.model_call_details)
+                self.model_call_details["response_cost"] = self.response_cost_calculator(
+                    result=complete_streaming_response if provider_transcription is None else provider_transcription
+                )
+
+            verbose_logger.debug("Model=%s; cost=%s", self.model, self.model_call_details["response_cost"])
+        except litellm.NotFoundError:
+            verbose_logger.warning(
+                "Model=%s not found in completion cost map. Setting 'response_cost' to None", self.model
+            )
+            self.model_call_details["response_cost"] = None
+        except Exception:  # noqa: BLE001  # cost calculation must never block later callbacks (slot release)
+            verbose_logger.exception(
+                "Error calculating streaming response cost for model=%s. Setting 'response_cost' to None",
+                self.model,
+            )
+            self.model_call_details["response_cost"] = None
+        self._add_failed_attempts_spend(self._add_continued_partial_spend(complete_streaming_response))
 
     def _emit_stored_standard_logging_payload(self) -> None:
         stored_payload: Final[StandardLoggingPayload | None] = self.model_call_details.get("standard_logging_object")
@@ -5544,31 +5670,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
             self.model_call_details["async_complete_streaming_response"] = complete_streaming_response
             self._surface_response_headers_from_result(complete_streaming_response)
-
-            try:
-                if self.model_call_details.get("cache_hit", False) is True:
-                    self.model_call_details["response_cost"] = 0.0
-                else:
-                    # check if base_model set on azure
-                    get_base_model_from_metadata(model_call_details=self.model_call_details)
-                    # base_model defaults to None if not set on model_info
-                    self.model_call_details["response_cost"] = self.response_cost_calculator(
-                        result=complete_streaming_response if provider_transcription is None else provider_transcription
-                    )
-
-                verbose_logger.debug("Model=%s; cost=%s", self.model, self.model_call_details["response_cost"])
-            except litellm.NotFoundError:
-                verbose_logger.warning(
-                    "Model=%s not found in completion cost map. Setting 'response_cost' to None", self.model
-                )
-                self.model_call_details["response_cost"] = None
-            except Exception:  # noqa: BLE001  # cost calculation must never block later callbacks (slot release)
-                verbose_logger.exception(
-                    "Error calculating streaming response cost for model=%s. Setting 'response_cost' to None",
-                    self.model,
-                )
-                self.model_call_details["response_cost"] = None
-            self._add_failed_attempts_spend(self._add_continued_partial_spend(complete_streaming_response))
+            self._price_complete_streaming_response(complete_streaming_response, provider_transcription)
 
             self._merge_hidden_params_from_response_into_metadata(complete_streaming_response)
 

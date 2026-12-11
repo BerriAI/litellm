@@ -7,7 +7,7 @@ from typing import Final, TypeAlias
 
 from litellm.litellm_core_utils.asyncify import asyncify, is_event_loop_running
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
+from litellm.litellm_core_utils.litellm_logging import AssembledStreamSuccess, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.mcp.parked_stream_dispatch import (
     DISPATCH_RELEASE,
@@ -208,6 +208,7 @@ class ChatStreamRoundBilling:
             self._release(first.logged_alone)
             return None
         billed, cache_hit = self._billed_for_both_rounds(first.priced, self._priced(final_round))
+        self._logging_obj.hand_off_stream_success(AssembledStreamSuccess(billed, cache_hit))
         self._release((billed, cache_hit))
         return billed
 

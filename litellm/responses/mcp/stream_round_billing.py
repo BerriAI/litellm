@@ -335,6 +335,11 @@ class StreamedRoundBilling:
         return release == self._run_parked
 
     def _release(self, parked: Parked) -> None:
+        match parked:
+            case (BilledRoundsDispatch(spend=spend),):
+                self._logging_obj.hand_off_stream_success(spend)
+            case _:
+                pass
         if getattr(self._logging_obj, DISPATCH_RELEASE, None) is not None and not self._owns_release():
             setattr(self._logging_obj, PARKED_DISPATCH, parked)
             return

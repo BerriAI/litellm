@@ -10066,6 +10066,122 @@ async def test_background_interaction_completion_lets_otel_emit_the_cost_span():
     assert otel._emit_once(logging_obj.model_call_details, "success") is True
 
 
+def _guardrail_checked_stream(callbacks: list[object]) -> Logging:
+    logging_obj: Final = Logging(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="guardrail-checked-stream",
+        function_id="guardrail-checked-stream",
+        dynamic_async_success_callbacks=callbacks,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-mini",
+        user="",
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "metadata": {"tags": ["team-a"]}},
+        custom_llm_provider="openai",
+    )
+    logging_obj.model_call_details["standard_logging_object"] = {
+        "guardrail_information": [
+            {
+                "guardrail_name": "pii",
+                "guardrail_mode": "post_call",
+                "guardrail_status": "success",
+                "start_time": 1.0,
+                "end_time": 2.0,
+            }
+        ]
+    }
+    return logging_obj
+
+
+def _metadata_keys(logging_obj: Logging) -> frozenset[str]:
+    params: Final = TypeAdapter(Mapping[str, object]).validate_python(logging_obj.model_call_details["litellm_params"])
+    return frozenset(TypeAdapter(Mapping[str, object]).validate_python(params["metadata"]))
+
+
+def test_an_isolated_copy_adds_no_otel_marker_to_the_request_metadata_when_no_otel_callback_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for registered in (
+        "callbacks",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+    ):
+        monkeypatch.setattr(litellm, registered, [])
+    logging_obj: Final = _guardrail_checked_stream([])
+    metadata_keys_before: Final = _metadata_keys(logging_obj)
+
+    copied: Final = logging_obj.isolated_copy()
+
+    assert (_metadata_keys(logging_obj), _metadata_keys(copied)) == (metadata_keys_before, metadata_keys_before)
+
+
+@pytest.mark.parametrize("registered", ["globally", "per-request"])
+def test_a_guardrail_span_is_emitted_once_across_a_request_and_its_isolated_copies(
+    monkeypatch: pytest.MonkeyPatch, registered: str
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from litellm.integrations.opentelemetry import OpenTelemetry
+
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    for global_list in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, global_list, [])
+    monkeypatch.setattr(litellm, "callbacks", [otel] if registered == "globally" else [])
+    logging_obj: Final = _guardrail_checked_stream([] if registered == "globally" else [otel])
+
+    copies: Final = (logging_obj.isolated_copy(), logging_obj.isolated_copy())
+    for logged in (*copies, logging_obj):
+        otel._create_guardrail_span(logged.model_call_details, None)
+
+    assert [span.name for span in exporter.get_finished_spans()] == ["guardrail"]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_whose_bytes_cannot_be_parsed_still_gives_failure_hooks_its_deployment_so_far() -> None:
+    from litellm.litellm_core_utils.litellm_logging import StreamedBytesSuccess
+
+    logging_obj: Final = Logging(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        call_type="pass_through_endpoint",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="unparseable-stream",
+        function_id="unparseable-stream",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-mini",
+        user="",
+        optional_params={},
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "metadata": {"model_group": "team-model", "model_info": {"id": "openai-deployment"}},
+        },
+        custom_llm_provider="openai",
+    )
+
+    def unparseable(_: Logging) -> object:
+        raise ValueError("not an SSE stream")
+
+    logging_obj.hand_off_stream_success(StreamedBytesSuccess(unparseable))
+    payload: Final = await logging_obj.success_payload_so_far()
+
+    assert payload is not None
+    assert (payload["model_id"], payload["model_group"]) == ("openai-deployment", "team-model")
+
+
 @pytest.mark.parametrize(
     "call_type",
     ["aget", "get", "aget_interaction", "adelete_interaction", "acancel_interaction"],

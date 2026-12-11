@@ -6,11 +6,11 @@ import sys
 import threading
 import types
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, cast
+from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1960,6 +1960,88 @@ async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_
 
     assert logged_before_release == ()
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, chunks)
+
+
+class _FailureHookPayloads(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.given: tuple[object, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: object,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.given = (*self.given, request_data.get("standard_logging_object"))
+
+
+@contextmanager
+def _logging_tasks_held_until(released: asyncio.Event) -> Iterator[None]:
+    loop: Final = asyncio.get_running_loop()
+    previous: Final = loop.get_task_factory()
+
+    async def once_released(coroutine: Coroutine[object, object, object]) -> object:
+        await released.wait()
+        return await coroutine
+
+    def held_task(
+        task_loop: asyncio.AbstractEventLoop, coroutine: Coroutine[object, object, object], **kwargs: Any
+    ) -> "asyncio.Task[object]":
+        return asyncio.Task(once_released(coroutine), loop=task_loop, **kwargs)
+
+    loop.set_task_factory(held_task)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(previous)
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_a_hook_rejects_gives_failure_hooks_both_rounds_its_held_success_log_bills(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": _FIXED_MARGIN}})
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    recorder: Final = _ChatRoundRecorder()
+    hooks: Final = _FailureHookPayloads()
+    monkeypatch.setattr(litellm, "callbacks", [hooks])
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-rounds-rejected-after", stream=True)
+    success_log_released: Final = asyncio.Event()
+
+    with _echo_tool_served():
+        stream: Final = await _open_chat_echo_stream(logging_obj)
+        ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+            response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+        )
+        await _read_all(stream)
+    await _settled()
+    try:
+        with _logging_tasks_held_until(success_log_released):
+            ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+            request_data={"litellm_logging_obj": logging_obj},
+            original_exception=RuntimeError("callback crashed after the last chunk"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/chat/completions"),
+        )
+        logged_before_the_failure_hooks_ran: Final = recorder.logged
+    finally:
+        success_log_released.set()
+    await recorder.settled(logged=1)
+
+    assert logged_before_the_failure_hooks_ran == ()
+    (given,) = hooks.given
+    failure_payload: Final = cast(StandardLoggingPayload, given)
+    success_payload: Final = recorder.logged[0]
+    billed: Final = ("prompt_tokens", "completion_tokens", "response_cost")
+    assert success_payload["response_cost"] > 0
+    assert {key: failure_payload[key] for key in billed} == {key: success_payload[key] for key in billed}
 
 
 @pytest.mark.asyncio
