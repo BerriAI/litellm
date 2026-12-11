@@ -1055,7 +1055,7 @@ def test_native_tool_call_that_fails_or_stalls_upstream_carries_callback_respons
     assert called.headers.get("x-custom-header") == "custom-value", (called.headers, called.text)
     saw: Final = _only(_traced(sunk, trace))
     assert saw["model"] == f"MCP: {with_callback.alias}-{name}", saw
-    assert (saw["response"] is None) == (failure in ("unknown-tool", "rpc-error")), saw
+    assert (saw["response"] is None) == (failure == "unknown-tool"), saw
 
 
 @pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
