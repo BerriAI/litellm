@@ -22,6 +22,7 @@ from typing import Final
 _PREFIXES: Final = ("litellm",)
 _EAGER_DECORATOR_MARKERS: Final = ("validat", "serializer", "router.", "app.", "tool", "typer", "dataclass")
 _BIND: Final = "__lazy_bind__"
+_LOCAL: Final = "__lazy_local_from__"
 _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
 
@@ -207,7 +208,65 @@ def _materialize_star_sources(tree: ast.Module, package: str) -> None:
     ast.fix_missing_locations(tree)
 
 
+def _replaces_its_module_class(tree: ast.Module) -> bool:
+    return any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Attribute) and target.attr == "__class__" for target in node.targets)
+        for node in tree.body
+    )
+
+
+class _LocalFromImports(ast.NodeTransformer):
+    """Turns a first-party `from x import y` inside a function into a lookup that skips the import machinery."""
+
+    def __init__(self, package: str) -> None:
+        self.package: Final = package
+        self.depth = 0
+
+    def _function(self, node: _FunctionNode) -> _FunctionNode:
+        self.depth += 1
+        self.generic_visit(node)
+        self.depth -= 1
+        return node
+
+    visit_FunctionDef = _function
+    visit_AsyncFunctionDef = _function
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.stmt:
+        module: Final = _absolute(node.module, node.level, self.package)
+        if not self.depth or module.split(".")[0] not in _PREFIXES or any(a.name == "*" for a in node.names):
+            return node
+        targets: Final = ast.Tuple([ast.Name(a.asname or a.name, ast.Store()) for a in node.names], ast.Store())
+        call: Final = ast.Call(
+            ast.Name(_LOCAL, ast.Load()), [ast.Constant(module), *(ast.Constant(a.name) for a in node.names)], []
+        )
+        return ast.copy_location(ast.Assign([targets], call), node)
+
+
 def transform(tree: ast.Module, package: str, source: str | None = None) -> ast.Module:
+    if _replaces_its_module_class(tree):
+        return tree
+    tree = _deferred(tree, package, source)
+    rewritten: Final = _LocalFromImports(package)
+    rewritten.visit(tree)
+    start: Final = _insertion_point(tree)
+    tree.body[start:start] = ast.parse(f"from litellm._lazy_from_imports import local_from as {_LOCAL}\n").body
+    return ast.fix_missing_locations(tree)
+
+
+def _insertion_point(tree: ast.Module) -> int:
+    return next(
+        (
+            i
+            for i, n in enumerate(tree.body)
+            if not (isinstance(n, ast.ImportFrom) and n.module == "__future__")
+            and not (i == 0 and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+        ),
+        len(tree.body),
+    )
+
+
+def _deferred(tree: ast.Module, package: str, source: str | None = None) -> ast.Module:
     _materialize_star_sources(tree, package)
     has_getattr: Final = any(
         (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__getattr__")
@@ -271,15 +330,7 @@ def transform(tree: ast.Module, package: str, source: str | None = None) -> ast.
         "from litellm._lazy_from_imports import module_getattr as __lazy_module_getattr\n"
         f"__getattr__ = __lazy_module_getattr(__name__, {table!r}, {'__getattr__' if has_getattr else None}, {children!r})\n"
     )
-    start: Final = next(
-        (
-            i
-            for i, n in enumerate(tree.body)
-            if not (isinstance(n, ast.ImportFrom) and n.module == "__future__")
-            and not (i == 0 and isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
-        ),
-        len(tree.body),
-    )
+    start: Final = _insertion_point(tree)
     tree.body[start:start] = binder.body
     tree.body.extend(hook.body)
     return ast.fix_missing_locations(tree)
@@ -295,14 +346,43 @@ def _resolve(origin_module: str, attribute: str | None) -> object:
         return importlib.import_module(f"{origin_module}.{attribute}")
 
 
+def local_from(module_name: str, *names: str) -> tuple[object, ...]:
+    module: Final = sys.modules.get(module_name) or importlib.import_module(module_name)
+    namespace: Final = getattr(module, "__dict__", {})
+    return tuple(namespace[name] if name in namespace else _from_import(module_name, name) for name in names)
+
+
+def _from_import(module_name: str, name: str) -> object:
+    module: Final = __import__(module_name, fromlist=[name])
+    try:
+        return getattr(module, name)
+    except AttributeError:
+        raise ImportError(f"cannot import name {name!r} from {module_name!r}", name=module_name) from None
+
+
+_PROVISIONAL: Final[dict[str, dict[str, object]]] = {}
+
+
+def _is_test_double(value: object) -> bool:
+    mock: Final = sys.modules.get("unittest.mock")
+    return mock is not None and isinstance(value, mock.NonCallableMock)
+
+
 def module_binder(namespace: dict[str, object], table: dict[str, tuple[str, str | None]]) -> Callable[..., None]:
     for stale in table:
         namespace.pop(stale, None)
+    provisional: Final = _PROVISIONAL.setdefault(str(namespace.get("__name__")), {})
 
     def bind(*names: str) -> None:
         for name in names or table:
-            if name not in namespace:
-                namespace[name] = _resolve(*table[name])
+            if name in namespace and namespace[name] is not provisional.get(name, provisional):
+                continue
+            value = _resolve(*table[name])
+            namespace[name] = value
+            if _is_test_double(value):
+                provisional[name] = value
+            else:
+                provisional.pop(name, None)
 
     return bind
 
@@ -328,7 +408,10 @@ def module_getattr(
             if fallback is not None:
                 return fallback(name)
             raise AttributeError(f"module {module_name!r} has no attribute {name!r}") from None
-        return _resolve(origin_module, attribute)
+        value: Final = _resolve(origin_module, attribute)
+        if _is_test_double(value):
+            _PROVISIONAL.setdefault(module_name, {})[name] = value
+        return value
 
     return __getattr__
 

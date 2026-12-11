@@ -3395,3 +3395,6 @@ async def _aresponses_websocket(
 
 def __getattr__(name: str) -> object:
     return getattr(_lazy_providers, name)
+
+
+import litellm.responses.dispatch  # noqa: E402  # dispatch must bind these functions before a caller replaces them
