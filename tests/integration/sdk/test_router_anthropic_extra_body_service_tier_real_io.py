@@ -29,7 +29,7 @@ def _answer(request: Request) -> Reply:
     return Reply(body=message_json("msg_tier", _MODEL, "done"))
 
 
-def _router(wire: Wire) -> Router:
+def _router(wire: Wire, drop_params: bool) -> Router:
     return Router(
         model_list=[
             {
@@ -39,6 +39,7 @@ def _router(wire: Wire) -> Router:
                     "api_base": wire.url,
                     "api_key": _API_KEY,
                     "extra_body": {"service_tier": _TIER},
+                    "drop_params": drop_params,
                 },
             }
         ]
@@ -71,13 +72,14 @@ def _sent_service_tiers(wire: Wire) -> tuple[JsonValue, ...]:
     return tuple(_JSON_OBJECT.validate_json(request.body).get("service_tier") for request in wire.drain())
 
 
+@pytest.mark.parametrize("drop_params", (False, True), ids=("strict", "drop_params"))
 @pytest.mark.parametrize("stream", (False, True), ids=("plain", "streamed"))
 @pytest.mark.parametrize("call", (_sync_call, _async_call), ids=("sync", "async"))
 def test_router_sends_a_deployment_extra_body_service_tier_to_anthropic_unchanged(
-    call: Callable[[Router, bool], None], stream: bool
+    call: Callable[[Router, bool], None], stream: bool, drop_params: bool
 ) -> None:
     with wire_server(_answer) as wire:
-        call(_router(wire), stream)
+        call(_router(wire, drop_params), stream)
         sent: Final = _sent_service_tiers(wire)
     assert sent == (_TIER,), (
         f"A deployment's extra_body service_tier {_TIER!r} must reach Anthropic as is, one request per call. "
