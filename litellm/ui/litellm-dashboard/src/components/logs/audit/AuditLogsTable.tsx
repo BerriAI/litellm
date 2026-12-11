@@ -120,7 +120,7 @@ export function AuditLogsTable({
 }: AuditLogsTableProps) {
   const { t } = useTranslation();
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const columns = useMemo(() => getAuditLogsTableColumns({ onViewLog }, t), [onViewLog, t]);
+  const columns = useMemo(() => getAuditLogsTableColumns(t), [t]);
   const filterLabels = useMemo(
     () => Object.fromEntries(Object.entries(FILTER_LABELS).map(([id, labelKey]) => [id, t(labelKey)])),
     [t],
@@ -134,6 +134,10 @@ export function AuditLogsTable({
       data={data}
       columns={columns}
       getRowId={(row) => row.id}
+      onRowClick={onViewLog}
+      getRowLabel={(log) =>
+        t("logs.audit.table.openRowLabel", { action: auditActionLabel(log.action, t), objectId: log.object_id })
+      }
       paginationMode="server"
       pagination={pagination}
       onPaginationChange={onPaginationChange}

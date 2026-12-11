@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -27,6 +27,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
     DROP_UNSUPPORTED_PARAMS_HINT,
+    JSON_MODE_PREAMBLE_TEXT_KEY,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
@@ -78,7 +79,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     place_mid_conversation_system,
     split_leading_system_run,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
+from litellm.litellm_core_utils.reasoning_effort_utils import warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_utils import (
     ResponseFormatSchema,
@@ -111,6 +112,7 @@ from litellm.types.llms.anthropic import (
     AnthropicThinkingParam,
     AnthropicWebSearchTool,
     AnthropicWebSearchUserLocation,
+    advisor_iteration,
 )
 from litellm.types.llms.openai import (
     REASONING_EFFORT,
@@ -157,9 +159,12 @@ from ..common_utils import (
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
+    disables_thinking,
+    drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
     process_anthropic_headers,
     refusal_params,
+    requests_thinking,
     requires_native_compaction_beta,
     stop_reason_provider_specific_fields,
     strip_advisor_blocks_from_messages,
@@ -214,6 +219,11 @@ _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
 NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
+
+
+def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
+    count: Final = iteration.get(field)
+    return int(count) if isinstance(count, (int, float)) and 0 < count < float("inf") else 0
 
 
 def _tool_call_ids_failing(
@@ -497,6 +507,16 @@ def _tool_type(tool: object) -> str | None:
             return None
 
 
+def _requested_effort(reasoning_effort: object) -> str | None:
+    match reasoning_effort:
+        case str():
+            return reasoning_effort
+        case {"effort": str(effort)}:
+            return effort
+        case _:
+            return None
+
+
 def _is_openai_tool_search_tool(tool: object) -> bool:
     return _tool_type(tool) == "tool_search"
 
@@ -624,6 +644,8 @@ class _AnthropicUsageIteration(TypedDict, total=False):
     cache_creation_input_tokens: ReadOnly[int | None]
     cache_read_input_tokens: ReadOnly[int | None]
     cache_creation: ReadOnly[_AnthropicCacheCreation]
+    type: ReadOnly[str | None]
+    model: ReadOnly[str | None]
 
 
 class _AnthropicToolResultBlock(TypedDict, total=False):
@@ -2305,6 +2327,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         #      via ``data = {**optional_params}`` and would 400 with
         #      ``Extra inputs are not permitted``).
 
+        requested_params: Final = cast(  # cast-ok: request_params is the untyped dict of the shared signature
+            Mapping[str, object], request_params
+        )
+
         for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["max_tokens"] = value if isinstance(value, int) else max(1, int(round(value)))
@@ -2420,11 +2446,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 # send. Coerce to the effort string before mapping — same
                 # shape-tolerance the GPT-5 path already implements in
                 # `_normalize_reasoning_effort_for_chat_completion`.
-                effort_value = value
-                if isinstance(effort_value, dict):
-                    effort_value = effort_value.get("effort")
-                if not isinstance(effort_value, str):
-                    warn_non_string_reasoning_effort(OPAQUE_VALUE.validate_python(value), model)
+                effort_value = _requested_effort(requested_params[param])
+                if effort_value is None:
+                    warn_non_string_reasoning_effort(requested_params[param], model)
                     continue
                 mapped_thinking = AnthropicConfig._map_reasoning_effort(
                     reasoning_effort=effort_value,
@@ -2479,6 +2503,21 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 and (anthropic_tier := AnthropicConfig._map_service_tier(value, model, drop_params)) is not None
             ):
                 optional_params["service_tier"] = anthropic_tier  # rebind-ok: in-place fill is this method's contract
+
+        mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+            MutableMapping[str, object], optional_params
+        )
+        thinking_changed: Final = mapped_params.get("thinking") != requested_params.get("thinking")
+        requested_effort: Final = _requested_effort(requested_params.get("reasoning_effort"))
+        client_keeps_edit: Final = (
+            requested_effort == "none"
+            and not requests_thinking(requested_params.get("thinking"))
+            and not drops_unsupported_params(drop_params)
+        )
+        if not client_keeps_edit and (thinking_changed or requested_effort is not None):
+            drop_clear_thinking_edits_for_model(
+                mapped_params, model, self._resolved_provider, effort_decided=requested_effort is not None
+            )
 
         ## handle thinking tokens
         self.update_optional_params_with_thinking_tokens(
@@ -2816,7 +2855,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         def drop_thinking_without_replayed_blocks(turns: Sequence[AllMessageValues]) -> None:
             thinking: Final = cast(object, optional_params.get("thinking"))  # cast-ok: optional_params is untyped
             if _thinking_param_lacks_replayed_blocks(thinking, turns):
-                optional_params.pop("thinking", None)
+                mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+                    MutableMapping[str, object], optional_params
+                )
+                mapped_params.pop("thinking", None)
+                drop_clear_thinking_edits_for_model(mapped_params, model, self._resolved_provider)
                 litellm.verbose_logger.warning(
                     "Dropping 'thinking' param because the last assistant message with tool_calls "
                     "has no thinking_blocks. The model won't use extended thinking for this turn."
@@ -2831,11 +2874,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             custom_llm_provider=self.custom_llm_provider,
         )
 
+        thinking_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
+            MutableMapping[str, object], optional_params
+        )
+        requested_thinking: Final = thinking_params.get("thinking")
         AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=optional_params,
             custom_llm_provider=self._resolved_provider,
         )
+        if drop_params and disables_thinking(requested_thinking):
+            drop_clear_thinking_edits_for_model(thinking_params, model, self._resolved_provider)
 
         # === Tool-name sanitization (single chokepoint) ===
         # Anthropic enforces ^[a-zA-Z0-9_-]{1,128}$ on every tool name. We
@@ -3341,7 +3390,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         usage_object: Mapping[str, Any],
         reasoning_content: str | None,
-        completion_response: dict | None = None,
+        completion_response: dict[str, Any] | None = None,
         speed: str | None = None,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this
@@ -3352,7 +3401,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _usage: Final = usage_object
         cache_creation_input_tokens: int = 0
         cache_read_input_tokens: int = 0
-        iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        iterations: Final = (
+            tuple(it for it in reported_iterations if advisor_iteration(it) is None)
+            if reported_iterations
+            else reported_iterations
+        )
         usage_cache_creation: Final[_AnthropicCacheCreation | None] = _usage.get("cache_creation")
         cache_creation_token_details: Final = self._resolve_cache_creation_token_details(
             iterations, usage_cache_creation
@@ -3369,10 +3423,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         resolved_speed: Final = raw_speed if isinstance(raw_speed, str) else speed
 
         if iterations:
-            prompt_tokens = sum(it.get("input_tokens", 0) or 0 for it in iterations)
-            completion_tokens = sum(it.get("output_tokens", 0) or 0 for it in iterations)
-            cache_creation_input_tokens = sum(it.get("cache_creation_input_tokens", 0) or 0 for it in iterations)
-            cache_read_input_tokens = sum(it.get("cache_read_input_tokens", 0) or 0 for it in iterations)
+            prompt_tokens = sum(_iteration_tokens(it, "input_tokens") for it in iterations)
+            completion_tokens = sum(_iteration_tokens(it, "output_tokens") for it in iterations)
+            cache_creation_input_tokens = sum(_iteration_tokens(it, "cache_creation_input_tokens") for it in iterations)
+            cache_read_input_tokens = sum(_iteration_tokens(it, "cache_read_input_tokens") for it in iterations)
             prompt_tokens += cache_creation_input_tokens + cache_read_input_tokens
 
         if not iterations:
@@ -3430,7 +3484,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             completion_tokens_details=completion_token_details,
-            iterations=iterations,
+            iterations=reported_iterations,
             server_tool_use=(
                 ServerToolUse(
                     web_search_requests=web_search_requests,
@@ -3606,6 +3660,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(_name, str) and _name in tool_name_reverse_map:
                     fn["name"] = tool_name_reverse_map[_name]
 
+        model_text_content: Final = text_content
         if (
             prefix_prompt is not None
             and not text_content.startswith(prefix_prompt)
@@ -3655,6 +3710,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             json_mode_fields: Final = {
                 **stop_reason_fields,
                 **({} if input_transformations is None else {"input_transformations": input_transformations}),
+                **(
+                    {JSON_MODE_PREAMBLE_TEXT_KEY: model_text_content}
+                    if model_text_content and model_text_content.strip()
+                    else {}
+                ),
             }
             if json_mode_fields:
                 json_mode_message.provider_specific_fields = json_mode_fields

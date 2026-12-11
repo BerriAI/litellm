@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, StringConstraints
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import HiddenParams, LiteLLMBaseModel
@@ -74,6 +74,9 @@ def validate_mcp_protocol_transport(protocol_version: MCPUpstreamProtocol, trans
 MCPAdvertisedVersion: TypeAlias = MCPLegacyVersion | Literal["2026-07-28"]
 MCPAdvertisedVersions: TypeAlias = Annotated[tuple[MCPAdvertisedVersion, ...], Field(min_length=1)]
 MCPDisableableCapability: TypeAlias = Literal["prompts", "resources"]
+
+MCPToolSearchRanking: TypeAlias = Literal["keyword", "embedding"]
+MCPToolSearchEmbeddingModel: TypeAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 MCPDisabledCapabilities: TypeAlias = tuple[MCPDisableableCapability, ...]
 MCPSpecVersionType = Literal[
     MCPSpecVersion.nov_2024,
