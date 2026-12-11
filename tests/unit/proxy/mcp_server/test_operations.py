@@ -2967,7 +2967,7 @@ async def test_native_tool_call_response_headers_hook_sees_the_recorded_response
 
 
 class _ReturnsHeaders(CustomLogger):
-    def __init__(self, headers: Mapping[str, object]) -> None:
+    def __init__(self, headers: Mapping[object, object]) -> None:
         super().__init__()
         self.headers: Final = headers
         self.calls: tuple[tuple[tuple[str, ...], object], ...] = ()
@@ -2978,7 +2978,7 @@ class _ReturnsHeaders(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
         response: object,
         request_headers: dict[str, str] | None = None,
-    ) -> Mapping[str, object]:
+    ) -> Mapping[object, object]:
         self.calls = (*self.calls, (tuple(sorted(data)), response))
         return self.headers
 
@@ -3018,6 +3018,28 @@ async def test_native_tool_call_keeps_only_the_callback_response_headers_a_clien
     )
 
     assert dict(holder.headers()) == {"x-custom-header": "custom-value", "x-callback-count": "5"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [5, b"x-callback-bytes"])
+async def test_native_tool_call_drops_callback_response_headers_whose_name_is_not_a_string(
+    name: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp.types import CallToolRequestParams
+
+    from litellm.proxy.mcp_server.mcp_debug import MCPCallbackResponseHeaders
+
+    monkeypatch.setattr(litellm, "callbacks", [_ReturnsHeaders({"x-custom-header": "custom-value", name: "x"})])
+    holder: Final = MCPCallbackResponseHeaders()
+
+    await operations._record_callback_response_headers(
+        holder,
+        prepare_context(),
+        CallToolRequestParams(name="lookup", arguments={}),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert dict(holder.headers()) == {"x-custom-header": "custom-value"}
 
 
 def _scope_holding(holder: object) -> ServerRequestContext:

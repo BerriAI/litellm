@@ -312,6 +312,8 @@ class ResponseHeaderRecorder(CustomLogger):
                 "x-callback-\\u20ac": "v",
                 "x-callback-utf8": "\\u4e2d\\u6587",
             }}
+        if mode == "non_str_name":
+            return {{"x-custom-header": "custom-value", 5: "x", b"x-callback-bytes": "v"}}
         return {{"x-custom-header": "custom-value"}}
 
 
@@ -986,6 +988,7 @@ def test_tool_call_carries_callback_response_headers_on_every_native_streamable_
         ("non_string", "custom-value"),
         ("duplicate", "custom-value"),
         ("invalid", "custom-value"),
+        ("non_str_name", "custom-value"),
     ),
 )
 def test_native_tool_call_returns_the_same_result_whatever_the_response_headers_callback_does(
@@ -1111,15 +1114,18 @@ URL_ELICITATION: Final = {
 
 
 @pytest.mark.parametrize("entry", NATIVE_ENTRY_POINTS)
+@pytest.mark.parametrize("mode", ("plain", "non_str_name"))
 def test_native_tool_call_that_needs_url_elicitation_carries_callback_response_headers_on_the_jsonrpc_error(
-    hooks_rig: HooksRig, entry: EntryPoint
+    hooks_rig: HooksRig, entry: EntryPoint, mode: str
 ) -> None:
-    trace: Final = "elicit-" + uuid.uuid4().hex
+    trace: Final = f"elicit-{mode}-" + uuid.uuid4().hex
     consent: Final = ScriptedTool("lookup", lambda _: JsonRpcFailure(URL_ELICITATION))
     with scripted_peer(consent) as peer, hooks_rig.sibling.scenario() as scenario:
         server: Final = _lookup_server(scenario, peer)
         hooks_rig.sunk()
-        called: Final = _lookup_response(hooks_rig.sibling, server, entry, {"x-integration-trace": trace})
+        called: Final = _lookup_response(
+            hooks_rig.sibling, server, entry, {"x-integration-trace": trace, "x-integration-callback": mode}
+        )
         sunk: Final = hooks_rig.sunk()
     status, error, failed = _lookup_outcome(called)
     assert (status, failed) == (200, True) and json.loads(str(error)) == URL_ELICITATION, called.text

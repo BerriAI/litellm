@@ -5,7 +5,7 @@ import time
 import traceback
 import types
 import uuid
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -4021,10 +4021,16 @@ async def _record_callback_response_headers(
         response=holder.response,
         request_headers=dict(context.raw_headers or {}),
     )
-    holder.record_headers(
-        sendable_headers(
-            {name: value for name, value in headers.items() if name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS}
-        )
+    holder.record_headers(_relayable_callback_headers(headers.items()))
+
+
+def _relayable_callback_headers(returned: Iterable[tuple[object, object]]) -> Mapping[str, str]:
+    return sendable_headers(
+        {
+            name: value
+            for name, value in returned
+            if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+        }
     )
 
 
