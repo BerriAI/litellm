@@ -41,6 +41,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     relayable_raised_headers,
 )
+from litellm.proxy.hooks.parallel_request_limiter_v3 import pass_parallel_slot_to_realtime_session
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
@@ -362,13 +363,20 @@ def _caller_auth_for_token(
 ) -> Mapping[str, object]:
     """What the token must carry to rebuild the caller: all of it, or only what differs from the stored key."""
     if stored_key is None:
-        return user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN))
+        user_parallel: Final = user_api_key_dict.user_max_parallel_requests
+        return {
+            **user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN)),
+            **({} if user_parallel is None else {"user_max_parallel_requests": user_parallel}),
+        }
     stored: Final = _carried_fields(stored_key)
     return {name: value for name, value in _carried_fields(user_api_key_dict).items() if stored.get(name) != value}
 
 
 def _carried_fields(key: UserAPIKeyAuth) -> Mapping[str, object]:
-    return key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN))
+    return {
+        **key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
+        "user_max_parallel_requests": key.user_max_parallel_requests,
+    }
 
 
 def _is_usable(stored_key: UserAPIKeyAuth) -> bool:
@@ -392,7 +400,7 @@ async def _caller_auth_from_token(
         enforce_request_key_ip_allowlist(stored_key.allowed_ips, request)
         return UserAPIKeyAuth.model_validate(
             {
-                **stored_key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
+                **_carried_fields(stored_key),
                 **(caller_auth or {}),
                 "api_key": key,
             }
@@ -451,6 +459,7 @@ async def _start_realtime_billing_sideband(
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns realtime metering
     )
 
+    pass_parallel_slot_to_realtime_session()
     path: Final = "/v1/realtime/translations" if is_translation else "/v1/realtime"
     return await join_sideband(
         path,
