@@ -814,3 +814,52 @@ async def test_rejected_cache_rebuild_does_not_rerun_pre_call_or_mask_rebuild_fa
     assert "pre_call re-invoked" not in str(exc_info.value)
     assert generate_pre_call_count == 1
 
+
+async def test_rejected_cache_rebuild_restores_classifier_input_and_model_info_api_key() -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.vertex_ai.context_caching.rejected_cache_retry import post_with_fresh_cache_async
+
+    logging_obj: Final = Logging(
+        model="gemini-3.1-pro",
+        messages=[{"role": "user", "content": "classify me"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(timezone.utc),
+        litellm_call_id="call-classifier-1",
+        function_id="fn-classifier-1",
+    )
+    logging_obj.classifier_input = {"messages": [{"role": "user", "content": "classify me"}]}
+    logging_obj.model_info_api_key = "original-api-key"
+
+    attempts: Final[list[str]] = []
+
+    async def post(body: dict[str, object]) -> str:
+        cache_name: Final = str(body["cachedContent"])
+        attempts.append(cache_name)
+        if len(attempts) == 1:
+            raise httpx.HTTPStatusError(
+                "not found",
+                request=httpx.Request("POST", "https://example.invalid/generateContent"),
+                response=httpx.Response(404, text="CachedContent not found"),
+            )
+        return "ok"
+
+    async def rebuild() -> dict[str, object]:
+        logging_obj.classifier_input = {}
+        logging_obj.model_info_api_key = None
+        return {"cachedContent": "cachedContents/fresh", "contents": []}
+
+    _, result = await post_with_fresh_cache_async(
+        {"cachedContent": "cachedContents/deleted", "contents": []},
+        rebuild,
+        post,
+        logging_obj=logging_obj,
+        model="gemini-3.1-pro",
+    )
+
+    assert result == "ok"
+    assert attempts == ["cachedContents/deleted", "cachedContents/fresh"]
+    assert logging_obj.classifier_input == {"messages": [{"role": "user", "content": "classify me"}]}
+    assert logging_obj.model_info_api_key == "original-api-key"
+
+

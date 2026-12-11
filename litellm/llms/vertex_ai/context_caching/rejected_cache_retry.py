@@ -146,6 +146,8 @@ _MISSING: Final = object()
 class _PreCallSnapshot:
     def __init__(self, logging_obj: "LiteLLMLoggingObj | None") -> None:
         self._logging_obj: Final = logging_obj
+        self._saved_classifier_input = logging_obj.classifier_input if logging_obj is not None else None
+        self._saved_model_info_api_key = logging_obj.model_info_api_key if logging_obj is not None else None
         if logging_obj is None:
             self._saved_details: tuple[tuple[str, object], ...] = ()
             self._saved_api_base: object = _MISSING
@@ -179,6 +181,8 @@ class _PreCallSnapshot:
                     metadata.pop("raw_request", None)
                 else:
                     metadata["raw_request"] = self._saved_raw_request
+        self._logging_obj.classifier_input = self._saved_classifier_input
+        self._logging_obj.model_info_api_key = self._saved_model_info_api_key
 
 
 async def post_with_fresh_cache_async(
