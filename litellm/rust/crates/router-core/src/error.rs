@@ -436,8 +436,8 @@ pub struct AttemptError {
     /// `retry_skip_deployment_id`, then `failed_deployment_id`): an exception raised again keeps
     /// the id its first failure stamped, whichever deployment raised it now.
     pub failed_deployment_id: Option<String>,
-    /// The provider's error text, kept only for the cooldown record Python writes
-    /// (`exception_received`, masked past 50 characters).
+    /// The provider's error text, for the cooldown record Python writes (`exception_received`,
+    /// masked past 50 characters) and for telling a LiteLLM proxy's model denial from a provider 404.
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.

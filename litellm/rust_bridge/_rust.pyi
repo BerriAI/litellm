@@ -1285,18 +1285,25 @@ class RustDenial:
 
     @final
     class ModelAccess(RustDenial):
-        __match_args__: tuple[Literal["status"], Literal["detail"], Literal["internal_message"]] = (
+        __match_args__: tuple[
+            Literal["status"], Literal["detail"], Literal["internal_message"], Literal["error_type"]
+        ] = (
             "status",
             "detail",
             "internal_message",
+            "error_type",
         )
-        def __new__(cls, status: int, detail: str, internal_message: str) -> RustDenial.ModelAccess: ...
+        def __new__(
+            cls, status: int, detail: str, internal_message: str, error_type: str
+        ) -> RustDenial.ModelAccess: ...
         @property
         def status(self) -> int: ...
         @property
         def detail(self) -> str: ...
         @property
         def internal_message(self) -> str: ...
+        @property
+        def error_type(self) -> str: ...
 
     @final
     class Plain(RustDenial):

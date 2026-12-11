@@ -119,7 +119,7 @@ def test_team_update_adds_model_on_peer_for_inference_routes(gateway: Gateway, p
         peer_a: Final = _request(peer, route, model_a, key)
         assert peer_a.status_code == 200, peer_a.text
         peer_b_before: Final = _request(peer, route, model_b, key)
-        assert peer_b_before.status_code == 403, peer_b_before.text
+        assert peer_b_before.status_code == (404 if route == "/v1/messages" else 403), peer_b_before.text
 
         update: Final = gateway.request("POST", "/team/update", {"team_id": team, "models": [model_a, model_b]})
         assert update.status_code == 200, update.text

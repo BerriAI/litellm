@@ -19,6 +19,10 @@ pub enum ErrorType {
     ModelCostMapMissing,
     #[strum(serialize = "bad_request_error")]
     BadRequest,
+    #[strum(serialize = "key_model_access_denied")]
+    KeyModelAccessDenied,
+    #[strum(serialize = "team_model_access_denied")]
+    TeamModelAccessDenied,
 }
 
 /// A denial as the caller sees it: the exception the Python proxy raised for it, with its status
@@ -41,6 +45,7 @@ pub enum PublicDenial {
         status: u16,
         detail: String,
         internal_message: String,
+        error_type: ErrorType,
     },
     /// A bare `Exception(message)`, which the auth exception handler reports as a 401.
     Plain { message: String },
@@ -201,6 +206,7 @@ impl RbacDenial {
                     status: 403,
                     detail: ModelAccessDenied { model }.to_string(),
                     internal_message: self.to_string(),
+                    error_type: ErrorType::KeyModelAccessDenied,
                 }
             }
             Self::AdminRoute { .. } => plain(self),
@@ -219,6 +225,7 @@ impl TeamDenial {
                     status: 403,
                     detail: self.to_string(),
                     internal_message: self.to_string(),
+                    error_type: ErrorType::TeamModelAccessDenied,
                 }
             }
             Self::NoTeamsInToken
@@ -270,6 +277,7 @@ mod tests {
             status: 403,
             detail: message.to_owned(),
             internal_message: message.to_owned(),
+            error_type: ErrorType::TeamModelAccessDenied,
         }
     }
 
@@ -381,6 +389,7 @@ mod tests {
             status: 403,
             detail: "The requested model 'm' is not available for this API key, or the model name is invalid. Check the models available to you and try again.".to_owned(),
             internal_message: "Role=internal_user not allowed to call model=m. Allowed models=[\"a\"]".to_owned(),
+            error_type: ErrorType::KeyModelAccessDenied,
         }
     )]
     #[case::scope_model(
@@ -389,6 +398,7 @@ mod tests {
             status: 403,
             detail: "The requested model 'm' is not available for this API key, or the model name is invalid. Check the models available to you and try again.".to_owned(),
             internal_message: "model=m not allowed. Allowed_models=[]".to_owned(),
+            error_type: ErrorType::KeyModelAccessDenied,
         }
     )]
     fn denial_messages(#[case] denial: RbacDenial, #[case] expected: PublicDenial) {
