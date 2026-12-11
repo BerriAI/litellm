@@ -5851,6 +5851,16 @@ export const listChangeRequestsCall = async (
   }
 };
 
+export const decideChangeRequestCall = async (
+  accessToken: string,
+  proposalId: string,
+  decision: { deploy: boolean; note?: string },
+): Promise<ChangeRequest> =>
+  await apiClient.post<ChangeRequest>(`/v1/change_requests/${encodeURIComponent(proposalId)}/decide`, {
+    accessToken,
+    body: decision,
+  });
+
 export const getGuardrailInfo = async (accessToken: string, guardrailId: string) => {
   try {
     const url = proxyBaseUrl ? `${proxyBaseUrl}/guardrails/${guardrailId}/info` : `/guardrails/${guardrailId}/info`;

@@ -1,5 +1,6 @@
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { effectiveSessionRole, isViewOnlySessionRole } from "@/utils/roles";
 import { act, render as renderBare, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -10,6 +11,7 @@ vi.mock("@/components/networking", () => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
   listChangeRequestsCall: vi.fn().mockResolvedValue(null),
+  decideChangeRequestCall: vi.fn().mockResolvedValue({}),
 }));
 
 vi.mock("./add_agent_form", () => ({
@@ -419,6 +421,82 @@ describe("AgentsPanel", () => {
     expect(screen.getByText("refund-bot")).toBeInTheDocument();
     expect(screen.getByText("invoice-bot")).toBeInTheDocument();
     expect(networking.listChangeRequestsCall).toHaveBeenCalledWith("test-token", "proposed");
+  });
+
+  describe("deciding a proposal", () => {
+    const proposalBy = (createdBy: string) => ({
+      id: "cr-1",
+      resource_type: "agent",
+      resource_id: "agent-1",
+      made_from: 1,
+      out_of_date: false,
+      status: "proposed" as const,
+      version: null,
+      config: { agent_name: "refund-bot" },
+      team_id: "team-1",
+      created_by: createdBy,
+      decided_by: null,
+      note: null,
+      created_at: "2026-12-01T10:00:00Z",
+      decided_at: null,
+    });
+    const review = async (userRole: string, createdBy = "alice", userId = "admin-1") => {
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([proposalBy(createdBy)]);
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole={userRole} userId={userId} />);
+      await user.click(await screen.findByRole("button", { name: "Review refund-bot" }));
+      return user;
+    };
+
+    it.each(["proxy_admin", "Admin"])("offers Deploy and Reject to the %s on someone else's proposal", async (role) => {
+      await review(role);
+
+      expect(screen.getByRole("button", { name: "Deploy" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Reject" })).toBeInTheDocument();
+    });
+
+    it("lets a proxy_admin_viewer session review but never decide", async () => {
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([proposalBy("alice")]);
+      const user = userEvent.setup();
+      render(
+        <AgentsPanel
+          accessToken="test-token"
+          userRole={effectiveSessionRole("proxy_admin_viewer")}
+          isViewOnly={isViewOnlySessionRole("proxy_admin_viewer")}
+          userId="viewer-1"
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name: "Review refund-bot" }));
+
+      expect(screen.getByText("agent_name")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    });
+
+    it("never offers an admin a decision on their own proposal", async () => {
+      await review("proxy_admin", "admin-1");
+
+      expect(screen.getByText("agent_name")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Reject" })).not.toBeInTheDocument();
+    });
+
+    it("reloads the queue and the agents after a decision", async () => {
+      const user = await review("proxy_admin");
+      const queueLoads = vi.mocked(networking.listChangeRequestsCall).mock.calls.length;
+      const agentLoads = vi.mocked(networking.getAgentsList).mock.calls.length;
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+
+      await user.click(screen.getByRole("button", { name: "Deploy" }));
+
+      expect(networking.decideChangeRequestCall).toHaveBeenCalledWith("test-token", "cr-1", {
+        deploy: true,
+        note: undefined,
+      });
+      expect(await screen.findByText("No proposed changes.")).toBeInTheDocument();
+      expect(vi.mocked(networking.listChangeRequestsCall).mock.calls.length).toBeGreaterThan(queueLoads);
+      expect(vi.mocked(networking.getAgentsList).mock.calls.length).toBeGreaterThan(agentLoads);
+    });
   });
 
   it("should render no change-request controls when the proxy answers 404", async () => {
