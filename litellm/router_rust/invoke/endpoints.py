@@ -1253,7 +1253,9 @@ def _generic_attempt(
         core,
         plan,
         data,
-        {**kwargs, "store": False} if _opts_out_of_storage(plan.endpoint, data, kwargs) else kwargs,
+        {**kwargs, "store": False}
+        if _opts_out_of_storage(plan.endpoint, data, core.shaping.default_litellm_params, kwargs)
+        else kwargs,
         mirror_state,
     )
     shadow_extras: Final[Mapping[str, object]] = (
@@ -1614,8 +1616,11 @@ def _generic_shadow_extras(
     }
 
 
-def _opts_out_of_storage(endpoint: str, deployment: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
-    sent: Final = {**_deployment_call_params(endpoint, deployment, kwargs), **kwargs}
+def _opts_out_of_storage(
+    endpoint: str, deployment: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> bool:
+    configured: Final = {key: value for key, value in defaults.items() if value is not None}
+    sent: Final = {**_deployment_call_params(endpoint, deployment, kwargs), **configured, **kwargs}
     return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 

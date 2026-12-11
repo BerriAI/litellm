@@ -1220,14 +1220,17 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("primary_params", "shadow_params", "request_params", "stored"),
+    ("default_params", "primary_params", "shadow_params", "request_params", "stored"),
     [
-        ({"extra_body": {"store": False}}, {"extra_body": {"store": True}}, {}, False),
-        ({"store": False}, {"store": True}, {}, False),
-        ({"store": False}, {}, {}, False),
-        ({"store": False}, {}, {"store": True}, True),
-        ({"store": False}, {}, {"extra_body": {"store": True}}, True),
-        ({"store": False}, {}, {"extra_body": {"user": "someone"}}, False),
+        ({}, {"extra_body": {"store": False}}, {"extra_body": {"store": True}}, {}, False),
+        ({}, {"store": False}, {"store": True}, {}, False),
+        ({}, {"store": False}, {}, {}, False),
+        ({}, {"store": False}, {}, {"store": True}, True),
+        ({}, {"store": False}, {}, {"extra_body": {"store": True}}, True),
+        ({}, {"store": False}, {}, {"extra_body": {"user": "someone"}}, False),
+        ({"store": False}, {}, {"extra_body": {"store": True}}, {}, False),
+        ({"extra_body": {"store": False}}, {}, {"store": True}, {}, False),
+        ({"store": False}, {}, {}, {"store": True}, True),
     ],
     ids=[
         "deployment-extra-body",
@@ -1236,11 +1239,15 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
         "caller-overrides-top-level",
         "caller-overrides-in-extra-body",
         "caller-extra-body-beside-top-level",
+        "router-default-top-level",
+        "router-default-extra-body",
+        "caller-overrides-router-default",
     ],
 )
-async def test_generic_silent_model_stores_only_what_the_primary_deployment_stores(
+async def test_generic_silent_model_stores_only_what_the_primary_request_stores(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
+    default_params: dict[str, object],
     primary_params: dict[str, object],
     shadow_params: dict[str, object],
     request_params: dict[str, object],
@@ -1269,6 +1276,7 @@ async def test_generic_silent_model_stores_only_what_the_primary_deployment_stor
                 ("shadow", shadow_params),
             )
         ],
+        default_litellm_params=default_params,
         num_retries=0,
     )
 
