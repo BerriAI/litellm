@@ -1001,9 +1001,8 @@ class RedisUpdateBuffer:
             ServiceTypes.REDIS_WINDOW_SPEND_UPDATE_QUEUE,
             ServiceTypes.REDIS_DAILY_CUSTOMER_MEMBER_SPEND_UPDATE_QUEUE,
         )
-        for slot_idx, service_type in enumerate(pipeline_services):
-            slot_val = raw_results[slot_idx]
-            if slot_val is None or len(slot_val) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
+        for slot_val, service_type in zip(raw_results, pipeline_services, strict=True):
+            if len(slot_val) < MAX_REDIS_BUFFER_DEQUEUE_COUNT:
                 await self._emit_new_item_added_to_redis_buffer_event(
                     queue_size=0,
                     service=service_type,
