@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, r
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.service_tier_utils import (
@@ -1663,6 +1664,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         if not self._capture_in_span():
+            return
+
+        if should_redact_message_logging(kwargs):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
