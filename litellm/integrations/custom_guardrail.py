@@ -6,11 +6,24 @@ import hashlib
 import json
 import os
 import secrets
+import time
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Protocol, TypeAlias, cast, get_args
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    NamedTuple,
+    Optional,
+    Protocol,
+    TypeAlias,
+    cast,
+    get_args,
+)
 
 import httpx
 from pydantic import BaseModel, TypeAdapter
@@ -131,8 +144,15 @@ _guardrail_parent_call_recorded_and_returned: Final[contextvars.ContextVar[bool]
 )
 
 
-_guardrail_parent_call_errors: Final[contextvars.ContextVar[tuple[tuple[Exception, bool], ...]]] = (
-    contextvars.ContextVar("litellm_guardrail_parent_call_errors", default=())
+class _ParentCallError(NamedTuple):
+    error: Exception
+    recorded_by_parent: bool
+    start_time: float
+    end_time: float
+
+
+_guardrail_parent_call_errors: Final[contextvars.ContextVar[tuple[_ParentCallError, ...]]] = contextvars.ContextVar(
+    "litellm_guardrail_parent_call_errors", default=()
 )
 
 
@@ -152,26 +172,28 @@ def _is_or_was_raised_from(error: Exception, earlier_error: Exception) -> bool:
 
 def _parent_call_recorded_this_error_itself(error: Exception) -> bool:
     return any(
-        parent_error is error and recorded_by_parent
-        for parent_error, recorded_by_parent in _guardrail_parent_call_errors.get()
+        parent_call.error is error and parent_call.recorded_by_parent
+        for parent_call in _guardrail_parent_call_errors.get()
     )
 
 
 @contextlib.contextmanager
 def _leaving_the_logging_to_the_child_call() -> Generator[None]:
     self_recorded_token: Final = _guardrail_self_recorded.set(False)
+    start_time: Final = time.time()
     try:
         yield
     except Exception as e:
         raised_after_recording: Final = _guardrail_self_recorded.get()
         _guardrail_self_recorded.reset(self_recorded_token)
-        seen_in_a_deeper_parent_call: Final = _parent_call_recorded_this_error_itself(e)
-        _guardrail_parent_call_errors.set(
-            (
-                *(entry for entry in _guardrail_parent_call_errors.get() if entry[0] is not e),
-                (e, raised_after_recording or seen_in_a_deeper_parent_call),
-            )
+        earlier_calls: Final = _guardrail_parent_call_errors.get()
+        deeper_call: Final = next((call for call in earlier_calls if call.error is e), None)
+        this_call: Final = (
+            _ParentCallError(e, raised_after_recording, start_time, time.time())
+            if deeper_call is None
+            else deeper_call._replace(recorded_by_parent=raised_after_recording or deeper_call.recorded_by_parent)
         )
+        _guardrail_parent_call_errors.set((*(call for call in earlier_calls if call.error is not e), this_call))
         raise
     returned_after_recording: Final = _guardrail_self_recorded.get()
     _guardrail_self_recorded.reset(self_recorded_token)
@@ -1988,14 +2010,22 @@ class CustomGuardrail(CustomLogger):
         final_status: Final = None if final_error is None else self._error_status(final_error)
         run_recorded_its_own_entry: Final = _guardrail_self_recorded.get()
         parent_errors: Final = _guardrail_parent_call_errors.get()
-        for position, (parent_error, recorded_by_parent) in enumerate(parent_errors):
-            status = self._error_status(parent_error)
+        for position, parent_call in enumerate(parent_errors):
+            status = self._error_status(parent_call.error)
             re_raised_with_the_same_status = any(
-                _is_or_was_raised_from(later_error, parent_error) and self._error_status(later_error) == status
-                for later_error, _ in parent_errors[position + 1 :]
+                _is_or_was_raised_from(later_call.error, parent_call.error)
+                and self._error_status(later_call.error) == status
+                for later_call in parent_errors[position + 1 :]
             )
-            if not recorded_by_parent and not re_raised_with_the_same_status and status != final_status:
-                self._log_error(parent_error, request_data, event_type=event_type)
+            if not parent_call.recorded_by_parent and not re_raised_with_the_same_status and status != final_status:
+                self._log_error(
+                    parent_call.error,
+                    request_data,
+                    start_time=parent_call.start_time,
+                    end_time=parent_call.end_time,
+                    duration=parent_call.end_time - parent_call.start_time,
+                    event_type=event_type,
+                )
         _guardrail_self_recorded.set(run_recorded_its_own_entry)
 
     def _log_error(

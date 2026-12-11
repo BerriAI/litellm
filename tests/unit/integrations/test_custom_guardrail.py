@@ -2258,6 +2258,47 @@ class TestEventTypeLogging:
         ]
 
     @pytest.mark.asyncio
+    async def test_each_parent_failure_before_a_retry_passed_is_logged_with_its_own_timing(self):
+        class ParentGuardrail(CustomGuardrail):
+            attempts = 0
+
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                self.attempts += 1
+                await asyncio.sleep(0.01)
+                if self.attempts < 3:
+                    raise RuntimeError("provider timed out")
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                for _ in range(2):
+                    try:
+                        return await super().apply_guardrail(
+                            inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                        )
+                    except RuntimeError:
+                        continue
+                return await super().apply_guardrail(
+                    inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+                )
+
+        request_data = {"metadata": {}}
+        await ChildGuardrail(guardrail_name="child").apply_guardrail(
+            inputs={"texts": ["x"]}, request_data=request_data, input_type="request"
+        )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == [
+            "guardrail_failed_to_respond",
+            "guardrail_failed_to_respond",
+            "success",
+        ]
+        first_failure, second_failure, run = logged
+        assert run["start_time"] <= first_failure["start_time"] < first_failure["end_time"]
+        assert first_failure["end_time"] <= second_failure["start_time"] < second_failure["end_time"]
+        assert first_failure["duration"] == pytest.approx(first_failure["end_time"] - first_failure["start_time"])
+
+    @pytest.mark.asyncio
     async def test_own_block_is_logged_when_the_parent_is_called_while_handling_it(self):
         class ParentGuardrail(CustomGuardrail):
             async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
