@@ -81,6 +81,8 @@
 }
 .reader details {
   margin-top: 32px;
+}
+.reader [id] {
   scroll-margin-top: 82px;
 }
 .reader details details {

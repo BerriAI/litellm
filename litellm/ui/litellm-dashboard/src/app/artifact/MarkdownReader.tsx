@@ -24,12 +24,16 @@ const components: Components = {
     </div>
   ),
   img: ({ alt }) => <>{alt}</>,
-  a: ({ href, children }) =>
-    href?.startsWith("#") ? (
-      <a href={href.startsWith("#user-content-") ? href : `#section-${href.slice(1)}`}>{children}</a>
-    ) : (
-      <>{children}</>
-    ),
+  a: ({ node, href, children, ...props }) => {
+    if (!href?.startsWith("#")) return <>{children}</>;
+    const isFootnote =
+      node?.properties.dataFootnoteRef !== undefined || node?.properties.dataFootnoteBackref !== undefined;
+    return (
+      <a {...props} href={isFootnote ? href : `#section-${href.slice(1)}`}>
+        {children}
+      </a>
+    );
+  },
 };
 
 const Document = memo(function Document({ source }: { source: string }) {
@@ -112,7 +116,7 @@ export function MarkdownReader({
         } catch {
           return;
         }
-        const target = document.getElementById(targetId);
+        const target = document.getElementById(targetId) ?? document.getElementById(hash.slice(1));
         if (target && body.contains(target)) {
           revealSection(target);
           target.scrollIntoView();

@@ -113,6 +113,60 @@ describe("Artifact viewer page", () => {
     expect(screen.getByRole("link", { name: "Timing" })).toHaveAttribute("href", "#section-timing");
   });
 
+  it("resolves links to the document title and headings inside quotes and lists", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        html: "",
+        content_hash: "a".repeat(64),
+        markdown: [
+          "# Report",
+          "> ## Findings",
+          "- ### Findings",
+          "[Top](#report) [Quote](#findings) [List](#findings-1)",
+        ].join("\n\n"),
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const title = await screen.findByRole("heading", { name: "Report" });
+    const [quote, list] = screen.getAllByRole("heading", { name: "Findings" });
+    for (const [label, target] of [
+      ["Top", title],
+      ["Quote", quote],
+      ["List", list],
+    ] as const) {
+      expect(target.id).not.toBe("");
+      expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", `#${target.id}`);
+    }
+    expect(screen.queryByRole("button", { name: "Outline" })).not.toBeInTheDocument();
+  });
+
+  it("links a footnote to its definition and back to each reference", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        html: "",
+        content_hash: "a".repeat(64),
+        markdown: "First[^note] then again[^note].\n\n[^note]: Supporting evidence.",
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const citations = await screen.findAllByRole("link", { name: "1" });
+    const definition = screen.getByRole("listitem");
+    const backLinks = screen.getAllByRole("link", { name: /back to reference/i });
+    expect(definition).toHaveTextContent("Supporting evidence.");
+    expect(backLinks).toHaveLength(2);
+    expect(citations).toHaveLength(2);
+    for (const [index, citation] of citations.entries()) {
+      expect(citation).toHaveAccessibleDescription("Footnotes");
+      expect(citation).toHaveAttribute("href", `#${definition.id}`);
+      expect(citation.id).not.toBe("");
+      expect(backLinks[index]).toHaveAttribute("href", `#${citation.id}`);
+    }
+  });
+
   it("falls back to the owner's user id in the notice when the owner has no email", async () => {
     answers["/artifact/art-1"] = { status: 200, body: { ...ARTIFACT, owner_user_email: null } };
 
