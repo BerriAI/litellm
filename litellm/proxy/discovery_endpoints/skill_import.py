@@ -448,10 +448,14 @@ async def import_skill_archive(
     if isinstance(token, SkillImportError):
         return token
     first_error: SkillImportError | None = None  # rebind-ok: tracks first 404 across candidates
-    selection_error: SkillImportError | None = None  # rebind-ok: tracks first miss across candidates
+    archive_error: SkillImportError | None = None  # rebind-ok: tracks first archive/selection error across candidates
     for source in sources:
         content, upstream_status = await _fetch_skill_source_once(source, client, token)
         if isinstance(content, SkillImportError):
+            if content.status == 413:
+                if archive_error is None:
+                    archive_error = content
+                continue
             if upstream_status != 404:
                 return content
             if first_error is None:
@@ -460,11 +464,9 @@ async def import_skill_archive(
         archive = await asyncio.to_thread(select_imported_skill, content, source)
         if not isinstance(archive, SkillImportError):
             return archive
-        if archive.message != _SELECT_ONE_SKILL:
-            return archive
-        if selection_error is None:
-            selection_error = archive
-    return selection_error or first_error or SkillImportError(422, _DOWNLOAD_FAILED)
+        if archive_error is None:
+            archive_error = archive
+    return archive_error or first_error or SkillImportError(422, _DOWNLOAD_FAILED)
 
 
 def select_imported_skill(content: bytes, source: GitHubSkillSource) -> SkillArchive | SkillImportError:

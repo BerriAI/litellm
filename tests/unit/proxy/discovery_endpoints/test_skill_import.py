@@ -598,3 +598,52 @@ async def test_import_skill_archive_stops_immediately_on_non_404_errors(
     assert isinstance(result, SkillImportError)
     assert result.status == expected_status
     assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_import_skill_archive_falls_back_past_oversized_or_invalid_prefix_ref() -> None:
+    sources: Final = parse_skill_sources(
+        f"https://github.com/author/repo/tree/release/v2/{NESTED}",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    valid_zip: Final = repository_zip(((f"repo-release-v2/{NESTED}/SKILL.md", MANIFEST),))
+    oversized_body: Final = b"x" * (MAX_IMPORT_BYTES + 1)
+
+    def respond_oversized(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=oversized_body)
+        if str(request.url).endswith("/zip/release%2Fv2"):
+            return httpx.Response(200, content=valid_zip)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_oversized), trust_env=False) as client:
+        oversized_result: Final = await import_skill_archive(sources, client)
+    assert not isinstance(oversized_result, SkillImportError)
+    with zipfile.ZipFile(io.BytesIO(oversized_result.content)) as archive:
+        assert archive.read("SKILL.md") == MANIFEST
+
+    def respond_corrupt(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=b"not-a-zip")
+        if str(request.url).endswith("/zip/release%2Fv2"):
+            return httpx.Response(200, content=valid_zip)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_corrupt), trust_env=False) as client:
+        corrupt_result: Final = await import_skill_archive(sources, client)
+    assert not isinstance(corrupt_result, SkillImportError)
+    with zipfile.ZipFile(io.BytesIO(corrupt_result.content)) as archive:
+        assert archive.read("SKILL.md") == MANIFEST
+
+    def respond_oversized_only(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=oversized_body)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_oversized_only), trust_env=False) as client:
+        preserved: Final = await import_skill_archive(sources, client)
+    assert isinstance(preserved, SkillImportError)
+    assert preserved.status == 413
