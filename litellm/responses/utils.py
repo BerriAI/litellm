@@ -58,6 +58,7 @@ from litellm.types.llms.openai import (
     ResponseText,
 )
 from litellm.types.responses.main import DecodedResponseId
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
@@ -93,6 +94,18 @@ _CONTENT_PART_EVENT_TYPES: Final = frozenset({"response.content_part.added", "re
 
 class _UsageExtraFields(ExtraItemsTypedDict, total=False, extra_items=object):
     pass
+
+
+class _ProviderExtraBodyMerger(Protocol):
+    def __call__(
+        self,
+        *,
+        optional_params: dict[str, object],  # mutable-ok: the legacy merger mutates this mapping
+        passed_params: dict[str, object],  # mutable-ok: the legacy merger removes extra_body
+        custom_llm_provider: str,
+        openai_params: list[str],
+        additional_drop_params: list[str],
+    ) -> Mapping[str, object]: ...
 
 
 class _LooksUpById(Protocol):
@@ -427,6 +440,46 @@ class ResponsesAPIRequestUtils:
             non_default_params=non_default_params,
             allowed_openai_params=allowed_openai_params,
         )
+
+    @staticmethod
+    def hosted_vllm_extra_body(
+        request_kwargs: Mapping[str, object],
+        extra_body: Mapping[str, object] | None,
+        responses_fields: Collection[str],
+        dropped_fields: Collection[str],
+    ) -> dict[str, object] | None:
+        from litellm import utils
+
+        provider_params: Final = utils.filter_out_litellm_params(
+            request_kwargs,
+            excluding=(
+                *responses_fields,
+                *GenericLiteLLMParams.model_fields,
+                "input",
+                "model",
+                "hf_model_name",
+                "additional_drop_params",
+                "reasoning_effort",
+            ),
+        )
+        merge_extra_body: Final = cast(  # cast-ok: legacy helper uses bare dicts at its boundary
+            _ProviderExtraBodyMerger, utils.add_provider_specific_params_to_optional_params
+        )
+        dropped: Final = list(dropped_fields)
+        merged: Final = merge_extra_body(
+            optional_params={},
+            passed_params={
+                **{key: value for key, value in provider_params.items() if not key.startswith(("aws_", "vertex_"))},
+                "extra_body": extra_body,
+            },
+            custom_llm_provider="hosted_vllm",
+            openai_params=list(responses_fields),
+            additional_drop_params=dropped,
+        )
+        body: Final = as_str_mapping(merged.get("extra_body"))
+        if not body:
+            return None
+        return _apply_nested_drop_params(dict(body), dropped) or None
 
     @staticmethod
     def get_requested_response_api_optional_param(
