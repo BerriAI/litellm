@@ -171,7 +171,7 @@ class AutoRouter(CustomLogger):
 
     def _clear_build_task_on_failure(self, build_task: "asyncio.Task[SemanticRouter]") -> None:
         """Runs even with no caller left awaiting, so a failure never stays cached forever."""
-        if build_task is self._routelayer_build_task and not build_task.cancelled() and build_task.exception():
+        if build_task is self._routelayer_build_task and (build_task.cancelled() or build_task.exception() is not None):
             self._routelayer_build_task = None
 
     async def _ensure_routelayer(self) -> "SemanticRouter":
@@ -187,7 +187,12 @@ class AutoRouter(CustomLogger):
             if self.routelayer is not None:
                 return self.routelayer
             build_task = self._routelayer_build_task
-            if build_task is None:
+            task_failed: Final = (
+                build_task is not None
+                and build_task.done()
+                and (build_task.cancelled() or build_task.exception() is not None)
+            )
+            if build_task is None or task_failed:
                 build_task = asyncio.ensure_future(asyncio.to_thread(self._build_routelayer))
                 build_task.add_done_callback(self._clear_build_task_on_failure)
                 self._routelayer_build_task = build_task
@@ -244,9 +249,7 @@ class AutoRouter(CustomLogger):
         marker_pairs: Final = reminder_markers_for_request(request_kwargs)
         message_content: Final = self._extract_text_from_messages(resolved_messages, marker_pairs=marker_pairs)
         outcome: Final = (
-            await self._match_route(await self._ensure_routelayer(), message_content, request_kwargs)
-            if message_content
-            else _SemanticMatchOutcome()
+            await self._match_route(message_content, request_kwargs) if message_content else _SemanticMatchOutcome()
         )
         routed_model: Final = outcome.route_name or self.default_model
         cause: Final[RoutingDecisionCause] = (
@@ -272,20 +275,20 @@ class AutoRouter(CustomLogger):
             routing_decision=decision,
         )
 
-    async def _match_route(
-        self, routelayer: "SemanticRouter", text: str, request_kwargs: Mapping[str, object]
-    ) -> _SemanticMatchOutcome:
+    async def _match_route(self, text: str, request_kwargs: Mapping[str, object]) -> _SemanticMatchOutcome:
         """Matched route or the reason a default model will serve the request.
 
         `text` is embedded here rather than by `routelayer(text=...)` so the caller's metadata reaches
         `aembedding()` and the embedding's spend lands on the key/team that sent the request;
-        SemanticRouter has no way to pass kwargs through to its encoder. That embedding call can
-        fail (context limit, timeout, provider error). Choosing a model is a routing decision, so a
-        failure here falls back to the default model rather than failing the user's request.
+        SemanticRouter has no way to pass kwargs through to its encoder. Both the cold-start route
+        layer build and the query embedding call can fail (context limit, timeout, provider error).
+        Choosing a model is a routing decision, so a failure here falls back to the default model
+        rather than failing the user's request.
         """
         from semantic_router.schema import RouteChoice
 
         try:
+            await self._ensure_routelayer()
             caller: Final = _CallerMetadata.model_validate(request_kwargs)
             query_vector: Final = (
                 await self.encoder.aencode_queries(
@@ -299,12 +302,14 @@ class AutoRouter(CustomLogger):
                     **parent_session_kwargs(request_kwargs),
                 )
             )[0]
-            route_choice: Final = await routelayer.acall(vector=query_vector)
+            route_choice: Final = await (await self._ensure_routelayer()).acall(vector=query_vector)
         except Exception as e:  # noqa: BLE001 -- the embedding call behind the route layer can fail many ways (context limit, timeout, provider/network error); none of them may fail the request
-            verbose_router_logger.warning(
-                "AutoRouter: semantic routing failed (%s), falling back to default model %s", e, self.default_model
-            )
             failure: Final = e.__cause__ if isinstance(e, ValueError) and e.__cause__ is not None else e
+            verbose_router_logger.warning(
+                "AutoRouter: semantic routing failed (%s), falling back to default model %s",
+                type(failure).__name__,
+                self.default_model,
+            )
             return _SemanticMatchOutcome(
                 failure_reason="timeout"
                 if isinstance(failure, (TimeoutError, asyncio.TimeoutError, LiteLLMTimeout))
