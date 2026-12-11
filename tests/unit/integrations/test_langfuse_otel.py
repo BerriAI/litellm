@@ -1967,3 +1967,30 @@ def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> No
     with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
+
+
+def test_langfuse_otel_attribute_limit_truncates_observation_input_and_output(monkeypatch) -> None:
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "64")
+    monkeypatch.delenv("LANGFUSE_OTEL_MAX_ATTRIBUTE_CHARS", raising=False)
+    span = MagicMock()
+    LangfuseLLMObsOTELAttributes.set_messages(
+        span, {"messages": [{"role": "user", "content": "x" * 500}], "optional_params": {}}
+    )
+    LangfuseLLMObsOTELAttributes.set_response_output_messages(span, {"content": "y" * 500})
+    values = {call.args[0]: call.args[1] for call in span.set_attribute.call_args_list}
+    assert len(values["langfuse.observation.input"]) == 64
+    assert values["langfuse.observation.input"].endswith("...<truncated>")
+    assert len(values["langfuse.observation.output"]) == 64
+    assert values["langfuse.observation.output"].endswith("...<truncated>")
+
+
+def test_langfuse_otel_dedicated_attribute_limit_takes_precedence(monkeypatch) -> None:
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "64")
+    monkeypatch.setenv("LANGFUSE_OTEL_MAX_ATTRIBUTE_CHARS", "32")
+    span = MagicMock()
+    LangfuseLLMObsOTELAttributes.set_messages(
+        span, {"messages": [{"role": "user", "content": "x" * 500}], "optional_params": {}}
+    )
+    value = span.set_attribute.call_args.args[1]
+    assert len(value) == 32
+    assert value.endswith("...<truncated>")
