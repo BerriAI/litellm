@@ -100,6 +100,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     key_model_aliases_for_auth_check,
     model_max_budget_of,
     personal_key_team_model_access_applies,
+    reject_clientside_metadata_tags_check,
     request_skips_budget_checks,
     resolve_and_validate_end_user_id,
     resolve_default_end_user_budget,
@@ -3005,6 +3006,7 @@ async def run_centralized_common_checks(
     """
     from litellm.proxy.proxy_server import (
         general_settings,
+        general_settings_view,
         litellm_proxy_admin_name,
         llm_model_list,  # pyright: ignore[reportUnknownVariableType]  # proxy global has untyped deployment entries
         llm_router,
@@ -3036,6 +3038,7 @@ async def run_centralized_common_checks(
     if not force_virtual_key_checks and (
         route in LiteLLMRoutes.public_routes.value or route_in_additonal_public_routes(current_route=route)
     ):
+        reject_clientside_metadata_tags_check(general_settings_view(), request_data, route, request)
         return
 
     # User-configured pass-through endpoints with ``auth: false`` are
@@ -3057,6 +3060,7 @@ async def run_centralized_common_checks(
     # deployments where that was previously not the contract. If any
     # authn is enabled (JWT, OAuth2, OAuth2-proxy), authz must run.
     if not force_virtual_key_checks and is_no_auth_dev_mode(master_key, general_settings):
+        reject_clientside_metadata_tags_check(general_settings_view(), request_data, route, request)
         return
 
     if not sub_call:
@@ -3067,6 +3071,7 @@ async def run_centralized_common_checks(
         and user_custom_auth is not None
         and not general_settings.get("custom_auth_run_common_checks", False)
     ):
+        reject_clientside_metadata_tags_check(general_settings_view(), request_data, route, request)
         return
 
     parent_otel_span: Final = user_api_key_auth_obj.parent_otel_span
