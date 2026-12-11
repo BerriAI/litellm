@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import json
 import os
 from collections.abc import Iterator
@@ -120,6 +121,49 @@ async def test_async_log_failure_event_adds_to_queue(monkeypatch):
     fake_payload = {"fail": True}
     await logger.async_log_failure_event({"standard_logging_object": fake_payload}, None, None, None)
     assert fake_payload in logger.log_queue
+
+
+@pytest.mark.parametrize("hook", ["async_log_success_event", "async_log_failure_event"])
+@pytest.mark.asyncio
+async def test_strip_base64_queues_a_stripped_copy_and_leaves_the_shared_payload(
+    monkeypatch: pytest.MonkeyPatch, hook: str
+) -> None:
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr(asyncio, "create_task", MagicMock())
+    logger: Final = SQSLogger(
+        sqs_queue_url="https://example.com", sqs_region_name="us-west-2", sqs_strip_base64_files=True
+    )
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    pdf: Final = {"type": "file", "file": {"file_data": "data:application/pdf;base64,BBBB"}}
+    shared: Final = {
+        "id": "shared-payload",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "first"}]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "second"}, image],
+                "name": "data:image/png;base64,CC",
+            },
+            {"role": "user", "content": [pdf, {"type": "text", "text": "third"}]},
+        ],
+    }
+    untouched: Final = copy.deepcopy(shared)
+    held_messages: Final = shared["messages"]
+
+    await getattr(logger, hook)({"standard_logging_object": shared}, None, None, None)
+
+    assert shared == untouched
+    assert shared["messages"] is held_messages
+    assert logger.log_queue == [
+        {
+            "id": "shared-payload",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "first"}]},
+                {"role": "user", "content": [{"type": "text", "text": "second"}], "name": "[BASE64_REDACTED]"},
+                {"role": "user", "content": [{"type": "text", "text": "third"}]},
+            ],
+        }
+    ]
 
 
 @pytest.mark.asyncio
