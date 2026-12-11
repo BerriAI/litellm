@@ -68,7 +68,7 @@ from litellm.types.llms.base import (
     LiteLLMBaseModel,
     LiteLLMPydanticObjectBase,
 )
-from litellm.types.mcp import MCPServerCostInfo
+from litellm.types.mcp_cost_info import MCPServerCostInfo
 from litellm.types.token_count import TokenCountModelInfo, TokenCountSource, TokenCountTokenizer
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,

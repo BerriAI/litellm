@@ -421,16 +421,9 @@ MCP_ADMIN_CONFIG_CREDENTIAL_KEYS: Final[tuple[str, ...]] = ("upstream_resource",
 ``ADMIN_CONFIG_CREDENTIAL_KEYS`` in ``litellm/ui/litellm-dashboard/src/components/mcp_tools/types.tsx``."""
 
 
-class MCPServerCostInfo(TypedDict, total=False):
-    default_cost_per_query: float | None
-    """
-    Default cost per query for the MCP server tool call
-    """
-
-    tool_name_to_cost_per_query: dict[str, float] | None
-    """
-    Granular, set a custom cost for each tool in the MCP server
-    """
+from litellm.types.mcp_cost_info import (  # noqa: E402
+    MCPServerCostInfo,
+)
 
 
 class MCPStdioConfig(TypedDict, total=False):

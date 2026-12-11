@@ -11,7 +11,7 @@ from ...litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_llm_provider,
 )
-from ...types.router import LiteLLM_Params
+from ...types.generic_litellm_params import LiteLLM_Params
 
 
 class _LiteLLMParamsFields(TypedDict, total=False, extra_items=object):

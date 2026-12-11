@@ -23,7 +23,10 @@ if TYPE_CHECKING:
     from litellm.llms.opencode.common_utils import is_opencode_api_base
 from litellm.secret_managers.main import get_secret, get_secret_str
 
-from ..types.router import GenericLiteLLMParams, LiteLLM_Params
+from ..types.generic_litellm_params import GenericLiteLLMParams
+
+if TYPE_CHECKING:
+    from ..types.router import LiteLLM_Params
 
 
 def _get_together_ai_api_key() -> str | None:
@@ -252,7 +255,7 @@ def _get_llm_provider(
             raise ValueError("model parameter is required but was None. Please provide a valid model name.")
 
         if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(
-            litellm_params=cast(LiteLLM_Params | None, litellm_params)
+            litellm_params=cast("LiteLLM_Params | None", litellm_params)
         ):
             return litellm.LiteLLMProxyChatConfig.litellm_proxy_get_custom_llm_provider_info(
                 model=model, api_base=api_base, api_key=api_key

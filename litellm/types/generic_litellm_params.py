@@ -383,3 +383,32 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
+
+class LiteLLM_Params(GenericLiteLLMParams):
+    """
+    LiteLLM Params with 'model' requirement - used for completions
+    """
+
+    if TYPE_CHECKING:
+
+        def __init__(self, *, model: str, **data: object) -> None: ...  # kwargs-ok: provider fields vary by model
+
+    model: str
+    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+    def __contains__(self, key: str) -> bool:
+        # Define custom behavior for the 'in' operator
+        return hasattr(self, key)
+
+    def get(self, key: str, default: object = None) -> object:
+        # Custom .get() method to access attributes with a default value if the attribute doesn't exist
+        return getattr(self, key, default)
+
+    def __getitem__(self, key: str) -> object:
+        # Allow dictionary-style access to attributes
+        return _OPAQUE_VALUE.validate_python(getattr(self, key))
+
+    def __setitem__(self, key: str, value: object) -> None:
+        # Allow dictionary-style assignment of attributes
+        setattr(self, key, value)
+
