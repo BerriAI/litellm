@@ -18,7 +18,7 @@ _JSON_BODY: Final = TypeAdapter(dict[str, object])
 def openrouter_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "drop_params", False)
-    for name in ("OPENROUTER_API_KEY", "OR_API_KEY", "OPENROUTER_API_BASE"):
+    for name in ("OPENROUTER_API_KEY", "OR_API_KEY", "OPENROUTER_API_BASE", "OR_SITE_URL", "OR_APP_NAME"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -39,11 +39,11 @@ def test_speech_posts_the_openai_shaped_request_to_openrouter_and_returns_its_au
             response_format="wav",
             speed=1.25,
             instructions="say it cheerfully",
-            api_key="sk-or-deployment",
+            api_key="deployment-key",
         )
 
     assert response.content == _AUDIO
-    assert route.calls[-1].request.headers["authorization"] == "Bearer sk-or-deployment"
+    assert route.calls[-1].request.headers["authorization"] == "Bearer deployment-key"
     assert _sent_body(route) == {
         "model": _UPSTREAM_MODEL,
         "input": "Hello world",
@@ -63,7 +63,7 @@ async def test_aspeech_posts_to_openrouter_and_returns_its_audio():
             model=_MODEL,
             input="Hello world",
             voice="Kore",
-            api_key="sk-or-deployment",
+            api_key="deployment-key",
         )
 
     assert response.content == _AUDIO
@@ -72,23 +72,23 @@ async def test_aspeech_posts_to_openrouter_and_returns_its_audio():
 
 @pytest.mark.parametrize("env_var", ["OPENROUTER_API_KEY", "OR_API_KEY"])
 def test_speech_reads_the_openrouter_key_from_the_environment(monkeypatch: pytest.MonkeyPatch, env_var: str):
-    monkeypatch.setenv(env_var, "sk-or-from-env")
+    monkeypatch.setenv(env_var, "env-key")
     with respx.mock:
         route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
 
         litellm.speech(model=_MODEL, input="Hello world", voice="Kore")
 
-    assert route.calls[-1].request.headers["authorization"] == "Bearer sk-or-from-env"
+    assert route.calls[-1].request.headers["authorization"] == "Bearer env-key"
 
 
 def test_speech_sends_the_deployment_key_over_the_environment_key(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-from-env")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "env-key")
     with respx.mock:
         route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
 
-        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="sk-or-deployment")
+        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key")
 
-    assert route.calls[-1].request.headers["authorization"] == "Bearer sk-or-deployment"
+    assert route.calls[-1].request.headers["authorization"] == "Bearer deployment-key"
 
 
 def test_speech_posts_to_the_deployment_api_base():
@@ -101,7 +101,7 @@ def test_speech_posts_to_the_deployment_api_base():
             model=_MODEL,
             input="Hello world",
             voice="Kore",
-            api_key="sk-or-deployment",
+            api_key="deployment-key",
             api_base="https://gateway.example/api/v1/",
         )
 
@@ -115,16 +115,95 @@ def test_speech_posts_to_the_openrouter_api_base_from_the_environment(monkeypatc
             return_value=httpx.Response(200, content=_AUDIO)
         )
 
-        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="sk-or-deployment")
+        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key")
 
     assert route.called
+
+
+@pytest.mark.parametrize(
+    "routing_kwargs",
+    [
+        {"provider": {"only": ["google-vertex"], "allow_fallbacks": False}},
+        {"extra_body": {"provider": {"only": ["google-vertex"], "allow_fallbacks": False}}},
+    ],
+)
+def test_speech_forwards_openrouter_routing_preferences(routing_kwargs: dict[str, object]):
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key", **routing_kwargs)
+
+    assert _sent_body(route) == {
+        "model": _UPSTREAM_MODEL,
+        "input": "Hello world",
+        "voice": "Kore",
+        "provider": {"only": ["google-vertex"], "allow_fallbacks": False},
+    }
+
+
+def test_speech_keeps_litellm_settings_out_of_the_openrouter_body():
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(
+            model=_MODEL,
+            input="Hello world",
+            voice="Kore",
+            response_format="mp3",
+            api_key="deployment-key",
+            user="end-user-1",
+            metadata={"team": "audio"},
+            drop_params=True,
+            extra_headers={"X-Trace": "abc"},
+            extra_body={"model": "openai/gpt-4o-mini-tts", "response_format": "wav"},
+        )
+
+    assert _sent_body(route) == {
+        "model": _UPSTREAM_MODEL,
+        "input": "Hello world",
+        "voice": "Kore",
+        "response_format": "mp3",
+    }
+
+
+def test_speech_sends_litellm_attribution_headers_by_default():
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key")
+
+    sent_headers: Final = route.calls[-1].request.headers
+    assert (sent_headers["http-referer"], sent_headers["x-title"]) == ("https://litellm.ai", "liteLLM")
+
+
+def test_speech_takes_attribution_headers_from_the_environment_and_lets_callers_override_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("OR_SITE_URL", "https://audio-app.example")
+    monkeypatch.setenv("OR_APP_NAME", "Audio App")
+    with respx.mock:
+        route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
+
+        litellm.speech(model=_MODEL, input="Hello world", voice="Kore", api_key="deployment-key")
+        litellm.speech(
+            model=_MODEL,
+            input="Hello world",
+            voice="Kore",
+            api_key="deployment-key",
+            extra_headers={"X-Title": "Caller App"},
+        )
+
+    from_env: Final = route.calls[0].request.headers
+    overridden: Final = route.calls[1].request.headers
+    assert (from_env["http-referer"], from_env["x-title"]) == ("https://audio-app.example", "Audio App")
+    assert (overridden["http-referer"], overridden["x-title"]) == ("https://audio-app.example", "Caller App")
 
 
 def test_speech_leaves_voice_out_for_models_that_need_none():
     with respx.mock:
         route: Final = respx.post(_URL).mock(return_value=httpx.Response(200, content=_AUDIO))
 
-        litellm.speech(model=_MODEL, input="Hello world", api_key="sk-or-deployment")
+        litellm.speech(model=_MODEL, input="Hello world", api_key="deployment-key")
 
     assert _sent_body(route) == {"model": _UPSTREAM_MODEL, "input": "Hello world"}
 
@@ -138,7 +217,7 @@ def test_speech_rejects_a_structured_voice_before_calling_openrouter():
                 model=_MODEL,
                 input="Hello world",
                 voice={"voice_id": "Kore"},
-                api_key="sk-or-deployment",
+                api_key="deployment-key",
             )
 
     assert not route.called
@@ -152,7 +231,7 @@ def test_speech_drops_a_structured_voice_when_the_deployment_drops_params():
             model=_MODEL,
             input="Hello world",
             voice={"voice_id": "Kore"},
-            api_key="sk-or-deployment",
+            api_key="deployment-key",
             drop_params=True,
         )
 
@@ -181,4 +260,4 @@ def test_speech_maps_openrouter_errors_to_litellm_exceptions(
         respx.post(_URL).mock(return_value=httpx.Response(status_code, json=error_body))
 
         with pytest.raises(exception_class, match="voice Nope is not available"):
-            litellm.speech(model=_MODEL, input="Hello world", voice="Nope", api_key="sk-or-deployment", num_retries=0)
+            litellm.speech(model=_MODEL, input="Hello world", voice="Nope", api_key="deployment-key", num_retries=0)

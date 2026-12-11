@@ -1,7 +1,9 @@
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 import httpx
+from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
@@ -11,12 +13,35 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
     BaseTextToSpeechConfig,
     TextToSpeechRequestData,
 )
+from litellm.secret_managers.main import get_secret_str
+from litellm.types.utils import is_litellm_owned_kwarg
 
 from ..common_utils import OpenRouterException, OpenRouterModelInfo
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.types.llms.openai import HttpxBinaryResponseContent
+
+_CALLER_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_NOT_REQUEST_FIELDS: Final = frozenset(
+    ("drop_params", "additional_drop_params", "extra_body", "extra_headers", "user", "model", "input", "voice")
+)
+
+
+def _openrouter_request_fields(kwargs: Mapping[str, object] | None) -> Mapping[str, object]:
+    caller_kwargs: Final = kwargs or {}
+    extra_body: Final = caller_kwargs.get("extra_body")
+    candidates: Final = {
+        **caller_kwargs,
+        **(_CALLER_FIELDS.validate_python(extra_body) if isinstance(extra_body, Mapping) else {}),
+    }
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in candidates.items()
+            if value is not None and key not in _NOT_REQUEST_FIELDS and not is_litellm_owned_kwarg(key)
+        }
+    )
 
 
 class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
@@ -35,10 +60,11 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
         drop_params: bool = False,
         kwargs: Mapping[str, object] | None = None,
     ) -> tuple[str | None, dict[str, object]]:  # mutable-ok: base class contract returns a plain dict
+        request_params: Final = {**_openrouter_request_fields(kwargs), **optional_params}
         if voice is None or isinstance(voice, str):
-            return voice, {**optional_params}
+            return voice, request_params
         if drop_params or drops_unsupported_params((kwargs or {}).get("drop_params")):
-            return None, {**optional_params}
+            return None, request_params
         raise litellm.BadRequestError(
             message="OpenRouter TTS takes `voice` as a voice id string. Set drop_params to true to drop it.",
             model=model,
@@ -59,6 +85,8 @@ class OpenRouterTextToSpeechConfig(BaseTextToSpeechConfig):
                 message="OpenRouter API key is required. Set OPENROUTER_API_KEY or pass api_key.",
             )
         return {
+            "HTTP-Referer": get_secret_str("OR_SITE_URL") or "https://litellm.ai",
+            "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
             **headers,
             "Authorization": f"Bearer {resolved_key}",
             "Content-Type": "application/json",
