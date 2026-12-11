@@ -1387,6 +1387,20 @@ def test_mistral_aliases_retire_and_bill_like_the_versions_they_serve(path: Path
     }
 
 
+def _limits_and_costs(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {key: value for key, value in row.items() if "cost" in key or key.startswith("max_")}
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("route", ("codestral", "text-completion-codestral"))
+@pytest.mark.parametrize("alias", ("codestral-2508", "mistral-code-latest", "mistral-code-fim-latest"))
+def test_codestral_aliases_limit_and_bill_like_codestral_latest(path: Path, route: str, alias: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    alias_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"{route}/{alias}"])
+    latest_row: Final = TypeAdapter(dict[str, JsonValue]).validate_python(prices[f"{route}/codestral-latest"])
+    assert _limits_and_costs(alias_row) == _limits_and_costs(latest_row)
+
+
 def test_gmi_gemini_hydrogen_bills_at_its_hosted_rates(prices: CostMap, local_model_cost_map: None) -> None:
     model: Final = "gmi/google/gemini-4-hydrogen"
     row: Final = prices[model]
