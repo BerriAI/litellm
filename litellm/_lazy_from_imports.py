@@ -347,7 +347,7 @@ def _resolve(origin_module: str, attribute: str | None) -> object:
 
 
 def local_from(module_name: str, *names: str) -> tuple[object, ...]:
-    module: Final = sys.modules.get(module_name) or importlib.import_module(module_name)
+    module: Final = sys.modules.get(module_name) or __import__(module_name, fromlist=names)
     namespace: Final = getattr(module, "__dict__", {})
     return tuple(namespace[name] if name in namespace else _from_import(module_name, name) for name in names)
 
@@ -363,9 +363,8 @@ def _from_import(module_name: str, name: str) -> object:
 _PROVISIONAL: Final[dict[str, dict[str, object]]] = {}
 
 
-def _is_test_double(value: object) -> bool:
-    mock: Final = sys.modules.get("unittest.mock")
-    return mock is not None and isinstance(value, mock.NonCallableMock)
+def _may_be_patched() -> bool:
+    return "unittest.mock" in sys.modules or "_pytest.monkeypatch" in sys.modules
 
 
 def module_binder(namespace: dict[str, object], table: dict[str, tuple[str, str | None]]) -> Callable[..., None]:
@@ -379,7 +378,7 @@ def module_binder(namespace: dict[str, object], table: dict[str, tuple[str, str 
                 continue
             value = _resolve(*table[name])
             namespace[name] = value
-            if _is_test_double(value):
+            if _may_be_patched():
                 provisional[name] = value
             else:
                 provisional.pop(name, None)
@@ -409,7 +408,7 @@ def module_getattr(
                 return fallback(name)
             raise AttributeError(f"module {module_name!r} has no attribute {name!r}") from None
         value: Final = _resolve(origin_module, attribute)
-        if _is_test_double(value):
+        if _may_be_patched():
             _PROVISIONAL.setdefault(module_name, {})[name] = value
         return value
 
