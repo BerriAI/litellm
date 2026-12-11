@@ -316,9 +316,6 @@ def test_openai_chat_json_string_metadata_reaches_upstream_and_keeps_key_identit
 
 
 def test_openai_chat_json_string_metadata_tags_the_spend_row(gateway: Gateway) -> None:
-    pytest.skip(
-        "BUG: /v1/chat/completions replaces JSON-string metadata with {} so the client tag never reaches SpendLogs"
-    )
     identity: Final = f"openai-string-metadata-tags-{uuid.uuid4().hex}"
     expected: Final = {"model": _BACKEND, "messages": [{"role": "user", "content": identity}]}
 
