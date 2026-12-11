@@ -586,12 +586,11 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
     ("usage", "billed_counts"),
     (
         ({"input_tokens": 400, "output_tokens": 9, "total_tokens": 409}, lambda estimated_output: (400, 9, 409)),
-        (
-            {"input_tokens": 400, "output_tokens": None, "total_tokens": None},
-            lambda estimated_output: (400, estimated_output, 400 + estimated_output),
-        ),
+        ({"input_tokens": 400, "output_tokens": None, "total_tokens": None}, lambda estimated_output: (400, 0, 400)),
+        ({"input_tokens": 400, "output_tokens": 0, "total_tokens": None}, lambda estimated_output: (400, 0, 400)),
+        ({"input_tokens": 400, "output_tokens": None, "total_tokens": 409}, lambda estimated_output: (400, 9, 409)),
     ),
-    ids=("reported", "null_output_tokens"),
+    ids=("reported", "null_output_tokens", "zero_output_tokens", "null_output_tokens_with_total"),
 )
 async def test_a_response_the_provider_fails_while_draining_is_billable_with_the_usage_that_event_reports(
     monkeypatch: pytest.MonkeyPatch,

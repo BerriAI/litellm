@@ -105,7 +105,6 @@ from litellm.litellm_core_utils.served_output_texts import (
 from litellm.litellm_core_utils.streaming_handler import (
     backfill_missing_cache_usage_fields,
 )
-from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
@@ -574,10 +573,11 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
 
 
 async def _dispatch_disconnect_billing_event(logging_obj: LiteLLMLoggingObj, partial_response: object) -> bool:
+    caching_details: Final = logging_obj.caching_details
     try:
         await logging_obj.dispatch_success_handlers(
             partial_response,
-            cache_hit=False,
+            cache_hit=caching_details is not None and caching_details.get("cache_hit") is True,
             start_time=None,
             end_time=None,
             prefer_async_handlers=True,
@@ -4089,11 +4089,7 @@ class ProxyBaseLLMRequestProcessing:
         - CustomStreamWrapper (chat completions) stores
           (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
-          _run_deferred_stream_guardrails. A chat stream bridged to the
-          Responses API that a client leaves or a hook fails before the
-          wrapper finishes holds only its inner Responses stream's dispatch,
-          which the closure replaces with the chat response the wrapper's
-          chunks assemble, so the same hooks run before it is logged.
+          _run_deferred_stream_guardrails.
         - Every other anthropic_messages/aresponses stream gets a closure
           that dispatches on the stored args shape, because the arming site
           cannot tell the producers apart: native iterators store a single
@@ -4135,16 +4131,7 @@ class ProxyBaseLLMRequestProcessing:
                 )
 
             async def _on_deferred_stream_complete(*parked: object) -> None:
-                match parked:
-                    case (BilledRoundsDispatch(dispatch=inner_dispatch),) if (
-                        assembled := await offload_token_count(ProxyLogging.assemble_cut_off_chat_stream)(
-                            unwrapped, _captured_logging_obj
-                        )
-                    ) is not None:
-                        inner_dispatch.close()
-                        await _run_guardrails_then_log(assembled, unwrapped.custom_llm_provider == "cached_response")
-                    case _:
-                        await _release_parked_dispatch(parked, _run_guardrails_then_log)
+                await _release_parked_dispatch(parked, _run_guardrails_then_log)
 
             logging_obj._on_deferred_stream_complete = _on_deferred_stream_complete
             return
@@ -4487,6 +4474,10 @@ class ProxyBaseLLMRequestProcessing:
                 response, drain=recorded_client_disconnect
             )
             if recorded_client_disconnect:
+                ProxyLogging.drop_unfinished_chat_stream_dispatch(
+                    request_data,  # pyright: ignore[reportUnknownArgumentType]  # this helper's request_data parameter is an untyped dict
+                    response,  # pyright: ignore[reportAny]  # this helper's response parameter is typed Any
+                )
                 deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 # A disconnect-time success event (the deferred-guardrail flush

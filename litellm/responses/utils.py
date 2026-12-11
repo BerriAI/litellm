@@ -1,6 +1,7 @@
 import base64
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import cache, reduce
 from typing import (
     Any,
@@ -80,12 +81,90 @@ def _token_count(value: object) -> int | None:
         return None
 
 
-def _filled_count(reported: int | None, total: int | None, other: int | None, estimated: Callable[[], int]) -> int:
+@dataclass(frozen=True, slots=True)
+class _KnownCounts:
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+
+    @property
+    def need_estimate(self) -> bool:
+        return self.input_tokens is None or self.output_tokens is None
+
+
+def _valid_total(total: int | None, reported_input: int | None, reported_output: int | None) -> int | None:
+    if total is None or any(count is not None and count > total for count in (reported_input, reported_output)):
+        return None
+    return total
+
+
+def _reported_or_derived(reported: int | None, total: int | None, other: int | None) -> int | None:
     if reported is not None:
         return reported
-    if total is not None and other is not None and total >= other:
-        return total - other
-    return estimated()
+    if total is None or other is None:
+        return None
+    return total - other
+
+
+def _known_counts(usage: Mapping[str, object]) -> _KnownCounts:
+    reported_input: Final = _token_count(usage.get("input_tokens"))
+    reported_output: Final = _token_count(usage.get("output_tokens"))
+    total: Final = _valid_total(_token_count(usage.get("total_tokens")), reported_input, reported_output)
+    return _KnownCounts(
+        _reported_or_derived(reported_input, total, reported_output),
+        _reported_or_derived(reported_output, total, reported_input),
+        total,
+    )
+
+
+def _reasoning_tokens(usage: Mapping[str, object]) -> int:
+    details: Final = as_str_mapping(_token_details(usage).get("output_tokens_details"))
+    reasoning: Final = None if details is None else _token_count(details.get("reasoning_tokens"))
+    return reasoning or 0
+
+
+def _split_total(total: int, estimated_input: int) -> Mapping[str, int]:
+    input_tokens: Final = min(estimated_input, total)
+    return {"input_tokens": input_tokens, "output_tokens": total - input_tokens, "total_tokens": total}
+
+
+def _filled_counts(
+    known: _KnownCounts, estimated: Callable[[], ResponseAPIUsage], reasoning_tokens: int
+) -> Mapping[str, int]:
+    if known.input_tokens is None and known.output_tokens is None and known.total_tokens is not None:
+        return _split_total(known.total_tokens, estimated().input_tokens)
+    input_tokens: Final = estimated().input_tokens if known.input_tokens is None else known.input_tokens
+    output_tokens: Final = (
+        estimated().output_tokens + reasoning_tokens if known.output_tokens is None else known.output_tokens
+    )
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens if known.total_tokens is None else known.total_tokens,
+    }
+
+
+def _usage_or_error(usage: Mapping[str, object]) -> ResponseAPIUsage | ValidationError:
+    try:
+        return ResponseAPIUsage.model_validate(usage)
+    except ValidationError as error:
+        return error
+
+
+def _without_path(fields: Mapping[str, object], path: tuple[int | str, ...]) -> Mapping[str, object]:
+    match path:
+        case (str() as key, str() as inner, *rest) if inner in (nested := as_str_mapping(fields.get(key)) or {}):
+            return {**fields, key: _without_path(nested, (inner, *rest))}
+        case _:
+            return {name: value for name, value in fields.items() if (name,) != path[:1]}
+
+
+def _usage_keeping_valid_fields(usage: Mapping[str, object], counts: Mapping[str, int]) -> ResponseAPIUsage:
+    validated: Final = _usage_or_error(usage)
+    if isinstance(validated, ResponseAPIUsage):
+        return validated
+    kept: Final = _usage_or_error(reduce(_without_path, (error["loc"] for error in validated.errors()), usage))
+    return kept if isinstance(kept, ResponseAPIUsage) else ResponseAPIUsage.model_validate(counts)
 
 
 @runtime_checkable
@@ -1274,31 +1353,21 @@ class ResponseAPILoggingUtils:
     _is_response_api_usage = is_response_api_usage
 
     @staticmethod
+    def usage_counts_need_estimate(usage: object) -> bool:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
+            return False
+        return _known_counts(fields).need_estimate
+
+    @staticmethod
     def usage_with_missing_counts_filled(
         usage: object, estimate: Callable[[], ResponseAPIUsage]
     ) -> ResponseAPIUsage | None:
         fields: Final = as_str_mapping(usage)
         if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
             return None
-        estimated: Final = cache(estimate)
-        reported_input: Final = _token_count(fields.get("input_tokens"))
-        reported_output: Final = _token_count(fields.get("output_tokens"))
-        reported_total: Final = _token_count(fields.get("total_tokens"))
-        input_tokens: Final = _filled_count(
-            reported_input, reported_total, reported_output, lambda: estimated().input_tokens
-        )
-        output_tokens: Final = _filled_count(
-            reported_output, reported_total, reported_input, lambda: estimated().output_tokens
-        )
-        counts: Final = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens if reported_total is None else reported_total,
-        }
-        try:
-            return ResponseAPIUsage.model_validate({**fields, **_token_details(fields), **counts})
-        except ValidationError:
-            return ResponseAPIUsage.model_validate(counts)
+        counts: Final = _filled_counts(_known_counts(fields), cache(estimate), _reasoning_tokens(fields))
+        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts}, counts)
 
     @staticmethod
     def transform_response_api_usage_to_chat_usage(

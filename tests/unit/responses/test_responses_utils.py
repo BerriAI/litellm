@@ -308,6 +308,15 @@ class TestResponsesAPIRequestUtils:
         assert decoded.get("response_id") == "cntr_x"
 
 
+class _CountedEstimate:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self) -> ResponseAPIUsage:
+        self.calls += 1
+        return ResponseAPIUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+
+
 class TestResponseAPILoggingUtils:
     def test_is_response_api_usage_true(self):
         """Test identification of Response API usage format"""
@@ -396,7 +405,50 @@ class TestResponseAPILoggingUtils:
             ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042}, (12, 18, 30, 0, 0.0042)),
             ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30, "cost": 0.0042}, (24, 6, 30, 0, 0.0042)),
             ({"input_tokens": None, "output_tokens": 30, "total_tokens": None, "cost": 0.0042}, (5, 30, 35, 0, 0.0042)),
-            ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 10, 0, 0.0042)),
+            ({"input_tokens": 12, "output_tokens": 2.5, "total_tokens": 10, "cost": 0.0042}, (12, 7, 19, 0, 0.0042)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (5, 25, 30, 0, None)),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 3}, (3, 0, 3, 0, None)),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5}, (12, 7, 19, 0, None)),
+            ({"input_tokens": None, "output_tokens": 30, "total_tokens": 20}, (5, 30, 35, 0, None)),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "output_tokens_details": {"reasoning_tokens": 500},
+                },
+                (12, 507, 519, 0, None),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "total_tokens": 600,
+                    "output_tokens_details": {"reasoning_tokens": 500},
+                },
+                (12, 588, 600, 0, None),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": 6,
+                    "total_tokens": 18,
+                    "cost": 0.12345,
+                    "input_tokens_details": {"cached_tokens": 8, "cached_tokens_details": "x"},
+                    "output_tokens_details": "x",
+                },
+                (12, 6, 18, 8, 0.12345),
+            ),
+            (
+                {
+                    "input_tokens": 12,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "cost": 0.12345,
+                    "input_tokens_details": "x",
+                },
+                (12, 7, 19, 0, 0.12345),
+            ),
             ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (5, 7, 12, 0, None)),
             ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": "lots"}, (12, 18, 30, 0, None)),
             (
@@ -427,6 +479,14 @@ class TestResponseAPILoggingUtils:
             "unparseable_input_with_total",
             "null_input_and_total",
             "fractional_output_above_the_total",
+            "null_counts_with_total",
+            "null_counts_with_total_below_the_estimated_input",
+            "null_output_with_total_below_the_input",
+            "null_input_with_total_below_the_output",
+            "null_output_with_reasoning_tokens",
+            "null_output_with_reasoning_tokens_and_total",
+            "malformed_details_with_valid_counts",
+            "malformed_input_details_with_null_output",
             "every_count_null",
             "unparseable_cost",
             "null_cached_tokens",
@@ -443,6 +503,39 @@ class TestResponseAPILoggingUtils:
         assert result is not None
         cached: Final = 0 if result.input_tokens_details is None else result.input_tokens_details.cached_tokens
         assert (result.input_tokens, result.output_tokens, result.total_tokens, cached, result.cost) == filled
+
+    @pytest.mark.parametrize(
+        ("usage", "needs_estimate"),
+        [
+            ({"input_tokens": 12, "output_tokens": 6, "total_tokens": 18}, False),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, False),
+            ({"input_tokens": None, "output_tokens": 6, "total_tokens": 30}, False),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, True),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": 5}, True),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, True),
+            ({"prompt_tokens": 12, "completion_tokens": None, "total_tokens": None}, False),
+            (None, False),
+        ],
+        ids=[
+            "every_count_reported",
+            "output_derived_from_total",
+            "input_derived_from_total",
+            "output_missing",
+            "output_missing_with_invalid_total",
+            "both_counts_missing",
+            "chat_shaped",
+            "no_usage",
+        ],
+    )
+    def test_usage_counts_need_estimate_exactly_when_the_fill_estimates(
+        self, usage: dict[str, object] | None, needs_estimate: bool
+    ) -> None:
+        estimate: Final = _CountedEstimate()
+
+        _ = ResponseAPILoggingUtils.usage_with_missing_counts_filled(usage, estimate)
+
+        assert ResponseAPILoggingUtils.usage_counts_need_estimate(usage) is needs_estimate
+        assert (estimate.calls == 1) is needs_estimate
 
     def test_usage_with_missing_counts_filled_reads_no_chat_shaped_usage(self) -> None:
         def no_estimate() -> ResponseAPIUsage:

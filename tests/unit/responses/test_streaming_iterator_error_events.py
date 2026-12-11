@@ -44,6 +44,7 @@ from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
+    _estimate_usage_safely,
     _status_code_for_error_fields,
 )
 from litellm.types.utils import StandardLoggingPayload
@@ -591,6 +592,17 @@ class _FailureRecorder(CustomLogger):
         self.failed = (*self.failed, cast(StandardLoggingPayload, kwargs["standard_logging_object"]))
 
 
+class _CountingEstimator:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(
+        self, model: str, request_input: object, request: Mapping[str, object], generated_text: str
+    ) -> ResponseAPIUsage | None:
+        self.calls += 1
+        return _estimate_usage_safely(model, request_input, request, generated_text)
+
+
 async def _first_failure_row(recorder: _FailureRecorder) -> StandardLoggingPayload:
     for _ in range(200):
         if recorder.failed:
@@ -600,9 +612,25 @@ async def _first_failure_row(recorder: _FailureRecorder) -> StandardLoggingPaylo
 
 
 @pytest.mark.asyncio
-async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_and_the_streamed_text() -> None:
+@pytest.mark.parametrize(
+    "usage, billed_tokens",
+    [
+        pytest.param({"input_tokens": 15, "output_tokens": None, "total_tokens": None}, (15, 0, 15), id="null_output"),
+        pytest.param(
+            {"input_tokens": 15, "output_tokens": None, "total_tokens": 20}, (15, 5, 20), id="null_output_with_total"
+        ),
+        pytest.param({"input_tokens": 15, "output_tokens": 0, "total_tokens": None}, (15, 0, 15), id="zero_output"),
+        pytest.param(
+            {"input_tokens": 15, "output_tokens": 0, "total_tokens": 15}, (15, 0, 15), id="zero_output_with_total"
+        ),
+    ],
+)
+async def test_failed_stream_bills_its_reported_counts_and_never_estimates_a_missing_one(
+    usage: Mapping[str, object], billed_tokens: tuple[int, int, int]
+) -> None:
     streamed_text: Final = "The answer was cut off before"
     recorder: Final = _FailureRecorder()
+    estimator: Final = _CountingEstimator()
     logging_obj: Final = LiteLLMLoggingObj(
         model="gpt-5.6",
         messages=[],
@@ -635,7 +663,7 @@ async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_and_
             "model": "gpt-5.6",
             "output": [],
             "error": {"code": "server_error", "message": "boom"},
-            "usage": {"input_tokens": 15, "output_tokens": None, "total_tokens": None},
+            "usage": usage,
         },
     }
     iterator: Final = ResponsesAPIStreamingIterator(
@@ -650,6 +678,7 @@ async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_and_
         ),
         logging_obj=logging_obj,
         custom_llm_provider="openai",
+        usage_estimator=estimator,
     )
 
     with pytest.raises(MidStreamFallbackError):
@@ -657,15 +686,13 @@ async def test_failed_stream_with_null_output_tokens_bills_its_input_tokens_and_
             pass
 
     row: Final = await _first_failure_row(recorder)
-    estimated_output: Final = litellm.token_counter(model="gpt-5.6", text=streamed_text, count_response_tokens=True)
-    assert estimated_output > 0
-    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
-        15,
-        estimated_output,
-        15 + estimated_output,
-    )
+    assert estimator.calls == 0
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == billed_tokens
     prompt_cost, completion_cost = litellm.cost_per_token(
-        model="gpt-5.6", prompt_tokens=15, completion_tokens=estimated_output, custom_llm_provider="openai"
+        model="gpt-5.6",
+        prompt_tokens=billed_tokens[0],
+        completion_tokens=billed_tokens[1],
+        custom_llm_provider="openai",
     )
     assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)
 

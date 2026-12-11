@@ -4903,6 +4903,10 @@ class ProxyLogging:
                 request_data, e
             ):
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+                ProxyLogging.drop_unfinished_chat_stream_dispatch(
+                    request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+                    upstream,
+                )
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
             await ProxyLogging._bill_refused_stream(
@@ -5232,6 +5236,19 @@ class ProxyLogging:
         return True
 
     @staticmethod
+    def drop_unfinished_chat_stream_dispatch(request_data: Mapping[str, object], provider_stream: object) -> None:
+        """A chat stream bridged to the Responses API parks its inner stream's dispatch before the chat wrapper
+        finishes, where a plain chat stream parks nothing, so a stream cut off there ends as a plain one would."""
+        if not isinstance(getattr(provider_stream, "chunks", None), list):
+            return
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:
+                billed.dispatch.close()
+                logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+            case _:
+                return
+
+    @staticmethod
     def _refuse_unparked_stream(
         request_data: Mapping[str, object],
         error: Exception,
@@ -5329,14 +5346,14 @@ class ProxyLogging:
 
     @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
-        partial_response: Final = await offload_token_count(ProxyLogging.assemble_cut_off_chat_stream)(
+        partial_response: Final = await offload_token_count(ProxyLogging._assemble_cut_off_chat_stream)(
             provider_stream, logging_obj
         )
         if partial_response is not None:
             logging_obj.record_assembled_response_for_failure(partial_response)
 
     @staticmethod
-    def assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
+    def _assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
         from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 
         chunks: Final = list(object_items(getattr(provider_stream, "chunks", None)))

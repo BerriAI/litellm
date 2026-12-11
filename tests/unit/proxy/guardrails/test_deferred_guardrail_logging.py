@@ -15,21 +15,25 @@ Streaming: CSW.__anext__ stores args on logging_obj at stream end.
 """
 
 import asyncio
+import gc
 import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict
 
 
 import litellm
-from litellm.caching.caching import DualCache
+from litellm.caching.caching import Cache
+from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.utils import ModelResponseStream, StandardLoggingPayload
 from litellm.utils import _dispatch_success_logging
@@ -38,6 +42,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
+from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+from litellm.types.caching import LiteLLMCacheType
 from litellm.types.guardrails import GuardrailEventHooks
 
 # ---------------------------------------------------------------------------
@@ -442,10 +448,72 @@ def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
     )
 
 
+_CHAT_DEPLOYMENT: Final = "openai/gpt-4o-mini"
+_RESPONSES_DEPLOYMENT: Final = "openai/responses/gpt-4o-mini"
+_REPORTED_USAGE: Final[Mapping[str, object]] = {
+    "input_tokens": 12,
+    "output_tokens": 6,
+    "total_tokens": 18,
+    "cost": 0.0042,
+}
+_BLOCKS: Final[Mapping[str, Callable[[], Exception]]] = MappingProxyType(
+    {
+        "blocked_with_http_exception": lambda: HTTPException(status_code=400, detail="blocked by guardrail"),
+        "blocked_with_guardrail_raised_exception": lambda: GuardrailRaisedException(
+            guardrail_name="finish-blocker", message="blocked by guardrail"
+        ),
+        "blocked_with_value_error": lambda: ValueError("blocked at the finish chunk"),
+    }
+)
+_ROUTE_PATHS: Final[Mapping[str, str]] = MappingProxyType(
+    {"acompletion": "/chat/completions", "aresponses": "/v1/responses"}
+)
+
+
+def _chat_sse_stream() -> httpx.Response:
+    chunk: Final[Mapping[str, object]] = {
+        "id": "chatcmpl-plain",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-mini",
+    }
+    events: Final[tuple[Mapping[str, object], ...]] = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n",
+    )
+
+
+def _reported_responses_stream(_request: httpx.Request) -> httpx.Response:
+    return _responses_sse_stream(_REPORTED_USAGE)
+
+
+def _mock_provider_stream(
+    respx_mock: respx.MockRouter, deployment: str, usage: Mapping[str, object] = _REPORTED_USAGE
+) -> None:
+    url, provider_stream = {
+        _CHAT_DEPLOYMENT: ("https://api.openai.com/v1/chat/completions", _chat_sse_stream()),
+        _RESPONSES_DEPLOYMENT: ("https://api.openai.com/v1/responses", _responses_sse_stream(usage)),
+    }[deployment]
+    respx_mock.post(url).mock(return_value=provider_stream)
+
+
+def _send_provider_calls_through_respx(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
 class _AuditOnlyGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="audit-only", default_on=True, event_hook=GuardrailEventHooks.post_call)
         self.audited: tuple[object, ...] = ()
+        self.failures: tuple[Exception, ...] = ()
 
     async def async_post_call_success_hook(
         self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
@@ -453,74 +521,213 @@ class _AuditOnlyGuardrail(CustomGuardrail):
         self.audited = (*self.audited, response)
         return response
 
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures = (*self.failures, original_exception)
+
 
 class _FinishChunkBlocker(CustomGuardrail):
-    def __init__(self) -> None:
+    def __init__(self, block: Exception) -> None:
         super().__init__(guardrail_name="finish-blocker", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self.block = block
 
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         response: AsyncIterator[ModelResponseStream],
         request_data: dict[str, object],
-    ) -> AsyncGenerator[object, None]:
+    ) -> AsyncGenerator[ModelResponseStream, None]:
         async for chunk in response:
             if chunk.choices and chunk.choices[0].finish_reason is not None:
-                raise ValueError("blocked at the finish chunk")
+                raise self.block
             yield chunk
 
 
-async def _read_guarded_bridged_chat_stream(
-    ending: str, usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> tuple[_AuditOnlyGuardrail, _RecordingLogger]:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post("https://api.openai.com/v1/responses").mock(return_value=_responses_sse_stream(usage))
-    audit: Final = _AuditOnlyGuardrail()
-    monkeypatch.setattr(
-        litellm, "callbacks", [audit, _FinishChunkBlocker()] if ending == "blocked_at_finish" else [audit]
-    )
-    recorder: Final = _RecordingLogger()
-    logging_obj: Final = Logging(
-        model="openai/responses/gpt-4o-mini",
+class _LoggedRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    response_cost: float
+    cache_hit: bool | None = None
+    response: object = None
+
+
+def _logged_response_kind(response: object) -> str | None:
+    match response:
+        case {"object": str() as kind}:
+            return kind
+        case _:
+            return None
+
+
+class _SpendRows(CustomLogger):
+    rows: tuple[tuple[str, str | None, int, int, int, float, bool], ...] = ()
+
+    def _record(self, status: str, kwargs: Mapping[str, object]) -> None:
+        logged: Final = _LoggedRow.model_validate(kwargs["standard_logging_object"])
+        self.rows = (
+            *self.rows,
+            (
+                status,
+                _logged_response_kind(logged.response),
+                logged.prompt_tokens,
+                logged.completion_tokens,
+                logged.total_tokens,
+                logged.response_cost,
+                logged.cache_hit is True,
+            ),
+        )
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._record("success", kwargs)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self._record("failure", kwargs)
+
+
+def _spend_logged_call(model: str, call_type: str, call_id: str, rows: _SpendRows) -> Logging:
+    return Logging(
+        model=model,
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
-        call_type="acompletion",
+        call_type=call_type,
         start_time=datetime(2026, 1, 1),
-        litellm_call_id=f"guarded-bridged-chat-{ending}",
-        function_id=f"guarded-bridged-chat-{ending}",
-        dynamic_async_success_callbacks=[recorder],
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[rows],
+        dynamic_async_failure_callbacks=[rows],
     )
+
+
+class _RelayedChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    finish_reason: str | None = None
+
+
+class _RelayedFrame(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str | None = None
+    choices: tuple[_RelayedChoice, ...] = ()
+
+
+def _relays_the_finish_chunk(frame: object) -> bool:
+    text: Final = frame.decode() if isinstance(frame, bytes) else str(frame)
+    if not text.startswith("data: {"):
+        return False
+    relayed: Final = _RelayedFrame.model_validate_json(text.removeprefix("data: "))
+    return relayed.type == "response.completed" or any(choice.finish_reason is not None for choice in relayed.choices)
+
+
+async def _settle_tasks_started_since(running: frozenset[asyncio.Task[object]]) -> None:
+    started: Final = frozenset(asyncio.all_tasks()) - running
+    if not started:
+        return
+    await asyncio.wait(started, timeout=2)
+    await _settle_tasks_started_since(running | started)
+
+
+async def _read_like_a_client(ending: str, relayed: AsyncGenerator[object, None]) -> None:
+    try:
+        async for frame in relayed:
+            if ending == "left_mid_stream" or (ending == "left_at_finish" and _relays_the_finish_chunk(frame)):
+                await relayed.aclose()
+                return
+    except HTTPException:
+        assert ending == "blocked_with_http_exception"
+
+
+async def _relay_guarded_stream(response: object, call_type: str, ending: str, logging_obj: Logging) -> None:
+    from litellm.proxy import proxy_server
+
     request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
-    user_api_key_dict: Final = UserAPIKeyAuth()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route=_ROUTE_PATHS[call_type])
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, call_type, user_api_key_dict, logging_obj
+    )
+
+    async def client_gone() -> dict[str, str]:
+        return {"type": "http.disconnect"}
+
+    await _read_like_a_client(
+        ending,
+        proxy_server.async_data_generator(
+            response,
+            user_api_key_dict,
+            request_data,
+            Request({"type": "http", "method": "POST", "path": _ROUTE_PATHS[call_type], "headers": []}, client_gone),
+        ),
+    )
+
+
+async def _relay_guarded_chat_stream(
+    deployment: str, ending: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_AuditOnlyGuardrail, _SpendRows]:
+    running: Final = frozenset(asyncio.all_tasks())
+    _send_provider_calls_through_respx(monkeypatch)
+    audit: Final = _AuditOnlyGuardrail()
+    block: Final = _BLOCKS.get(ending)
+    monkeypatch.setattr(litellm, "callbacks", [audit] if block is None else [audit, _FinishChunkBlocker(block())])
+    rows: Final = _SpendRows()
+    logging_obj: Final = _spend_logged_call(deployment, "acompletion", f"guarded-chat-{ending}", rows)
     response: Final = await litellm.acompletion(
-        model="openai/responses/gpt-4o-mini",
+        model=deployment,
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
         api_key="<API_KEY>",
         litellm_logging_obj=logging_obj,
     )
-    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
-        response, "acompletion", user_api_key_dict, logging_obj
-    )
-    stream: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
-        response, user_api_key_dict, request_data
-    )
-    try:
-        async for chunk in stream:
-            if ending == "left_at_finish" and chunk.choices and chunk.choices[0].finish_reason is not None:
-                break
-    except ValueError:
-        assert ending == "blocked_at_finish"
-    await stream.aclose()
-    ProxyLogging.fire_deferred_stream_logging(request_data)
-    await _wait_until(lambda: recorder.standard_logging_object is not None and len(audit.audited) > 0)
-    return audit, recorder
+    await _relay_guarded_stream(response, "acompletion", ending, logging_obj)
+    await _settle_tasks_started_since(running)
+    return audit, rows
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["full_read", "left_at_finish", "blocked_at_finish"])
+@pytest.mark.parametrize(
+    ("ending", "row_statuses", "audited", "failure_hooks"),
+    [
+        ("full_read", ("success",), 1, 0),
+        ("blocked_with_http_exception", ("failure",), 0, 1),
+        ("blocked_with_guardrail_raised_exception", ("failure",), 0, 1),
+        ("blocked_with_value_error", (), 0, 1),
+        ("left_at_finish", ("success",), 0, 0),
+        ("left_mid_stream", ("success",), 0, 0),
+    ],
+)
+@pytest.mark.parametrize("deployment", [_CHAT_DEPLOYMENT, _RESPONSES_DEPLOYMENT])
+async def test_guarded_chat_stream_on_a_responses_deployment_ends_like_one_on_a_chat_deployment(
+    deployment: str,
+    ending: str,
+    row_statuses: tuple[str, ...],
+    audited: int,
+    failure_hooks: int,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_provider_stream(respx_mock, deployment)
+    audit, rows = await _relay_guarded_chat_stream(deployment, ending, monkeypatch)
+
+    assert (tuple(row[0] for row in rows.rows), len(audit.audited), len(audit.failures)) == (
+        row_statuses,
+        audited,
+        failure_hooks,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["full_read", "left_at_finish"])
 @pytest.mark.parametrize(
     ("usage", "billed"),
     [
@@ -529,24 +736,93 @@ async def _read_guarded_bridged_chat_stream(
     ],
     ids=["reported_usage", "null_output_tokens"],
 )
-async def test_guarded_chat_stream_bridged_to_the_responses_api_runs_its_post_call_hooks_once_however_it_ends(
+async def test_guarded_chat_stream_bridged_to_the_responses_api_logs_a_chat_completion_billed_at_reported_usage(
     ending: str,
     usage: Mapping[str, object],
     billed: tuple[int, int, int, float],
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    audit, recorder = await _read_guarded_bridged_chat_stream(ending, usage, respx_mock, monkeypatch)
+    _mock_provider_stream(respx_mock, _RESPONSES_DEPLOYMENT, usage)
+    _, rows = await _relay_guarded_chat_stream(_RESPONSES_DEPLOYMENT, ending, monkeypatch)
 
-    assert len(audit.audited) == 1
-    assert recorder.success_calls == 1
-    assert recorder.standard_logging_object is not None
-    assert (
-        recorder.standard_logging_object["prompt_tokens"],
-        recorder.standard_logging_object["completion_tokens"],
-        recorder.standard_logging_object["total_tokens"],
-        recorder.standard_logging_object["response_cost"],
-    ) == pytest.approx(billed)
+    assert rows.rows == (("success", "chat.completion", *billed, False),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cached_text", "provider_calls", "logged"),
+    [
+        ("hi", 1, ("success", "chat.completion", 12, 6, 18, 0.0, True)),
+        ("bye", 2, ("success", "chat.completion", 12, 6, 18, 0.0042, False)),
+    ],
+    ids=["cache_hit", "cache_miss"],
+)
+async def test_cached_bridged_chat_stream_the_client_leaves_at_its_finish_chunk_logs_its_own_cache_status(
+    cached_text: str,
+    provider_calls: int,
+    logged: tuple[str, str, int, int, int, float, bool],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    running: Final = frozenset(asyncio.all_tasks())
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["aresponses"]))
+    _send_provider_calls_through_respx(monkeypatch)
+    provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        side_effect=_reported_responses_stream
+    )
+    warm: Final = await litellm.aresponses(
+        model=_CHAT_DEPLOYMENT,
+        input=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": cached_text}]}],
+        stream=True,
+        api_key="<API_KEY>",
+    )
+    assert isinstance(warm, ResponsesAPIStreamingIterator)
+    async for _ in warm:
+        pass
+    await _settle_tasks_started_since(running)
+
+    _, rows = await _relay_guarded_chat_stream(_RESPONSES_DEPLOYMENT, "left_at_finish", monkeypatch)
+
+    assert (provider.call_count, rows.rows) == (provider_calls, (logged,))
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings(
+    "error:coroutine 'Logging.dispatch_success_handlers' was never awaited:RuntimeWarning",
+    "error:Exception ignored in. <coroutine object Logging.dispatch_success_handlers:"
+    "pytest.PytestUnraisableExceptionWarning",
+)
+@pytest.mark.parametrize(
+    ("ending", "row_statuses"), [("blocked_with_value_error", ()), ("left_at_finish", ("success",))]
+)
+async def test_bridged_chat_stream_cut_off_before_its_chat_wrapper_finishes_leaves_no_unawaited_logging_coroutine(
+    ending: str, row_statuses: tuple[str, ...], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_provider_stream(respx_mock, _RESPONSES_DEPLOYMENT)
+    _, rows = await _relay_guarded_chat_stream(_RESPONSES_DEPLOYMENT, ending, monkeypatch)
+    gc.collect()
+
+    assert tuple(row[0] for row in rows.rows) == row_statuses
+
+
+@pytest.mark.asyncio
+async def test_guarded_responses_stream_the_client_leaves_once_it_completes_keeps_its_billed_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running: Final = frozenset(asyncio.all_tasks())
+    _mock_provider_stream(respx_mock, _RESPONSES_DEPLOYMENT)
+    _send_provider_calls_through_respx(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_AuditOnlyGuardrail()])
+    rows: Final = _SpendRows()
+    logging_obj: Final = _spend_logged_call(_CHAT_DEPLOYMENT, "aresponses", "guarded-responses-left-at-finish", rows)
+    response: Final = await litellm.aresponses(
+        model=_CHAT_DEPLOYMENT, input="hi", stream=True, api_key="<API_KEY>", litellm_logging_obj=logging_obj
+    )
+    await _relay_guarded_stream(response, "aresponses", "left_at_finish", logging_obj)
+    await _settle_tasks_started_since(running)
+
+    assert rows.rows == (("success", "response", 12, 6, 18, 0.0042, False),)
 
 
 async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"], call_id: str) -> object:
@@ -592,14 +868,8 @@ async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"
 async def test_guarded_messages_stream_bridged_to_the_responses_api_bills_what_it_bills_unguarded(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post("https://api.openai.com/v1/responses").mock(
-        side_effect=lambda _request: _responses_sse_stream(
-            {"input_tokens": 12, "output_tokens": 6, "total_tokens": 18, "cost": 0.12345}
-        )
-    )
+    _send_provider_calls_through_respx(monkeypatch)
+    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=_reported_responses_stream)
 
     unguarded: Final = await _bridged_messages_stream_cost("off", "bridged-messages-unguarded")
     allowed: Final = await _bridged_messages_stream_cost("allows", "bridged-messages-allowed")
@@ -1802,7 +2072,7 @@ class TestArmDeferredStreamDispatch:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("route_type", ["anthropic_messages", "aresponses"])
-    async def test_raw_generator_stream_storing_csw_arg_shape_dispatches_success(self, route_type):
+    async def test_raw_generator_stream_storing_csw_arg_shape_dispatches_success(self, route_type: str):
         """Bridged /v1/messages returns AnthropicStreamWrapper's plain SSE
         generator, which shares its inner CustomStreamWrapper's logging_obj and
         so stores (assembled_response, cache_hit). The closure armed for a raw

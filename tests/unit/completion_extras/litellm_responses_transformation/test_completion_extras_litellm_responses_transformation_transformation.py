@@ -5,6 +5,7 @@ import datetime
 import itertools
 import json
 import os
+import threading
 import unittest
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from types import MappingProxyType
@@ -31,7 +32,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.stored_system_prompt import awithout_stored_instructions
-from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT
+from litellm.responses.streaming_iterator import _estimate_usage_safely
+from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage
 
 if TYPE_CHECKING:
     from openai.types.responses import ResponseOutputItem
@@ -1574,20 +1576,53 @@ def _bridged_responses_sse(usage: Mapping[str, object]) -> bytes:
     return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
 
 
+class _ThreadRecordingEstimator:
+    def __init__(self) -> None:
+        self.threads: tuple[int, ...] = ()
+
+    def __call__(
+        self, model: str, request_input: object, request: Mapping[str, object], generated_text: str
+    ) -> ResponseAPIUsage | None:
+        self.threads = (*self.threads, threading.get_ident())
+        return _estimate_usage_safely(model, request_input, request, generated_text)
+
+
 @pytest.mark.parametrize(
-    ("usage", "served"),
+    ("usage", "served", "estimates"),
     [
-        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18, 30)),
-        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6, 30)),
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30}, lambda estimated_output: (12, 18, 30), 0),
+        ({"input_tokens": "many", "output_tokens": 6, "total_tokens": 30}, lambda estimated_output: (24, 6, 30), 0),
         (
             {"input_tokens": 12, "output_tokens": 2.5, "total_tokens": None},
             lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            1,
+        ),
+        (
+            {"input_tokens": 12, "output_tokens": None, "total_tokens": 5},
+            lambda estimated_output: (12, estimated_output, 12 + estimated_output),
+            1,
+        ),
+        (
+            {
+                "input_tokens": 12,
+                "output_tokens": None,
+                "total_tokens": None,
+                "output_tokens_details": {"reasoning_tokens": 500},
+            },
+            lambda estimated_output: (12, estimated_output + 500, 12 + estimated_output + 500),
+            1,
         ),
     ],
-    ids=["null_output_with_total", "unparseable_input_with_total", "fractional_output_without_total"],
+    ids=[
+        "null_output_with_total",
+        "unparseable_input_with_total",
+        "fractional_output_without_total",
+        "null_output_with_total_below_the_input",
+        "null_output_with_reasoning_tokens",
+    ],
 )
 async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_counts_filled(
-    usage: Mapping[str, object], served: Callable[[int], tuple[int, int, int]]
+    usage: Mapping[str, object], served: Callable[[int], tuple[int, int, int]], estimates: int
 ) -> None:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
@@ -1599,6 +1634,7 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
     estimated_output: Final = litellm.token_counter(
         model="gpt-4o-mini", text=_BRIDGED_REPLY, count_response_tokens=True
     )
+    estimator: Final = _ThreadRecordingEstimator()
     logging_obj: Final = LitellmLogging(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
@@ -1615,6 +1651,7 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
         logging_obj=logging_obj,
         request_data={"model": "gpt-4o-mini", "input": _BRIDGED_PROMPT},
         custom_llm_provider="openai",
+        usage_estimator=estimator,
     )
     bridge: Final = OpenAiResponsesToChatCompletionStreamIterator(
         streaming_response=responses_stream, sync_stream=False
@@ -1626,6 +1663,8 @@ async def test_chat_stream_bridged_to_the_responses_api_serves_missing_usage_cou
     assert [(chunk.prompt_tokens, chunk.completion_tokens, chunk.total_tokens) for chunk in served_usages] == [
         served(estimated_output)
     ]
+    assert len(estimator.threads) == estimates
+    assert threading.get_ident() not in estimator.threads
 
 
 def test_response_completed_with_function_calls_emits_tool_calls_finish_reason():
