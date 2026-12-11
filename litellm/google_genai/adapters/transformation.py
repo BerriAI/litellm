@@ -1,7 +1,8 @@
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from itertools import chain
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from itertools import chain, count, groupby
 from types import MappingProxyType
 from typing import Annotated, Final, TypeAlias, TypeVar, cast
 
@@ -17,7 +18,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
 )
-from typing_extensions import ReadOnly, Required, TypedDict
+from typing_extensions import NamedTuple, NotRequired, ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
@@ -26,6 +27,13 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    THOUGHT_SIGNATURE_SEPARATOR,
+    cap_tool_call_id_length,
+    missing_tool_result_message,
+    portable_tool_call_id,
+    suffixed_tool_call_id,
+)
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -66,11 +74,13 @@ class _GenAICompletionRequest(TypedDict, extra_items=object):
 
 
 class _ToolCallAccumulator(TypedDict):
+    id: NotRequired[ReadOnly[str | None]]
     name: ReadOnly[str]
     arguments: ReadOnly[str]
 
 
 class _GenAIFunctionCall(TypedDict):
+    id: NotRequired[ReadOnly[str]]
     name: ReadOnly[str]
     args: ReadOnly[Mapping[str, object]]
 
@@ -81,12 +91,19 @@ class _GenAIPart(TypedDict, total=False):
 
 
 class _GenAIFunctionResponse(TypedDict, total=False):
+    id: ReadOnly[object]
     name: ReadOnly[str]
     response: ReadOnly[object]
     parts: ReadOnly[object]
 
 
+class _ContentEntry(NamedTuple):
+    message: AllMessageValues
+    response: _GenAIFunctionResponse | None
+
+
 class _GenAIRequestFunctionCall(TypedDict, total=False):
+    id: ReadOnly[object]
     name: ReadOnly[str]
     args: ReadOnly[object]
 
@@ -344,13 +361,32 @@ def _genai_message_parts(parts: object) -> tuple[_GenAIMessagePart, ...]:
     return tuple(converted for part in items if (converted := _genai_message_part(part)) is not None)
 
 
-def _genai_tool_response(part: object) -> ChatCompletionToolMessage | None:
+def _default_tool_call_id(name: str | None) -> str:
+    return f"call_{name or 'unknown'}"
+
+
+def _client_id(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _genai_function_call_part(call_id: str | None, name: str, args: Mapping[str, object]) -> _GenAIPart:
+    function_call: Final[_GenAIFunctionCall] = (
+        {"id": call_id, "name": name, "args": args} if call_id else {"name": name, "args": args}
+    )
+    return {"functionCall": function_call}
+
+
+def _genai_function_response(part: object) -> _GenAIFunctionResponse | None:
     fields: Final = _validated(_CONFIG_FIELDS, part)
     if fields is None:
         return None
-    response: Final = _validated(_GENAI_FUNCTION_RESPONSE, fields.get("functionResponse")) or _validated(
+    return _validated(_GENAI_FUNCTION_RESPONSE, fields.get("functionResponse")) or _validated(
         _GENAI_FUNCTION_RESPONSE, fields.get("function_response")
     )
+
+
+def _genai_tool_response(part: object) -> ChatCompletionToolMessage | None:
+    response: Final = _genai_function_response(part)
     if response is None:
         return None
     result: Final = json.dumps(response.get("response", {}))
@@ -362,7 +398,7 @@ def _genai_tool_response(part: object) -> ChatCompletionToolMessage | None:
     media: Final = tuple(converted for fields in media_fields if (converted := genai_media_part(fields)) is not None)
     return ChatCompletionToolMessage(
         role="tool",
-        tool_call_id=f"call_{response.get('name', 'unknown')}",
+        tool_call_id=_client_id(response.get("id")) or _default_tool_call_id(response.get("name")),
         content=[ChatCompletionTextObject(type="text", text=result), *media] if media else result,
     )
 
@@ -377,11 +413,252 @@ def _genai_tool_call(part: object) -> ChatCompletionAssistantToolCall | None:
     if call is None:
         return None
     return ChatCompletionAssistantToolCall(
-        id=f"call_{call.get('name', 'unknown')}",
+        id=_client_id(call.get("id")),
         type="function",
         function=ChatCompletionToolCallFunctionChunk(
             name=call.get("name", ""), arguments=json.dumps(call.get("args", {}))
         ),
+    )
+
+
+def _genai_content_entries(content: object) -> Iterator[_ContentEntry]:
+    fields: Final = _validated(_CONFIG_FIELDS, content)
+    parts: Final = _genai_content_parts(fields.get("parts") if fields is not None else None)
+    responses: Final = iter(resp for part in parts if (resp := _genai_function_response(part)) is not None)
+    return (
+        _ContentEntry(message, next(responses, None) if message["role"] == "tool" else None)
+        for message in _genai_content_messages(content)
+    )
+
+
+def _unsigned_tool_call_id(tool_call_id: str) -> str:
+    return tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)[0]
+
+
+class _PendingToolCalls:
+    def __init__(self) -> None:
+        self._unmatched: Final = dict[str, str | None]()
+        self._queues: Final = defaultdict[tuple[str, str | None], deque[str]](deque)
+        self._first_call_by_explicit_id: Final = dict[tuple[str, str], str]()
+        self._call_by_explicit_id: Final = dict[tuple[str, str], str]()
+        self._default_id_by_call: Final = dict[str, str]()
+        self._waiting_by_portable_id: Final = defaultdict[tuple[str, str], deque[str]](deque)
+        self._first_call_by_function: Final = dict[str, str]()
+        self._functions_called_this_turn: Final = set[str]()
+        self._taken_ids: Final = set[str]()
+        self._batch_settled = False
+
+    def clear(self) -> None:
+        self._unmatched.clear()
+        self._queues.clear()
+        self._waiting_by_portable_id.clear()
+        self._first_call_by_explicit_id.clear()
+        self._functions_called_this_turn.clear()
+        self._taken_ids.clear()
+        self._batch_settled = False
+
+    def add(self, call_id: str, name: str | None, explicit_id: str | None, default_id: str) -> None:
+        self._unmatched[call_id] = name
+        self._default_id_by_call[_unsigned_tool_call_id(call_id)] = default_id
+        self.take(call_id)
+        self._queues[default_id, None].append(call_id)
+        self._waiting_by_portable_id[default_id, portable_tool_call_id(explicit_id or default_id)].append(call_id)
+        if default_id not in self._functions_called_this_turn:
+            self._functions_called_this_turn.add(default_id)
+            self._first_call_by_function[default_id] = call_id
+        if explicit_id is not None:
+            self._queues[default_id, explicit_id].append(call_id)
+            self._call_by_explicit_id[default_id, explicit_id] = self._first_call_by_explicit_id.setdefault(
+                (default_id, explicit_id), call_id
+            )
+
+    def take(self, tool_call_id: str) -> None:
+        self._taken_ids.add(_unsigned_tool_call_id(tool_call_id))
+
+    def is_taken(self, tool_call_id: str) -> bool:
+        return _unsigned_tool_call_id(tool_call_id) in self._taken_ids
+
+    def _called_function(self, tool_call_id: str) -> str | None:
+        return self._default_id_by_call.get(_unsigned_tool_call_id(tool_call_id))
+
+    def _claim(self, call_id: str, default_id: str) -> str | None:
+        if call_id not in self._unmatched or self._called_function(call_id) != default_id:
+            return None
+        del self._unmatched[call_id]
+        return call_id
+
+    def settle(self) -> None:
+        self._batch_settled = True
+
+    def unanswered(self) -> tuple[tuple[str, str | None], ...]:
+        return () if self._batch_settled else tuple(self._unmatched.items())
+
+    def _pop(self, default_id: str, explicit_id: str | None) -> str | None:
+        queue: Final = self._queues.get((default_id, explicit_id))
+        while queue:
+            if (claimed := self._claim(queue.popleft(), default_id)) is not None:
+                return claimed
+        return None
+
+    def _claim_waiting(self, default_id: str, portable_id: str) -> str | None:
+        queue: Final = self._waiting_by_portable_id.get((default_id, portable_id))
+        while queue:
+            if (claimed := self._claim(queue.popleft(), default_id)) is not None:
+                return claimed
+        return None
+
+    def match_exact_id(self, response: _GenAIFunctionResponse) -> str | None:
+        client_id: Final = _client_id(response.get("id"))
+        if client_id is None:
+            return None
+        return self._pop(_default_tool_call_id(response.get("name")), client_id)
+
+    def _call_with_id(self, response: _GenAIFunctionResponse) -> str | None:
+        client_id: Final = _client_id(response.get("id"))
+        if client_id is None:
+            return None
+        return self._call_by_explicit_id.get((_default_tool_call_id(response.get("name")), client_id))
+
+    def _requested_ids(self, response: _GenAIFunctionResponse) -> Iterator[str]:
+        requested_id: Final = _client_id(response.get("id")) or _default_tool_call_id(response.get("name"))
+        return (
+            _unsigned_tool_call_id(tool_call_id)
+            for tool_call_id in (requested_id, self._call_with_id(response))
+            if tool_call_id is not None
+        )
+
+    def reserve_requested_ids(self, responses: Iterable[_GenAIFunctionResponse]) -> None:
+        self._taken_ids.update(chain.from_iterable(map(self._requested_ids, responses)))
+
+    def _claim_by_id(self, client_id: str, default_id: str) -> str | None:
+        if (default_id, client_id) in self._queues:
+            return self._claim(client_id, default_id)
+        portable_id: Final = portable_tool_call_id(client_id)
+        return self._claim_waiting(default_id, portable_id) or self._claim(portable_id, default_id)
+
+    def match_id(self, response: _GenAIFunctionResponse) -> str | None:
+        client_id: Final = _client_id(response.get("id"))
+        if client_id is None:
+            return None
+        default_id: Final = _default_tool_call_id(response.get("name"))
+        claimed: Final = self._claim_by_id(client_id, default_id)
+        if claimed is None:
+            return self._first_call_by_explicit_id.get((default_id, client_id))
+        self._first_call_by_explicit_id.setdefault((default_id, client_id), claimed)
+        return claimed
+
+    def match_name(self, response: _GenAIFunctionResponse) -> str | None:
+        default_id: Final = _default_tool_call_id(response.get("name"))
+        requested_id: Final = _client_id(response.get("id")) or default_id
+        fallback_id: Final = (
+            requested_id
+            if self._called_function(cap_tool_call_id_length(requested_id)) in (None, default_id)
+            else default_id
+        )
+        portable_id: Final = portable_tool_call_id(fallback_id)
+        fallback_is_free: Final = self._called_function(portable_id) in (None, default_id) and (
+            portable_id == requested_id or not self.is_taken(portable_id)
+        )
+        names_a_call: Final = self._called_function(portable_id) == default_id
+        return (
+            self._pop(default_id, None)
+            or self._call_with_id(response)
+            or (portable_id if fallback_is_free and names_a_call else None)
+            or self._first_call_by_function.get(default_id)
+            or (portable_id if fallback_is_free else None)
+        )
+
+
+def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageValues]:
+    used_ids: Final = set[str]()
+    suffix_counters: Final = defaultdict[str, Iterator[int]](lambda: count(2))
+    orphan_suffix_counters: Final = defaultdict[str, Iterator[int]](lambda: count(2))
+    pending: Final = _PendingToolCalls()
+
+    def next_unique_id(base_id: str) -> str:
+        call_id, separator, thought_signature = base_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+        bounded_id: Final = cap_tool_call_id_length(call_id)
+        suffixes: Final = suffix_counters[portable_tool_call_id(bounded_id)]
+        candidates: Final = chain((bounded_id,), (suffixed_tool_call_id(bounded_id, str(n)) for n in suffixes))
+        unique_id: Final = next(
+            portable_id for candidate in candidates if (portable_id := portable_tool_call_id(candidate)) not in used_ids
+        )
+        used_ids.add(unique_id)
+        return f"{unique_id}{separator}{thought_signature}"
+
+    def orphan_result_id(base_id: str) -> str:
+        call_id, separator, thought_signature = base_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+        bounded_id: Final = cap_tool_call_id_length(call_id)
+        orphan_id: Final = next(
+            portable_id
+            for n in orphan_suffix_counters[portable_tool_call_id(bounded_id)]
+            if (portable_id := portable_tool_call_id(suffixed_tool_call_id(bounded_id, str(n)))) not in used_ids
+            and not pending.is_taken(portable_id)
+        )
+        return f"{orphan_id}{separator}{thought_signature}"
+
+    def register_call(call: ChatCompletionAssistantToolCall) -> ChatCompletionAssistantToolCall:
+        name: Final = call["function"].get("name")
+        default_id: Final = _default_tool_call_id(name)
+        explicit_id: Final = _client_id(call["id"])
+        call_id: Final = next_unique_id(explicit_id or default_id)
+        pending.add(call_id=call_id, name=name, explicit_id=explicit_id, default_id=default_id)
+        return ChatCompletionAssistantToolCall(id=call_id, type=call["type"], function=call["function"])
+
+    def reconcile_model_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
+        if any(message["role"] == "assistant" and message.get("tool_calls") for message, _ in turn):
+            pending.clear()
+        else:
+            pending.settle()
+        for message, _ in turn:
+            if message["role"] == "assistant" and (tool_calls := message.get("tool_calls")):
+                yield ChatCompletionAssistantMessage(
+                    role="assistant",
+                    content=message.get("content"),
+                    tool_calls=[register_call(call) for call in tool_calls],
+                )
+            else:
+                yield message
+
+    def reconcile_reply_entry(entry: _ContentEntry, id_match: str | None) -> AllMessageValues:
+        message, response = entry
+        if message["role"] != "tool" or response is None:
+            return message
+        tool_call_id: Final = (
+            id_match
+            or pending.match_name(response)
+            or orphan_result_id(_client_id(response.get("id")) or _default_tool_call_id(response.get("name")))
+        )
+        pending.take(tool_call_id)
+        return ChatCompletionToolMessage(role="tool", tool_call_id=tool_call_id, content=message["content"])
+
+    def reconcile_reply_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
+        pending.reserve_requested_ids(entry.response for entry in turn if entry.response is not None)
+        exact_matches: Final = tuple(
+            pending.match_exact_id(entry.response) if entry.response is not None else None for entry in turn
+        )
+        id_matches: Final = tuple(
+            exact_match or (pending.match_id(entry.response) if entry.response is not None else None)
+            for entry, exact_match in zip(turn, exact_matches, strict=True)
+        )
+        messages: Final = tuple(
+            reconcile_reply_entry(entry, id_match) for entry, id_match in zip(turn, id_matches, strict=True)
+        )
+        results: Final = tuple(message for message in messages if message["role"] == "tool")
+        answered_functions: Final = frozenset(
+            _default_tool_call_id(entry.response.get("name")) for entry in turn if entry.response is not None
+        )
+        unanswered: Final = tuple(
+            missing_tool_result_message(call_id, name)
+            for call_id, name in pending.unanswered()
+            if _default_tool_call_id(name) in answered_functions
+        )
+        return chain(results, unanswered, (message for message in messages if message["role"] != "tool"))
+
+    entries: Final = chain.from_iterable(_genai_content_entries(content) for content in contents)
+    return chain.from_iterable(
+        reconcile_model_turn(tuple(turn)) if is_model else reconcile_reply_turn(tuple(turn))
+        for is_model, turn in groupby(entries, key=lambda entry: entry.message["role"] == "assistant")
     )
 
 
@@ -406,7 +683,7 @@ def _genai_content_messages(content: object) -> tuple[AllMessageValues, ...]:
             else ()
         )
         responses: Final = tuple(response for part in parts if (response := _genai_tool_response(part)) is not None)
-        return (*user_message, *responses)
+        return (*responses, *user_message)
     if role != "model":
         return ()
     text: Final = "".join(part["text"] for part in converted if part["type"] == "text")
@@ -506,13 +783,13 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
                             parsed_args: Mapping[str, object] = self._parse_accumulated_args(
                                 tool_call_data["arguments"] or "{}"
                             )
-                            function_call_part: _GenAIPart = {
-                                "functionCall": {
-                                    "name": tool_call_data["name"] or "undefined_tool_name",
-                                    "args": parsed_args,
-                                }
-                            }
-                            parts.append(function_call_part)
+                            parts.append(
+                                _genai_function_call_part(
+                                    tool_call_data.get("id"),
+                                    tool_call_data["name"] or "undefined_tool_name",
+                                    parsed_args,
+                                )
+                            )
                         except json.JSONDecodeError:
                             # This can happen if the stream is abruptly cut off mid-argument string.
                             verbose_logger.warning(
@@ -763,10 +1040,7 @@ class GoogleGenAIAdapter:
             if system_parts and "text" in system_parts[0]
             else ()
         )
-        return [
-            *system_messages,
-            *chain.from_iterable(_genai_content_messages(content) for content in iter_items(contents)),
-        ]
+        return [*system_messages, *_reconcile_tool_call_ids(iter_items(contents))]
 
     def translate_completion_to_generate_content(
         self,
@@ -927,13 +1201,13 @@ class GoogleGenAIAdapter:
                     except json.JSONDecodeError:
                         args = {}
 
-                    function_call_part: _GenAIPart = {
-                        "functionCall": {
-                            "name": function.name or "undefined_tool_name",
-                            "args": args,
-                        }
-                    }
-                    parts.append(function_call_part)
+                    parts.append(
+                        _genai_function_call_part(
+                            getattr(tool_call, "id", None),
+                            function.name or "undefined_tool_name",
+                            args,
+                        )
+                    )
 
         return parts if parts else [{"text": ""}]
 
@@ -965,28 +1239,25 @@ class GoogleGenAIAdapter:
             if tool_call_index is None:
                 continue  # Index is essential for tracking streaming tool calls
 
-            # Initialize accumulator for this index if it's new
-            if tool_call_index not in wrapper.accumulated_tool_calls:
-                wrapper.accumulated_tool_calls[tool_call_index] = {
-                    "name": "",
-                    "arguments": "",
-                }
-
+            tool_call_id: str | None = getattr(tool_call, "id", None)
             # Accumulate name and arguments
             delta_function: Function | None = getattr(tool_call, "function", None)
             function_name: str | None = getattr(delta_function, "name", None)
             args_chunk: str | None = getattr(delta_function, "arguments", None)
 
+            previous_data: _ToolCallAccumulator = wrapper.accumulated_tool_calls.get(
+                tool_call_index, _ToolCallAccumulator(name="", arguments="")
+            )
+            wrapper.accumulated_tool_calls[tool_call_index] = _ToolCallAccumulator(
+                id=tool_call_id or previous_data.get("id"),
+                name=function_name or previous_data["name"],
+                arguments=previous_data["arguments"] + (args_chunk or ""),
+            )
+
             # Optimization: Skip chunks that have no new data
             if not function_name and not args_chunk:
                 verbose_logger.debug("Skipping empty tool call chunk for index: %s", tool_call_index)
                 continue
-
-            previous_data: _ToolCallAccumulator = wrapper.accumulated_tool_calls[tool_call_index]
-            wrapper.accumulated_tool_calls[tool_call_index] = _ToolCallAccumulator(
-                name=function_name or previous_data["name"],
-                arguments=previous_data["arguments"] + (args_chunk or ""),
-            )
 
             # Attempt to parse and emit a complete tool call
             accumulated_data = wrapper.accumulated_tool_calls[tool_call_index]
@@ -1002,8 +1273,13 @@ class GoogleGenAIAdapter:
                 # The part will be created by a later chunk that brings the name.
                 if accumulated_name:
                     # If successful, create the part and clean up
-                    function_call_part: _GenAIPart = {"functionCall": {"name": accumulated_name, "args": parsed_args}}
-                    parts.append(function_call_part)
+                    parts.append(
+                        _genai_function_call_part(
+                            accumulated_data.get("id"),
+                            accumulated_name,
+                            parsed_args,
+                        )
+                    )
 
                     # Remove the completed tool call from the accumulator
                     del wrapper.accumulated_tool_calls[tool_call_index]

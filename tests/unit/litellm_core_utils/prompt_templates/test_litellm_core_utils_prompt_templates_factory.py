@@ -4,13 +4,14 @@ import importlib
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
 import traceback
 import types
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from datetime import datetime
 from itertools import chain
@@ -58,6 +59,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     llama_2_chat_pt,
     make_valid_bedrock_tool_name,
     map_system_message_pt,
+    missing_tool_result_message,
     ollama_pt,
     parse_mime_type,
     prompt_factory,
@@ -5731,7 +5733,7 @@ def test_bedrock_tool_call_invoke_empty_arguments():
     assert result[0]["toolUse"]["input"] == {}
 
 
-_BEDROCK_TOOL_USE_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
+_BEDROCK_TOOL_USE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 @pytest.mark.parametrize(
@@ -5747,7 +5749,7 @@ _BEDROCK_TOOL_USE_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
 def test_bedrock_tool_use_id_is_sanitized_consistently_for_invoke_and_result(tool_call_id):
     """
     Regression test for https://github.com/BerriAI/litellm/issues/34239: client-minted
-    tool_call ids longer than 64 chars or with chars outside [a-zA-Z0-9_.:-] made Bedrock
+    tool_call ids longer than 64 chars or with chars outside [a-zA-Z0-9_-] made Bedrock
     return a 400. The invoke and result paths must produce the same valid toolUseId so the
     toolUse/toolResult pair still correlates.
     """
@@ -5770,9 +5772,9 @@ def test_bedrock_tool_use_id_is_sanitized_consistently_for_invoke_and_result(too
 
 def test_bedrock_tool_use_id_valid_ids_pass_through_unchanged():
     result = _convert_to_bedrock_tool_call_result(
-        {"tool_call_id": "tooluse_Ab.c:1-2_3", "role": "tool", "name": "f", "content": "ok"}
+        {"tool_call_id": "tooluse_Abc1-2_3", "role": "tool", "name": "f", "content": "ok"}
     )
-    assert result["toolResult"]["toolUseId"] == "tooluse_Ab.c:1-2_3"
+    assert result["toolResult"]["toolUseId"] == "tooluse_Abc1-2_3"
 
 
 def test_bedrock_tool_use_id_truncation_keeps_distinct_ids_distinct():
@@ -6420,36 +6422,123 @@ def test_sanitize_messages_drops_tool_results_the_latest_assistant_turn_did_not_
     assert tuple(sanitized) == (*messages[:6], done)
 
 
-def _sanitize_seconds(answers: int) -> float:
-    tool_calls: Final = [
-        {"id": f"call_{index}", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
-        for index in range(answers)
-    ]
-    messages: Final = (
-        {"role": "user", "content": "Weather everywhere?"},
-        {"role": "assistant", "content": None, "tool_calls": tool_calls},
-        *({"role": "tool", "tool_call_id": f"call_{index}", "content": "18C"} for index in range(answers)),
-        {"role": "user", "content": "And now?"},
+class _ToolCallIdWithTracedComparisons(str):
+    def __eq__(self, other: object) -> bool:
+        return str.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return str.__ne__(self, other)
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
+    def __str__(self) -> "_ToolCallIdWithTracedComparisons":
+        return self
+
+
+class _TraceEventCounter:
+    events: int = 0
+
+    def __call__(self, frame: types.FrameType, event: str, arg: object) -> "_TraceEventCounter":
+        self.events += 1
+        return self
+
+
+def _unanswered(calls: range) -> tuple[int, ...]:
+    return ()
+
+
+def _shuffled(calls: range) -> tuple[int, ...]:
+    return tuple(random.Random(0).sample(calls, len(calls)))
+
+
+def _every_other(calls: range) -> range:
+    return calls[::2]
+
+
+def _traced_events_to_sanitize(tool_calls: int, answer_order: Callable[[range], Iterable[int]]) -> int:
+    counter: Final = _TraceEventCounter()
+    answers: Final = tuple(
+        {"role": "tool", "tool_call_id": _ToolCallIdWithTracedComparisons(f"call_{index}"), "content": "18C"}
+        for index in answer_order(range(tool_calls))
     )
+    messages: Final = [
+        {"role": "user", "content": "Weather everywhere?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": _ToolCallIdWithTracedComparisons(f"call_{index}"),
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+                for index in range(tool_calls)
+            ],
+        },
+        *answers,
+        {"role": "user", "content": "And now?"},
+    ]
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        sanitize_messages_for_tool_calling(messages)
+    finally:
+        sys.settrace(previous_trace)
+    return counter.events
 
-    def once() -> float:
-        started: Final = time.perf_counter()
-        sanitized: Final = sanitize_messages_for_tool_calling(list(messages))
-        elapsed: Final = time.perf_counter() - started
-        assert tuple(sanitized) == messages
-        return elapsed
 
-    return min(once() for _ in range(3))
-
-
-def test_sanitize_messages_cost_grows_linearly_with_the_number_of_answered_tool_calls(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "answer_order",
+    [_unanswered, reversed, _shuffled, _every_other],
+    ids=["unanswered", "answered_in_reverse", "answered_shuffled", "half_answered"],
+)
+def test_sanitize_messages_work_grows_linearly_with_the_number_of_tool_calls(
+    monkeypatch: pytest.MonkeyPatch, answer_order: Callable[[range], Iterable[int]]
 ):
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    growth: Final = _sanitize_seconds(4000) / _sanitize_seconds(1000)
+    assert _traced_events_to_sanitize(400, answer_order) < 5 * _traced_events_to_sanitize(100, answer_order)
 
-    assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the tool answers"
+
+def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_call_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    assistant: Final = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            ChatCompletionMessageToolCall(id="call_7", function=Function(name="get_time", arguments="{}")),
+            {"id": "call_6", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+            {"id": "", "type": "function", "function": {"name": "get_moon", "arguments": "{}"}},
+            {"type": "function", "function": {"name": "get_sun", "arguments": "{}"}},
+            {"id": "call_5", "type": "function", "function": {"name": "get_news", "arguments": "{}"}},
+            ChatCompletionMessageToolCall(id="call_4", function=Function(name="get_stock", arguments="{}")),
+            {"id": "call_3", "type": "function", "function": {"name": "get_traffic", "arguments": "{}"}},
+            {"id": "call_3", "type": "function", "function": {"name": "get_traffic_again", "arguments": "{}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "get_tide", "arguments": "{}"}},
+            {"id": "call_1", "type": "function", "function": {"name": "get_pollen", "arguments": "{}"}},
+        ],
+    }
+    question: Final = {"role": "user", "content": "Weather in Paris?"}
+    answer: Final = {"role": "tool", "tool_call_id": "call_6", "content": "18C"}
+    follow_up: Final = {"role": "user", "content": "And now?"}
+
+    sanitized: Final = sanitize_messages_for_tool_calling([question, assistant, answer, follow_up])
+
+    assert sanitized == [
+        question,
+        assistant,
+        answer,
+        missing_tool_result_message("call_7", "get_time"),
+        missing_tool_result_message("call_5", "get_news"),
+        missing_tool_result_message("call_4", "get_stock"),
+        missing_tool_result_message("call_3", "get_traffic"),
+        missing_tool_result_message("call_2", "get_tide"),
+        missing_tool_result_message("call_1", "get_pollen"),
+        follow_up,
+    ]
 
 
 def test_anthropic_messages_pt_file_block_preserves_cache_control():
@@ -11190,8 +11279,9 @@ _UNSPLIT_TURN_REUSING_CALL_1 = (
 )
 
 
-async def _bedrock_converse_messages(messages: list[dict[str, object]], use_async: bool) -> list[dict[str, object]]:
-    model = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+async def _bedrock_converse_messages(
+    messages: list[dict[str, object]], use_async: bool, model: str = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+) -> list[dict[str, object]]:
     if use_async:
         return await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, model, "bedrock")
     return _bedrock_converse_messages_pt(messages, model, "bedrock")
@@ -11294,6 +11384,67 @@ async def test_bedrock_converse_messages_pt_answers_a_split_call_repeated_in_one
     _, assistant, tool_results = await _bedrock_converse_messages(list(_CALL_1_REPEATED_IN_ONE_TURN), use_async)
 
     assert set(_bedrock_results_by_id(tool_results)) == set(_bedrock_tool_use_ids(assistant))
+
+
+_DOTTED_CLIENT_IDS_HISTORY: Final = (
+    {"role": "user", "content": "Read a.txt and b.txt, then list /c and /d"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "functions.read_file:0",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+            },
+            {
+                "id": "functions.read_file.0",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'},
+            },
+            {
+                "id": "call.2",
+                "type": "function",
+                "function": {"name": "ls", "arguments": '{"path": "/c"}{"path": "/d"}'},
+            },
+        ],
+    },
+    {"role": "tool", "tool_call_id": "functions.read_file:0", "content": "alpha"},
+    {"role": "tool", "tool_call_id": "functions.read_file.0", "content": "beta"},
+    {"role": "tool", "tool_call_id": "call.2", "content": "c.txt"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-sonnet-5-5",
+        "us-east-1/us.anthropic.claude-sonnet-5-5",
+        "amazon.nova-2-lite-v1:0",
+    ],
+)
+async def test_bedrock_converse_messages_pt_gives_tool_use_ids_claude_accepts_to_every_model(
+    model: str, use_async: bool
+):
+    _, assistant, tool_results = await _bedrock_converse_messages(list(_DOTTED_CLIENT_IDS_HISTORY), use_async, model)
+
+    paths_by_id: Final = {
+        block["toolUse"]["toolUseId"]: block["toolUse"]["input"]["path"]
+        for block in assistant["content"]
+        if "toolUse" in block
+    }
+    results_by_id: Final = _bedrock_results_by_id(tool_results)
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool_use_id) for tool_use_id in paths_by_id)
+    assert results_by_id.keys() == paths_by_id.keys()
+    assert {path: results_by_id[tool_use_id] for tool_use_id, path in paths_by_id.items()} == {
+        "a.txt": [{"text": "alpha"}],
+        "b.txt": [{"text": "beta"}],
+        "/c": [{"text": "c.txt"}],
+        "/d": [{"text": "c.txt"}],
+    }
 
 
 def test_anthropic_messages_pt_answers_a_split_call_with_an_unsanitized_id_repeated_in_one_turn():

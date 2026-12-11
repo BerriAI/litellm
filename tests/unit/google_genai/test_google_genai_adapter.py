@@ -4,16 +4,39 @@ Test to verify the Google GenAI generate_content adapter functionality
 """
 
 import json
+import re
+import sys
+import types
 import unittest
-from collections.abc import Mapping
-from typing import Final
+from collections.abc import AsyncIterator, Mapping, Sequence
+from itertools import accumulate, chain, islice, product
+from typing import Final, cast
 
 import pytest
 
 import litellm
-from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
+from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.google_genai.main import agenerate_content
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    THOUGHT_SIGNATURE_SEPARATOR,
+    anthropic_messages_pt,
+    missing_tool_result_message,
+)
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall
+from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
+    ChatCompletionMessageToolCall,
+    Choices,
+    Delta,
+    Function,
+    Message,
+    ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
+    Usage,
+)
+from litellm.utils import messages_without_foreign_thought_signatures
 
 
 @pytest.mark.parametrize(("data_key", "mime_key"), [("inline_data", "mime_type"), ("inlineData", "mimeType")])
@@ -469,15 +492,13 @@ def test_function_response_message_transformation():
 
     # Verify the transformation
     messages = completion_request["messages"]
-    assert len(messages) == 2  # User message + tool message
+    assert len(messages) == 2
 
-    # Check user message
-    user_msg = messages[0]
+    user_msg = messages[1]
     assert user_msg["role"] == "user"
     assert user_msg["content"] == "Here's the weather data:"
 
-    # Check tool message
-    tool_msg = messages[1]
+    tool_msg = messages[0]
     assert tool_msg["role"] == "tool"
     assert "call_get_weather" in tool_msg["tool_call_id"]
 
@@ -1823,3 +1844,1873 @@ async def test_generate_content_sends_response_schema_and_tool_parameters_to_the
     }
     assert response["candidates"][0]["content"]["parts"] == [{"text": '{"park_name": "EPCOT"}'}]
     assert "text" not in response
+
+
+def _assistant_tool_call_ids(messages: Sequence[AllMessageValues]) -> tuple[tuple[str | None, ...], ...]:
+    return tuple(
+        tuple(call["id"] for call in msg.get("tool_calls") or ()) for msg in messages if msg["role"] == "assistant"
+    )
+
+
+def _upstream_tool_calls(messages: Sequence[AllMessageValues]) -> tuple[ChatCompletionAssistantToolCall, ...]:
+    return tuple(chain.from_iterable(msg.get("tool_calls") or () for msg in messages if msg["role"] == "assistant"))
+
+
+def _tool_response_ids(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
+    return tuple(msg["tool_call_id"] for msg in messages if msg["role"] == "tool")
+
+
+def _tool_call_stream_chunk(
+    call_id: str | None,
+    name: str | None,
+    arguments: str | None,
+    index: int,
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        id="stream-1",
+        choices=[
+            StreamingChoices(
+                finish_reason=None,
+                index=0,
+                delta=Delta(
+                    content=None,
+                    tool_calls=[
+                        ChatCompletionDeltaToolCall(
+                            id=call_id,
+                            type="function",
+                            function=Function(name=name, arguments=arguments),
+                            index=index,
+                        )
+                    ],
+                ),
+            )
+        ],
+        created=1234567890,
+        model="claude-sonnet-5-5",
+        object="chat.completion.chunk",
+    )
+
+
+@pytest.mark.parametrize(
+    ("call_key", "response_key"),
+    [("functionCall", "functionResponse"), ("function_call", "function_response")],
+)
+def test_native_function_calls_preserve_explicit_ids_and_disambiguate_duplicates_fifo(
+    call_key: str,
+    response_key: str,
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Compare London, Paris, and Tokyo weather"}]},
+        {
+            "role": "model",
+            "parts": [
+                {call_key: {"name": "lookup", "args": {"city": "London"}}},
+                {call_key: {"id": None, "name": "lookup", "args": {"city": "Paris"}}},
+                {call_key: {"id": "toolu_1", "name": "forecast", "args": {"city": "London"}}},
+                {call_key: {"id": "toolu_2", "name": "forecast", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {response_key: {"name": "lookup", "response": {"temp": 15}}},
+                {response_key: {"id": None, "name": "lookup", "response": {"temp": 18}}},
+                {response_key: {"id": "toolu_2", "name": "forecast", "response": {"rain": False}}},
+                {response_key: {"id": "toolu_1", "name": "forecast", "response": {"rain": True}}},
+            ],
+        },
+        {
+            "role": "model",
+            "parts": [
+                {call_key: {"name": "lookup", "args": {"city": "Tokyo"}}},
+                {call_key: {"id": "toolu_tokyo", "name": "lookup", "args": {"city": "Tokyo"}}},
+                {call_key: {"name": "forecast", "args": {"city": "Tokyo"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {response_key: {"name": "lookup", "response": {"temp": 22}}},
+                {response_key: {"name": "lookup", "response": {"temp": 23}}},
+                {response_key: {"name": "forecast", "response": {"rain": False}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert [msg["role"] for msg in messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+        "tool",
+        "assistant",
+        "tool",
+        "tool",
+        "tool",
+    ]
+    assert _assistant_tool_call_ids(messages) == (
+        ("call_lookup", "call_lookup_2", "toolu_1", "toolu_2"),
+        ("call_lookup_3", "toolu_tokyo", "call_forecast"),
+    )
+    assert _tool_response_ids(messages) == (
+        "call_lookup",
+        "call_lookup_2",
+        "toolu_2",
+        "toolu_1",
+        "call_lookup_3",
+        "toolu_tokyo",
+        "call_forecast",
+    )
+
+
+def test_native_function_call_ids_resolve_collisions_between_generated_and_explicit_ids() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "call_lookup", "name": "lookup", "args": {"q": "explicit_base"}}},
+                {"functionCall": {"name": "lookup", "args": {"q": "generated_first"}}},
+                {"functionCall": {"id": "call_lookup_2", "name": "lookup", "args": {"q": "collides_with_generated"}}},
+                {"functionCall": {"name": "lookup", "args": {"q": "generated_second"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "call_lookup_2", "name": "lookup", "response": {"hit": "collides"}}},
+                {"functionResponse": {"id": "call_lookup_2", "name": "lookup", "response": {"hit": "echoed_gen"}}},
+                {"functionResponse": {"name": "lookup", "response": {"hit": "omitted_for_generated_second"}}},
+                {"functionResponse": {"id": "call_lookup", "name": "lookup", "response": {"hit": "explicit_base"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (("call_lookup", "call_lookup_2", "call_lookup_2_2", "call_lookup_3"),)
+    assert _tool_response_ids(messages) == (
+        "call_lookup_2_2",
+        "call_lookup_2",
+        "call_lookup_3",
+        "call_lookup",
+    )
+
+
+def test_native_duplicate_explicit_ids_and_missing_names_are_disambiguated() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "dup_id", "name": "search", "args": {"q": "first"}}},
+                {"functionCall": {"id": "dup_id", "name": "search", "args": {"q": "second"}}},
+                {"functionCall": {"args": {"q": "nameless"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "dup_id", "name": "search", "response": {"hit": "first"}}},
+                {"functionResponse": {"id": "dup_id", "name": "search", "response": {"hit": "second"}}},
+                {"functionResponse": {"response": {"hit": "nameless"}}},
+                {"functionResponse": {"id": "unmatched_explicit", "name": "search", "response": {"hit": "orphan"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (("dup_id", "dup_id_2", "call_unknown"),)
+    assert _tool_response_ids(messages) == ("dup_id", "dup_id_2", "call_unknown", "dup_id")
+
+
+def test_native_abandoned_turn_reserves_ids_without_matching_later_responses() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "call_lookup_2", "name": "lookup", "args": {"q": "abandoned_explicit"}}},
+                {"functionCall": {"name": "lookup", "args": {"q": "abandoned_omitted"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"text": "Cancel those lookups and run a new one"}]},
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"name": "lookup", "args": {"q": "fresh"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": "lookup", "response": {"hit": "fresh"}}}],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (
+        ("call_lookup_2", "call_lookup"),
+        ("call_lookup_3",),
+    )
+    assert _tool_response_ids(messages) == ("call_lookup_3",)
+
+
+def test_native_function_calls_split_across_consecutive_model_contents_share_one_turn() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "lookup", "args": {"q": "answered"}}},
+                {"functionCall": {"name": "lookup", "args": {"q": "abandoned"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"hit": "answered"}}}]},
+        {"role": "user", "parts": [{"text": "Never mind, compare Tokyo and Osaka instead"}]},
+        {"role": "model", "parts": [{"text": "Checking both cities."}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Tokyo"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Osaka"}}}]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "get_weather", "response": {"city": "Tokyo"}}},
+                {"functionResponse": {"name": "get_weather", "response": {"city": "Osaka"}}},
+                {"functionResponse": {"name": "lookup", "response": {"hit": "late"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (
+        ("call_lookup", "call_lookup_2"),
+        (),
+        ("call_get_weather",),
+        ("call_get_weather_2",),
+    )
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("call_lookup", '{"hit": "answered"}'),
+        ("call_lookup_2", missing_tool_result_message("call_lookup_2", "lookup")["content"]),
+        ("call_get_weather", '{"city": "Tokyo"}'),
+        ("call_get_weather_2", '{"city": "Osaka"}'),
+        ("call_lookup", '{"hit": "late"}'),
+    ]
+
+
+def test_native_model_turn_with_calls_then_text_still_drops_earlier_waiting_calls() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "Rome"}}}]},
+        {"role": "user", "parts": [{"text": "Skip that one"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "London"}}}]},
+        {"role": "model", "parts": [{"text": "Checking."}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"city": "London"}}}]},
+    ]
+    assert _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents)) == (
+        ("London", '{"city": "London"}'),
+    )
+
+
+def test_call_left_out_after_an_earlier_call_was_abandoned_still_gets_a_no_result_message() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "Rome"}}}]},
+        {"role": "user", "parts": [{"text": "Skip that one"}]},
+        {"role": "model", "parts": [{"text": "Okay."}]},
+        {"role": "user", "parts": [{"text": "Paris and London then"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"name": "lookup", "args": {"city": "London"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"city": "Paris"}}}]},
+    ]
+    skipped: Final = missing_tool_result_message("", "lookup")["content"]
+    assert _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents)) == (
+        ("Paris", '{"city": "Paris"}'),
+        ("London", skipped),
+    )
+
+
+def test_native_interleaved_text_between_function_calls_preserves_fifo_pairing() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "lookup", "args": {"city": "Tokyo"}}},
+                {"text": "Also checking Osaka."},
+                {"functionCall": {"name": "lookup", "args": {"city": "Osaka"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "lookup", "response": {"city": "Tokyo", "temp": 22}}},
+                {"text": "Both results attached."},
+                {"functionResponse": {"name": "lookup", "response": {"city": "Osaka", "temp": 24}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert [msg["role"] for msg in messages] == ["assistant", "tool", "tool", "user"]
+    assert messages[0]["content"] == "Also checking Osaka."
+    assert messages[3]["content"] == "Both results attached."
+    assert _assistant_tool_call_ids(messages) == (("call_lookup", "call_lookup_2"),)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("call_lookup", '{"city": "Tokyo", "temp": 22}'),
+        ("call_lookup_2", '{"city": "Osaka", "temp": 24}'),
+    ]
+
+
+def test_native_responses_with_client_generated_ids_pair_with_id_less_calls_by_name() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "List the repo and show the git status"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "run_shell_command", "args": {"command": "ls"}}},
+                {"functionCall": {"name": "run_shell_command", "args": {"command": "git status"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": "run_shell_command_1764900000000_0",
+                        "name": "run_shell_command",
+                        "response": {"output": "README.md"},
+                    }
+                },
+                {
+                    "functionResponse": {
+                        "id": "run_shell_command_1764900000000_1",
+                        "name": "run_shell_command",
+                        "response": {"output": "clean"},
+                    }
+                },
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (("call_run_shell_command", "call_run_shell_command_2"),)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("call_run_shell_command", '{"output": "README.md"}'),
+        ("call_run_shell_command_2", '{"output": "clean"}'),
+    ]
+
+
+def _city_results(messages: Sequence[AllMessageValues]) -> tuple[tuple[str | None, object], ...]:
+    city_by_call: Final = {
+        call["id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]: json.loads(call["function"]["arguments"])["city"]
+        for call in _upstream_tool_calls(messages)
+    }
+    return tuple(
+        (city_by_call.get(msg["tool_call_id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]), msg["content"])
+        for msg in messages
+        if msg["role"] == "tool"
+    )
+
+
+@pytest.mark.parametrize(
+    ("london_id", "paris_id", "stale_id"),
+    [
+        pytest.param("toolu_london", "toolu_paris", "stale_id", id="stale_id_matches_no_call"),
+        pytest.param("toolu.london", "toolu.paris", "toolu:london", id="stale_id_cleans_to_another_calls_id"),
+    ],
+)
+def test_native_unknown_response_id_takes_the_call_left_after_id_matches_across_the_reply_turn(
+    london_id: str, paris_id: str, stale_id: str
+) -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": london_id, "name": "lookup", "args": {"city": "London"}}},
+                {"functionCall": {"id": paris_id, "name": "lookup", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": stale_id, "name": "lookup", "response": {"city": "Paris"}}}],
+        },
+        {"role": "user", "parts": [{"text": "London came back too"}]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": london_id, "name": "lookup", "response": {"city": "London"}}}],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _city_results(messages) == (("Paris", '{"city": "Paris"}'), ("London", '{"city": "London"}'))
+
+
+def test_native_extra_response_whose_id_cleans_to_an_answered_call_goes_upstream_on_that_call() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": "toolu-london", "name": "lookup", "args": {"city": "London"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "toolu.london", "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": "toolu-london", "name": "lookup", "response": {"city": "London"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert sorted(_city_results(messages), key=str) == [("London", '{"city": "London"}'), ("London", '{"city": "Paris"}')]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in _tool_response_ids(messages))
+
+
+@pytest.mark.parametrize(
+    ("calls", "orphan", "expected_id"),
+    [
+        pytest.param((), {"id": "a.b", "name": "lookup"}, "a-b", id="dotted_id"),
+        pytest.param((), {"name": "pkg.lookup"}, "call_pkg-lookup", id="dotted_function_name"),
+        pytest.param(
+            ({"name": "pkg.lookup", "args": {"city": "London"}},),
+            {"name": "pkg:lookup"},
+            "call_pkg-lookup_2",
+            id="function_name_differs_from_a_call_only_by_rejected_characters",
+        ),
+        pytest.param(
+            (
+                {"id": "toolu_1", "name": "search", "args": {"city": "Paris"}},
+                {"name": "pkg.lookup", "args": {"city": "London"}},
+            ),
+            {"id": "toolu_1", "name": "pkg:lookup"},
+            "toolu_1_2",
+            id="id_of_another_functions_call",
+        ),
+        pytest.param(
+            ({"id": "k" * 70, "name": "search", "args": {"city": "London"}},),
+            {"id": "k" * 70, "name": "lookup"},
+            "call_lookup",
+            id="long_id_of_another_functions_call",
+        ),
+    ],
+)
+def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_has(
+    calls: tuple[Mapping[str, object], ...], orphan: Mapping[str, object], expected_id: str
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "working"}, *({"functionCall": call} for call in calls)]},
+        {"role": "user", "parts": [{"functionResponse": {**orphan, "response": {"city": "Paris"}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _tool_response_ids(messages) == (expected_id,)
+    assert expected_id not in {call["id"] for call in _upstream_tool_calls(messages)}
+
+
+def test_native_result_matching_no_call_skips_ids_of_calls_in_earlier_turns() -> None:
+    contents: Final = [
+        {"role": "model", "parts": [_weather_call("toolu_1_2", "other", "Rome")]},
+        {"role": "user", "parts": [_weather_result("toolu_1_2", "other", 9)]},
+        {
+            "role": "model",
+            "parts": [
+                _weather_call("toolu_1", "search", "Paris"),
+                {"functionCall": {"name": "pkg.lookup", "args": {"city": "London"}}},
+            ],
+        },
+        {"role": "user", "parts": [_weather_result("toolu_1", "pkg:lookup", 18)]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _tool_response_ids(messages)[-1] not in {call["id"] for call in _upstream_tool_calls(messages)}
+
+
+@pytest.mark.parametrize(
+    ("calls", "responses"),
+    [
+        pytest.param((), ({"id": "a.b", "name": "lookup"}, {"id": "a:b", "name": "lookup"}), id="ids_cleaning_alike"),
+        pytest.param(
+            (), ({"id": "a.b", "name": "lookup"}, {"id": "a-b", "name": "lookup"}), id="id_cleaning_to_a_later_valid_id"
+        ),
+        pytest.param(
+            (),
+            ({"id": "a.b", "name": "lookup"}, {"id": f"a-b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup"}),
+            id="id_cleaning_to_a_later_signed_valid_id",
+        ),
+        pytest.param(
+            ({"name": "pkg.lookup", "args": {"city": "London"}},),
+            ({"name": "pkg.lookup"}, {"name": "pkg:lookup"}, {"name": "pkg:lookup"}),
+            id="repeated_responses_to_an_answered_call",
+        ),
+        pytest.param(
+            ({"id": "a.b", "name": "search", "args": {"city": "London"}},),
+            ({"id": "a.b", "name": "search"}, {"id": "a.b", "name": "lookup"}, {"id": "a.b_2", "name": "other"}),
+            id="id_cleaning_to_an_earlier_results_id",
+        ),
+        pytest.param(
+            ({"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
+            (
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+            ),
+            id="ids_differing_only_by_thought_signature",
+        ),
+        pytest.param(
+            (),
+            (
+                {"id": f"x.y{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup"},
+                {"id": f"x.y{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+            ),
+            id="ids_differing_only_by_thought_signature_with_no_call",
+        ),
+        pytest.param(
+            ({"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
+            (
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
+            ),
+            id="unmatched_result_before_the_calls_answer",
+        ),
+        pytest.param((), ({"id": "k" * 70, "name": "lookup"}, {"id": "k" * 70, "name": "lookup"}), id="long_ids"),
+        pytest.param(
+            ({"id": "a1", "name": "search", "args": {"city": "London"}},),
+            ({"id": "a1", "name": "lookup"}, {"id": "a1", "name": "lookup"}),
+            id="repeated_responses_with_the_valid_id_of_another_functions_call",
+        ),
+        pytest.param(
+            ({"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
+            (
+                {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
+                {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+            ),
+            id="long_ids_differing_only_by_thought_signature",
+        ),
+        pytest.param(
+            ({"id": f"{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup", "args": {"city": "London"}},),
+            ({"id": f"{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup"},),
+            id="id_that_is_only_a_thought_signature",
+        ),
+    ],
+)
+def test_native_results_in_one_reply_turn_go_upstream_with_distinct_valid_ids(
+    calls: tuple[Mapping[str, object], ...], responses: tuple[Mapping[str, object], ...]
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "working"}, *({"functionCall": call} for call in calls)]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {**response, "response": {"city": "Paris"}}} for response in responses],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    unsigned_ids: Final = tuple(
+        call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)[0] for call_id in _tool_response_ids(messages)
+    )
+    assert len(unsigned_ids) == len(responses)
+    assert len(set(unsigned_ids)) == len(unsigned_ids)
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in unsigned_ids)
+
+
+def _calls_in_force_after(call_ids: frozenset[str | None], msg: AllMessageValues) -> frozenset[str | None]:
+    if msg["role"] != "assistant":
+        return call_ids
+    return frozenset(call["id"] for call in msg.get("tool_calls") or ())
+
+
+def _tool_results_answering_no_preceding_call(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
+    calls_in_force: Final = tuple(accumulate(messages, _calls_in_force_after, initial=frozenset[str | None]()))[1:]
+    return tuple(
+        msg["tool_call_id"]
+        for msg, call_ids in zip(messages, calls_in_force, strict=True)
+        if msg["role"] == "tool" and msg["tool_call_id"] not in call_ids
+    )
+
+
+def _weather_round(call_id: str, reply_ids: tuple[str | None, ...]) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    replies: Final = tuple(
+        {"name": "get_weather", "response": {"result": "18C"}} | ({"id": reply_id} if reply_id else {})
+        for reply_id in reply_ids
+    )
+    return (
+        {"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "get_weather", "args": {"city": "Paris"}}}]},
+        {"role": "user", "parts": [{"functionResponse": reply} for reply in replies]},
+    )
+
+
+@pytest.mark.parametrize(
+    "rounds",
+    [
+        pytest.param((("w1", ("w1", "a.b")),), id="retry_with_a_new_id_after_the_answer"),
+        pytest.param((("w1", ("a.b", "w1")),), id="retry_with_a_new_id_ahead_of_the_answer"),
+        pytest.param((("w1", ("w1", "a.b", "a.b")),), id="two_retries_with_one_new_id"),
+        pytest.param((("w1", (None, None)),), id="repeated_replies_with_no_id"),
+        pytest.param((("w1", ("w1", "a.b")), ("w2", ("w2", "a.b"))), id="retry_in_each_of_two_rounds"),
+        pytest.param((("w1", ("w1", "a.b", "a.b")), ("w2", ("w2", "a.b", "a.b"))), id="two_retries_in_each_round"),
+    ],
+)
+def test_native_reply_with_no_waiting_call_goes_upstream_on_a_call_of_its_function(
+    rounds: tuple[tuple[str, tuple[str | None, ...]], ...],
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        *chain.from_iterable(_weather_round(call_id, reply_ids) for call_id, reply_ids in rounds),
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert len(_tool_response_ids(messages)) == sum(len(reply_ids) for _, reply_ids in rounds)
+    assert _tool_results_answering_no_preceding_call(messages) == ()
+
+
+def _calls_made_by(call_ids: frozenset[str | None], msg: AllMessageValues) -> frozenset[str | None]:
+    if msg["role"] != "assistant":
+        return call_ids
+    return call_ids | frozenset(call["id"] for call in msg.get("tool_calls") or ())
+
+
+def _tool_results_answering_no_earlier_call(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
+    calls_made: Final = tuple(accumulate(messages, _calls_made_by, initial=frozenset[str | None]()))[1:]
+    return tuple(
+        msg["tool_call_id"]
+        for msg, call_ids in zip(messages, calls_made, strict=True)
+        if msg["role"] == "tool" and msg["tool_call_id"] not in call_ids
+    )
+
+
+@pytest.mark.parametrize("leftover_id", [pytest.param("a.b", id="new_id"), pytest.param(None, id="no_id")])
+def test_native_leftover_reply_to_a_function_only_an_earlier_turn_called_goes_upstream_on_that_call(
+    leftover_id: str | None,
+) -> None:
+    leftover: Final = {"name": "get_weather", "response": {"result": "18C retry"}} | (
+        {"id": leftover_id} if leftover_id else {}
+    )
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris, then the time there?"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "w1", "name": "get_weather", "args": {"city": "Paris"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": "w1", "name": "get_weather", "response": {"result": "18C"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"id": "t1", "name": "get_time", "args": {"city": "Paris"}}}]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "t1", "name": "get_time", "response": {"result": "14:05"}}},
+                {"functionResponse": leftover},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert len(_tool_response_ids(messages)) == 3
+    assert _tool_results_answering_no_earlier_call(messages) == ()
+
+
+def _forecast_response(response_id: str, name: str, city: str) -> Mapping[str, object]:
+    return {"functionResponse": {"id": response_id, "name": name, "response": {"city": city}}}
+
+
+@pytest.mark.parametrize(
+    ("earlier_parts", "forecast_calls", "late_parts", "late_results"),
+    [
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a.2", "forecast", "Paris"),),
+            (("Paris", '{"city": "Paris"}'),),
+            id="no_earlier_results",
+        ),
+        pytest.param(
+            (_forecast_response("a:2", "other", "Nowhere"),),
+            (("a.2", "Paris"),),
+            (_forecast_response("a.2", "forecast", "Paris"),),
+            (("Paris", '{"city": "Paris"}'),),
+            id="earlier_result_whose_id_cleans_alike",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a:2", "other", "Nowhere"), _forecast_response("a.2", "forecast", "Paris")),
+            ((None, '{"city": "Nowhere"}'), ("Paris", '{"city": "Paris"}')),
+            id="result_whose_id_cleans_alike_ahead_of_it",
+        ),
+        pytest.param(
+            (),
+            ((f"a.2{THOUGHT_SIGNATURE_SEPARATOR}s1", "Paris"),),
+            (
+                _forecast_response("a:2", "other", "Nowhere"),
+                _forecast_response(f"a.2{THOUGHT_SIGNATURE_SEPARATOR}s1", "forecast", "Paris"),
+            ),
+            ((None, '{"city": "Nowhere"}'), ("Paris", '{"city": "Paris"}')),
+            id="result_whose_id_cleans_alike_ahead_of_a_signed_call",
+        ),
+        pytest.param(
+            (),
+            ((f"a.2{THOUGHT_SIGNATURE_SEPARATOR}s1", "Paris"),),
+            (_forecast_response("a:2", "other", "Nowhere"),),
+            ((None, '{"city": "Nowhere"}'),),
+            id="result_whose_id_cleans_to_a_signed_call_of_another_function",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a.2", "forecast", "Paris"), _forecast_response("a.2", "forecast", "Paris")),
+            (("Paris", '{"city": "Paris"}'), ("Paris", '{"city": "Paris"}')),
+            id="same_answer_sent_twice",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a:2", "forecast", "Paris"),),
+            (("Paris", '{"city": "Paris"}'),),
+            id="answer_whose_id_cleans_to_the_calls_id",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a:2", "forecast", "Rome"), _forecast_response("a.2", "forecast", "Paris")),
+            (("Paris", '{"city": "Paris"}'),),
+            id="answer_whose_id_cleans_alike_ahead_of_the_exact_answer",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"), ("a:2", "Rome")),
+            (_forecast_response("a:2", "forecast", "Rome"), _forecast_response("a.2", "forecast", "Paris")),
+            (("Rome", '{"city": "Rome"}'), ("Paris", '{"city": "Paris"}')),
+            id="answers_to_calls_whose_ids_clean_alike",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "waiting_parts",
+    [
+        pytest.param(({"text": "Waiting for the forecast."},), id="after_a_text_turn"),
+        pytest.param(
+            ({"functionCall": {"name": "clock", "args": {"city": "Oslo"}}},), id="after_a_call_to_another_function"
+        ),
+    ],
+)
+def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
+    earlier_parts: tuple[Mapping[str, object], ...],
+    forecast_calls: tuple[tuple[str, str], ...],
+    late_parts: tuple[Mapping[str, object], ...],
+    late_results: tuple[tuple[str | None, object], ...],
+    waiting_parts: tuple[Mapping[str, object], ...],
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [*earlier_parts, {"text": "Weather and forecast?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "a.1", "name": "lookup", "args": {"city": "London"}}},
+                *(
+                    {"functionCall": {"id": call_id, "name": "forecast", "args": {"city": city}}}
+                    for call_id, city in forecast_calls
+                ),
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "a.1", "name": "lookup", "response": {"city": "London"}}},
+                {"text": "The forecast is still loading"},
+            ],
+        },
+        {"role": "model", "parts": list(waiting_parts)},
+        {"role": "user", "parts": list(late_parts)},
+    ]
+    results: Final = _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents))
+    assert ("London", '{"city": "London"}') in results
+    assert results[-len(late_results) :] == late_results
+
+
+@pytest.mark.parametrize(
+    "extra_response",
+    [
+        pytest.param({"id": "a.b", "name": "lookup"}, id="id_matching_no_call"),
+        pytest.param({"name": "pkg.lookup"}, id="second_response_to_an_answered_call"),
+    ],
+)
+def test_native_extra_response_in_an_earlier_turn_leaves_later_turns_unchanged(
+    extra_response: Mapping[str, object],
+) -> None:
+    def conversation(extra_responses: tuple[Mapping[str, object], ...]) -> tuple[Mapping[str, object], ...]:
+        return (
+            {"role": "model", "parts": [{"functionCall": {"name": "pkg.lookup", "args": {"city": "Rome"}}}]},
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "pkg.lookup", "response": {"city": "Rome"}}},
+                    *({"functionResponse": {**extra, "response": {"city": "Nowhere"}}} for extra in extra_responses),
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"id": "a.b", "name": "lookup", "args": {"city": "London"}}},
+                    {"functionCall": {"name": "pkg.lookup", "args": {"city": "Paris"}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"id": "a.b", "name": "lookup", "response": {"city": "London"}}},
+                    {"functionResponse": {"name": "pkg.lookup", "response": {"city": "Paris"}}},
+                ],
+            },
+        )
+
+    adapter: Final = GoogleGenAIAdapter()
+    with_extra: Final = adapter._transform_contents_to_messages(conversation((extra_response,)))
+    without_extra: Final = adapter._transform_contents_to_messages(conversation(()))
+    assert with_extra[-3:] == without_extra[-3:]
+
+
+@pytest.mark.parametrize(
+    ("earlier_calls", "late_calls", "late_replies"),
+    [
+        pytest.param(
+            (),
+            (("pkg.lookup", "London"), ("pkg.lookup", "Paris")),
+            (("pkg.lookup", "London"), ("pkg.lookup", "Paris")),
+            id="dotted_function_called_twice",
+        ),
+        pytest.param(
+            (),
+            (("pkg.lookup", "London"), ("pkg-lookup", "Paris")),
+            (("pkg-lookup", "Paris"), ("pkg.lookup", "London")),
+            id="functions_whose_names_clean_alike",
+        ),
+        pytest.param(
+            (("lookup", "Rome"),),
+            (("lookup", "London"), ("lookup", "Paris")),
+            (("lookup", "London"), ("lookup", "Paris")),
+            id="function_called_in_an_earlier_round",
+        ),
+    ],
+)
+def test_native_late_responses_with_no_id_pair_with_their_calls(
+    earlier_calls: tuple[tuple[str, str], ...],
+    late_calls: tuple[tuple[str, str], ...],
+    late_replies: tuple[tuple[str, str], ...],
+) -> None:
+    def calls(named_cities: tuple[tuple[str, str], ...]) -> Mapping[str, object]:
+        return {
+            "role": "model",
+            "parts": [{"functionCall": {"name": name, "args": {"city": city}}} for name, city in named_cities],
+        }
+
+    def replies(named_cities: tuple[tuple[str, str], ...]) -> Mapping[str, object]:
+        return {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": name, "response": {"city": city}}} for name, city in named_cities],
+        }
+
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        *((calls(earlier_calls), replies(earlier_calls)) if earlier_calls else ()),
+        calls(late_calls),
+        {"role": "user", "parts": [{"text": "Still loading"}]},
+        {"role": "model", "parts": [{"text": "Waiting for the results."}]},
+        replies(late_replies),
+    ]
+    results: Final = _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents))
+    assert results[-len(late_replies) :] == tuple((city, json.dumps({"city": city})) for _, city in late_replies)
+
+
+def test_native_non_string_ids_still_translate_and_pair_by_name() -> None:
+    contents: Final = [
+        {"role": "model", "parts": [{"functionCall": {"id": 7, "name": "lookup", "args": {"city": "Tokyo"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"id": 7, "name": "lookup", "response": {"temp": 22}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (("call_lookup",),)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [("call_lookup", '{"temp": 22}')]
+
+
+def test_native_id_less_responses_pair_in_call_order_when_only_some_calls_have_ids() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "toolu_london", "name": "lookup", "args": {"city": "London"}}},
+                {"functionCall": {"name": "lookup", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"name": "lookup", "response": {"city": "London"}}},
+                {"functionResponse": {"name": "lookup", "response": {"city": "Paris"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _assistant_tool_call_ids(messages) == (("toolu_london", "call_lookup"),)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == [
+        ("toolu_london", '{"city": "London"}'),
+        ("call_lookup", '{"city": "Paris"}'),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "london_call_id", "paris_call_id", "london_response_id", "paris_response_id"),
+    [
+        pytest.param("lookup", None, None, "call_lookup", "call_lookup_2", id="generated_ids"),
+        pytest.param(
+            "pkg.lookup", None, None, "call_pkg.lookup", "call_pkg.lookup_2", id="generated_ids_of_a_dotted_function"
+        ),
+        pytest.param(
+            "lookup",
+            f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1",
+            f"c.d{THOUGHT_SIGNATURE_SEPARATOR}s2",
+            f"a-b{THOUGHT_SIGNATURE_SEPARATOR}s1",
+            f"c-d{THOUGHT_SIGNATURE_SEPARATOR}s2",
+            id="cleaned_signed_ids",
+        ),
+    ],
+)
+def test_native_responses_echoing_upstream_ids_pair_by_id_in_any_order(
+    name: str,
+    london_call_id: str | None,
+    paris_call_id: str | None,
+    london_response_id: str,
+    paris_response_id: str,
+) -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": london_call_id, "name": name, "args": {"city": "London"}}},
+                {"functionCall": {"id": paris_call_id, "name": name, "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": paris_response_id, "name": name, "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": london_response_id, "name": name, "response": {"city": "London"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _city_results(messages) == (("Paris", '{"city": "Paris"}'), ("London", '{"city": "London"}'))
+
+
+def test_native_client_ids_over_64_chars_are_shortened_upstream_and_still_pair() -> None:
+    shared_prefix: Final = "agent-run/" + "x" * 60
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": f"{shared_prefix}/paris", "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": f"{shared_prefix}/rome", "name": "lookup", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": f"{shared_prefix}/rome", "name": "lookup", "response": {"city": "Rome"}}},
+                {"functionResponse": {"id": f"{shared_prefix}/paris", "name": "lookup", "response": {"city": "Paris"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    calls: Final = _upstream_tool_calls(messages)
+    call_city_by_id: Final = {call["id"]: json.loads(call["function"]["arguments"])["city"] for call in calls}
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert len(call_city_by_id) == 2
+    assert all(len(call_id) <= 64 for call_id in call_city_by_id)
+    assert [(call_city_by_id[call_id], content) for call_id, content in tool_results] == [
+        ("Rome", '{"city": "Rome"}'),
+        ("Paris", '{"city": "Paris"}'),
+    ]
+
+
+def test_client_ids_reach_upstream_unchanged_up_to_64_chars_and_are_shortened_to_64_past_it() -> None:
+    at_limit: Final = "call_" + "a" * 59
+    past_limit: Final = "call_" + "b" * 60
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": at_limit, "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": past_limit, "name": "lookup", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": at_limit, "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": past_limit, "name": "lookup", "response": {"city": "Rome"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    upstream_ids: Final = tuple(call["id"] for call in _upstream_tool_calls(messages))
+    assert upstream_ids[0] == at_limit
+    assert upstream_ids[1] != past_limit and len(upstream_ids[1]) == 64
+    assert _tool_response_ids(messages) == upstream_ids
+
+
+def test_thought_signed_client_ids_keep_their_signature_when_shortened_or_numbered() -> None:
+    signature: Final = "CiQBjz1rX" + "s" * 300
+    paris_id: Final = f"call_{'p' * 70}{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
+    rome_id: Final = f"call_rome{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": paris_id, "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": rome_id, "name": "lookup", "args": {"city": "Rome"}}},
+                {"functionCall": {"id": rome_id, "name": "lookup", "args": {"city": "Rome again"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": rome_id, "name": "lookup", "response": {"city": "Rome"}}},
+                {"functionResponse": {"id": paris_id, "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": rome_id, "name": "lookup", "response": {"city": "Rome again"}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    calls: Final = _upstream_tool_calls(messages)
+    call_city_by_id: Final = {call["id"]: json.loads(call["function"]["arguments"])["city"] for call in calls}
+    upstream_parts: Final = [call_id.partition(THOUGHT_SIGNATURE_SEPARATOR) for call_id in call_city_by_id]
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert len(call_city_by_id) == 3
+    assert call_city_by_id[rome_id] == "Rome"
+    assert all(len(call_id) <= 64 and kept == signature for call_id, _, kept in upstream_parts)
+    assert [(call_city_by_id[call_id], content) for call_id, content in tool_results] == [
+        ("Rome", '{"city": "Rome"}'),
+        ("Paris", '{"city": "Paris"}'),
+        ("Rome again", '{"city": "Rome again"}'),
+    ]
+
+
+def test_client_ids_differing_only_in_thought_signature_stay_unique_once_signatures_are_stripped() -> None:
+    cities: Final = (
+        ("call_rome", "Rome"),
+        (f"call_rome{THOUGHT_SIGNATURE_SEPARATOR}CiQBsigA", "Milan"),
+        (f"call_rome{THOUGHT_SIGNATURE_SEPARATOR}CiQBsigB", "Turin"),
+    )
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": call_id, "name": "lookup", "args": {"city": city}}} for call_id, city in cities
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": call_id, "name": "lookup", "response": {"city": city}}}
+                for call_id, city in reversed(cities)
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    calls: Final = _upstream_tool_calls(messages)
+    city_by_unsigned_id: Final = {
+        call["id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]: json.loads(call["function"]["arguments"])["city"]
+        for call in calls
+    }
+    tool_results: Final = [
+        (msg["tool_call_id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0], msg["content"])
+        for msg in messages
+        if msg["role"] == "tool"
+    ]
+    assert len(city_by_unsigned_id) == 3
+    assert [(city_by_unsigned_id[call_id], content) for call_id, content in tool_results] == [
+        ("Turin", '{"city": "Turin"}'),
+        ("Milan", '{"city": "Milan"}'),
+        ("Rome", '{"city": "Rome"}'),
+    ]
+
+
+def _anthropic_tool_pairs(messages: list[AllMessageValues]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    unsigned: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "claude-sonnet-5-5", messages, "anthropic"
+    )
+    sent: Final = messages if unsigned is None else cast(list[AllMessageValues], unsigned)
+    turns: Final = anthropic_messages_pt(sent, model="claude-sonnet-5-5", llm_provider="anthropic")
+    blocks: Final = tuple(chain.from_iterable(turn["content"] for turn in turns if isinstance(turn["content"], list)))
+    return (
+        tuple(block["id"] for block in blocks if block["type"] == "tool_use"),
+        tuple(block["tool_use_id"] for block in blocks if block["type"] == "tool_result"),
+    )
+
+
+def test_client_ids_differing_only_in_characters_claude_rejects_reach_claude_as_distinct_ids() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather and time in Paris?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "tool.1", "name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": "tool:1", "name": "get_time", "args": {"city": "Paris"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "tool:1", "name": "get_time", "response": {"time": "14:05"}}},
+                {"functionResponse": {"id": "tool.1", "name": "get_weather", "response": {"temp_c": 18}}},
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    tool_use_ids, tool_result_ids = _anthropic_tool_pairs(messages)
+    result_by_call: Final = {
+        call["function"]["name"]: next(
+            msg["content"] for msg in messages if msg["role"] == "tool" and msg["tool_call_id"] == call["id"]
+        )
+        for call in _upstream_tool_calls(messages)
+    }
+    assert len(set(tool_use_ids)) == 2
+    assert sorted(tool_result_ids) == sorted(tool_use_ids)
+    assert result_by_call == {"get_weather": '{"temp_c": 18}', "get_time": '{"time": "14:05"}'}
+
+
+@pytest.mark.parametrize(
+    "client_ids",
+    [
+        pytest.param(("functions.read_file:0", "functions.read_file:1"), id="kimi_ids"),
+        pytest.param(("agent/run 1", "agent/run 2"), id="slash_and_space"),
+        pytest.param(("x.:thought.:a", "x.:thought.:b"), id="cleaned_form_spells_a_signature_separator"),
+    ],
+)
+def test_client_ids_reach_an_upstream_that_forwards_them_as_distinct_ids_claude_accepts(
+    client_ids: tuple[str, ...],
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Read both files"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": client_id, "name": "read_file", "args": {"path": client_id}}}
+                for client_id in client_ids
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": client_id, "name": "read_file", "response": {"path": client_id}}}
+                for client_id in reversed(client_ids)
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    unsigned: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "databricks-claude-sonnet-5-5", messages, "databricks"
+    )
+    sent: Final = messages if unsigned is None else cast(list[AllMessageValues], unsigned)
+    path_by_call: Final = {
+        call["id"]: json.loads(call["function"]["arguments"])["path"] for call in _upstream_tool_calls(sent)
+    }
+    results: Final = [msg for msg in sent if msg["role"] == "tool"]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]+", call_id) for call_id in (*path_by_call, *_tool_response_ids(sent)))
+    assert len(path_by_call) == len(results) == len(client_ids)
+    assert all(json.loads(str(msg["content"]))["path"] == path_by_call[msg["tool_call_id"]] for msg in results)
+
+
+class _TraceEventCounter:
+    events: int = 0
+
+    def __call__(self, frame: types.FrameType, event: str, arg: object) -> "_TraceEventCounter":
+        self.events += 1
+        return self
+
+
+def _traced_events_to_number_ids(call_count: int) -> int:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "x" + "".join(marks), "name": "f", "args": {}}}
+                for marks in islice(product(".:", repeat=12), call_count)
+            ],
+        },
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(set(_anthropic_tool_pairs(messages)[0])) == call_count
+    return counter.events
+
+
+def test_client_ids_that_clean_to_one_claude_id_take_linear_work_to_number() -> None:
+    assert _traced_events_to_number_ids(400) < 5 * _traced_events_to_number_ids(100)
+
+
+def _traced_events_to_number_stray_replies(reply_count: int) -> int:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "working"}]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "a.b", "name": "lookup", "response": {"n": n}}}
+                for n in range(reply_count)
+            ],
+        },
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(set(_tool_response_ids(messages))) == reply_count
+    return counter.events
+
+
+def test_replies_with_one_id_that_match_no_call_take_linear_work_to_number() -> None:
+    assert _traced_events_to_number_stray_replies(400) < 5 * _traced_events_to_number_stray_replies(100)
+
+
+def _traced_events_to_pair_replies_with_made_up_ids(call_count: int) -> int:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}} for _ in range(call_count)]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": f"made-up-{n}", "name": "lookup", "response": {"n": n}}}
+                for n in range(call_count)
+            ],
+        },
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(set(_tool_response_ids(messages))) == call_count
+    return counter.events
+
+
+def test_replies_whose_ids_match_no_call_take_linear_work_to_pair() -> None:
+    assert _traced_events_to_pair_replies_with_made_up_ids(400) < 5 * _traced_events_to_pair_replies_with_made_up_ids(100)
+
+
+def _traced_events_for_text_turns_after_unanswered_calls(turn_count: int) -> int:
+    text_turns: Final = chain.from_iterable(
+        (
+            {"role": "user", "parts": [{"text": f"question {n}"}]},
+            {"role": "model", "parts": [{"text": f"answer {n}"}]},
+        )
+        for n in range(turn_count)
+    )
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}} for _ in range(10 * turn_count)]},
+        *text_turns,
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(messages) == 2 + 2 * turn_count
+    return counter.events
+
+
+def test_text_turns_after_unanswered_calls_take_linear_work() -> None:
+    small: Final = _traced_events_for_text_turns_after_unanswered_calls(100)
+    large: Final = _traced_events_for_text_turns_after_unanswered_calls(400)
+    assert large < 5 * small
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "call_ids",
+    [
+        pytest.param(("abc", "abc__thought_", "abc__thought_"), id="numbering_would_end_in_a_separator"),
+        pytest.param(("a" * 45, "a" * 45 + "__thought_" + "z" * 20), id="length_cap_would_end_in_a_separator"),
+    ],
+)
+def test_unsigned_ids_ending_like_a_signature_separator_reach_claude_as_distinct_ids(call_ids: tuple[str, ...]) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "f", "args": {}}} for call_id in call_ids]},
+    ]
+
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+
+    assert len(set(_anthropic_tool_pairs(messages)[0])) == len(call_ids)
+
+
+def test_text_entry_between_two_result_entries_goes_after_both_results() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris and Rome?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "toolu_paris_1", "name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": "toolu_rome_1", "name": "get_weather", "args": {"city": "Rome"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": "toolu_paris_1", "name": "get_weather", "response": {"temp_c": 18}}}],
+        },
+        {"role": "user", "parts": [{"text": "Rome took longer, here it is."}]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {"id": "toolu_rome_1", "name": "get_weather", "response": {"temp_c": 24}}}],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    turns: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    reply: Final = turns[2]["content"]
+    assert [msg["role"] for msg in messages] == ["user", "assistant", "tool", "tool", "user"]
+    assert _tool_response_ids(messages) == ("toolu_paris_1", "toolu_rome_1")
+    assert messages[-1]["content"] == "Rome took longer, here it is."
+    assert isinstance(reply, list)
+    assert [block["type"] for block in reply] == ["tool_result", "tool_result", "text"]
+
+
+def _two_weather_calls_then(*replies: dict[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "parts": [{"text": "Weather in Paris and Rome?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"name": "get_weather", "args": {"city": "Rome"}}},
+            ],
+        },
+        *replies,
+    ]
+
+
+def test_partial_answer_gives_each_unanswered_call_a_no_result_message() -> None:
+    contents: Final = _two_weather_calls_then(
+        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}}]}
+    )
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    paris_call, rome_call = _upstream_tool_calls(messages)
+    results: Final = {msg["tool_call_id"]: msg["content"] for msg in messages if msg["role"] == "tool"}
+    tool_use_ids, tool_result_ids = _anthropic_tool_pairs(messages)
+    assert results == {
+        paris_call["id"]: '{"temp_c": 18}',
+        rome_call["id"]: missing_tool_result_message(rome_call["id"], "get_weather")["content"],
+    }
+    assert sorted(tool_result_ids) == sorted(tool_use_ids)
+
+
+_WAITING_FOR_THE_REST: Final = {"role": "model", "parts": [{"text": "Waiting for the rest."}]}
+
+
+@pytest.mark.parametrize(
+    "id_fields",
+    [
+        pytest.param(({"id": "a"}, {"id": "b"}, {"id": "c"}), id="calls_with_ids"),
+        pytest.param(({}, {}, {}), id="calls_with_no_id"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("turns_before_first_reply", "skipped_cities"),
+    [
+        pytest.param((), ("Rome", "Oslo"), id="first_reply_right_after_the_calls"),
+        pytest.param(
+            ({"role": "user", "parts": [{"text": "Still loading"}]}, _WAITING_FOR_THE_REST),
+            (),
+            id="every_reply_late",
+        ),
+        pytest.param(
+            ({"role": "user", "parts": [{"text": "Still loading"}]}, {"role": "model", "parts": []}),
+            (),
+            id="every_reply_late_after_an_empty_model_turn",
+        ),
+        pytest.param(
+            (
+                {"role": "user", "parts": [{"text": "Still loading"}]},
+                {"role": "model", "parts": [{"thoughtSignature": "c2ln"}]},
+            ),
+            (),
+            id="every_reply_late_after_a_model_turn_with_only_a_thought_signature",
+        ),
+    ],
+)
+def test_replies_split_across_late_turns_get_no_result_messages_only_right_after_the_calls(
+    id_fields: tuple[Mapping[str, str], ...],
+    turns_before_first_reply: tuple[Mapping[str, object], ...],
+    skipped_cities: tuple[str, ...],
+) -> None:
+    cities: Final = (("Paris", 18), ("Rome", 21), ("Oslo", 9))
+    replies: Final = tuple(
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {**id_field, "name": "get_weather", "response": {"temp_c": temp_c}}}],
+        }
+        for id_field, (_, temp_c) in zip(id_fields, cities, strict=True)
+    )
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris, Rome and Oslo?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {**id_field, "name": "get_weather", "args": {"city": city}}}
+                for id_field, (city, _) in zip(id_fields, cities, strict=True)
+            ],
+        },
+        *turns_before_first_reply,
+        replies[0],
+        _WAITING_FOR_THE_REST,
+        replies[1],
+        _WAITING_FOR_THE_REST,
+        replies[2],
+    ]
+    skipped: Final = missing_tool_result_message("", "get_weather")["content"]
+    assert _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents)) == (
+        ("Paris", '{"temp_c": 18}'),
+        *((city, skipped) for city in skipped_cities),
+        ("Rome", '{"temp_c": 21}'),
+        ("Oslo", '{"temp_c": 9}'),
+    )
+
+
+def test_partial_answer_leaves_an_unanswered_call_of_another_function_as_sent() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris and time in Rome?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                {"functionCall": {"name": "get_time", "args": {"city": "Rome"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    weather_call, _ = _upstream_tool_calls(messages)
+    results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert results == [(weather_call["id"], '{"temp_c": 18}')]
+
+
+def test_partial_answer_matches_the_function_the_way_pairing_does() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Look up both"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"args": {"q": "a"}}},
+                {"functionCall": {"args": {"q": "b"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"response": {"r": 1}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    first_call, second_call = _upstream_tool_calls(messages)
+    results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert results[0] == (first_call["id"], '{"r": 1}')
+    assert [call_id for call_id, _ in results] == [first_call["id"], second_call["id"]]
+
+
+def _weather_call(call_id: str, name: str, city: str) -> dict[str, object]:
+    return {"functionCall": {"id": call_id, "name": name, "args": {"city": city}}}
+
+
+def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
+    return {"functionResponse": {"id": call_id, "name": name, "response": {"temp_c": temp_c}}}
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("a", "get_weather", "Paris"),
+                        _weather_call("b", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_weather", 18)],
+                },
+            ],
+            [
+                ("a", '{"temp_c": 18}'),
+                ("a", '{"temp_c": 18}'),
+                ("b", missing_tool_result_message("b", "get_weather")["content"]),
+            ],
+            id="same_function_keeps_the_answered_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("b", "get_weather", "Rome"),
+                        _weather_call("a.b", "get_weather", "Paris"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a:b", "get_weather", 18), _weather_result("a:b", "get_weather", 18)],
+                },
+            ],
+            [
+                ("a-b", '{"temp_c": 18}'),
+                ("a-b", '{"temp_c": 18}'),
+                ("b", missing_tool_result_message("b", "get_weather")["content"]),
+            ],
+            id="repeat_of_an_id_that_cleans_to_the_answered_call_keeps_that_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("a.b", "get_weather", "Paris"),
+                        _weather_call("a:b", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        _weather_result("a:b", "get_weather", 21),
+                        _weather_result("a:b", "get_weather", 18),
+                        _weather_result("a:b", "get_weather", 21),
+                    ],
+                },
+            ],
+            [
+                ("a-b_2", '{"temp_c": 21}'),
+                ("a-b_2", '{"temp_c": 18}'),
+                ("a-b_2", '{"temp_c": 21}'),
+                ("a-b", missing_tool_result_message("a-b", "get_weather")["content"]),
+            ],
+            id="repeats_of_the_second_calls_exact_id_stay_on_it_while_the_first_waits",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("w.1", "get_weather", "Paris"),
+                        _weather_call("w.1", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("w:1", "get_weather", 18), _weather_result("w:1", "get_weather", 24)],
+                },
+            ],
+            [("w-1", '{"temp_c": 18}'), ("w-1_2", '{"temp_c": 24}')],
+            id="cleaned_id_shared_by_two_calls_answers_each_once",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Rome"}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        _weather_result("call_get_weather", "get_weather", 18),
+                        _weather_result("call_get_weather", "get_weather", 24),
+                    ],
+                },
+            ],
+            [("call_get_weather", '{"temp_c": 18}'), ("call_get_weather_2", '{"temp_c": 24}')],
+            id="default_id_on_replies_to_calls_with_no_id_answers_each_once",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("w.1", "get_weather", "Paris"),
+                        _weather_call("w:1", "get_weather", "Rome"),
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("w.1", "get_weather", 18), _weather_result("w.1", "get_weather", 18)],
+                },
+            ],
+            [
+                ("w-1", '{"temp_c": 18}'),
+                ("w-1", '{"temp_c": 18}'),
+                ("w-1_2", missing_tool_result_message("w-1_2", "get_weather")["content"]),
+            ],
+            id="repeat_of_the_first_calls_exact_id_stays_on_it_while_the_second_waits",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        _weather_call("w.1", "get_weather", "Paris"),
+                        _weather_call("w:1", "get_weather", "Rome"),
+                        _weather_call("w.1_2", "get_weather", "Oslo"),
+                    ],
+                },
+                {"role": "user", "parts": [_weather_result("w:1_2", "get_weather", 4)]},
+            ],
+            [
+                ("w-1_2_2", '{"temp_c": 4}'),
+                ("w-1", missing_tool_result_message("w-1", "get_weather")["content"]),
+                ("w-1_2", missing_tool_result_message("w-1_2", "get_weather")["content"]),
+            ],
+            id="cleaned_id_answers_the_call_with_that_cleaned_id_before_a_numbered_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("b", "get_time", "Rome")],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_time", 9)],
+                },
+            ],
+            [("a", '{"temp_c": 18}'), ("b", '{"temp_c": 9}')],
+            id="other_function_pairs_by_name",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("b", "get_time", "Rome")],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_time", 9), _weather_result("a", "get_weather", 18)],
+                },
+            ],
+            [("b", '{"temp_c": 9}'), ("a", '{"temp_c": 18}')],
+            id="other_function_first_pairs_by_name",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_time", 9)],
+                },
+            ],
+            [("a", '{"temp_c": 18}'), ("call_get_time", '{"temp_c": 9}')],
+            id="uncalled_function_does_not_take_the_call_id",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
+                {"role": "model", "parts": [_weather_call("c", "get_weather", "Rome")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
+            ],
+            [("a", '{"temp_c": 18}'), ("c", '{"temp_c": 21}')],
+            id="earlier_turn_id_pairs_by_name",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Rome")]},
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 21), _weather_result("a", "get_weather", 21)],
+                },
+            ],
+            [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("a_2", '{"temp_c": 21}')],
+            id="repeat_in_a_later_turn_keeps_that_turn_call_id",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Rome")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
+                {"role": "model", "parts": [{"text": "Both cities are done."}]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
+            ],
+            [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("a_2", '{"temp_c": 21}')],
+            id="repeat_after_the_turn_keeps_the_latest_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Rome"}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}},
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 21}}},
+                    ],
+                },
+                {"role": "model", "parts": [{"text": "Both cities are done."}]},
+                {"role": "user", "parts": [_weather_result("call_get_weather_2", "get_weather", 21)]},
+            ],
+            [
+                ("call_get_weather", '{"temp_c": 18}'),
+                ("call_get_weather_2", '{"temp_c": 21}'),
+                ("call_get_weather_2", '{"temp_c": 21}'),
+            ],
+            id="repeat_of_a_numbered_id_after_the_turn_keeps_that_call_id",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}},
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}},
+                    ],
+                },
+            ],
+            [("call_get_weather", '{"temp_c": 18}'), ("call_get_weather", '{"temp_c": 18}')],
+            id="repeat_with_no_id_keeps_the_answered_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("a", "get_weather", "Rome")],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_weather", 21)],
+                },
+                {"role": "model", "parts": [_weather_call("t", "get_time", "Rome")]},
+                {"role": "user", "parts": [_weather_result("t", "get_time", 9), _weather_result("a", "get_weather", 18)]},
+            ],
+            [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("t", '{"temp_c": 9}'), ("a", '{"temp_c": 18}')],
+            id="repeat_after_a_later_turn_keeps_the_first_call_with_that_id",
+        ),
+    ],
+)
+def test_result_id_pairs_only_with_a_call_of_the_same_function(
+    contents: list[dict[str, object]], expected: list[tuple[str, str]]
+) -> None:
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
+    assert tool_results == expected
+
+
+def test_reply_with_no_function_response_gets_no_made_up_results() -> None:
+    contents: Final = _two_weather_calls_then({"role": "user", "parts": [{"text": "Never mind."}]})
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert [msg["role"] for msg in messages] == ["user", "assistant", "user"]
+
+
+def test_outbound_generate_content_preserves_and_roundtrips_tool_call_ids() -> None:
+    adapter: Final = GoogleGenAIAdapter()
+    completion_response: Final = ModelResponse(
+        id="resp-1",
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                index=0,
+                message=Message(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        ChatCompletionMessageToolCall(
+                            id="toolu_01abc",
+                            type="function",
+                            function=Function(name="get_weather", arguments='{"city": "Tokyo"}'),
+                        ),
+                        ChatCompletionMessageToolCall(
+                            id="",
+                            type="function",
+                            function=Function(name="ping", arguments="{}"),
+                        ),
+                    ],
+                ),
+            )
+        ],
+        created=1234567890,
+        model="claude-sonnet-5-5",
+        object="chat.completion",
+        usage=Usage(prompt_tokens=10, completion_tokens=12, total_tokens=22),
+    )
+    outbound: Final = adapter.translate_completion_to_generate_content(completion_response)
+    expected_content: Final = {
+        "role": "model",
+        "parts": [
+            {"functionCall": {"id": "toolu_01abc", "name": "get_weather", "args": {"city": "Tokyo"}}},
+            {"functionCall": {"name": "ping", "args": {}}},
+        ],
+    }
+    assert outbound["candidates"] == [
+        {
+            "content": expected_content,
+            "finishReason": "STOP",
+            "index": 0,
+            "safetyRatings": [],
+        }
+    ]
+
+    roundtrip_messages: Final = adapter._transform_contents_to_messages(
+        [
+            expected_content,
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"id": "toolu_01abc", "name": "get_weather", "response": {"temp": "20C"}}},
+                    {"functionResponse": {"name": "ping", "response": {"ok": True}}},
+                ],
+            },
+        ]
+    )
+    assert _assistant_tool_call_ids(roundtrip_messages) == (("toolu_01abc", "call_ping"),)
+    assert _tool_response_ids(roundtrip_messages) == ("toolu_01abc", "call_ping")
+
+
+@pytest.mark.asyncio
+async def test_streaming_generate_content_accumulates_and_flushes_tool_call_ids() -> None:
+    stream_chunks: Final = (
+        _tool_call_stream_chunk("toolu_stream_1", "read_file", '{"pa', 0),
+        _tool_call_stream_chunk(None, None, 'th": "a.py"}', 0),
+        _tool_call_stream_chunk(None, "no_id_tool", "{}", 1),
+        _tool_call_stream_chunk("toolu_stream_2", None, "", 2),
+        _tool_call_stream_chunk(None, "list_dir", "", 2),
+    )
+
+    async def completion_stream() -> AsyncIterator[ModelResponseStream]:
+        for item in stream_chunks:
+            yield item
+
+    events: Final = [event async for event in GoogleGenAIStreamWrapper(completion_stream=completion_stream())]
+    streamed_parts: Final = chain.from_iterable(event["candidates"][0]["content"]["parts"] for event in events)
+    streamed_calls: Final = [part["functionCall"] for part in streamed_parts if "functionCall" in part]
+    assert streamed_calls == [
+        {"id": "toolu_stream_1", "name": "read_file", "args": {"path": "a.py"}},
+        {"name": "no_id_tool", "args": {}},
+        {"id": "toolu_stream_2", "name": "list_dir", "args": {}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_tool_call_id_arriving_in_its_own_chunk_is_kept() -> None:
+    stream_chunks: Final = (
+        _tool_call_stream_chunk(None, "get_weather", "", 0),
+        _tool_call_stream_chunk("toolu_late", None, None, 0),
+        _tool_call_stream_chunk(None, None, '{"city": "Paris"}', 0),
+    )
+
+    async def completion_stream() -> AsyncIterator[ModelResponseStream]:
+        for item in stream_chunks:
+            yield item
+
+    events: Final = [event async for event in GoogleGenAIStreamWrapper(completion_stream=completion_stream())]
+    streamed_parts: Final = chain.from_iterable(event["candidates"][0]["content"]["parts"] for event in events)
+    streamed_calls: Final = [part["functionCall"] for part in streamed_parts if "functionCall" in part]
+    assert streamed_calls == [{"id": "toolu_late", "name": "get_weather", "args": {"city": "Paris"}}]

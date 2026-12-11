@@ -38,7 +38,6 @@ from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
-    attribute_or_none,
     require_attributes,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
@@ -2054,9 +2053,10 @@ def convert_to_gemini_tool_call_result(
 
 _TOOL_USE_ID_FALLBACK: Final = "tool_use_id"
 _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_-]")
-_BEDROCK_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_.:-]")
-_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = 64
-_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = 8
+_TOOL_CALL_ID_MAX_LEN: Final = 64
+_TOOL_CALL_ID_HASH_LEN: Final = 8
+_BEDROCK_TOOL_USE_ID_MAX_LEN: Final = _TOOL_CALL_ID_MAX_LEN
+_BEDROCK_TOOL_USE_ID_HASH_LEN: Final = _TOOL_CALL_ID_HASH_LEN
 
 
 def _replace_invalid_tool_use_id_chars(tool_use_id: str, invalid_chars: re.Pattern[str]) -> str:
@@ -2076,15 +2076,37 @@ def _callers_tool_use_id(tool_use_id: object) -> str:
 
 def _sanitize_bedrock_tool_use_id(tool_use_id: str) -> str:
     """
-    Bedrock Converse requires toolUseId to match [a-zA-Z0-9_.:-]+ and be at most 64 chars.
-    Ids that need rewriting get a short hash of the original appended so two ids that only
-    differ in a replaced char or past the cut still map to distinct values.
+    Bedrock Converse caps toolUseId at 64 chars, and Claude behind it also rejects the dots and colons
+    Bedrock allows, so every model gets Claude's ^[a-zA-Z0-9_-]+$. Ids that need rewriting get a short hash
+    of the original appended so two ids that only differ in a replaced char or past the cut stay distinct.
     """
-    sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _BEDROCK_TOOL_USE_ID_INVALID_CHARS)
+    sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS)
     if sanitized == tool_use_id and len(sanitized) <= _BEDROCK_TOOL_USE_ID_MAX_LEN:
         return sanitized
     digest: Final = hashlib.sha256(tool_use_id.encode()).hexdigest()[:_BEDROCK_TOOL_USE_ID_HASH_LEN]
     return f"{sanitized[: _BEDROCK_TOOL_USE_ID_MAX_LEN - _BEDROCK_TOOL_USE_ID_HASH_LEN - 1]}_{digest}"
+
+
+def suffixed_tool_call_id(call_id: str, suffix: str) -> str:
+    underscored: Final = f"{call_id}_{suffix}"
+    return f"{call_id}-{suffix}" if THOUGHT_SIGNATURE_SEPARATOR in underscored else underscored
+
+
+def cap_tool_call_id_length(tool_call_id: str) -> str:
+    """Caps only the part before a Gemini thought signature, which a LiteLLM upstream serving Gemini needs whole."""
+    call_id, separator, thought_signature = tool_call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    if len(call_id) <= _TOOL_CALL_ID_MAX_LEN:
+        return tool_call_id
+    digest: Final = hashlib.sha256(call_id.encode()).hexdigest()[:_TOOL_CALL_ID_HASH_LEN]
+    kept: Final = call_id[: _TOOL_CALL_ID_MAX_LEN - _TOOL_CALL_ID_HASH_LEN - 1]
+    return f"{suffixed_tool_call_id(kept, digest)}{separator}{thought_signature}"
+
+
+def portable_tool_call_id(tool_call_id: str) -> str:
+    """Hyphens replace the characters Claude rejects, since underscores could spell a thought signature separator."""
+    call_id, separator, thought_signature = cap_tool_call_id_length(tool_call_id).partition(THOUGHT_SIGNATURE_SEPARATOR)
+    portable_id: Final = _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS.sub("-", call_id) or _TOOL_USE_ID_FALLBACK
+    return f"{portable_id}{separator}{thought_signature}"
 
 
 _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
@@ -3091,6 +3113,24 @@ def _sanitize_empty_text_content(
     return _with_content(message, rewritten, "Replaced empty text block(s)")
 
 
+def missing_tool_result_message(tool_call_id: str, tool_name: str | None) -> ChatCompletionToolMessage:
+    name: Final = tool_name or "unknown_tool"
+    return ChatCompletionToolMessage(
+        role="tool",
+        tool_call_id=tool_call_id,
+        content=f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{name}'.]",
+    )
+
+
+def _tool_call_id_and_name(tool_call: object) -> tuple[str | None, str | None]:
+    tool_call_id: Final = message_field(tool_call, "id")
+    tool_name: Final = message_field(message_field(tool_call, "function"), "name")
+    return (
+        tool_call_id if isinstance(tool_call_id, str) else None,
+        tool_name if isinstance(tool_name, str) else None,
+    )
+
+
 def _add_missing_tool_results(
     current_message: AllMessageValues,
     messages: Sequence[AllMessageValues],
@@ -3113,19 +3153,15 @@ def _add_missing_tool_results(
     if not tool_calls or len(cast(list, tool_calls)) == 0:
         return ([current_message], 0)
 
-    # Collect all tool_call_ids from this assistant message
-    expected_tool_call_ids: Final = set()
-    for tool_call in cast(list, tool_calls):
-        tool_call_id = None
-        if isinstance(tool_call, dict):
-            tool_call_id = tool_call.get("id")
-        else:
-            tool_call_id = getattr(tool_call, "id", None)
-        if tool_call_id:
-            expected_tool_call_ids.add(tool_call_id)
+    ids_and_names: Final = tuple(map(_tool_call_id_and_name, parts_of(tool_calls)))
+    first_name_by_id: Final = MappingProxyType(dict(reversed(ids_and_names)))
+    tool_names_by_id: Final = MappingProxyType(
+        {tool_call_id: first_name_by_id[tool_call_id] for tool_call_id, _ in ids_and_names if tool_call_id}
+    )
+    expected_tool_call_ids: Final = tool_names_by_id.keys()
 
     # Collect actual tool result messages that follow this assistant message
-    found_tool_call_ids: Final = set()
+    found_tool_call_ids: Final = set[str]()
     actual_tool_results: Final[list[AllMessageValues]] = []
     j = current_index + 1
 
@@ -3145,7 +3181,9 @@ def _add_missing_tool_results(
         j += 1
 
     # Find missing tool results
-    missing_tool_call_ids: Final = expected_tool_call_ids - found_tool_call_ids
+    missing_tool_call_ids: Final = tuple(
+        tool_call_id for tool_call_id in tool_names_by_id if tool_call_id not in found_tool_call_ids
+    )
 
     if missing_tool_call_ids:
         verbose_logger.debug(
@@ -3159,34 +3197,10 @@ def _add_missing_tool_results(
         result_messages.extend(actual_tool_results)
 
         # Then add dummy tool results for missing ones
-        for tool_call_id in missing_tool_call_ids:
-            tool_name = "unknown_tool"
-            for tool_call in cast(list, tool_calls):
-                tc_id = None
-                if isinstance(tool_call, dict):
-                    tc_id = tool_call.get("id")
-                else:
-                    tc_id = getattr(tool_call, "id", None)
-
-                if tc_id == tool_call_id:
-                    if isinstance(tool_call, dict):
-                        function = tool_call.get("function", {})
-                        if isinstance(function, dict):
-                            tool_name = function.get("name", "unknown_tool")
-                        else:
-                            tool_name = getattr(function, "name", "unknown_tool")
-                    else:
-                        function = attribute_or_none(tool_call, "function")
-                        if function:
-                            tool_name = getattr(function, "name", "unknown_tool")
-                    break
-
-            dummy_tool_result: ChatCompletionToolMessage = {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": f"[System: Tool execution skipped/interrupted by user. No result provided for tool '{tool_name}'.]",
-            }
-            result_messages.append(dummy_tool_result)
+        result_messages.extend(
+            missing_tool_result_message(tool_call_id, tool_names_by_id[tool_call_id])
+            for tool_call_id in missing_tool_call_ids
+        )
 
         # Return the messages and the number of original messages to skip
         return (result_messages, len(actual_tool_results))
