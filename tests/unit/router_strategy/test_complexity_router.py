@@ -6588,13 +6588,13 @@ class TestSemanticKeywordTierRules:
                 self.second_build_started = threading.Event()
                 self.release = threading.Event()
 
-            def embedding(self, input, model, **kwargs):
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
                 (self.second_build_started if self.first_build_started.is_set() else self.first_build_started).set()
                 self.release.wait(timeout=30)
                 return super().embedding(input, model, **kwargs)
 
-        fake_router = BlockingEmbeddingRouter()
-        router = ComplexityRouter(
+        fake_router: Final = BlockingEmbeddingRouter()
+        router: Final = ComplexityRouter(
             model_name="test-router",
             ctx=RoutingContext(fake_router),
             complexity_router_config={
@@ -6615,21 +6615,75 @@ class TestSemanticKeywordTierRules:
                 )
             )
 
-        disconnected_call = route()
+        disconnected_call: Final = route()
         assert await asyncio.to_thread(fake_router.first_build_started.wait, 30), "cold-start build never started"
         disconnected_call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await disconnected_call
 
-        next_call = route()
-        duplicate_build_started = await asyncio.to_thread(fake_router.second_build_started.wait, 0.5)
+        next_call: Final = route()
+        duplicate_build_started: Final = await asyncio.to_thread(fake_router.second_build_started.wait, 0.5)
         fake_router.release.set()
-        result = await next_call
+        result: Final = await next_call
 
         assert not duplicate_build_started, "a second route-index build started while the first was still running"
         assert result is not None
         assert result.model == "o1-preview"
         assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_callers_do_not_retry_a_failed_route_index_build(self, basic_config):
+        import threading
+
+        class FailingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.build_started = threading.Event()
+                self.release = threading.Event()
+                self.build_attempts = 0
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                self.build_attempts += 1
+                self.build_started.set()
+                self.release.wait(timeout=30)
+                raise RuntimeError("embedding provider is down")
+
+        fake_router: Final = FailingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        disconnected_calls: Final = [route() for _ in range(3)]
+        assert await asyncio.to_thread(fake_router.build_started.wait, 30), "cold-start build never started"
+        for call in disconnected_calls:
+            call.cancel()
+        outcomes: Final = await asyncio.gather(*disconnected_calls, return_exceptions=True)
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+
+        waiting_call: Final = route()
+        fake_router.release.set()
+        result: Final = await waiting_call
+
+        assert result is not None, "a failed route-index build must fall back to rule-based scoring"
+        assert fake_router.build_attempts == 1, "disconnected callers retried the failed build"
 
 
 class TestSemanticConfigValidation:
