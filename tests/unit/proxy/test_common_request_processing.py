@@ -15224,6 +15224,35 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "plain_retry_after"), ((429, ("7", "7000")), (503, (None, None))))
+async def test_handle_llm_api_exception_sends_a_plain_retry_after_for_a_pass_through_429_only(
+    status_code: int, plain_retry_after: tuple[str | None, str | None]
+) -> None:
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse")
+    response: Final = httpx.Response(
+        status_code=status_code,
+        headers={"retry-after": "7", "retry-after-ms": "7000"},
+        content=b'{"message": "Too many requests, please wait before trying again."}',
+        request=request,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(HTTPException) as forwarded:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=httpx.HTTPStatusError("boom", request=request, response=response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    forwarded_headers: Final = forwarded.value.headers or {}
+    assert forwarded.value.status_code == status_code
+    assert forwarded_headers["llm_provider-retry-after"] == "7"
+    assert (forwarded_headers.get("retry-after"), forwarded_headers.get("retry-after-ms")) == plain_retry_after
+
+
+@pytest.mark.asyncio
 async def test_handle_llm_api_exception_forwards_litellm_response_headers_when_response_is_synthetic():
     """Exception mapping hands the proxy a mapped error whose ``response`` is a synthetic empty
     ``httpx.Response`` and parks the provider's real headers on ``litellm_response_headers``.
