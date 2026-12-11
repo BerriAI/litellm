@@ -245,13 +245,10 @@ async def _first_answer(probes: Sequence[Callable[[], Awaitable[object]]]) -> ob
 
     try:
         return await probes[0]()
-    except (BadRequestError, NotFoundError, PermissionDeniedError) as error:
+    except (BadRequestError, NotFoundError, PermissionDeniedError):
         if len(probes) == 1:
             raise
-        try:
-            return await _first_answer(probes[1:])
-        except (BadRequestError, NotFoundError, PermissionDeniedError):
-            raise error from None
+        return await _first_answer(probes[1:])
 
 
 class HealthCheckHelpers:

@@ -2431,7 +2431,7 @@ async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_m
 
 
 @pytest.mark.asyncio
-async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_first_error(
+async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_error_of_the_request_it_shows(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     served_models: Final = tuple(
@@ -2448,8 +2448,9 @@ async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of
         {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
     )
 
+    shown_model: Final = response["raw_request_typed_dict"]["raw_request_body"]["model"]
     assert tuple(_sent_models(upstream)) == served_models[:WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT]
-    assert f"{served_models[0]} does not exist" in response["error"], response
+    assert f"{shown_model} does not exist" in response["error"], response
 
 
 @pytest.mark.asyncio
