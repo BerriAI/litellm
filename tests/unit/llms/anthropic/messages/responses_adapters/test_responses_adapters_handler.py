@@ -32,6 +32,7 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
 )
 from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
@@ -138,6 +139,57 @@ def test_extra_body_instructions_are_sent_as_given_beside_the_system_prompt() ->
     )
     assert kwargs["instructions"] == "Be brief."
     assert kwargs["extra_body"] == {"instructions": "Caller instructions"}
+
+
+OK_RESPONSE: Final = {
+    "id": "resp_ok",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_ok",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("system", "moved"),
+    [("r" * (RESPONSES_INSTRUCTIONS_MAX_LENGTH + 1), True), ("Reply exactly OK.", False)],
+    ids=["system_over_the_length_cap", "system_under_the_length_cap"],
+)
+async def test_dropping_instructions_removes_only_the_system_text_the_length_cap_left_in_instructions(
+    system: str, moved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=OK_RESPONSE)
+        )
+        await litellm.anthropic.messages.acreate(
+            model="openai/responses/gpt-6.2-sol",
+            max_tokens=16,
+            system=system,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="<API_KEY>",
+            cache={"no-cache": True},
+            truncation="auto",
+            additional_drop_params=["instructions"],
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    system_turn: Final = {"type": "message", "role": "system", "content": [{"type": "input_text", "text": system}]}
+    user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+
+    assert "instructions" not in sent
+    assert sent["input"] == ([system_turn, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:

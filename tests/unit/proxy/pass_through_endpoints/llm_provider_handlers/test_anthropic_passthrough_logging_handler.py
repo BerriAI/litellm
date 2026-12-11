@@ -32,7 +32,8 @@ from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFU
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("credential_header", ("authorization", "x-api-key"))
 @pytest.mark.parametrize("client_oauth,operator_oauth", ((True, False), (False, False), (True, True), (False, True)))
-def test_oauth_passthrough_prices_only_subscription_overage(
+@pytest.mark.asyncio
+async def test_oauth_passthrough_prices_only_subscription_overage(
     monkeypatch: pytest.MonkeyPatch,
     overage: bool | None,
     metadata_key: str,
@@ -73,7 +74,7 @@ def test_oauth_passthrough_prices_only_subscription_overage(
         }
     )
     authenticated: Final = UserAPIKeyAuth(api_key="sk-virtual")
-    headers_forwarded: Final = _upstream_headers_for_anthropic_route(
+    headers_forwarded: Final = await _upstream_headers_for_anthropic_route(
         request,
         authenticated,
         {"authorization": "Bearer sk-ant-oat-operator"} if operator_oauth else None,

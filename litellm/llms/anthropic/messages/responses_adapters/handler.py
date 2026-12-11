@@ -240,6 +240,30 @@ def preserves_system_instructions(request_params: Mapping[str, object]) -> bool:
     return bool(sent["conversation"]) or sent["truncation"] == "auto"
 
 
+def caller_instructions(request_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    instructions: Final = extra_body.get("instructions", request_params.get("instructions"))
+    return instructions if isinstance(instructions, str) else None
+
+
+def sent_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    if system_instructions is None or "instructions" in extra_body:
+        return caller_instructions(request_params)
+    return system_instructions
+
+
+def instructions_survive_drop(request_params: Mapping[str, object]) -> bool:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    return "instructions" in extra_body or "instructions" not in drop_policy(request_params).additional_drop_params
+
+
+def reached_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    sent: Final = sent_instructions(system_instructions, request_params)
+    moved: Final = "instructions" not in with_long_instructions_in_input({"input": [], "instructions": sent})
+    return sent if moved or instructions_survive_drop(request_params) else None
+
+
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
     "`previous_response_id` is not supported on the Messages API. Continue a stored response on the "
     "Responses API (`/v1/responses`), or send the earlier turns in `messages`."
@@ -336,6 +360,27 @@ def _rewritten_blocks(content: object, rewrite: BlockRewrite) -> Sequence[Mappin
         return [_rewritten_block(block, rewrite) for block in _BLOCK_LIST.validate_python(content)]
     except ValidationError:
         return ()
+
+
+def _rewritten_system_blocks(system: object, block_rewrite: BlockRewrite | None) -> Sequence[Mapping[str, object]]:
+    return _rewritten_blocks(system, block_rewrite) if block_rewrite else ()
+
+
+def sent_system(system: object, model: str, forwarded_kwargs: Mapping[str, object]) -> object:
+    return list(_rewritten_system_blocks(system, _prompt_cache_block_rewrite(model, forwarded_kwargs))) or system
+
+
+def sent_system_instructions(system: object, model: str, request_params: Mapping[str, object]) -> str | None:
+    rewritten: Final = sent_system(system, model, request_params)
+    translated: Final = _ADAPTER.translate_request(
+        AnthropicMessagesRequest(
+            model=model, messages=[], max_tokens=1, system=rewritten if isinstance(rewritten, (str, list)) else None
+        ),
+        include_encrypted_reasoning=False,
+        preserve_system_instructions=preserves_system_instructions(request_params),
+    )
+    instructions: Final = translated.get("instructions")
+    return instructions if isinstance(instructions, str) else None
 
 
 def _content_blocks(content: object) -> Sequence[Mapping[str, object]]:
@@ -592,7 +637,7 @@ def _build_responses_kwargs(
         if block_rewrite
         else messages
     )
-    request_system: Final = (list(_rewritten_blocks(system, block_rewrite)) or system) if block_rewrite else system
+    request_system: Final = list(_rewritten_system_blocks(system, block_rewrite)) or system
 
     # Build a typed AnthropicMessagesRequest for the adapter
     request_data: Final[AnthropicMessagesRequest] = {
