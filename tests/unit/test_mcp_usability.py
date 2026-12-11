@@ -1,10 +1,13 @@
+import asyncio
 import json
 
+import httpx2
 import pytest
 from mcp import types
 from mcp_usability.agent import TaskRun, ToolCall, _record, answers
 from mcp_usability.catalogs import PLANETSCALE_INSIGHTS, STATSIG
 from mcp_usability.connections import ClientTool, client_tool_name, match_upstream
+from mcp_usability.presets import _check, preset_report
 from mcp_usability.score import agent_stats, components, efficiency, usability_score
 from mcp_usability.surface import flat_schema_share, name_stats
 from mcp_usability.tasks import TASKS
@@ -242,3 +245,68 @@ def test_executor_execute_credits_the_first_app_tool_its_program_calls():
 
     assert recorded.upstream == "planetscale_insights/planetscale_list_query_insights_for_branch"
     assert search.discovery and search.upstream is None
+
+
+_NPM_LATEST = {
+    "@scope/live": {"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}},
+    "@scope/archived": {"dist-tags": {"latest": "0.6.2"}, "versions": {"0.6.2": {"deprecated": "Archived"}}},
+}
+
+
+def _registry(request: httpx2.Request) -> httpx2.Response:
+    if request.url.host == "registry.npmjs.org":
+        name = request.url.path.lstrip("/").replace("%2F", "/")
+        return httpx2.Response(200, json=_NPM_LATEST[name]) if name in _NPM_LATEST else httpx2.Response(404)
+    if request.url.host == "pypi.org":
+        return httpx2.Response(200, json={"info": {"classifiers": ["Development Status :: 7 - Inactive"]}})
+    return httpx2.Response(401 if request.url.host == "mcp.example.com" else 404)
+
+
+def _stdio(package: str, command: str = "npx") -> dict[str, object]:
+    return {"name": package, "transport": "stdio", "command": command, "args": ["-y", package]}
+
+
+def _http(url: str) -> dict[str, object]:
+    return {"name": url, "transport": "http", "url": url}
+
+
+async def _checked(presets: list[dict[str, object]], stdio_enabled: bool):
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(_registry)) as client:
+        return [await _check(client, preset, stdio_enabled) for preset in presets]
+
+
+@pytest.mark.parametrize(
+    "preset, stdio_enabled, problems",
+    [
+        (_stdio("@scope/live"), True, ()),
+        (_stdio("@scope/live"), False, ("stdio disabled by default",)),
+        (_stdio("@scope/gone"), True, ("package not published",)),
+        (_stdio("@scope/archived"), True, ("package deprecated",)),
+        (_stdio("inactive-mcp", "uvx"), True, ("package deprecated",)),
+        (_http("https://mcp.example.com/mcp"), False, ()),
+        (_http("https://moved.example.com/mcp"), False, ("url unreachable",)),
+        (_http("http://localhost:3000/mcp"), False, ("url unreachable",)),
+    ],
+)
+def test_presets_flag_what_breaks_when_an_admin_adds_them(preset, stdio_enabled, problems):
+    (check,) = asyncio.run(_checked([preset], stdio_enabled))
+
+    assert check.problems == problems
+
+
+def test_preset_score_is_the_share_of_presets_that_work():
+    checks = asyncio.run(
+        _checked([_stdio("@scope/live"), _stdio("@scope/gone"), _http("https://mcp.example.com/mcp")], False)
+    )
+
+    assert preset_report(checks, False) == {
+        "score": 0.33,
+        "presets": 3,
+        "usable": 1,
+        "stdio_enabled": False,
+        "problems": {"stdio disabled by default": 2, "package not published": 1},
+        "broken": {
+            "@scope/live": ["stdio disabled by default"],
+            "@scope/gone": ["stdio disabled by default", "package not published"],
+        },
+    }

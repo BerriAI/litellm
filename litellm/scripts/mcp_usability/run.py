@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 from mcp_usability.agent import PROFILES, TaskRun, run_all  # noqa: E402
 from mcp_usability.catalogs import SERVERS  # noqa: E402
 from mcp_usability.connections import Connection, connect  # noqa: E402
+from mcp_usability.presets import check_presets, load_presets, preset_report, proxy_stdio_enabled  # noqa: E402
 from mcp_usability.score import agent_stats, components, surface_dict, usability_score  # noqa: E402
 from mcp_usability.surface import direct_report, gateway_report  # noqa: E402
 from mcp_usability.tasks import TASKS  # noqa: E402
@@ -148,6 +149,7 @@ def _git_revision(root: Path) -> str:
 
 async def measure(args: argparse.Namespace, upstream_port: int, proxy_port: int, master_key: str) -> dict[str, object]:
     auth: Final = {"x-litellm-api-key": f"Bearer {master_key}"}
+    presets: Final = await _presets(args, proxy_port)
     async with AsyncExitStack() as stack:
         direct: Final[list[Connection]] = [
             await connect(stack, server.name, f"http://127.0.0.1:{upstream_port + offset}/mcp", {}, server.name)
@@ -233,8 +235,25 @@ async def measure(args: argparse.Namespace, upstream_port: int, proxy_port: int,
         "repetitions": args.repetitions,
         "agent": not args.skip_agent,
         "arms": arms,
+        "presets": presets,
         "runs": [asdict(run) | {"first_tool_correct": run.first_tool_correct} for run in runs],
     }
+
+
+async def _presets(args: argparse.Namespace, proxy_port: int) -> dict[str, object] | None:
+    if args.skip_presets:
+        return None
+    async with httpx2.AsyncClient(timeout=httpx2.Timeout(30)) as client:
+        stdio_enabled: Final = await proxy_stdio_enabled(client, f"http://127.0.0.1:{proxy_port}")
+    return preset_report(await check_presets(load_presets(args.litellm_root), stdio_enabled), stdio_enabled)
+
+
+def _preset_line(presets: dict[str, object]) -> str:
+    problems: Final = ", ".join(f"{count} {problem}" for problem, count in presets["problems"].items())
+    return (
+        f"presets {presets['score']:.2f}: {presets['usable']} of {presets['presets']} UI presets work on this "
+        f"proxy ({problems or 'no problems'})"
+    )
 
 
 def summary(result: dict[str, object]) -> str:
@@ -258,6 +277,8 @@ def summary(result: dict[str, object]) -> str:
             f"{names['repeated_product']} repeat the product), metadata {surface['metadata_score']:.2f}, "
             f"focused endpoint {surface['focused_endpoint']:.0f}, flat schemas {surface['flat_schemas']:.2f}"
         )
+    if result.get("presets"):
+        lines.append(_preset_line(result["presets"]))
     return "\n".join(lines)
 
 
@@ -271,6 +292,9 @@ def comparison(result: dict[str, object], baseline: dict[str, object]) -> str:
         before = baseline["arms"].get(arm)
         if before is not None:
             lines.append(f"{arm}: {before['score']} -> {data['score']} ({data['score'] - before['score']:+.1f})")
+    now, then = result.get("presets"), baseline.get("presets")
+    if now and then:
+        lines.append(f"presets: {then['score']:.2f} -> {now['score']:.2f} ({now['score'] - then['score']:+.2f})")
     return "\n".join(lines)
 
 
@@ -283,6 +307,7 @@ def main() -> None:
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=6)
     parser.add_argument("--skip-agent", action="store_true", help="surface checks only, no model calls")
+    parser.add_argument("--skip-presets", action="store_true", help="skip the npm, PyPI, and URL checks of UI presets")
     parser.add_argument("--upstream-port", type=int, help="first port of the synthetic upstream servers")
     parser.add_argument(
         "--external",

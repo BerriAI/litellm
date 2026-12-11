@@ -391,5 +391,109 @@
         "score": 0.8544662309368191
       }
     }
+  },
+  "presets": {
+    "score": 0.33,
+    "presets": 36,
+    "usable": 12,
+    "stdio_enabled": false,
+    "problems": {
+      "stdio disabled by default": 22,
+      "package deprecated": 3,
+      "package not published": 15,
+      "url unreachable": 2
+    },
+    "broken": {
+      "sentry": [
+        "stdio disabled by default"
+      ],
+      "slack": [
+        "stdio disabled by default",
+        "package deprecated"
+      ],
+      "discord": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "postgresql": [
+        "stdio disabled by default",
+        "package deprecated"
+      ],
+      "sqlite": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "mysql": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "mongodb": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "redis": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "snowflake": [
+        "stdio disabled by default"
+      ],
+      "google_calendar": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "microsoft_365": [
+        "url unreachable"
+      ],
+      "obsidian": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "brave_search": [
+        "stdio disabled by default"
+      ],
+      "tavily": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "puppeteer": [
+        "stdio disabled by default",
+        "package deprecated"
+      ],
+      "playwright": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "browserbase": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "aws": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "cloudflare": [
+        "url unreachable"
+      ],
+      "filesystem": [
+        "stdio disabled by default"
+      ],
+      "docker": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "shopify": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "twilio": [
+        "stdio disabled by default",
+        "package not published"
+      ],
+      "supabase": [
+        "stdio disabled by default",
+        "package not published"
+      ]
+    }
   }
 }

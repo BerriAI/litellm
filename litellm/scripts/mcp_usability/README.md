@@ -76,6 +76,10 @@ uv run --no-sync python litellm/scripts/mcp_usability/run.py --litellm-root ../l
 `--skip-agent` scores only the tool surface, with no model calls, which is enough to see whether a naming, metadata,
 or focused-endpoint change moved the score.
 
+## UI presets
+
+Every run also checks the MCP server presets from `litellm/proxy/mcp_registry.json` that the Admin UI offers when an admin adds a server. A preset counts as working when nothing stops it on the proxy under test. A stdio preset fails while the proxy reports `mcp_stdio_enabled: false` from `/.well-known/litellm-ui-config`, which is the default since stdio servers need `LITELLM_ENABLE_MCP_STDIO=true`. A package preset fails when its npm or PyPI package is unpublished or deprecated, and a URL preset fails when the URL is local, gone, or answers 404, 410, or 5xx. Auth errors such as 401 count as working. The `presets` line shows the share that works, and `broken` in the result JSON names each failing preset. These checks call npm, PyPI, and each preset URL, and `--skip-presets` turns them off.
+
 ## Comparing other gateways
 
 `--external NAME=URL[,FOCUSED_URL]` adds an arm for another MCP gateway that serves the same five upstream servers.
