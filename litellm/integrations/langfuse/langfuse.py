@@ -15,6 +15,7 @@ from packaging.version import Version
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_LANGFUSE_INITIALIZED_CLIENTS
+from litellm.cost_calculator import get_usage_object
 from litellm.integrations.langfuse.langfuse_mock_client import (
     create_mock_langfuse_client,
     should_use_langfuse_mock,
@@ -36,6 +37,7 @@ from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.integrations.langfuse import *
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
@@ -240,9 +242,20 @@ class _ResponseWithId(Protocol):
     def get(self, key: Literal["id"], default: None = None, /) -> object: ...
 
 
+def _response_id(response_obj: object) -> str | None:
+    raw_id: Final[object] = (
+        getattr(response_obj, "id", None)
+        if isinstance(response_obj, (DecisionsResponse, OpenAIDecisionResponse))
+        else response_obj.get("id")
+        if isinstance(response_obj, _ResponseWithId)
+        else None
+    )
+    return None if raw_id is None else str(raw_id)
+
+
 def _lookup_ids(litellm_call_id: str | None, response_obj: object) -> Mapping[str, str]:
     """v2 carried the response id inside the generation id; v4 hashes ids to 16 hex chars, so they ride in metadata."""
-    response_id: Final[object] = response_obj.get("id") if isinstance(response_obj, _ResponseWithId) else None
+    response_id: Final = _response_id(response_obj)
     ids: Final[tuple[tuple[str, object], ...]] = (("litellm_call_id", litellm_call_id), ("response_id", response_id))
     return MappingProxyType({key: str(value) for key, value in ids if value is not None})
 
@@ -530,7 +543,9 @@ class LangFuseLogger:
         | TranscriptionResponse
         | RerankResponse
         | HttpxBinaryResponseContent
-        | ResponsesAPIResponse,
+        | ResponsesAPIResponse
+        | DecisionsResponse
+        | OpenAIDecisionResponse,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         user_id: str | None = None,
@@ -615,7 +630,9 @@ class LangFuseLogger:
         | TranscriptionResponse
         | RerankResponse
         | HttpxBinaryResponseContent
-        | ResponsesAPIResponse,
+        | ResponsesAPIResponse
+        | DecisionsResponse
+        | OpenAIDecisionResponse,
         prompt: Mapping[str, object],
         level: str,
         status_message: str | None,
@@ -665,6 +682,9 @@ class LangFuseLogger:
         elif response_obj is not None and isinstance(response_obj, litellm.ResponsesAPIResponse):
             input = prompt
             output = self._get_responses_api_content_for_langfuse(response_obj)
+        elif isinstance(response_obj, (DecisionsResponse, OpenAIDecisionResponse)):
+            input = prompt  # rebind-ok: each response type branch sets the shared input/output pair
+            output = response_obj.model_dump(mode="json", include={"answers"})  # rebind-ok: as above
         elif (
             kwargs.get("call_type") is not None
             and kwargs.get("call_type") == "_arealtime"
@@ -898,10 +918,17 @@ class LangFuseLogger:
             usage = None
             usage_details = None
             if response_obj is not None:
-                if hasattr(response_obj, "id") and response_obj.get("id", None) is not None:
-                    generation_id = _logging_id(start_time, response_obj)
+                is_decisions: Final = isinstance(response_obj, (DecisionsResponse, OpenAIDecisionResponse))
+                response_id: Final = _response_id(response_obj)
+                if response_id is not None and (is_decisions or hasattr(response_obj, "id")):
+                    generation_id = _logging_id(start_time, {"id": response_id})
                 _raw_usage_obj: Final[_UsageObject | None] = getattr(response_obj, "usage", None)
-                _usage_obj: Final = _chat_usage(_raw_usage_obj)
+                _decisions_usage: Final = get_usage_object(response_obj) if is_decisions else None
+                _usage_obj: Final[_UsageObject | None] = (
+                    (None if _decisions_usage is None else _usage_object(_decisions_usage))
+                    if is_decisions
+                    else _chat_usage(_raw_usage_obj)
+                )
 
                 if _usage_obj:
                     # Safely get usage values, defaulting None to 0 for Langfuse compatibility.
@@ -910,7 +937,11 @@ class LangFuseLogger:
                     completion_tokens: Final = getattr(_usage_obj, "completion_tokens", None) or 0
                     total_tokens: Final = getattr(_usage_obj, "total_tokens", None) or 0
 
-                    cache_creation_input_tokens: Final = _usage_obj.get("cache_creation_input_tokens") or 0
+                    cache_creation_input_tokens: Final = (
+                        _usage_obj.get("cache_creation_input_tokens") or 0
+                        if _decisions_usage is None or _decisions_usage.prompt_tokens_details is None
+                        else _decisions_usage.prompt_tokens_details.cache_write_tokens or 0
+                    )
                     cache_read_input_tokens: Final = _extract_cache_read_input_tokens(_usage_obj)
 
                     usage = {
