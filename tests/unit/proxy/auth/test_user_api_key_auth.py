@@ -761,7 +761,7 @@ async def test_local_proxy_credential_stops_working_as_soon_as_its_sign_in_ends(
     )
 
     server: Final = litellm.proxy.proxy_server
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-local-proxy-sign-out-tests")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "local-proxy-family-test-salt-value")
     written: Final[dict[str, int]] = {}
 
     async def increment(key: str, value: int, **_: object) -> int:
