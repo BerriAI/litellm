@@ -435,6 +435,11 @@ class UISettings(LiteLLMBaseModel):
         description="Hides Aria for everyone on this deployment.",
     )
 
+    disable_blog_posts: bool = Field(
+        default=False,
+        description="Hides LiteLLM blog posts for everyone on this deployment.",
+    )
+
     aria_internal_user_access: Literal["none", "own_usage", "own_and_team_usage"] = Field(
         default="own_usage",
         description="Aria access for internal users. Proxy admins and proxy-wide spend viewers are unaffected.",
@@ -516,6 +521,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",
+    "disable_blog_posts",
     "moyai_url",
     UI_THEME_IMAGE_UPLOADS_SETTING,
     TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
@@ -2127,26 +2133,7 @@ async def update_background_chat_settings(
     return _background_chat_settings_response(config)
 
 
-@router.get(
-    "/get/ui_settings",
-    tags=["UI Settings"],
-    response_model=UISettingsResponse,
-)
-@with_service_target(CONFIG_PARAMS_TARGET)
-async def get_ui_settings(
-    theme_assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
-):
-    """
-    Get UI-specific configuration flags.
-    """
-    from litellm.proxy.proxy_server import prisma_client, proxy_config
-
-    if prisma_client is None:
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "Database not connected. Please connect a database."},
-        )
-
+async def _refresh_stored_ui_settings(prisma_client: object) -> Mapping[str, JsonValue]:
     db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
         where={"id": "ui_settings"}
     )
@@ -2163,6 +2150,33 @@ async def get_ui_settings(
     from litellm.proxy.proxy_server import ui_settings_cache
 
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
+    return ui_settings
+
+
+@router.get(
+    "/get/ui_settings",
+    tags=["UI Settings"],
+    response_model=UISettingsResponse,
+)
+@with_service_target(CONFIG_PARAMS_TARGET)
+async def get_ui_settings(
+    theme_assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
+):
+    """
+    Get UI-specific configuration flags.
+    Without a configured database, answers from config.yaml and the defaults.
+    """
+    from litellm.proxy.proxy_server import database_url_configured, prisma_client, proxy_config
+
+    if prisma_client is None and database_url_configured:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "Database not connected. Please connect a database."},
+        )
+
+    ui_settings: Final[Mapping[str, JsonValue]] = (
+        {} if prisma_client is None else await _refresh_stored_ui_settings(prisma_client)
+    )
 
     effective_ui_settings: Final[Mapping[str, object]] = MappingProxyType(
         {

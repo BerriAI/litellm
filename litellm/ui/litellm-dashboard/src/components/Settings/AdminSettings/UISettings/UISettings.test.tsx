@@ -165,6 +165,31 @@ describe("UISettings", () => {
     expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
   });
 
+  it.each([false, true])("saves the deployment blog posts visibility toggle from %s", (disabled) => {
+    const mutate = vi.fn();
+    mockUseUISettings.mockReturnValue(buildSettingsResponse({ data: { values: { disable_blog_posts: disabled } } }));
+    mockUseUpdateUISettings.mockReturnValue({ mutate, isPending: false, error: null });
+    render(<UISettings />);
+    const toggle = screen.getByRole("switch", { name: "Hide blog posts for everyone" });
+    if (disabled) expect(toggle).toBeChecked();
+    else expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(mutate).toHaveBeenCalledWith({ disable_blog_posts: !disabled }, expect.any(Object));
+  });
+
+  it("keeps configuration-owned blog posts visibility read-only", () => {
+    mockUseUISettings.mockReturnValue(
+      buildSettingsResponse({
+        data: { values: { disable_blog_posts: true }, source: { disable_blog_posts: "config" } },
+      }),
+    );
+    render(<UISettings />);
+    const toggle = screen.getByRole("switch", { name: "Hide blog posts for everyone" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
+  });
+
   it("should toggle setting and call update", () => {
     const mutateMock = vi.fn((_settings, options) => {
       options?.onSuccess?.();

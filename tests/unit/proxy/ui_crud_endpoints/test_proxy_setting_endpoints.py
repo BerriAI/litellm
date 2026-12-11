@@ -1786,6 +1786,39 @@ class TestProxySettingEndpoints:
         assert data["values"]["allow_lens_self_opt_out"] is bool(stored_opt_out)
         assert data["source"]["allow_lens_self_opt_out"] == ("default" if stored_opt_out is None else "db")
 
+    @pytest.mark.parametrize(
+        "configured,value,source",
+        [({"disable_blog_posts": True}, True, "config"), ({}, False, "default")],
+    )
+    def test_get_ui_settings_without_a_database_answers_from_config(
+        self, monkeypatch: pytest.MonkeyPatch, configured: dict[str, bool], value: bool, source: str
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", False)
+        proxy_server.proxy_config.settings.load_yaml(configured)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["values"]["disable_blog_posts"] is value
+        assert response.json()["source"]["disable_blog_posts"] == source
+
+    def test_get_ui_settings_fails_while_the_configured_database_is_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "database_url_configured", True)
+        proxy_server.proxy_config.settings.load_yaml({"disable_blog_posts": False})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == {"error": "Database not connected. Please connect a database."}
+
     def test_get_ui_settings_schema_description_preserved_with_extensions(
         self, mock_auth, monkeypatch
     ):
@@ -4913,6 +4946,8 @@ class TestMoyaiUrlSetting:
     ("disable_aria", None, True, False),
     ("disable_aria", False, True, False),
     ("disable_aria", True, False, False),
+    ("disable_blog_posts", None, True, False),
+    ("disable_blog_posts", True, False, False),
     ("aria_internal_user_access", None, "none", "own_usage"),
     ("aria_internal_user_access", None, "own_usage", "own_usage"),
     ("aria_internal_user_access", "none", "own_and_team_usage", "own_usage"),
@@ -4954,12 +4989,15 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
         assert fetched.json()["values"]["disable_custom_api_keys"] is True
         assert fetched.json()["source"][setting] == "db"
         assert "disable_aria" not in proxy_server.general_settings
+        assert setting not in proxy_server.general_settings
     finally:
         app.dependency_overrides.clear()
 
 
 @pytest.mark.parametrize("submitted", ["invalid", None, 7])
-@pytest.mark.parametrize("setting", ("usage_default_time_range", "disable_aria", "aria_internal_user_access"))
+@pytest.mark.parametrize(
+    "setting", ("usage_default_time_range", "disable_aria", "disable_blog_posts", "aria_internal_user_access")
+)
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
@@ -5011,6 +5049,7 @@ def test_ui_setting_cannot_be_changed_by_non_admins(
     ("usage_default_time_range", "today", "month_to_date"),
     ("disable_aria", False, True),
     ("disable_aria", True, False),
+    ("disable_blog_posts", False, True),
     ("aria_internal_user_access", "own_and_team_usage", "none"),
 ))
 def test_ui_setting_reports_config_precedence(

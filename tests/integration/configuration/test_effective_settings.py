@@ -1152,6 +1152,24 @@ def test_moyai_page_defaults_on_and_persists_admin_opt_out(gateway: Gateway, tmp
         assert object_value(saved["source"])["enable_moyai_ui"] == "db"
 
 
+def test_ui_settings_without_a_database_come_from_config_and_defaults(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = tmp_path / "config.yaml"
+    config.write_text("general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n  disable_blog_posts: true\n")
+    with owned_proxy_process(
+        gateway,
+        tmp_path,
+        {"STORE_MODEL_IN_DB": "False"},
+        config=config,
+        remove_environment=("DATABASE_URL", "DATABASE_URL_READ_REPLICA"),
+        database_setup=(),
+    ) as proxy:
+        settings: Final = proxy.gateway.get("/get/ui_settings")
+    values: Final = object_value(settings["values"])
+    source: Final = object_value(settings["source"])
+    assert (values["disable_blog_posts"], source["disable_blog_posts"]) == (True, "config")
+    assert (values["enable_moyai_ui"], source["enable_moyai_ui"]) == (True, "default")
+
+
 def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = tmp_path / "default-team-settings.yaml"
     config.write_text(
