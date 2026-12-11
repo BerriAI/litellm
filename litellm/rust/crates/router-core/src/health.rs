@@ -10,6 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use litellm_standard_logging::is_proxy_model_access_denial;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -84,12 +85,20 @@ pub fn should_retry_status(status: u16) -> bool {
 }
 
 /// `_is_cooldown_required`: a 4xx cools down only for 429, 401, 402, 404 and 408, every other
-/// status does, and a connection error or an empty status never does.
+/// status does, and a connection error, an empty status or a LiteLLM proxy's model-access 404
+/// never does.
 pub fn is_cooldown_required(failure: &AttemptError) -> bool {
     if failure.kind == FailureKind::ApiConnection || failure.status_absent {
         return false;
     }
     match failure.cooldown_status() {
+        404 if failure
+            .detail
+            .as_deref()
+            .is_some_and(is_proxy_model_access_denial) =>
+        {
+            false
+        }
         status @ 400..500 => matches!(status, 429 | 401 | 402 | 408 | 404),
         _ => true,
     }
@@ -686,6 +695,30 @@ mod tests {
     ) {
         assert_eq!(
             is_cooldown_required(&AttemptError::new(kind, status)),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::a_proxy_model_denial(
+        r#"AnthropicException - {"error": {"type": "not_found_error", "litellm_error_type": "team_model_access_denied"}}"#,
+        false
+    )]
+    #[case::a_compact_proxy_model_denial(
+        r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#,
+        false
+    )]
+    #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#, true)]
+    #[case::a_provider_not_found(
+        r#"{"error": {"type": "not_found_error", "message": "model: claude-x"}}"#,
+        true
+    )]
+    fn a_404_cools_down_unless_a_litellm_proxy_denied_the_model(
+        #[case] detail: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            is_cooldown_required(&AttemptError::from_provider(404, detail, None)),
             expected
         );
     }

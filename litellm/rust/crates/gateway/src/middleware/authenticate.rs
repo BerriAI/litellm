@@ -132,6 +132,14 @@ mod tests {
         PublicDenial::NoMatchingJwtPublicKey { message: "no key".to_owned() },
         r#"{"type":"error","error":{"type":"authentication_error","message":"Authentication Error, no key","litellm_error_type":"auth_error"}}"#
     )]
+    #[case::a_jwt_team_that_may_not_call_the_model(
+        PublicDenial::ModelAccess {
+            status: 403,
+            detail: "No team has access to the requested model: opus.".to_owned(),
+            internal_message: "No team has access to the requested model: opus.".to_owned(),
+        },
+        r#"{"type":"error","error":{"type":"not_found_error","message":"No team has access to the requested model: opus.","litellm_error_type":"auth_error"}}"#
+    )]
     fn a_denial_the_core_decided_is_answered_as_the_proxys_handler_renders_it(
         #[case] raised: PublicDenial,
         #[case] expected: &str,

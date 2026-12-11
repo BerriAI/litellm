@@ -2709,6 +2709,48 @@ async def test_bad_request_error_does_not_cool_down_a_deployment(
     assert tuple(cooldown_deployments) == ()
 
 
+async def _status_of_a_failed_messages_call(router: Router) -> int:
+    with pytest.raises((litellm.NotFoundError, RouterRateLimitError)) as raised:
+        await router.acompletion(model="claude-opus-5-5", messages=[{"role": "user", "content": "hi"}], max_tokens=8)
+    return raised.value.status_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "statuses"),
+    (
+        ({"type": "not_found_error", "message": "denied", "litellm_error_type": "team_model_access_denied"}, [404, 404]),
+        ({"type": "not_found_error", "message": "model: claude-opus-5-5"}, [404, 429]),
+    ),
+    ids=("upstream-litellm-proxy-denied-the-model", "provider-does-not-serve-the-model"),
+)
+async def test_only_a_litellm_proxy_model_denial_keeps_a_404_deployment_out_of_cooldown(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Mapping[str, str],
+    statuses: list[int],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://upstream-proxy.test/v1/messages").mock(
+        return_value=httpx.Response(404, json={"type": "error", "error": error})
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "anthropic/claude-opus-5-5",
+                    "api_key": "sk-upstream",
+                    "api_base": "https://upstream-proxy.test",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    assert [await _status_of_a_failed_messages_call(router) for _ in range(2)] == statuses
+
+
 async def _complete_like_the_proxy(router: Router, model: str) -> str:
     logging_obj, request = litellm.utils.function_setup(
         original_function="acompletion",

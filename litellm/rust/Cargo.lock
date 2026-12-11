@@ -5199,6 +5199,7 @@ dependencies = [
  "litellm-llms-types",
  "litellm-python-compat",
  "litellm-router-types",
+ "litellm-standard-logging",
  "parking_lot",
  "rand 0.8.7",
  "rstest",
