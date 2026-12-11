@@ -7,6 +7,7 @@ Why separate file? Make it easy to see how transformation works
 import itertools
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias, cast
@@ -56,6 +57,13 @@ SUPPORTED_EMBEDDING_MIME_TYPES: Final = {
     "application/pdf",
 }
 
+# Vertex AI documents five more image types for gemini-embedding-2 than the Gemini API does (PNG and JPEG only):
+# https://docs.cloud.google.com/vertex-ai/generative-ai/docs/models/gemini/embedding-2
+# https://ai.google.dev/gemini-api/docs/embeddings
+VERTEX_EMBEDDING_MIME_TYPES: Final = frozenset(
+    {*SUPPORTED_EMBEDDING_MIME_TYPES, "image/webp", "image/bmp", "image/heic", "image/heif", "image/avif"}
+)
+
 
 _GEMINI_API_V1BETA: Final = GEMINI_FILES_API_URI_PREFIX.removesuffix("files/")
 
@@ -94,6 +102,12 @@ def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
+        # Only Vertex AI reads gs:// sources, so the Vertex image types are inferred too.
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+        ".avif": "image/avif",
         ".mp3": "audio/mpeg",
         ".wav": "audio/wav",
         ".mp4": "video/mp4",
@@ -112,13 +126,18 @@ def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
     )
 
 
-def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tuple[str, str]:
+def _parse_data_url(
+    data_url: str,
+    mime_type_override: str | None = None,
+    supported_mime_types: AbstractSet[str] = SUPPORTED_EMBEDDING_MIME_TYPES,
+) -> tuple[str, str]:
     """
     Parse a data URL to extract the media type and base64 data.
 
     Args:
         data_url: Data URL in format: data:image/jpeg;base64,/9j/4AAQ...
         mime_type_override: An explicit media type that replaces the declared one, skipping the allowlist
+        supported_mime_types: The declared media types the provider accepts; the Gemini API's by default
 
     Returns:
         tuple: (media_type, base64_data)
@@ -140,10 +159,10 @@ def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tup
     if mime_type_override is not None:
         return mime_type_override, base64_data
 
-    if declared_media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
+    if declared_media_type not in supported_mime_types:
         raise ValueError(
             f"Unsupported MIME type for embedding: {declared_media_type}. "
-            f"Supported types: {', '.join(sorted(SUPPORTED_EMBEDDING_MIME_TYPES))}"
+            f"Supported types: {', '.join(sorted(supported_mime_types))}"
         )
 
     return declared_media_type, base64_data
@@ -348,7 +367,7 @@ def _source_mime_type(
         return mime_type_override
     if _is_data_url(source):
         try:
-            return _parse_data_url(source)[0]
+            return _parse_data_url(source, supported_mime_types=VERTEX_EMBEDDING_MIME_TYPES)[0]
         except ValueError:
             return None
     if _is_gcs_url(source):
@@ -366,9 +385,10 @@ def _media_part(
     source: str,
     mime_type_override: str | None,
     resolved_files: Mapping[str, Mapping[str, str]],
+    supported_mime_types: AbstractSet[str],
 ) -> PartType:
     try:
-        return _parsed_media_part(source, mime_type_override, resolved_files)
+        return _parsed_media_part(source, mime_type_override, resolved_files, supported_mime_types)
     except ValueError as error:
         raise _invalid_input(str(error)) from error
 
@@ -377,9 +397,10 @@ def _parsed_media_part(
     source: str,
     mime_type_override: str | None,
     resolved_files: Mapping[str, Mapping[str, str]],
+    supported_mime_types: AbstractSet[str],
 ) -> PartType:
     if _is_data_url(source):
-        mime_type, base64_data = _parse_data_url(source, mime_type_override)
+        mime_type, base64_data = _parse_data_url(source, mime_type_override, supported_mime_types)
         return PartType(inline_data=BlobType(mime_type=mime_type, data=base64_data))
     if _is_gcs_url(source):
         gcs_mime_type: Final = mime_type_override or _infer_mime_type_from_gcs_url(source)
@@ -474,22 +495,27 @@ def _build_part_for_input(
     resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
     audio_track_extraction: bool = False,
+    supported_mime_types: AbstractSet[str] = SUPPORTED_EMBEDDING_MIME_TYPES,
 ) -> PartType:
     """
     Build a single PartType for an input element, handling text, data URIs,
     file references, GCS URLs, and file content blocks carrying a mime type
-    and video_metadata.
+    and video_metadata. A data URI's declared type must be in supported_mime_types.
     """
     files: Final = resolved_files or {}
 
     if isinstance(element, str):
-        return _media_part(element, None, files) if _is_multimodal_element(element) else PartType(text=element)
+        return (
+            _media_part(element, None, files, supported_mime_types)
+            if _is_multimodal_element(element)
+            else PartType(text=element)
+        )
 
     text_block: Final = _parse_text_block(element, drop_params)
     if text_block is not None:
         return PartType(text=text_block.text)
     block: Final = _parse_file_block(element, drop_params)
-    part: Final = _media_part(_file_block_source(block), block.file.format, files)
+    part: Final = _media_part(_file_block_source(block), block.file.format, files, supported_mime_types)
     if block.file.video_metadata is None:
         return part
     frame_error: Final = (
@@ -716,6 +742,7 @@ def transform_openai_input_gemini_embed_content(
                 resolved_files=resolved_files,
                 drop_params=drop_params,
                 audio_track_extraction=extracts_audio_track,
+                supported_mime_types=VERTEX_EMBEDDING_MIME_TYPES,
             )
         )
 

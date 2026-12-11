@@ -256,6 +256,83 @@ class TestTransformOpenaiInputGeminiEmbedContent:
         assert result["outputDimensionality"] == 256
 
 
+VERTEX_ONLY_IMAGE_TYPES: Final = ("image/webp", "image/bmp", "image/heic", "image/heif", "image/avif")
+
+
+class TestVertexImageTypes:
+    """Vertex AI documents WebP, BMP, HEIC, HEIF and AVIF for gemini-embedding-2; the Gemini API, PNG and JPEG only."""
+
+    MODEL: Final = "gemini-embedding-2"
+
+    @pytest.mark.parametrize("mime_type", VERTEX_ONLY_IMAGE_TYPES)
+    def test_vertex_embed_content_sends_the_image_inline(self, mime_type: str) -> None:
+        body: Final = transform_openai_input_gemini_embed_content(
+            input=[f"data:{mime_type};base64,AAAA"], model=self.MODEL, optional_params={}
+        )
+        assert body["content"]["parts"] == [{"inline_data": {"mime_type": mime_type, "data": "AAAA"}}]
+
+    @pytest.mark.parametrize("mime_type", VERTEX_ONLY_IMAGE_TYPES)
+    def test_vertex_embed_content_takes_it_in_a_file_block(self, mime_type: str) -> None:
+        body: Final = transform_openai_input_gemini_embed_content(
+            input=[_file_block(file_data=f"data:{mime_type};base64,AAAA")], model=self.MODEL, optional_params={}
+        )
+        assert body["content"]["parts"] == [{"inline_data": {"mime_type": mime_type, "data": "AAAA"}}]
+
+    @pytest.mark.parametrize("mime_type", VERTEX_ONLY_IMAGE_TYPES)
+    def test_the_gemini_api_path_still_answers_400(self, mime_type: str) -> None:
+        with pytest.raises(BadRequestError, match="Unsupported MIME type for embedding"):
+            transform_openai_input_gemini_content(
+                input=[f"data:{mime_type};base64,AAAA"], model=self.MODEL, optional_params={}
+            )
+
+    def test_vertex_still_answers_400_for_a_type_google_does_not_list(self) -> None:
+        with pytest.raises(BadRequestError, match="Unsupported MIME type for embedding: image/tiff"):
+            transform_openai_input_gemini_embed_content(
+                input=["data:image/tiff;base64,AAAA"], model=self.MODEL, optional_params={}
+            )
+
+    @pytest.mark.parametrize(
+        ("extension", "mime_type"),
+        [
+            ("webp", "image/webp"),
+            ("bmp", "image/bmp"),
+            ("heic", "image/heic"),
+            ("heif", "image/heif"),
+            ("AVIF", "image/avif"),
+        ],
+    )
+    def test_a_gcs_source_infers_the_type_from_its_extension(self, extension: str, mime_type: str) -> None:
+        url: Final = f"gs://my-bucket/photo.{extension}"
+        body: Final = transform_openai_input_gemini_embed_content(input=[url], model=self.MODEL, optional_params={})
+        assert body["content"]["parts"] == [{"file_data": {"mime_type": mime_type, "file_uri": url}}]
+
+    def test_a_webp_image_is_billed_at_the_image_rate_when_usage_has_no_modality_details(self) -> None:
+        result: Final = process_embed_content_response(
+            input=["data:image/webp;base64,AAAA"],
+            model_response=EmbeddingResponse(),
+            model=self.MODEL,
+            response_json={
+                "embedding": {"values": [0.1, 0.2]},
+                "usageMetadata": {"promptTokenCount": 258, "totalTokenCount": 258},
+            },
+        )
+        assert result.usage.prompt_tokens_details.image_tokens == 258
+        assert _prompt_cost(self.MODEL, result.usage) == pytest.approx(
+            _prompt_cost(
+                self.MODEL,
+                process_embed_content_response(
+                    input=[IMAGE_DATA_URI],
+                    model_response=EmbeddingResponse(),
+                    model=self.MODEL,
+                    response_json={
+                        "embedding": {"values": [0.1, 0.2]},
+                        "usageMetadata": {"promptTokenCount": 258, "totalTokenCount": 258},
+                    },
+                ).usage,
+            )
+        )
+
+
 class TestProcessResponse:
     """Test that process_response sets correct indices."""
 
