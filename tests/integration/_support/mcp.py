@@ -33,7 +33,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 Transport = Literal["http", "sse", "stdio"]
 STDIO_PEER: Final = Path(__file__).with_name("mcp_stdio_peer.py")
 ARTIFACT_TOOL_NAMES: Final = frozenset(
-    {"litellm_publish_artifact", "litellm_list_artifacts", "litellm_delete_artifact", "litellm_find_artifacts"}
+    {
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+        "litellm_find_artifacts",
+        "litellm_share_artifact",
+    }
 )
 
 
