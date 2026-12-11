@@ -1252,10 +1252,29 @@ def test_pdf_opt_out_on_one_deployment_does_not_block_its_sibling(respx_mock: re
         _restore_model_cost_entries(model_keys)
 
 
+@pytest.mark.parametrize(
+    ("backend_model", "sibling_model_info", "detail", "expected_part_levels", "expected_request_level"),
+    (
+        ("gemini/gemini-3.1-flash-image-preview", {"supports_media_resolution": True}, "original", (), None),
+        (
+            "gemini/gemini-4-neon",
+            {"supports_media_resolution": False},
+            "original",
+            ("MEDIA_RESOLUTION_ULTRA_HIGH",),
+            None,
+        ),
+        ("gemini/gemini-2.5-flash", {"supports_global_media_resolution": False}, "high", (), "MEDIA_RESOLUTION_HIGH"),
+    ),
+    ids=("true-sibling-keeps-the-default", "false-sibling-keeps-ultra-high", "global-false-sibling-keeps-request-wide"),
+)
 def test_a_media_resolution_flag_on_one_gemini_deployment_leaves_its_sibling_on_the_price_map(
     respx_mock: respx.MockRouter,
+    backend_model: str,
+    sibling_model_info: Mapping[str, bool],
+    detail: str,
+    expected_part_levels: tuple[str, ...],
+    expected_request_level: str | None,
 ) -> None:
-    backend_model: Final = "gemini/gemini-3.1-flash-image-preview"
     route: Final = respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
         return_value=httpx.Response(
             status_code=200,
@@ -1266,26 +1285,26 @@ def test_a_media_resolution_flag_on_one_gemini_deployment_leaves_its_sibling_on_
         )
     )
     model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("qa-image-flagged", "qa-image-plain", backend_model)
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("qa-flagged", "qa-plain", backend_model)
     }
     try:
         router: Final = Router(
             model_list=[
                 {
-                    "model_name": "image-flagged",
+                    "model_name": "flagged",
                     "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-                    "model_info": {"id": "qa-image-flagged", "supports_media_resolution": True},
+                    "model_info": {"id": "qa-flagged", **sibling_model_info},
                 },
                 {
-                    "model_name": "image-plain",
+                    "model_name": "plain",
                     "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-                    "model_info": {"id": "qa-image-plain"},
+                    "model_info": {"id": "qa-plain"},
                 },
             ],
         )
 
         router.completion(
-            model="image-plain",
+            model="plain",
             messages=[
                 {
                     "role": "user",
@@ -1293,16 +1312,19 @@ def test_a_media_resolution_flag_on_one_gemini_deployment_leaves_its_sibling_on_
                         {"type": "text", "text": "What is in this image?"},
                         {
                             "type": "image_url",
-                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "original"},
+                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": detail},
                         },
                     ],
                 }
             ],
         )
 
-        parts: Final = json.loads(route.calls.last.request.read())["contents"][0]["parts"]
-        assert len(parts) == 2
-        assert not any("media_resolution" in part for part in parts)
+        sent: Final = json.loads(route.calls.last.request.read())
+        part_levels: Final = tuple(
+            part["media_resolution"]["level"] for part in sent["contents"][0]["parts"] if "media_resolution" in part
+        )
+        assert part_levels == expected_part_levels
+        assert sent.get("generationConfig", {}).get("mediaResolution") == expected_request_level
     finally:
         _restore_model_cost_entries(model_keys)
 
