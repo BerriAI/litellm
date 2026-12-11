@@ -19,8 +19,10 @@ from typing import Final
 import pydantic
 from fastapi_sso.sso.base import DiscoveryDocument
 from fastapi_sso.sso.microsoft import MicrosoftSSO
+from typing_extensions import Self
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.auth.microsoft_sso_credentials import MicrosoftSSOCredential
 from litellm.proxy.management_endpoints.sso.litellm_http_client_sso import LiteLLMHttpClientSSO
 
 
@@ -51,6 +53,26 @@ class CustomMicrosoftSSO(LiteLLMHttpClientSSO, MicrosoftSSO):
             scope=scope,
             tenant=tenant,
         )
+
+    @classmethod
+    def with_credential(
+        cls,
+        client_id: str,
+        tenant: str | None,
+        redirect_uri: str,
+        credential: MicrosoftSSOCredential,
+        extra_scope: str | None = None,
+    ) -> Self:
+        provider: Final = cls(
+            client_id=client_id,
+            client_secret=credential.secret.get_secret_value() if credential.secret else "",
+            tenant=tenant,
+            redirect_uri=redirect_uri,
+            allow_insecure_http=True,
+            scope=[*cls.scope, extra_scope] if extra_scope else None,
+        )
+        provider.assertion_provider = credential.assertion_provider
+        return provider
 
     async def get_discovery_document(self) -> DiscoveryDocument:
         """

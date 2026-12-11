@@ -7,6 +7,7 @@ fastapi_sso opens a bare ``httpx.AsyncClient()`` for the token exchange and the 
 ``ssl_verify``, ``SSL_VERIFY`` and ``SSL_CERT_FILE`` were ignored on every non-PKCE SSO login.
 """
 
+import asyncio
 import json
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
@@ -53,6 +54,23 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _entra_error_codes(response: httpx.Response) -> tuple[int, ...]:
+    try:
+        codes: Final = _JSON_OBJECT.validate_python(response.json()).get("error_codes")
+    except ValueError:
+        return ()
+    return tuple(code for code in codes if isinstance(code, int)) if isinstance(codes, list) else ()
+
+
+def _assertion_exchange_failed(response: httpx.Response) -> SSOLoginError:
+    verbose_proxy_logger.error(
+        "Microsoft SSO token exchange with a client assertion failed: HTTP %s, AADSTS error codes %s",
+        response.status_code,
+        _entra_error_codes(response),
+    )
+    return SSOLoginError(401, "Microsoft SSO token exchange failed")
+
+
 def _required_endpoint(endpoint: str | None, name: str) -> str:
     if endpoint is None:
         raise SSOLoginError(500, f"SSO provider has no {name}")
@@ -74,6 +92,20 @@ async def _send_or_raise(request: Awaitable[httpx.Response], endpoint: str, para
 
 class LiteLLMHttpClientSSO(SSOBase):
     """Mixin that replays fastapi_sso's login exchange on litellm's shared SSO httpx client."""
+
+    assertion_provider: Callable[[], str] | None = None
+
+    async def _client_assertion(self) -> str | None:
+        if self.assertion_provider is None:
+            return None
+        unavailable: Final = SSOLoginError(401, "Could not obtain the Microsoft SSO client assertion")
+        try:
+            assertion: Final = (await asyncio.to_thread(self.assertion_provider)).strip()
+        except Exception:  # noqa: BLE001  # provider errors may include credential details
+            raise unavailable from None
+        if not assertion:
+            raise unavailable
+        return assertion
 
     @overload
     async def process_login(
@@ -113,9 +145,19 @@ class LiteLLMHttpClientSSO(SSOBase):
         convert_response: bool = True,
     ) -> OpenID | dict[str, object] | None:  # mutable-ok: fastapi_sso returns the raw userinfo dict
         self._forget_reused_oauth_client()
+        assertion: Final = await self._client_assertion()
         token_params: Final = {
             **(params or {}),
             **_JSON_OBJECT.validate_python(self._extra_query_params),
+            **(
+                {
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": assertion,
+                    "include_client_id": True,
+                }
+                if assertion is not None
+                else {}
+            ),
             **({"code_verifier": pkce_code_verifier} if pkce_code_verifier else {}),
         }
         extra_headers: Final = _STRING_HEADERS.validate_python(
@@ -137,19 +179,26 @@ class LiteLLMHttpClientSSO(SSOBase):
                 **token_params,  # pyright: ignore[reportArgumentType]  # oauthlib stubs type the kwargs slots as str
             )
         )
+        if assertion is not None and httpx.URL(token_url).scheme != "https":
+            raise SSOLoginError(500, "Microsoft SSO client assertion requires an HTTPS token endpoint")
         client: Final = _sso_http_client()
         token_response: Final = await _send_or_raise(
             client.post(
                 token_url,
                 headers={**token_headers, **extra_headers},
                 content=body,
-                auth=httpx.BasicAuth(self.client_id, self.client_secret),
+                auth=httpx.BasicAuth(self.client_id, self.client_secret) if assertion is None else httpx.Auth(),
+                follow_redirects=client.follow_redirects if assertion is None else False,
                 timeout=_IDP_REQUEST_TIMEOUT_SECONDS,
             ),
             endpoint=token_url,
             param="token_exchange",
         )
+        if assertion is not None and not token_response.is_success:
+            raise _assertion_exchange_failed(token_response)
         token_content: Final = _JSON_OBJECT.validate_python(token_response.json())
+        if assertion is not None and "error" in token_content:
+            raise _assertion_exchange_failed(token_response)
         self._refresh_token = _optional_str(token_content.get("refresh_token"))
         self._id_token = _optional_str(token_content.get("id_token"))
         self.oauth_client.parse_request_body_response(json.dumps(token_content))

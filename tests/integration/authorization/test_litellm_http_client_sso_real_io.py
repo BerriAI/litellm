@@ -8,14 +8,17 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Final
+from urllib.parse import parse_qs, urlsplit
 
+import jwt
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from fastapi import Request
-from fastapi_sso.sso.base import DiscoveryDocument, OpenID, SSOBase
+from fastapi_sso.sso.base import DiscoveryDocument, OpenID, SSOBase, SSOLoginError
+from time_machine import TimeMachineFixture
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
@@ -28,6 +31,8 @@ from litellm.proxy.management_endpoints.sso import (
     LiteLLMGoogleSSO,
     create_generic_sso_provider,
 )
+from litellm.proxy.management_endpoints.types import CustomOpenID
+from litellm.proxy.management_endpoints.ui_sso import MicrosoftSSOHandler, SSOAuthenticationHandler
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
 _ACCESS_TOKEN: Final = "idp-access-token"
@@ -83,9 +88,9 @@ def self_signed_idp(tmp_path: Path) -> Iterator[_SelfSignedIdP]:
     idp = _SelfSignedIdP(base_url="")
 
     class Handler(BaseHTTPRequestHandler):
-        def _reply(self, body: Mapping[str, object]) -> None:
+        def _reply(self, body: Mapping[str, object], status: int = 200) -> None:
             data = json.dumps(body).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -94,10 +99,39 @@ def self_signed_idp(tmp_path: Path) -> Iterator[_SelfSignedIdP]:
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
             idp.requests.append(("POST", self.path, {k.lower(): v for k, v in self.headers.items()}, body))
-            self._reply({"access_token": _ACCESS_TOKEN, "token_type": "Bearer", "expires_in": 3600})
+            form: Final = parse_qs(body)
+            if form.get("code") in (["rejected-401"], ["rejected-200"]):
+                status: Final = 401 if form["code"] == ["rejected-401"] else 200
+                self._reply({"error": "invalid_client", "error_description": form["client_assertion"][0]}, status)
+                return
+            self._reply(
+                {
+                    "access_token": _ACCESS_TOKEN,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "id_token": jwt.encode(
+                        {"roles": ["internal_user_viewer"]}, "local-signing-key" * 2, algorithm="HS256"
+                    ),
+                }
+            )
 
         def do_GET(self) -> None:
             idp.requests.append(("GET", self.path, {k.lower(): v for k, v in self.headers.items()}, ""))
+            if urlsplit(self.path).path == "/identity":
+                count: Final = sum(urlsplit(row[1]).path == "/identity" for row in idp.requests)
+                expires: Final = int(datetime.datetime.now(datetime.UTC).timestamp()) + 3600
+                self._reply(
+                    {
+                        "access_token": f"managed-{count}",
+                        "expires_on": str(expires),
+                        "token_type": "Bearer",
+                        "resource": "api://AzureADTokenExchange",
+                    }
+                )
+                return
+            if self.path == "/me/memberOf":
+                self._reply({"value": [{"id": "team-example"}]})
+                return
             if self.path == "/discovery":
                 self._reply(
                     {
@@ -219,6 +253,9 @@ async def test_login_honours_litellm_ssl_verify_against_self_signed_idp(
     assert len(token_requests) == 1
     assert "code=code-9445" in token_requests[0]
     assert "grant_type=authorization_code" in token_requests[0]
+    assert next(
+        headers["authorization"] for _, path, headers, _ in self_signed_idp.requests if path == "/token"
+    ).startswith("Basic ")
     userinfo_headers = [headers for _method, path, headers, _body in self_signed_idp.requests if path == "/userinfo"]
     assert len(userinfo_headers) == 1
     assert userinfo_headers[0]["authorization"] == f"Bearer {_ACCESS_TOKEN}"
@@ -261,3 +298,99 @@ async def test_untrusted_idp_certificate_fails_closed_naming_the_token_endpoint(
     assert "certificate" in exc_info.value.message.lower()
     assert self_signed_idp.requests == []
     await get_async_httpx_client(llm_provider=httpxSpecialProvider.SSO_HANDLER).client.aclose()
+
+
+@pytest.mark.parametrize("source", ["projected_token", "managed_identity"])
+@pytest.mark.asyncio
+async def test_microsoft_federated_ui_sign_in(
+    source: str,
+    self_signed_idp: _SelfSignedIdP,
+    fresh_sso_http_client: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    time_machine: TimeMachineFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "ssl_verify", False)
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", source)
+    monkeypatch.setenv("MICROSOFT_TENANT", "test-tenant")
+    monkeypatch.setenv("MICROSOFT_AUTHORIZATION_ENDPOINT", self_signed_idp.base_url + "/authorize")
+    monkeypatch.setenv("MICROSOFT_TOKEN_ENDPOINT", self_signed_idp.base_url + "/token")
+    monkeypatch.setenv("MICROSOFT_USERINFO_ENDPOINT", self_signed_idp.base_url + "/userinfo")
+    monkeypatch.setenv("MICROSOFT_GRAPH_ENDPOINT", self_signed_idp.base_url)
+    token_file: Final = tmp_path / "assertion"
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+    identity_id: Final = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setenv("MICROSOFT_MANAGED_IDENTITY_CLIENT_ID", identity_id)
+    monkeypatch.setenv("IDENTITY_ENDPOINT", self_signed_idp.base_url + "/identity")
+    monkeypatch.setenv("IDENTITY_HEADER", "local-identity")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "cert.pem"))
+    callback: Final = "https://proxy.example.com/sso/callback"
+
+    async def no_refresh() -> bool:
+        return False
+
+    time_machine.move_to(datetime.datetime.now(datetime.UTC))
+    for number in (1, 2):
+        time_machine.shift(datetime.timedelta(hours=2))
+        projected: Final = f"projected-{number}"
+        token_file.write_text(projected)
+        redirect: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+            callback, microsoft_client_id="litellm-ui", retention_enabled=no_refresh
+        )
+        assert redirect is not None
+        assert "client_assertion" not in redirect.headers["location"]
+        result, _ = await MicrosoftSSOHandler.get_microsoft_callback_response(
+            _callback_request(f"code-{number}"), "litellm-ui", callback
+        )
+        assert isinstance(result, CustomOpenID)
+        assert result.email == _USERINFO["mail"]
+        assert result.team_ids == ["team-example"]
+        assert result.user_role == "internal_user_viewer"
+        _, _, headers, body = next(row for row in reversed(self_signed_idp.requests) if row[1] == "/token")
+        assert "authorization" not in headers
+        assert parse_qs(body) == {
+            "grant_type": ["authorization_code"],
+            "code": [f"code-{number}"],
+            "redirect_uri": [callback],
+            "client_id": ["litellm-ui"],
+            "client_assertion_type": ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"],
+            "client_assertion": [projected if source == "projected_token" else f"managed-{number}"],
+        }
+    rejected_code: Final = "rejected-401" if source == "projected_token" else "rejected-200"
+    with pytest.raises(SSOLoginError) as rejected:
+        await MicrosoftSSOHandler.get_microsoft_callback_response(
+            _callback_request(rejected_code), "litellm-ui", callback
+        )
+    assert rejected.value.status_code == 401
+    assert rejected.value.detail == "Microsoft SSO token exchange failed"
+    assert not any("client_assertion" in row[1] for row in self_signed_idp.requests)
+    identity_calls: Final = tuple(
+        urlsplit(row[1]) for row in self_signed_idp.requests if row[1].startswith("/identity")
+    )
+    if source == "managed_identity":
+        assert identity_calls
+        assert all(parse_qs(url.query)["resource"] == ["api://AzureADTokenExchange"] for url in identity_calls)
+        assert all(parse_qs(url.query)["client_id"] == [identity_id] for url in identity_calls)
+    else:
+        assert not identity_calls
+    await get_async_httpx_client(llm_provider=httpxSpecialProvider.SSO_HANDLER).client.aclose()
+
+
+@pytest.mark.parametrize("token", [b"", b"\xff"])
+@pytest.mark.asyncio
+async def test_microsoft_sign_in_rejects_an_unusable_projection_before_contacting_entra(
+    token: bytes, self_signed_idp: _SelfSignedIdP, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token_file: Final = tmp_path / "assertion"
+    token_file.write_bytes(token)
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "projected_token")
+    monkeypatch.setenv("MICROSOFT_TENANT", "test-tenant")
+    monkeypatch.setenv("MICROSOFT_TOKEN_ENDPOINT", self_signed_idp.base_url + "/token")
+    with pytest.raises(SSOLoginError) as rejected:
+        await MicrosoftSSOHandler.get_microsoft_callback_response(
+            _callback_request(), "litellm-ui", "https://proxy.example.com/sso/callback"
+        )
+    assert rejected.value.status_code == 401
+    assert self_signed_idp.requests == []
