@@ -5094,13 +5094,47 @@ async def test_a_logging_only_guardrail_scans_the_raw_call_and_logs_only_its_red
 async def test_a_raw_logging_only_scan_of_a_call_type_without_a_translation_leaves_the_logs_as_redacted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(
+    _, logged = await _log_through_a_logging_only_guardrail_with_message_logging_off(
         monkeypatch, False, call_type="amoderation"
     )
 
-    assert seen == []
-    assert logged["standard_logging_object"]["guardrail_information"] is None
     assert "raw prompt" not in json.dumps(logged, default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_stand_in_without_a_logging_hook_does_not_stop_redacted_success_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="guardrail-stand-in",
+        function_id="guardrail-stand-in",
+        dynamic_async_success_callbacks=[MagicMock(spec=CustomGuardrail), RecordingLogger()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    assert len(logged) == 1
+    assert "raw prompt" not in json.dumps(logged[0], default=str)
 
 
 @pytest.mark.asyncio

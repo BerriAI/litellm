@@ -1051,7 +1051,10 @@ class _LogHookRun:
 
 
 def _scans_with_generic_logging_hook(guardrail: CustomGuardrail) -> bool:
-    return next(owner for owner in type(guardrail).__mro__ if "async_logging_hook" in vars(owner)) is CustomGuardrail
+    return (
+        next((owner for owner in type(guardrail).__mro__ if "async_logging_hook" in vars(owner)), None)
+        is CustomGuardrail
+    )
 
 
 @dataclass(slots=True, eq=False)
