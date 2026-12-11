@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.decisions import DecisionsResponse
 from litellm.types.integrations.langfuse import *
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
@@ -68,6 +69,20 @@ _REDACTED_PROXY_HEADERS: Final[frozenset[str]] = frozenset({"authorization", "co
 def _object_mapping(value: object) -> Mapping[str, object] | None:
     """Return ``value`` as an opaque mapping when it is a dict."""
     return value if isinstance(value, dict) else None
+
+
+def _get_field(obj: object, key: str, default: object = None) -> object:
+    """Read ``key`` from a mapping-like object, falling back to attribute access.
+
+    Decision routes (``/v1/systemone``, ``/v1/decisions``) hand callbacks pydantic
+    ``DecisionsResponse``/``DecisionsUsage`` payloads: their fields are attributes
+    rather than a ``.get`` mapping method, so dict-style access raises
+    ``AttributeError`` and the Langfuse trace is silently dropped.
+    """
+    getter: Final = getattr(obj, "get", None)
+    if callable(getter):
+        return getter(key, default)
+    return getattr(obj, key, default)
 
 
 class _DumpsToMapping(Protocol):
@@ -215,7 +230,7 @@ def _extract_cache_read_input_tokens(usage_obj: _UsageObject) -> int:
     Returns:
         int: Number of cached tokens read, defaults to 0
     """
-    cache_read_input_tokens = usage_obj.get("cache_read_input_tokens") or 0
+    cache_read_input_tokens = _get_field(usage_obj, "cache_read_input_tokens") or 0
 
     # Check prompt_tokens_details.cached_tokens (used by Gemini and other providers)
     if hasattr(usage_obj, "prompt_tokens_details"):
@@ -226,6 +241,25 @@ def _extract_cache_read_input_tokens(usage_obj: _UsageObject) -> int:
                 cache_read_input_tokens = cached_tokens
 
     return cache_read_input_tokens
+
+
+def _usage_token_counts(usage_obj: object) -> tuple[int, int, int]:
+    """Resolve (prompt, completion, total) token counts from a usage object.
+
+    Chat/responses payloads expose ``prompt_tokens``/``completion_tokens``/``total_tokens``;
+    decision payloads (``DecisionsUsage``) expose ``input_tokens``/``output_tokens`` instead.
+    Read both shapes so decision calls report real usage instead of zeros.
+    """
+    prompt_tokens: Final = (
+        getattr(usage_obj, "prompt_tokens", None) or getattr(usage_obj, "input_tokens", None) or 0
+    )
+    completion_tokens: Final = (
+        getattr(usage_obj, "completion_tokens", None) or getattr(usage_obj, "output_tokens", None) or 0
+    )
+    total_tokens: Final = (
+        getattr(usage_obj, "total_tokens", None) or ((prompt_tokens or 0) + (completion_tokens or 0)) or 0
+    )
+    return prompt_tokens, completion_tokens, total_tokens
 
 
 def _logging_id(start_time: datetime | None, response_obj: object) -> str | None:
@@ -615,7 +649,8 @@ class LangFuseLogger:
         | TranscriptionResponse
         | RerankResponse
         | HttpxBinaryResponseContent
-        | ResponsesAPIResponse,
+        | ResponsesAPIResponse
+        | DecisionsResponse,
         prompt: Mapping[str, object],
         level: str,
         status_message: str | None,
@@ -665,6 +700,13 @@ class LangFuseLogger:
         elif response_obj is not None and isinstance(response_obj, litellm.ResponsesAPIResponse):
             input = prompt
             output = self._get_responses_api_content_for_langfuse(response_obj)
+        elif (
+            kwargs.get("call_type") is not None
+            and kwargs.get("call_type") in ("asystemone", "adecisions", "systemone", "decisions")
+            and response_obj is not None
+        ):
+            input = prompt
+            output = self._get_decisions_content_for_langfuse(response_obj)
         elif (
             kwargs.get("call_type") is not None
             and kwargs.get("call_type") == "_arealtime"
@@ -898,7 +940,7 @@ class LangFuseLogger:
             usage = None
             usage_details = None
             if response_obj is not None:
-                if hasattr(response_obj, "id") and response_obj.get("id", None) is not None:
+                if hasattr(response_obj, "id") and _get_field(response_obj, "id") is not None:
                     generation_id = _logging_id(start_time, response_obj)
                 _raw_usage_obj: Final[_UsageObject | None] = getattr(response_obj, "usage", None)
                 _usage_obj: Final = _chat_usage(_raw_usage_obj)
@@ -906,11 +948,9 @@ class LangFuseLogger:
                 if _usage_obj:
                     # Safely get usage values, defaulting None to 0 for Langfuse compatibility.
                     # Some providers may return null for token counts.
-                    prompt_tokens: Final = getattr(_usage_obj, "prompt_tokens", None) or 0
-                    completion_tokens: Final = getattr(_usage_obj, "completion_tokens", None) or 0
-                    total_tokens: Final = getattr(_usage_obj, "total_tokens", None) or 0
+                    prompt_tokens, completion_tokens, total_tokens = _usage_token_counts(_usage_obj)
 
-                    cache_creation_input_tokens: Final = _usage_obj.get("cache_creation_input_tokens") or 0
+                    cache_creation_input_tokens: Final = _get_field(_usage_obj, "cache_creation_input_tokens") or 0
                     cache_read_input_tokens: Final = _extract_cache_read_input_tokens(_usage_obj)
 
                     usage = {
@@ -1081,6 +1121,22 @@ class LangFuseLogger:
             return response_obj.output
         else:
             return None
+
+    @staticmethod
+    def _get_decisions_content_for_langfuse(
+        response_obj: object,
+    ) -> Mapping[str, object] | None:
+        """
+        Get the decision answers for Langfuse logging
+        """
+        answers: object = _get_field(response_obj, "answers")
+        if not isinstance(answers, Mapping):
+            return None
+        content: dict[str, object] = {}
+        for question_name, answer in answers.items():
+            model_dump: Callable[[], Mapping[str, object]] | None = getattr(answer, "model_dump", None)
+            content[question_name] = model_dump() if callable(model_dump) else answer
+        return content
 
     @staticmethod
     def _get_langfuse_tags(
