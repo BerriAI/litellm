@@ -15,12 +15,14 @@ from collections import UserDict
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from functools import reduce
+from itertools import product
 from types import SimpleNamespace
-from typing import Final, Literal
+from typing import Final, Literal, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException, Request, status
+from typing_extensions import ReadOnly, Unpack
 
 import litellm
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
@@ -98,9 +100,15 @@ def test_opaque_controls_reject_restrictions_nested_in_lists_and_mappings(contro
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scope,expected",
-    [("project", "model restrictions"), ("user", "model restrictions"), ("member", "model restrictions"),
-     ("missing-user", "owner"), ("missing-project", "inherited policies"), ("personal-key", "personal-key"),
-     ("member-model-budget", "model_max_budget")],
+    [
+        ("project", "model restrictions"),
+        ("user", "model restrictions"),
+        ("member", "model restrictions"),
+        ("missing-user", "owner"),
+        ("missing-project", "inherited policies"),
+        ("personal-key", "personal-key"),
+        ("member-model-budget", "model_max_budget"),
+    ],
 )
 async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
     monkeypatch: pytest.MonkeyPatch, scope: str, expected: str
@@ -128,8 +136,10 @@ async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
         else None
     )
     user: Final = LiteLLM_UserTable(
-        user_id="opaque-user", models=["scoped-model"] if scope == "user" else [],
-        teams=["restricted-owner-team"] if scope == "personal-key" else [], user_role=LitellmUserRoles.PROXY_ADMIN
+        user_id="opaque-user",
+        models=["scoped-model"] if scope == "user" else [],
+        teams=["restricted-owner-team"] if scope == "personal-key" else [],
+        user_role=LitellmUserRoles.PROXY_ADMIN,
     )
     identity: Final = UserAPIKeyAuth(
         user_id="opaque-user" if scope in {"member", "missing-user", "personal-key"} else None,
@@ -159,17 +169,27 @@ async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", [
-    "owner-budget", "customer-model", "customer-tokens", "customer-budget",
-    "customer_org_id", "customer_team_id", "customer_member_id", "resolved-customer-model",
-])
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "owner-budget",
+        "customer-model",
+        "customer-tokens",
+        "customer-budget",
+        "customer_org_id",
+        "customer_team_id",
+        "customer_member_id",
+        "resolved-customer-model",
+    ],
+)
 async def test_opaque_admission_checks_tuple_backed_inherited_controls(scope: str) -> None:
     from litellm.models.budget import BudgetLimit
     from litellm.models.team import BudgetLimitEntry
     from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 
     customer_scope: Final = CustomerScopeAuth(
-        key="customer_org", entity_id="restricted-customer",
+        key="customer_org",
+        entity_id="restricted-customer",
         allowed_models=("restricted-model",) if scope == "customer-model" else None,
         tpm_limit=1000 if scope == "customer-tokens" else None,
         budget_limits=(BudgetLimit(budget_duration="1mo", max_budget=10),) if scope == "customer-budget" else (),
@@ -179,15 +199,23 @@ async def test_opaque_admission_checks_tuple_backed_inherited_controls(scope: st
         metadata={scope: "bound-customer"} if scope.endswith("_id") else {},
     ).with_customer_model_scopes((("restricted-model",),) if scope == "resolved-customer-model" else ())
     user: Final = LiteLLM_UserTable(
-        user_id="restricted-owner", user_role=LitellmUserRoles.PROXY_ADMIN,
+        user_id="restricted-owner",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
         budget_limits=(BudgetLimitEntry(budget_duration="1d", max_budget=10),) if scope == "owner-budget" else None,
     )
     route: Final = "/cursor-cli/agent.v1.AgentService/RunSSE"
     with pytest.raises(HTTPException) as denied:
         await common_checks(
-            request_body={}, team_object=None, user_object=user, end_user_object=None,
-            global_proxy_spend=None, general_settings={}, route=route, llm_router=None,
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()), valid_token=identity,
+            request_body={},
+            team_object=None,
+            user_object=user,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=None,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=identity,
             request=Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}),
             skip_budget_checks=True,
         )
@@ -2724,10 +2752,7 @@ async def test_bulk_eviction_clears_this_worker_before_waiting_on_a_wedged_broad
     handle: Final = _GatedChannel()
     _install_channel(monkeypatch, handle)
     cache: Final = UserApiKeyCache(max_size_in_memory=2_000)
-    hashed_tokens: Final = tuple(
-        hashlib.sha256(f"token-{index}".encode()).hexdigest()
-        for index in range(600)
-    )
+    hashed_tokens: Final = tuple(hashlib.sha256(f"token-{index}".encode()).hexdigest() for index in range(600))
     for hashed_token in hashed_tokens:
         cache.set_local(AuthObject.virtual_key(hashed_token), {"token": hashed_token}, None)
     seeded: Final = tuple(
@@ -2738,9 +2763,7 @@ async def test_bulk_eviction_clears_this_worker_before_waiting_on_a_wedged_broad
         delete_cache_key_objects(hashed_tokens=hashed_tokens, user_api_key_cache=cache, proxy_logging_obj=None)
     )
     await asyncio.sleep(0.05)
-    still_cached: Final = tuple(
-        token for token in seeded if cache.get_local(AuthObject.virtual_key(token)) is not None
-    )
+    still_cached: Final = tuple(token for token in seeded if cache.get_local(AuthObject.virtual_key(token)) is not None)
     handle.release.set()
     await eviction
 
@@ -2783,10 +2806,7 @@ async def test_bulk_eviction_clears_the_redis_copies_before_waiting_on_a_wedged_
 ) -> None:
     handle: Final = _GatedChannel()
     _install_channel(monkeypatch, handle)
-    hashed_tokens: Final = tuple(
-        hashlib.sha256(f"token-{index}".encode()).hexdigest()
-        for index in range(600)
-    )
+    hashed_tokens: Final = tuple(hashlib.sha256(f"token-{index}".encode()).hexdigest() for index in range(600))
     cache, redis = shared_cache(FakeAuthCache(redis={token: {"token": token} for token in hashed_tokens}))
     for hashed_token in hashed_tokens:
         cache.set_local(AuthObject.virtual_key(hashed_token), {"token": hashed_token}, None)
@@ -2796,9 +2816,7 @@ async def test_bulk_eviction_clears_the_redis_copies_before_waiting_on_a_wedged_
     )
     await asyncio.sleep(0.05)
     refilled: Final = [
-        token
-        for token in hashed_tokens
-        if await cache.async_get_cache(key=AuthObject.virtual_key(token)) is not None
+        token for token in hashed_tokens if await cache.async_get_cache(key=AuthObject.virtual_key(token)) is not None
     ]
     handle.release.set()
     await eviction
@@ -2905,3 +2923,428 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+def _advisor_router(kind: str) -> litellm.Router | None:
+    def entry(name: str, model: str, **model_info: list[str]) -> dict[str, object]:
+        return {"model_name": name, "litellm_params": {"model": model, "api_key": "k"}, "model_info": model_info}
+
+    groups: Final = {
+        "default": [entry("premium-advisor", "anthropic/executor-large", access_groups=["premium-group"])],
+        "wildcard": [
+            entry("premium-advisor", "anthropic/executor-large", access_groups=["premium-group"]),
+            entry("anthropic/*", "anthropic/*"),
+        ],
+        "catch-all": [
+            entry("catch-all", "*"),
+        ],
+        "named_like_group": [
+            entry("public-advisor", "anthropic/claude-sonnet-4-6"),
+            entry("claude-sonnet-4-6", "anthropic/executor-large"),
+        ],
+        "other_provider": [entry("openai/*", "openai/*")],
+        "nested_provider": [entry("openrouter-sonnet", "openrouter/anthropic/claude-sonnet-4.6")],
+        "unprefixed_custom_provider": [
+            {
+                "model_name": "premium-advisor",
+                "litellm_params": {"model": "executor-large", "custom_llm_provider": "anthropic", "api_key": "k"},
+                "model_info": {},
+            }
+        ],
+        "custom_provider_override": [
+            {
+                "model_name": "openrouter-override",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-6",
+                    "custom_llm_provider": "openrouter",
+                    "api_key": "k",
+                },
+                "model_info": {},
+            },
+            {
+                "model_name": "custom-openai-override",
+                "litellm_params": {
+                    "model": "claude-opus-4-6",
+                    "custom_llm_provider": "custom_openai",
+                    "api_key": "k",
+                },
+                "model_info": {},
+            },
+        ],
+        "openai_concrete": [entry("openai-advisor", "openai/gpt-4o")],
+        "router_alias": [entry("premium-advisor", "anthropic/executor-large")],
+    }
+    if kind == "none":
+        return None
+    extra: Final[dict[str, object]] = (
+        {"model_group_alias": {"premium-advisor": "cheap-executor"}} if kind == "router_alias" else {}
+    )
+    return litellm.Router(model_list=[entry("cheap-executor", "anthropic/executor-small"), *groups[kind]], **extra)
+
+
+def _advisor_tool(model: object) -> dict[str, object]:
+    from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
+
+    return {"type": ANTHROPIC_ADVISOR_TOOL_TYPE, "name": "advisor", **({} if model is None else {"model": model})}
+
+
+def _agent_key(models: Sequence[str]) -> UserAPIKeyAuth:
+    from litellm.types.agents import AgentResponse
+
+    return UserAPIKeyAuth.model_construct(
+        token="test-token",
+        models=[],
+        managed_agent_policy=AgentResponse(
+            agent_id="managed", agent_name="Managed", agent_card_params={}, object_permission={"models": models}
+        ),
+    )
+
+
+def _key(*models: str, team_id: str | None = None, team_models: Sequence[str] = ()) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(token="test-token", models=list(models), team_id=team_id, team_models=list(team_models))
+
+
+class _AdvisorSpec(TypedDict, total=False):
+    route: ReadOnly[str]
+    router: ReadOnly[str]
+    user: ReadOnly[LiteLLM_UserTable]
+    end_user: ReadOnly[LiteLLM_EndUserTable]
+    general_settings: ReadOnly[dict[str, object]]
+    denied: ReadOnly[str]
+
+
+_ADVISOR_TOOLS: Final = object()
+
+
+def _case(
+    case_id: str,
+    key: UserAPIKeyAuth,
+    advisor: object = "premium-advisor",
+    tools: object = _ADVISOR_TOOLS,
+    **spec: Unpack[_AdvisorSpec],
+) -> object:
+    return pytest.param(key, [_advisor_tool(advisor)] if tools is _ADVISOR_TOOLS else tools, spec, id=case_id)
+
+
+_ROUTES: Final = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
+_PROVIDER_IDS: Final = ("executor-large", "anthropic/executor-large")
+_KEY_DENIED: Final = "key_model_access_denied"
+_TEAM_DENIED: Final = "team_model_access_denied"
+_USER: Final = LiteLLM_UserTable(user_id="u", models=["cheap-executor"])
+_CUSTOMER: Final = LiteLLM_EndUserTable(user_id="cust-1", models=["cheap-executor"], blocked=False)
+_OPT_OUT: Final[dict[str, object]] = {"check_advisor_tool_model": False}
+_ADVISOR_CASES: Final = [
+    *(
+        _case(f"key-omits-{m}-{r}", _key("cheap-executor"), m, route=r, denied=_KEY_DENIED)
+        for m, r in product(("premium-advisor", *_PROVIDER_IDS), _ROUTES)
+    ),
+    _case(
+        "among-other-tools",
+        _key("cheap-executor"),
+        tools=[{"name": "lookup", "input_schema": {"type": "object"}}, _advisor_tool("premium-advisor")],
+        denied=_KEY_DENIED,
+    ),
+    _case("team-omits", _key(team_id="advisor-team", team_models=["cheap-executor"]), denied=_TEAM_DENIED),
+    _case(
+        "all-team-models-team-omits",
+        _key("all-team-models", team_id="advisor-team", team_models=["cheap-executor"]),
+        denied=_TEAM_DENIED,
+    ),
+    *(
+        _case(f"no-wildcard-grant-{m}", _key("cheap-executor"), m, router="wildcard", denied=_KEY_DENIED)
+        for m in (*_PROVIDER_IDS, "executor-unlisted")
+    ),
+    _case("user-models-omit", _key(), user=_USER, denied="403"),
+    _case("customer-models-omit", _key(), end_user=_CUSTOMER, denied="403"),
+    _case("agent-models-omit", _agent_key(["cheap-executor"]), denied="403"),
+    _case(
+        "named-like-another-group",
+        _key("cheap-executor", "public-advisor"),
+        "claude-sonnet-4-6",
+        router="named_like_group",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "other-provider-wildcard",
+        _key("cheap-executor", "openai/*"),
+        "claude-opus-4-8",
+        router="other_provider",
+        denied=_KEY_DENIED,
+    ),
+    _case("no-router", _key("cheap-executor"), router="none", denied=_KEY_DENIED),
+    _case(
+        "nested-provider-does-not-match-inner-provider",
+        _key("cheap-executor", "openrouter-sonnet"),
+        "anthropic/claude-sonnet-4.6",
+        router="nested_provider",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "anthropic-wildcard-rejects-openai-bare-model",
+        _key("cheap-executor", "anthropic/*"),
+        "gpt-4o",
+        router="wildcard",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "key-alias-does-not-bypass-advisor-check",
+        UserAPIKeyAuth(
+            token="test-token",
+            models=["cheap-executor"],
+            aliases={"premium-advisor": "cheap-executor"},
+        ),
+        "premium-advisor",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "team-alias-does-not-bypass-advisor-check",
+        UserAPIKeyAuth(
+            token="test-token",
+            models=["cheap-executor"],
+            team_model_aliases={"premium-advisor": "cheap-executor"},
+        ),
+        "premium-advisor",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "star-slash-star-wildcard-deployment-does-not-authorize-advisor-model",
+        UserAPIKeyAuth(token="test-token", models=["catch-all"]),
+        "anthropic/claude-opus-4-6",
+        router="catch-all",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "opt-out-needs-boolean-false",
+        _key("cheap-executor"),
+        general_settings={"check_advisor_tool_model": "false"},
+        denied=_KEY_DENIED,
+    ),
+    *(
+        _case(f"{name}-{r}", _key(*models), route=r)
+        for (name, models), r in product(
+            (
+                ("named", ("cheap-executor", "premium-advisor")),
+                ("access-group", ("cheap-executor", "premium-group")),
+                ("unrestricted", ()),
+                ("all-proxy-models", ("all-proxy-models",)),
+            ),
+            _ROUTES,
+        )
+    ),
+    *(
+        _case(f"provider-id-{group}-{m}", _key("cheap-executor", group), m)
+        for group, m in product(("premium-advisor", "premium-group"), _PROVIDER_IDS)
+    ),
+    *(
+        _case(f"team-lists-{m}", _key("all-team-models", team_id="advisor-team", team_models=["premium-advisor"]), m)
+        for m in ("premium-advisor", *_PROVIDER_IDS)
+    ),
+    *(
+        _case(f"wildcard-grant-{m}", _key("cheap-executor", "anthropic/*"), m, router="wildcard")
+        for m in (*_PROVIDER_IDS, "executor-unlisted")
+    ),
+    _case("unrestricted-unknown-advisor", _key(), "model-the-router-lacks"),
+    *(
+        _case(f"no-readable-advisor-{name}", _key("cheap-executor"), tools=tools)
+        for name, tools in (
+            ("none", None),
+            ("empty", []),
+            ("string", "advisor"),
+            ("string-entry", ["advisor"]),
+            ("function-tool", [{"type": "function", "function": {"name": "f"}, "model": "premium-advisor"}]),
+            ("other-tool", [{"type": "web_search_20250305", "name": "web_search", "model": "premium-advisor"}]),
+            ("advisor-without-model", [_advisor_tool(None)]),
+            ("advisor-list-model", [_advisor_tool(["premium-advisor"])]),
+        )
+    ),
+    _case(
+        "router-model-group-alias-does-not-bypass-advisor-check",
+        _key("cheap-executor"),
+        "premium-advisor",
+        router="router_alias",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "concrete-group-allowed-even-when-wildcard-group-exists",
+        _key("cheap-executor", "premium-advisor"),
+        "anthropic/executor-large",
+        router="wildcard",
+    ),
+    _case(
+        "unprefixed-deployment-with-custom-provider-matches-provider-id",
+        _key("cheap-executor", "premium-advisor"),
+        "anthropic/executor-large",
+        router="unprefixed_custom_provider",
+    ),
+    _case(
+        "custom-provider-override-blocks-slashed-anthropic-advisor",
+        _key("cheap-executor", "openrouter-override"),
+        "anthropic/claude-sonnet-4-6",
+        router="custom_provider_override",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "custom-provider-override-allows-matching-custom-provider-advisor",
+        _key("cheap-executor", "openrouter-override"),
+        "openrouter/anthropic/claude-sonnet-4-6",
+        router="custom_provider_override",
+    ),
+    _case(
+        "custom-provider-override-blocks-bare-claude-advisor",
+        _key("cheap-executor", "custom-openai-override"),
+        "claude-opus-4-6",
+        router="custom_provider_override",
+        denied=_KEY_DENIED,
+    ),
+    _case(
+        "bare-non-anthropic-advisor-matches-inferred-provider-deployment",
+        _key("cheap-executor", "openai-advisor"),
+        "gpt-4o",
+        router="openai_concrete",
+    ),
+    _case("opt-out-key", _key("cheap-executor"), general_settings=_OPT_OUT),
+    _case("opt-out-team", _key(team_id="advisor-team", team_models=["cheap-executor"]), general_settings=_OPT_OUT),
+    _case("opt-out-user", _key(), user=_USER, general_settings=_OPT_OUT),
+    _case("opt-out-customer", _key(), end_user=_CUSTOMER, general_settings=_OPT_OUT),
+    _case("opt-out-agent", _agent_key(["cheap-executor"]), general_settings=_OPT_OUT),
+]
+
+
+@pytest.mark.parametrize("key, tools, spec", _ADVISOR_CASES)
+@pytest.mark.asyncio
+async def test_the_advisor_tool_model_gets_the_request_model_checks(
+    monkeypatch: pytest.MonkeyPatch, key: UserAPIKeyAuth, tools: object, spec: _AdvisorSpec
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    route: Final = spec.get("route", "/v1/messages")
+    request_body: Final = {"model": "cheap-executor", "messages": [{"role": "user", "content": "hi"}], "tools": tools}
+    sent: Final = deepcopy(request_body)
+    llm_router: Final = _advisor_router(spec.get("router", "default"))
+    check: Final = common_checks(
+        request_body=request_body,
+        team_object=None,
+        user_object=spec.get("user"),
+        end_user_object=spec.get("end_user"),
+        global_proxy_spend=None,
+        general_settings=spec.get("general_settings", {}),
+        route=route,
+        llm_router=llm_router,
+        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        valid_token=key,
+        request=Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}),
+        skip_budget_checks=True,
+    )
+
+    if "denied" not in spec:
+        assert await check is True
+    else:
+        with pytest.raises(ProxyException) as refused:
+            await check
+        assert refused.value.code == str(status.HTTP_403_FORBIDDEN)
+        assert spec["denied"] in ("403", refused.value.type)
+    assert request_body == sent
+
+
+@pytest.mark.asyncio
+async def test_global_model_alias_map_does_not_bypass_advisor_tool_model_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(litellm, "model_alias_map", {"premium-advisor": "cheap-executor"})
+    request_body: Final = {
+        "model": "cheap-executor",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_advisor_tool("premium-advisor")],
+    }
+    with pytest.raises(ProxyException) as refused:
+        await common_checks(
+            request_body=request_body,
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=_advisor_router("default"),
+            proxy_logging_obj=MagicMock(spec=ProxyLogging),
+            valid_token=_key("cheap-executor"),
+            request=Request(
+                {"type": "http", "method": "POST", "path": "/v1/messages", "headers": [], "query_string": b""}
+            ),
+            skip_budget_checks=True,
+        )
+    assert refused.value.code == str(status.HTTP_403_FORBIDDEN)
+    assert refused.value.type == _KEY_DENIED
+
+
+@pytest.mark.asyncio
+async def test_advisor_model_allowed_when_key_names_serving_group_and_customer_names_upstream_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    end_user: Final = LiteLLM_EndUserTable(
+        user_id="customer-1",
+        blocked=False,
+        models=["cheap-executor", "anthropic/executor-large"],
+    )
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user("customer-1"), value=end_user)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock(spec=PrismaClient))
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    request_body: Final = {
+        "model": "cheap-executor",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_advisor_tool("anthropic/executor-large")],
+    }
+    assert (
+        await common_checks(
+            request_body=request_body,
+            team_object=None,
+            user_object=None,
+            end_user_object=end_user,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=_advisor_router("default"),
+            proxy_logging_obj=MagicMock(spec=ProxyLogging),
+            valid_token=_key("cheap-executor", "premium-advisor").model_copy(update={"end_user_id": "customer-1"}),
+            request=Request(
+                {"type": "http", "method": "POST", "path": "/v1/messages", "headers": [], "query_string": b""}
+            ),
+            skip_budget_checks=True,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_advisor_model_excessive_distinct_models_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    request_body: Final = {
+        "model": "cheap-executor",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_advisor_tool(f"anthropic/advisor-{index}") for index in range(33)],
+    }
+    with pytest.raises(ProxyException) as exc_info:
+        await common_checks(
+            request_body=request_body,
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=_advisor_router("default"),
+            proxy_logging_obj=MagicMock(spec=ProxyLogging),
+            valid_token=_key(),
+            request=Request(
+                {"type": "http", "method": "POST", "path": "/v1/messages", "headers": [], "query_string": b""}
+            ),
+            skip_budget_checks=True,
+        )
+    assert exc_info.value.code == str(status.HTTP_400_BAD_REQUEST)
+    assert exc_info.value.type == "bad_request_error"

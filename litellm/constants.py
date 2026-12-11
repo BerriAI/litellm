@@ -2393,7 +2393,7 @@ DEFAULT_COMPETITOR_DISCOVERY_MODEL: Final = "gpt-4o-mini"
 # Advisor tool orchestration
 # Providers that support advisor_20260301 natively (no LiteLLM orchestration needed).
 # Add vertex_ai here once verified.
-ADVISOR_NATIVE_PROVIDERS: Final[frozenset] = frozenset({"anthropic"})
+ADVISOR_NATIVE_PROVIDERS: Final[frozenset[str]] = frozenset({"anthropic"})
 # Hard cap on advisor iterations per request to prevent runaway loops.
 ADVISOR_MAX_USES: Final[int] = 5
 # Generic-router call types (non chat-completion) that are safe to mirror to a
