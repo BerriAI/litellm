@@ -1900,7 +1900,11 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     """
     # Preserve status code from HTTPException (e.g. guardrail blocks)
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    raw_detail: Final = attribute_of(exc, "detail", "Error processing stream start")
+    raw_detail: Final = (
+        exc.message
+        if isinstance(exc, ProxyException) and exc.message
+        else attribute_of(exc, "detail", "Error processing stream start")
+    )
     message, structured_fields = serialize_http_exception_detail(raw_detail)
 
     existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
@@ -2021,6 +2025,87 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
     return tuple(frame.encode() for frame in _responses_error_frames(with_status))
 
 
+_GOOGLE_SSE_ERROR_STATUS: Final[Mapping[int, str]] = MappingProxyType(
+    {
+        int(HTTPStatus.BAD_REQUEST): "INVALID_ARGUMENT",
+        int(HTTPStatus.UNAUTHORIZED): "UNAUTHENTICATED",
+        int(HTTPStatus.FORBIDDEN): "PERMISSION_DENIED",
+        int(HTTPStatus.NOT_FOUND): "NOT_FOUND",
+        int(HTTPStatus.REQUEST_TIMEOUT): "DEADLINE_EXCEEDED",
+        int(HTTPStatus.TOO_MANY_REQUESTS): "RESOURCE_EXHAUSTED",
+        int(HTTPStatus.INTERNAL_SERVER_ERROR): "INTERNAL",
+        int(HTTPStatus.BAD_GATEWAY): "UNAVAILABLE",
+        int(HTTPStatus.SERVICE_UNAVAILABLE): "UNAVAILABLE",
+        int(HTTPStatus.GATEWAY_TIMEOUT): "DEADLINE_EXCEEDED",
+    }
+)
+
+_GOOGLE_ERROR_ARRAY: Final = TypeAdapter(tuple[dict[str, object], ...])
+
+
+def _google_sse_error_frame(error_status: int, message: str) -> str:
+    code: Final = error_status if 400 <= error_status < 600 else status.HTTP_500_INTERNAL_SERVER_ERROR
+    payload: Final = {
+        "error": {
+            "code": code,
+            "message": message,
+            "status": _GOOGLE_SSE_ERROR_STATUS.get(code, "INTERNAL"),
+        }
+    }
+    return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
+def _google_late_failure_frames(exc: Exception) -> tuple[str, ...]:
+    error_status, error_obj = sse_error_payload(exc)
+    return (_google_sse_error_frame(error_status, str(error_obj.get("message", ""))),)
+
+
+def _as_json_object(value: object) -> Mapping[str, object] | None:
+    try:
+        return JSON_OBJECT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _parse_google_json_object(raw_body: bytes) -> Mapping[str, object] | None:
+    if not raw_body:
+        return None
+    try:
+        return JSON_OBJECT.validate_json(raw_body)
+    except ValidationError:
+        pass
+    try:
+        items: Final = _GOOGLE_ERROR_ARRAY.validate_json(raw_body)
+    except ValidationError:
+        return None
+    if len(items) == 1 and "error" in items[0]:
+        return items[0]
+    return None
+
+
+def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
+    raw_body: Final = bytes(require_attributes(produced, _RenderedBody, "body").body)
+    status_code: Final = require_attributes(produced, _CarriesStatusCode, "status_code").status_code
+    parsed: Final = _parse_google_json_object(raw_body)
+    if parsed is not None:
+        error_field: Final = _as_json_object(parsed.get("error"))
+        if error_field is not None:
+            code: Final = error_field.get("code")
+            if isinstance(code, int) and not isinstance(code, bool) and 400 <= code < 600:
+                return (f"data: {json.dumps(parsed, default=str)}\n\n".encode(),)
+            if status_code >= 400:
+                raw_message: Final = error_field.get("message")
+                message: Final = str(raw_message) if raw_message else json.dumps(parsed, default=str)
+                return (_google_sse_error_frame(status_code, message).encode(),)
+        if status_code >= 400:
+            return (_google_sse_error_frame(status_code, json.dumps(parsed, default=str)).encode(),)
+        return (f"data: {json.dumps(parsed, default=str)}\n\n".encode(),)
+    if status_code >= 400:
+        fallback_msg: Final = raw_body.decode("utf-8", errors="replace").strip() or f"Upstream error ({status_code})"
+        return (_google_sse_error_frame(status_code, fallback_msg).encode(),)
+    return (b"data: " + (raw_body or b"{}") + b"\n\n",)
+
+
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
@@ -2028,6 +2113,7 @@ ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames
 )
+GOOGLE_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_google_late_failure_frames, body=_google_late_body_frames)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2289,6 +2375,20 @@ def _abandoned_producer_failure(produce_task: "asyncio.Future[_LateResponseT]") 
     return HTTPException(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL)
 
 
+_MAX_LATE_ERROR_STREAM_BYTES: Final = 65_536
+
+
+async def _collect_late_error_stream(produced: StreamingResponse) -> bytes:
+    collected: Final = bytearray()
+    async for chunk in produced.body_iterator:
+        raw = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+        remaining = _MAX_LATE_ERROR_STREAM_BYTES - len(collected)
+        if remaining <= 0:
+            break
+        collected.extend(raw[:remaining])
+    return bytes(collected)
+
+
 async def _relay_late_response(produced: object, framing: LateSseFraming) -> AsyncGenerator[bytes, None]:
     """Replay a Response that was built after a keepalive had already opened the wire."""
     if not isinstance(produced, StreamingResponse):
@@ -2298,7 +2398,15 @@ async def _relay_late_response(produced: object, framing: LateSseFraming) -> Asy
             yield frame
         return
 
+    is_non_sse_error_stream: Final = produced.status_code >= 400 and not (produced.media_type or "").lower().startswith(
+        "text/event-stream"
+    )
     try:
+        if is_non_sse_error_stream and framing is GOOGLE_LATE_SSE_FRAMING:
+            buffered: Final = await _collect_late_error_stream(produced)
+            for frame in framing.body(Response(content=buffered, status_code=produced.status_code)):
+                yield frame
+            return
         async for chunk in produced.body_iterator:
             yield chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
     finally:
@@ -4369,6 +4477,7 @@ class ProxyBaseLLMRequestProcessing:
         ``litellm_settings.sse_keepalive_ping_interval_seconds``.
         """
         answers_as_anthropic: Final = route_type == "anthropic_messages"
+        answers_as_google: Final = route_type == "agenerate_content_stream"
 
         async def _audit_late_failure(exc: Exception) -> HTTPException | None:
             # Once a keepalive is on the wire this can no longer raise, so the
@@ -4411,7 +4520,11 @@ class ProxyBaseLLMRequestProcessing:
             ),
             ping_interval_seconds=ttft_keepalive_interval(self.data, llm_router),
             on_late_failure=_audit_late_failure,
-            late_framing=ANTHROPIC_LATE_SSE_FRAMING if answers_as_anthropic else sse_framing.late,
+            late_framing=(
+                ANTHROPIC_LATE_SSE_FRAMING
+                if answers_as_anthropic
+                else (GOOGLE_LATE_SSE_FRAMING if answers_as_google else sse_framing.late)
+            ),
             on_passthrough_block=on_passthrough_block,
         )
 

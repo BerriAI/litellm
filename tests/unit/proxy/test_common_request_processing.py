@@ -12,7 +12,17 @@ import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -65,6 +75,7 @@ from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
 from litellm.proxy.common_request_processing import (
     ANTHROPIC_LATE_SSE_FRAMING,
+    GOOGLE_LATE_SSE_FRAMING,
     OPENAI_FIRST_CHUNK_FRAMING,
     RESPONSES_FIRST_CHUNK_FRAMING,
     RESPONSES_LATE_SSE_FRAMING,
@@ -6401,9 +6412,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
 
-        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
-            "set-by-hook"
-        ]
+        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == ["set-by-hook"]
 
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
@@ -7523,7 +7532,9 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
     upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "<API_KEY>"}
     router: Final = (
         Router(
-            model_list=[{"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}],
+            model_list=[
+                {"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}
+            ],
             cache_responses=True,
         )
         if routed
@@ -12336,7 +12347,9 @@ class TestStreamingClientDisconnectBilling:
         builder_threads: Final = queue.SimpleQueue[int]()
         build_chunks: Final = litellm.stream_chunk_builder
 
-        def threaded_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        def threaded_builder(
+            *args: object, **kwargs: object
+        ) -> object:  # kwargs-ok: spies on untyped builder signature
             builder_threads.put(threading.get_ident())
             return build_chunks(*args, **kwargs)
 
@@ -12374,7 +12387,9 @@ class TestStreamingClientDisconnectBilling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("disable_counting", (False, True))
-    async def test_disconnect_bills_partial_streamed_spend(self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool):
+    async def test_disconnect_bills_partial_streamed_spend(
+        self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool
+    ):
         monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
         recorder = _RecordingSuccessLogger()
         original_callbacks = litellm.callbacks
@@ -15668,6 +15683,246 @@ def test_ttft_keepalive_ends_a_late_responses_passthrough_block_with_the_block_r
         loop.close()
 
 
+@pytest.mark.parametrize(
+    "exc, expected_code, expected_status, expected_message",
+    [
+        (
+            ProxyException(
+                message="[Errno 104] Connection reset by peer",
+                type="internal_server_error",
+                param=None,
+                code=500,
+            ),
+            500,
+            "INTERNAL",
+            "[Errno 104] Connection reset by peer",
+        ),
+        (
+            HTTPException(status_code=429, detail="rate limited"),
+            429,
+            "RESOURCE_EXHAUSTED",
+            "rate limited",
+        ),
+    ],
+)
+def test_ttft_keepalive_ends_a_late_google_failure_with_numeric_code_and_no_done(
+    exc: Exception, expected_code: int, expected_status: str, expected_message: str
+) -> None:
+    async def slow_failure() -> Response:
+        await asyncio.sleep(0.2)
+        raise exc
+
+    async def collect_and_check() -> None:
+        response: Final = await open_sse_before_first_byte(
+            slow_failure(), ping_interval_seconds=0.05, late_framing=GOOGLE_LATE_SSE_FRAMING
+        )
+        collected: Final = await _drain(response)
+
+        assert collected[0] == TTFT_PING
+        assert all(b"[DONE]" not in chunk for chunk in collected)
+        error_frame: Final = json.loads(collected[-1].decode().removeprefix("data: ").strip())
+        assert error_frame["error"] == {
+            "code": expected_code,
+            "message": expected_message,
+            "status": expected_status,
+        }
+        assert type(error_frame["error"]["code"]) is int
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+@pytest.mark.parametrize(
+    "late_response, expected_code, expected_message",
+    [
+        (
+            Response(
+                content=json.dumps([{"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}}]),
+                status_code=429,
+                media_type="application/json",
+            ),
+            429,
+            "quota",
+        ),
+        (
+            JSONResponse(
+                status_code=503,
+                content={"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}},
+            ),
+            503,
+            "overloaded",
+        ),
+        (
+            Response(content=b"upstream unavailable", status_code=503, media_type="text/plain"),
+            503,
+            "upstream unavailable",
+        ),
+    ],
+)
+def test_ttft_keepalive_relays_a_late_google_error_body_without_done(
+    late_response: Response, expected_code: int, expected_message: str
+) -> None:
+    async def slow_error_response() -> Response:
+        await asyncio.sleep(0.2)
+        return late_response
+
+    async def collect_and_check() -> None:
+        response: Final = await open_sse_before_first_byte(
+            slow_error_response(), ping_interval_seconds=0.05, late_framing=GOOGLE_LATE_SSE_FRAMING
+        )
+        collected: Final = await _drain(response)
+
+        assert collected[0] == TTFT_PING
+        assert all(b"[DONE]" not in chunk for chunk in collected)
+        error_frame: Final = json.loads(collected[-1].decode().removeprefix("data: ").strip())
+        assert error_frame["error"]["code"] == expected_code
+        assert type(error_frame["error"]["code"]) is int
+        assert error_frame["error"]["message"] == expected_message
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+def test_ttft_keepalive_relays_a_late_google_non_sse_error_stream_as_sse_frame() -> None:
+    async def error_chunks() -> AsyncGenerator[bytes, None]:
+        yield json.dumps(
+            [{"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}]
+        ).encode()
+
+    async def slow_error_stream() -> StreamingResponse:
+        await asyncio.sleep(0.2)
+        return StreamingResponse(error_chunks(), status_code=429, media_type="application/json")
+
+    async def collect_and_check() -> None:
+        response: Final = await open_sse_before_first_byte(
+            slow_error_stream(), ping_interval_seconds=0.05, late_framing=GOOGLE_LATE_SSE_FRAMING
+        )
+        collected: Final = await _drain(response)
+
+        assert collected[0] == TTFT_PING
+        assert all(b"[DONE]" not in chunk for chunk in collected)
+        error_frame: Final = json.loads(collected[-1].decode().removeprefix("data: ").strip())
+        assert error_frame["error"] == {
+            "code": 429,
+            "message": "Quota exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+        }
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+def test_ttft_keepalive_google_endpoint_skips_done_on_late_failure() -> None:
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data={"model": "gemini-2.5-pro", "stream": True, "_litellm_skip_openai_stream_done": True}
+    )
+
+    async def slow_inner(self: ProxyBaseLLMRequestProcessing, *args: object, **kwargs: object) -> Response:
+        await asyncio.sleep(0.2)
+        raise HTTPException(status_code=503, detail="overloaded")
+
+    proxy_logging_obj: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+
+    async def collect_and_check() -> None:
+        with patch.object(litellm, "sse_keepalive_ping_interval_seconds", 0.05):
+            with patch.object(ProxyBaseLLMRequestProcessing, "_process_llm_request", slow_inner):
+                response: Final = await processor.base_process_llm_request(
+                    request=MagicMock(spec=Request),
+                    fastapi_response=Response(),
+                    user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+                    route_type="agenerate_content_stream",
+                    proxy_logging_obj=proxy_logging_obj,
+                    general_settings={},
+                    proxy_config=MagicMock(spec=ProxyConfig),
+                )
+
+        collected: Final = await _drain(response)
+        assert collected[0] == TTFT_PING
+        assert all(b"[DONE]" not in chunk for chunk in collected)
+        error_frame: Final = json.loads(collected[-1].decode().removeprefix("data: ").strip())
+        assert error_frame["error"]["code"] == 503
+        assert error_frame["error"]["status"] == "UNAVAILABLE"
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+def test_ttft_keepalive_vertex_passthrough_emits_google_sse_error() -> None:
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pte
+
+    route_path: Final = "/vertex_ai/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent"
+    endpoint_func: Final = pte.create_pass_through_route(
+        endpoint=route_path,
+        target="https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+        is_streaming_request=True,
+        late_framing=GOOGLE_LATE_SSE_FRAMING,
+    )
+
+    async def slow_reset(**kwargs: object) -> Response:
+        await asyncio.sleep(0.2)
+        raise ProxyException(
+            message="[Errno 104] Connection reset by peer",
+            type="internal_server_error",
+            param=None,
+            code=500,
+        )
+
+    request: Final = MagicMock(spec=Request)
+    request.method = "POST"
+    request.headers = {}
+    request.query_params = {}
+    request.state = MagicMock(spec=[])
+
+    async def collect_and_check() -> None:
+        with (
+            patch.object(litellm, "sse_keepalive_ping_interval_seconds", 0.05),
+            patch.object(pte, "_parse_request_data_by_content_type", AsyncMock(return_value=(None, None, None, True))),
+            patch.object(pte.InitPassThroughEndpointHelpers, "is_registered_pass_through_route", return_value=True),
+            patch.object(pte.InitPassThroughEndpointHelpers, "get_registered_pass_through_route", return_value=None),
+            patch("litellm.proxy.auth.auth_utils.get_request_route", return_value=route_path),
+            patch.object(pte, "pass_through_request", side_effect=slow_reset),
+        ):
+            response: Final = await endpoint_func(
+                request=request,
+                fastapi_response=Response(),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+            )
+
+        collected: Final = await _drain(response)
+        assert collected[0] == TTFT_PING
+        assert all(b"[DONE]" not in chunk for chunk in collected)
+        error_frame: Final = json.loads(collected[-1].decode().removeprefix("data: ").strip())
+        assert error_frame["error"] == {
+            "code": 500,
+            "message": "[Errno 104] Connection reset by peer",
+            "status": "INTERNAL",
+        }
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        loop.run_until_complete(collect_and_check())
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
 @pytest.mark.asyncio
 async def test_ttft_keepalive_closes_the_upstream_stream_it_relayed():
     """Starlette never calls the produced response, so its own cleanup never runs
@@ -16234,7 +16489,13 @@ class TestResolveLitellmCallId:
         assert uuid.UUID(resolved).version == 4
 
 
-_EMPTY_OUTPUT_MESSAGE: Final = {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+_EMPTY_OUTPUT_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "status": "in_progress",
+    "content": [],
+}
 
 
 class _ProviderStreamStillOpen(httpx.AsyncByteStream):
@@ -16658,9 +16919,7 @@ class TestDetachedStreamFailureHook:
 
             return iterator_hook
 
-        _, stream = self._armed_stream(
-            recorder, iterator_hook_for, self_billing_provider_stream(), call_type=call_type
-        )
+        _, stream = self._armed_stream(recorder, iterator_hook_for, self_billing_provider_stream(), call_type=call_type)
 
         first_chunk: Final = asyncio.create_task(stream.__anext__())
         await asyncio.wait_for(guardrail_holds_provider_output.wait(), timeout=5)
