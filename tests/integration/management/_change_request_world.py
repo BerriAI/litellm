@@ -36,15 +36,17 @@ class World:
         self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_ResourceVersion" WHERE resource_id = %s', (agent_id,))
         self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', (agent_id,))
 
-    async def team(self) -> str:
+    async def team(self, *, agents: Sequence[str] | None = None, access_group: str | None = None) -> str:
         team_id: Final = f"cr-deploy-{uuid.uuid4().hex}"
         await self.client.db.litellm_teamtable.create(
             data={
                 "team_id": team_id,
                 "members_with_roles": json.dumps(MEMBERS),
+                **({"object_permission": {"create": {"agents": list(agents)}}} if agents is not None else {}),
+                **({"access_group_ids": [access_group]} if access_group is not None else {}),
             }
         )
-        self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,))
+        self.cleanup.callback(remove_team, team_id)
         return team_id
 
     async def admin_agent(self, fields: Mapping[str, object] | None = None) -> str:
@@ -113,3 +115,21 @@ def versions_of(resource_id: str) -> Sequence[tuple[object, ...]]:
             (resource_id,),
         )
     ]
+
+
+def remove_team(team_id: str) -> None:
+    write_rows(
+        'WITH removed AS (DELETE FROM "LiteLLM_TeamTable" WHERE team_id = %s RETURNING object_permission_id) '
+        'DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id IN '
+        "(SELECT object_permission_id FROM removed)",
+        (team_id,),
+    )
+
+
+def team_agents(team_id: str) -> object:
+    rows: Final = read_rows(
+        'SELECT p.agents FROM "LiteLLM_TeamTable" t LEFT JOIN "LiteLLM_ObjectPermissionTable" p '
+        "USING (object_permission_id) WHERE t.team_id = %s",
+        (team_id,),
+    )
+    return rows[0]["agents"]

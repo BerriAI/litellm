@@ -10,7 +10,14 @@ from fastapi import HTTPException
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from integration._support.database import read_rows, write_rows
-from integration.management._change_request_world import ADMIN, BASE_URL, agent_rows, isolated_world, versions_of
+from integration.management._change_request_world import (
+    ADMIN,
+    BASE_URL,
+    agent_rows,
+    isolated_world,
+    team_agents,
+    versions_of,
+)
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints import agent_registry
@@ -248,3 +255,63 @@ async def test_only_winning_writes_advance_the_agent_and_its_history(actions: Se
                     break
                 (row,) = agent_rows(agent)
                 assert (row["version"], row["agent_name"]) == (version, name)
+
+
+@pytest.mark.asyncio
+async def test_a_create_deployed_while_another_write_gives_the_team_its_first_agent_grant_keeps_both_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held_agent: Final = f"cr-held-{uuid.uuid4().hex}"
+    held_permission: Final = f"cr-held-permission-{uuid.uuid4().hex}"
+    async with isolated_world(monkeypatch) as world:
+        team: Final = await world.team(access_group="group-a")
+        create: Final = await world.propose_create(team)
+        with psycopg.connect(os.environ["DATABASE_URL"]) as grant:
+            grant.execute(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s, ARRAY[%s])',
+                (held_permission, held_agent),
+            )
+            grant.execute(
+                'UPDATE "LiteLLM_TeamTable" SET object_permission_id = %s WHERE team_id = %s', (held_permission, team)
+            )
+            deploy: Final = asyncio.create_task(world.deployed(create))
+            await _until_a_query_waits_on(grant.info.backend_pid)
+        await deploy
+        granted: Final = team_agents(team)
+        permissions: Final = read_rows(
+            'SELECT agents FROM "LiteLLM_ObjectPermissionTable" WHERE %s = ANY(agents)', (create.resource_id,)
+        )
+    assert granted == [held_agent, create.resource_id]
+    assert [row["agents"] for row in permissions] == [[held_agent, create.resource_id]]
+
+
+@pytest.mark.asyncio
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from(("agents", "group", "open")), st.lists(st.booleans(), min_size=2, max_size=5))
+async def test_concurrent_creates_and_retries_grant_each_winner_once(
+    restriction: str, decisions: Sequence[bool]
+) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        async with isolated_world(patch) as world:
+            existing: Final = ("existing",) if restriction == "agents" else None
+            team: Final = await world.team(agents=existing, access_group="group" if restriction == "group" else None)
+            proposals: Final = [await world.propose_create(team) for _ in decisions]
+            results: Final = await asyncio.gather(
+                *(
+                    world.deploy(p) if deploy else world.engine.reject(ADMIN, p.id, None, BASE_URL)
+                    for p, deploy in zip(proposals, decisions, strict=True)
+                )
+            )
+            retries: Final = await asyncio.gather(*(world.deploy(p) for p in proposals))
+            grants: Final = team_agents(team)
+            winners: Final = [p.resource_id for p, deploy in zip(proposals, decisions, strict=True) if deploy]
+            assert [r.status for r in results if isinstance(r, Proposal)] == [
+                "deployed" if deploy else "rejected" for deploy in decisions
+            ]
+            assert [r.status_code for r in retries if isinstance(r, Refusal)] == [409] * len(decisions)
+            assert [p.resource_id for p in proposals if agent_rows(p.resource_id)] == winners
+            if restriction == "open" or (restriction == "group" and not winners):
+                assert grants is None
+            else:
+                assert isinstance(grants, list)
+                assert sorted(grants) == sorted([*(existing or ()), *winners])

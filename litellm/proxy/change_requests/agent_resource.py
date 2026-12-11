@@ -31,7 +31,7 @@ from litellm.proxy.change_requests.agent_config import (
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig, ToDeploy
 from litellm.proxy.change_requests.versions import Version
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.table_repositories import ResourceVersionRepository
+from litellm.repositories.table_repositories import ResourceVersionRepository, TeamRepository
 from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
 
 _Leaf: TypeAlias = tuple[JsonPath, str]
@@ -148,11 +148,13 @@ class AgentResource:
                 self._prisma_client,
                 by,
                 agent_id=change.resource_id,
-                deploy=AgentDeploy(change.proposal_id),
+                deploy=AgentDeploy(change.proposal_id, change.team_id),
             )
         except HTTPException as e:
             return Refusal(status_code=e.status_code, detail=str(e.detail))
         await global_agent_registry.apply_deploy(created.agent_id, created)
+        if change.team_id is not None:
+            await self._refresh_team(change.team_id)
         return None
 
     async def _was_deleted(self, agent_id: str) -> bool:
@@ -160,6 +162,19 @@ class AgentResource:
             where={"resource_type": "agent", "resource_id": agent_id, "status": "deployed"}, take=1
         )
         return bool(history)
+
+    async def _refresh_team(self, team_id: str) -> None:
+        from litellm.proxy.management_endpoints.team_endpoints import refresh_cached_team
+        from litellm.proxy.management_helpers.object_permission_utils import invalidate_cached_object_permissions
+        from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
+
+        team: Final = await TeamRepository(self._prisma_client, use_writer=True).table.find_unique(
+            where={"team_id": team_id}, include={"object_permission": True, "litellm_model_table": True}
+        )
+        if team is None:
+            return
+        await invalidate_cached_object_permissions((team.object_permission_id,), user_api_key_cache)
+        await refresh_cached_team(team, user_api_key_cache, proxy_logging_obj)
 
     def _hidden(self, agent_id: str, config: SnapshotConfig, request_base_url: str) -> frozenset[_Leaf]:
         shown: Final = self.redact(agent_id, config, is_admin=False, request_base_url=request_base_url)
