@@ -1130,9 +1130,12 @@ def request_guardrail_picks(data: dict[str, object]) -> GuardrailPicks:  # mutab
 def _guardrail_pools() -> Mapping[int, _GuardrailPool]:
     from litellm.proxy.proxy_server import llm_router
 
-    if llm_router is None or not llm_router.settings().is_set("guardrail_list"):
+    guardrail_list: Final[list[GuardrailTypedDict] | None] = (
+        None if llm_router is None else llm_router.settings().guardrail_list
+    )
+    if not guardrail_list:
         return MappingProxyType({})
-    return _pools_of(_SameGuardrailList(llm_router.settings().guardrail_list))
+    return _pools_of(_SameGuardrailList(guardrail_list))
 
 
 @lru_cache(maxsize=1)
