@@ -1,6 +1,5 @@
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from functools import reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
@@ -323,11 +322,11 @@ def _matched(hook: Hook, filter: Filter | None) -> tuple[EventSpec, ...]:
 
 
 def allowed_writes(hook: Hook, filter: Filter | None) -> frozenset[Field]:
-    return reduce(frozenset.intersection, (spec.writes for spec in _matched(hook, filter)), frozenset(Field))
+    return frozenset(Field).intersection(*(spec.writes for spec in _matched(hook, filter)))
 
 
 def allowed_outcomes(hook: Hook, filter: Filter | None) -> frozenset[OutcomeType]:
-    return reduce(frozenset.intersection, (spec.outcomes for spec in _matched(hook, filter)), _ANY_OUTCOME)
+    return _ANY_OUTCOME.intersection(*(spec.outcomes for spec in _matched(hook, filter)))
 
 
 @dataclass(frozen=True, slots=True)
