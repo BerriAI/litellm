@@ -13,7 +13,7 @@ IGNORE_FUNCTIONS = [
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
-    "_usage_keeping_valid_fields",  # each call drops at least one key of the usage mapping, else it stops.
+    "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_level_holds_large_str",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
     "_compact_actor_value",

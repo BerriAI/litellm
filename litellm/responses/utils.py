@@ -246,15 +246,12 @@ def _without_path(fields: Mapping[str, object], path: Sequence[int | str]) -> Ma
             return {name: value for name, value in fields.items() if name not in path[:1]}
 
 
-def _usage_keeping_valid_fields(fields: Mapping[str, object], counts: Mapping[str, int]) -> ResponseAPIUsage:
+def _usage_keeping_valid_fields(fields: Mapping[str, object]) -> ResponseAPIUsage:
     match _usage_or_invalid_paths(fields):
         case ResponseAPIUsage() as usage:
             return usage
         case invalid_paths:
-            kept: Final = reduce(_without_path, invalid_paths, fields)
-            if kept == fields:
-                return ResponseAPIUsage.model_validate(counts)
-            return _usage_keeping_valid_fields(kept, counts)
+            return _usage_keeping_valid_fields(reduce(_without_path, invalid_paths, fields))
 
 
 @runtime_checkable
@@ -1620,7 +1617,7 @@ class ResponseAPILoggingUtils:
         if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
             return None
         counts: Final = _filled_counts(_known_counts(fields), estimate)
-        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts}, counts)
+        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts})
 
     @staticmethod
     def usage_counts_need_estimate(usage: object) -> bool:
