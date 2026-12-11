@@ -169,7 +169,7 @@
   gap: clamp(1rem, 3cqw, 2rem);
   padding: clamp(1.1rem, 4cqw, 3.8rem);
 }
-.lead h2 {
+.lead .caption h2 {
   font-size: clamp(2.1rem, 4.8cqw, 4rem);
   line-height: 1.03;
   letter-spacing: -0.065em;
@@ -186,9 +186,8 @@
   font-size: 0.84rem;
   font-weight: 550;
 }
-.card:hover h2,
+.card:hover .caption h2,
 .lead:hover .open {
-  color: white;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -225,7 +224,7 @@
     padding: 0.65rem 0 0;
     display: block;
   }
-  .lead h2 {
+  .lead .caption h2 {
     font-size: 1rem;
     line-height: 1.3;
     letter-spacing: -0.025em;
