@@ -1622,15 +1622,19 @@ def require_well_formed_slices(
     )
 
 
-def gemini_tool_media_needs_download(source: GeminiMediaSource, *, ai_studio: bool) -> bool:
+def gemini_tool_media_needs_download(
+    source: GeminiMediaSource, *, ai_studio: bool, for_cached_content: bool = False
+) -> bool:
     from litellm.llms.vertex_ai.common_utils import gemini_fetches_url_itself
     from litellm.llms.vertex_ai.gemini.transformation import inlines_remote_media
 
     if not source.url.startswith(("http://", "https://")):
         return False
-    if ai_studio:
-        return inlines_remote_media(RemoteMedia(source.url, {"format": source.format}, "file"))
-    return source.inline_in_tool_result and not gemini_fetches_url_itself(source.url)
+    if not ai_studio:
+        return source.inline_in_tool_result and not gemini_fetches_url_itself(source.url)
+    if for_cached_content:
+        return not gemini_fetches_url_itself(source.url)
+    return inlines_remote_media(RemoteMedia(source.url, {"format": source.format}, "file"))
 
 
 def checked_gemini_video_part(
@@ -1767,6 +1771,7 @@ def _gemini_tool_media_part(
     vertex_project: str | None,
     vertex_credentials: VERTEX_CREDENTIALS_TYPES | None,
     drop_params: bool = False,
+    for_cached_content: bool = False,
 ) -> VertexPartType | None:
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
     from litellm.llms.vertex_ai.gemini.transformation import (
@@ -1823,7 +1828,9 @@ def _gemini_tool_media_part(
                     )
                 ),
             )
-            if gemini_tool_media_needs_download(kept_source, ai_studio=not vertex)
+            if gemini_tool_media_needs_download(
+                kept_source, ai_studio=not vertex, for_cached_content=for_cached_content
+            )
             else kept_source
         )
         part: Final = encode_gemini_media_source(
@@ -1922,6 +1929,7 @@ def convert_to_gemini_tool_call_result(
     vertex_project: str | None = None,
     vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
     drop_params: bool = False,
+    for_cached_content: bool = False,
 ) -> VertexPartType | list[VertexPartType]:
     """
     OpenAI message with a tool result looks like:
@@ -1985,6 +1993,7 @@ def convert_to_gemini_tool_call_result(
                         vertex_project=vertex_project,
                         vertex_credentials=vertex_credentials,
                         drop_params=drop_params,
+                        for_cached_content=for_cached_content,
                     )
                 ) is not None:
                     media_parts.append(media_part)

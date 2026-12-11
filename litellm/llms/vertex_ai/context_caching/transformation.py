@@ -273,6 +273,7 @@ def transform_openai_messages_to_gemini_context_caching(
         litellm_params={**(litellm_params or {}), "drop_params": drop_params},
         custom_llm_provider=custom_llm_provider,
         ends_request=False,
+        for_cached_content=True,
     )
 
     model_name = f"models/{model}"
