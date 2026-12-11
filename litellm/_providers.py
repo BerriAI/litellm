@@ -12,6 +12,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from litellm._lazy_imports import BoundAttributes
+from litellm._provider_install import ProviderNotInstalledError as ProviderNotInstalledError
+from litellm._provider_install import import_provider_module as import_provider_module
+from litellm._provider_install import provider_of as provider_of
 
 if TYPE_CHECKING:
     from litellm.llms.anthropic.chat import AnthropicChatCompletion as AnthropicChatCompletion
@@ -507,41 +510,6 @@ PROVIDER_INSTANCES: Final[Mapping[str, str]] = MappingProxyType(
         "watsonx_chat_completion": "WatsonXChatHandler",
     }
 )
-
-_PROVIDERS_PACKAGE: Final = "litellm.llms."
-_CORE_DISTRIBUTION: Final = "litellm-core"
-
-
-class ProviderNotInstalledError(ModuleNotFoundError):
-    """The code of the provider a call resolved to is not part of this installation."""
-
-    def __init__(self, provider: str, missing_module: str) -> None:
-        self.provider: Final = provider
-        super().__init__(
-            f"The {provider!r} provider is not installed (no module {missing_module!r})."
-            + f" Install it with `pip install '{_CORE_DISTRIBUTION}[{provider}]'`, or install `litellm` for every provider",
-            name=missing_module,
-        )
-
-
-def provider_of(module_path: str) -> str | None:
-    if not module_path.startswith(_PROVIDERS_PACKAGE):
-        return None
-    return module_path.removeprefix(_PROVIDERS_PACKAGE).partition(".")[0]
-
-
-def import_provider_module(module_path: str) -> object:
-    """Import `module_path`, naming the provider to install when its code is absent."""
-    try:
-        return importlib.import_module(module_path)
-    except ModuleNotFoundError as error:
-        provider: Final = provider_of(error.name or "")
-        if provider is None or isinstance(error, ProviderNotInstalledError):
-            raise
-        if importlib.util.find_spec(f"{_PROVIDERS_PACKAGE}{provider}") is not None:
-            raise
-        raise ProviderNotInstalledError(provider, error.name or module_path) from error
-
 
 _instances_lock: Final = threading.RLock()
 

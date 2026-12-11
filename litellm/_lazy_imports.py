@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 
 from ._lazy_imports_registry import LAZY_ATTRIBUTES, LAZY_MODULES
+from ._provider_install import import_provider_module
 
 if TYPE_CHECKING:
     import httpx
@@ -75,7 +76,7 @@ def _import(namespace: str, name: str, location: tuple[str, str]) -> object:
     if cached is not _NOT_LOADED:
         return cached
     module_path, attr_name = location
-    module: Final[ModuleType] = importlib.import_module(module_path, package="litellm")
+    module: Final[ModuleType] = import_provider_module(importlib.util.resolve_name(module_path, "litellm"))
     attribute: Final = _LAZY_ATTRIBUTE.validate_python(getattr(module, attr_name))
     return _cache(namespace, name, attribute)
 
@@ -91,7 +92,7 @@ def _instance_of(class_name: str) -> Callable[[], object]:
 
 
 def _submodule(module_path: str) -> Callable[[], object]:
-    return lambda: importlib.import_module(module_path)
+    return lambda: import_provider_module(module_path)
 
 
 def _request_timeout() -> "float | httpx.Timeout | None":
@@ -181,7 +182,7 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
         cached_module: Final = _cached(module_name, name)
         if cached_module is not _NOT_LOADED:
             return cached_module
-        return _cache(module_name, name, importlib.import_module(module_path))
+        return _cache(module_name, name, import_provider_module(module_path))
     factory: Final = _LITELLM_FACTORIES.get(name) if module_name == "litellm" else None
     if factory is None:
         raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
@@ -213,7 +214,7 @@ class PackageWithLazySubmodules(ModuleType):
         if importlib.util.find_spec(full_name) is None:
             _ABSENT_SUBMODULES.add(full_name)
             raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
-        return importlib.import_module(full_name)
+        return import_provider_module(full_name)
 
     def __setattr__(self, name: str, value: object) -> None:
         _give_lazy_submodules(value, f"{self.__name__}.{name}")

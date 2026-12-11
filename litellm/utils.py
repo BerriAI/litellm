@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING
 
 import dotenv
 import httpx
+import meteorjson
 import openai
 from httpx import Proxy
 from httpx._utils import get_environment_proxies
@@ -10706,7 +10707,7 @@ def validate_openai_optional_params(stop: str | list[str] | None = None, **kwarg
 def get_bundled_model_cost_map() -> Mapping[str, Mapping[str, object]]:
     try:
         model_cost_path: Final = resources.files("litellm").joinpath("model_prices_and_context_window_backup.json")
-        bundled_entries: Final = _OPAQUE_VALUE.validate_python(json.loads(model_cost_path.read_text()))
+        bundled_entries: Final = _OPAQUE_VALUE.validate_python(meteorjson.loads(model_cost_path.read_bytes()))
     except Exception:
         return {}
     else:

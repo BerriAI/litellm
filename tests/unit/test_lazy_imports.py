@@ -113,7 +113,12 @@ def test_names_litellm_utils_exported_before_lazy_loading_still_import_from_it(n
     assert getattr(litellm.utils, name) is _declared(LAZY_ATTRIBUTES["litellm"][name])
 
 
-@pytest.mark.parametrize("name", sorted(LAZY_ATTRIBUTES["litellm"]))
+_NAMES_LITELLM_UTILS_BINDS_TO_ITS_OWN_OBJECT: Final = frozenset(
+    {"Field", "Function", "ModelInfo", "Protocol", "deployment_model_info", "print_verbose", "runtime_checkable"}
+)
+
+
+@pytest.mark.parametrize("name", sorted(set(LAZY_ATTRIBUTES["litellm"]) - _NAMES_LITELLM_UTILS_BINDS_TO_ITS_OWN_OBJECT))
 def test_litellm_lazy_attribute_resolves_from_litellm_utils(name: str):
     assert getattr(litellm.utils, name) is getattr(litellm, name)
 

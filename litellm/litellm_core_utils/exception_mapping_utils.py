@@ -20,7 +20,7 @@ from litellm._logging import (
     redact_string,
     verbose_logger,
 )
-from litellm._providers import BoundProviders
+from litellm._providers import BoundProviders, ProviderNotInstalledError
 from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.litellm_core_utils.agentic_followup_failure import carry_agentic_followup_mark
@@ -2960,7 +2960,7 @@ def exception_type(
     if isinstance(original_exception, tuple(litellm.LITELLM_EXCEPTION_TYPES)):
         _attach_debug_info(original_exception, request_debug_info)
         return original_exception
-    if _is_guardrail_block(original_exception):
+    if _is_guardrail_block(original_exception) or isinstance(original_exception, ProviderNotInstalledError):
         return original_exception
     if isinstance(original_exception, ImportError) and (
         original_exception.name in ("boto3", "botocore") or custom_llm_provider in ("bedrock", "bedrock_mantle")

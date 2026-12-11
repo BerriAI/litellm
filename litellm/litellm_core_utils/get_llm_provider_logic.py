@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 from pydantic import ValidationError
 
 import litellm
-from litellm._providers import BoundProviders
+from litellm._providers import BoundProviders, ProviderNotInstalledError
 from litellm._providers import provider_attribute as __getattr__  # noqa: F401
 from litellm.constants import (
     NADIR_DEFAULT_API_BASE,
@@ -625,7 +625,7 @@ def _get_llm_provider(
             raise Exception(f"dynamic_api_key needs to be a string. dynamic_api_key={dynamic_api_key}")
         return model, custom_llm_provider, dynamic_api_key, api_base
     except Exception as e:
-        if isinstance(e, litellm.exceptions.BadRequestError):
+        if isinstance(e, (litellm.exceptions.BadRequestError, ProviderNotInstalledError)):
             raise e
         else:
             error_str = f"GetLLMProvider Exception - {e}\n\noriginal model: {model}"
