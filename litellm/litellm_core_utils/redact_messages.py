@@ -726,7 +726,7 @@ def logged_response_without_prompt_derived_fields(
     return {**_mapping_without_prompt_derived_fields(response), **_choices_without_prompt_derived_fields(response)}
 
 
-def without_prompt_derived_fields(response: object) -> object:
+def _without_prompt_derived_fields(response: object) -> object:
     if not _carries_prompt_derived_fields(response):
         return response
     if (mapping := _as_mapping(response)) is not None:
@@ -777,7 +777,7 @@ def _logs_without_prompt_derived_fields(
     logged_entries: Final = _logged_entries_without_prompt_derived_fields(model_call_details)
     if not logged_entries and not _carries_prompt_derived_fields(result):
         return model_call_details, result
-    return {**model_call_details, **logged_entries}, without_prompt_derived_fields(result)
+    return {**model_call_details, **logged_entries}, _without_prompt_derived_fields(result)
 
 
 def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
@@ -785,7 +785,7 @@ def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[st
     logged_response: Final = standard_logging_object.get("response") if standard_logging_object is not None else None
     return {
         **{
-            streaming_key: without_prompt_derived_fields(model_call_details[streaming_key])
+            streaming_key: _without_prompt_derived_fields(model_call_details[streaming_key])
             for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
             if _carries_prompt_derived_fields(model_call_details.get(streaming_key))
         },
@@ -793,7 +793,7 @@ def _logged_entries_without_prompt_derived_fields(model_call_details: Mapping[st
             {
                 "standard_logging_object": {
                     **standard_logging_object,
-                    "response": without_prompt_derived_fields(logged_response),
+                    "response": _without_prompt_derived_fields(logged_response),
                 }
             }
             if standard_logging_object is not None and _carries_prompt_derived_fields(logged_response)
