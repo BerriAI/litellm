@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, Ty
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
-import orjson
+import meteorjson
 from fastapi import (
     APIRouter,
     Depends,
@@ -136,6 +136,7 @@ from litellm.proxy.common_request_processing import (
     refuse_s3_media_the_key_may_not_read,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.customer_usage import (
     CUSTOMER_USAGE_METADATA_KEY,
@@ -171,7 +172,12 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
     _strip_client_pricing_overrides,  # pyright: ignore[reportPrivateUsage]  # sanitize before trusted hooks add guardrail costs
     check_customer_request_model_access,
+    configured_proxy_key_header,
+    filter_iap_provider_headers,
+    filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    matches_proxy_key_header,
+    passthrough_request_headers,
     redact_credential_headers,
     resolve_customer_request_usage,
     strip_client_guardrail_information,
@@ -1747,7 +1753,7 @@ async def pass_through_request(
     from litellm.proxy.pass_through_endpoints.passthrough_guardrails import (
         PassthroughGuardrailHandler,
     )
-    from litellm.proxy.proxy_server import llm_router, proxy_config, proxy_logging_obj
+    from litellm.proxy.proxy_server import general_settings_view, llm_router, proxy_config, proxy_logging_obj
 
     #########################################################
     # Initialize variables
@@ -1768,7 +1774,7 @@ async def pass_through_request(
     #########################################################
     try:
         url = httpx.URL(target)
-        upstream_headers: Final = _relay_request_headers(
+        upstream_headers: Final = await _relay_request_headers(
             request,
             custom_headers,
             forward_headers,
@@ -1778,7 +1784,13 @@ async def pass_through_request(
         )
 
         requested_query_params: dict | None = (
-            dict(_caller_query_source(keep_target_query, query_params, request))  # pyright: ignore[reportUnknownArgumentType]  # query_params keeps its legacy untyped dict annotation
+            dict(
+                await filter_iap_provider_query(
+                    request,
+                    _caller_query_source(keep_target_query, query_params, request),  # pyright: ignore[reportUnknownArgumentType]  # query_params keeps its legacy untyped dict annotation
+                    general_settings_view(),
+                )
+            )
             or None
         )
 
@@ -2692,6 +2704,7 @@ def _apply_key_team_project_controls(
 
 
 _METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> dict[str, object]:
@@ -2719,7 +2732,25 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
             tags_to_add=tags_to_add,
         )
 
-    restored_metadata: Final = _METADATA_ADAPTER.validate_python(metadata)
+    ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
+    merged_metadata: Final = _METADATA_ADAPTER.validate_python(metadata)
+    merged_tags: Final = merged_metadata.get("tags")
+    verified_tags: Final = _OBJECT_LIST.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else [])
+    restored_metadata: Final[dict[str, object]] = (  # mutable-ok: legacy enrichment writes this dict
+        {
+            **merged_metadata,
+            "tags": [
+                *(
+                    tag
+                    for tag in _OBJECT_LIST.validate_python(merged_tags if isinstance(merged_tags, list) else [])
+                    if not is_system_tag(tag)
+                ),
+                *verified_tags,
+            ],
+        }
+        if isinstance(merged_tags, list) or verified_tags
+        else merged_metadata
+    )
     request_data: Final[dict[str, object]] = {  # mutable-ok: legacy enrichment writes this wrapper
         "metadata": restored_metadata
     }
@@ -3095,8 +3126,8 @@ def _resolved_vertex_live_setup(
 
 def _decoded_frame(frame: str | bytes) -> object:
     try:
-        return _DECODED_JSON.validate_python(orjson.loads(frame))
-    except orjson.JSONDecodeError:
+        return _DECODED_JSON.validate_python(meteorjson.loads(frame))
+    except meteorjson.JSONDecodeError:
         return _DECODED_JSON.validate_python(json.loads(frame if isinstance(frame, str) else frame.decode("utf-8")))
 
 
@@ -3153,7 +3184,7 @@ def _upstream_close_to_relay(task_results: Iterable[object]) -> Close | None:
 _WEBSOCKET_FORWARDED_HEADERS: Final = frozenset(("x-goog-user-project",))
 
 
-def _relay_request_headers(
+async def _relay_request_headers(
     request: Request,
     custom_headers: dict[str, str],  # mutable-ok: the forwarding helper adds x-pass aliases in place
     forward_headers: bool | None,
@@ -3161,9 +3192,10 @@ def _relay_request_headers(
     upstream_headers_filter: Callable[[Mapping[str, str]], Mapping[str, str]],
     parent_span: object,
 ) -> Mapping[str, str]:
-    cached: Final = cast(Mapping[str, str], safe_get_request_headers(request))  # cast-ok: cached Starlette headers
     tracestate: Final = request.headers.getlist("tracestate") if preserve_trace_context else ()
-    request_headers: Final = {**cached, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else dict(cached)
+    cached: Final = safe_get_request_headers(request)
+    incoming: Final = await passthrough_request_headers(request, cached)
+    request_headers: Final = {**incoming, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else incoming
     relay_headers: Final = (
         _with_caller_trace_headers(custom_headers, request_headers)
         if preserve_trace_context and forward_headers is not True
@@ -3631,7 +3663,7 @@ async def websocket_passthrough_request(
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
+    from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj
     from litellm.types.passthrough_endpoints.pass_through_endpoints import (
         PassthroughStandardLoggingPayload,
     )
@@ -3659,13 +3691,20 @@ async def websocket_passthrough_request(
         await websocket.accept()
         verbose_proxy_logger.debug("WebSocket passthrough (%s): WebSocket connection accepted", endpoint)
 
+    configured_header: Final = configured_proxy_key_header()
     forwarded_headers: Final = {
         **custom_headers,
-        **{
-            header_name: header_value
-            for header_name, header_value in websocket.headers.items()
-            if forward_headers and header_name.lower() in _WEBSOCKET_FORWARDED_HEADERS
-        },
+        **await filter_iap_provider_headers(
+            websocket,
+            {
+                header_name: header_value
+                for header_name, header_value in websocket.headers.items()
+                if forward_headers
+                and header_name.lower() in _WEBSOCKET_FORWARDED_HEADERS
+                and not matches_proxy_key_header(header_name, configured_header)
+            },
+            general_settings_view(),
+        ),
     }
     upstream_headers: Final = _with_trace_context(forwarded_headers, parent_span=user_api_key_dict.parent_otel_span)
 
@@ -3717,7 +3756,7 @@ async def websocket_passthrough_request(
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
-        headers=dict(websocket.headers) if hasattr(websocket, "headers") else {},
+        headers=dict(redact_credential_headers(websocket.headers)) if hasattr(websocket, "headers") else {},
     )
 
     # Initialize kwargs for logging using the same pattern as HTTP passthrough

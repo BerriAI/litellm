@@ -17,6 +17,7 @@ DROPPED_UNUSED_MODELS: Final = frozenset(
     {
         "LiteLLM_AccountingDelivery",
         "LiteLLM_AccountingEvent",
+        "LiteLLM_BudgetScope",
         "LiteLLM_TeamAIToolSpend",
         "LiteLLM_TeamMemberAIToolSpend",
     }
@@ -38,6 +39,10 @@ RENAMED_UNRELEASED_FIELDS: Final = frozenset(
         ("LiteLLM_CustomerMemberTable", "budget_reset_at"),
         ("LiteLLM_TeamTable", "ai_tool_spend"),
         ("LiteLLM_TeamMembership", "ai_tool_spend"),
+        ("LiteLLM_BudgetTable", "scopes"),
+        ("LiteLLM_SpendLogs", "ai_tool"),
+        ("LiteLLM_DailyTeamSpend", "user_id"),
+        ("LiteLLM_DailyTeamSpend", "ai_tool"),
     }
 )
 
