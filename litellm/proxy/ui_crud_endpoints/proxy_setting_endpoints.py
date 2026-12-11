@@ -187,16 +187,16 @@ def _resolve_ui_theme_field(stored_values: Mapping[str, object], field_name: str
     supplied only as a process env var is live even though no stored entry exists.
 
     This endpoint is unauthenticated, so the env fallback only surfaces a public
-    http(s) URL: an operator can point UI_LOGO_PATH at a local filesystem path
-    (the branding path serves it server-side), and that path must not be
-    disclosed to anonymous callers. A stored value is already validated as a
-    public URL on write, so it passes through.
+    http(s) URL or an uploaded image reference: an operator can point UI_LOGO_PATH
+    at a local filesystem path (the branding path serves it server-side), and that
+    path must not be disclosed to anonymous callers. A stored value is already
+    validated as a public URL or reference on write, so it passes through.
     """
     stored: Final = stored_values.get(field_name)
     if isinstance(stored, str) and stored.strip():
         return stored
     env_value: Final = os.environ.get(_UI_THEME_FIELD_ENV_VARS[field_name])
-    return env_value if _is_public_http_url(env_value) else None
+    return env_value if _is_public_http_url(env_value) or is_theme_asset_reference(env_value) else None
 
 
 class IPAddress(LiteLLMBaseModel):

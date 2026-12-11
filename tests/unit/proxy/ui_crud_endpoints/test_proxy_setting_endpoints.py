@@ -1587,6 +1587,33 @@ class TestProxySettingEndpoints:
         assert values["logo_url"] == "https://cdn.example.com/logo.png"
         assert values["favicon_url"] == "https://cdn.example.com/favicon.ico"
 
+    def test_get_ui_theme_settings_serves_uploaded_images_set_only_in_process_env(
+        self, mock_proxy_config, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UIThemeSettingsResponse
+
+        references: Final = {
+            env_var: f"litellm-ui-asset://{str(index) * 64}"
+            for index, env_var in enumerate(("UI_LOGO_PATH", "UI_LOGO_PATH_DARK", "LITELLM_FAVICON_URL"), start=1)
+        }
+        for env_var, reference in references.items():
+            monkeypatch.setenv(env_var, reference)
+
+        response: Final = client.get("/get/ui_theme_settings")
+
+        assert response.status_code == 200
+        result: Final = UIThemeSettingsResponse.model_validate(response.json())
+        assert (
+            result.values["logo_url"],
+            result.values["logo_url_dark"],
+            result.values["favicon_url"],
+        ) == tuple(references.values())
+        assert (result.logo_url_via_proxy, result.logo_url_dark_via_proxy, result.favicon_url_via_proxy) == (
+            True,
+            True,
+            True,
+        )
+
     @pytest.mark.parametrize("env_logo", [
         "https://env.example.com/logo.png", "/mnt/secret/internal/logo.png",
     ])
