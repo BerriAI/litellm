@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import contextvars
 import copy
@@ -5,7 +6,7 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
@@ -100,62 +101,64 @@ _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.Cont
     "litellm_guardrail_self_recorded", default=False
 )
 
-_guardrail_being_logged: Final[contextvars.ContextVar[tuple[object, object, str] | None]] = contextvars.ContextVar(
-    "litellm_guardrail_being_logged", default=None
+_guardrail_being_logged: Final[contextvars.ContextVar[tuple[object, object, str, object] | None]] = (
+    contextvars.ContextVar("litellm_guardrail_being_logged", default=None)
 )
 
-_guardrail_parent_outcomes: Final[contextvars.ContextVar[tuple[object, ...]]] = contextvars.ContextVar(
-    "litellm_guardrail_parent_outcomes", default=()
-)
+
+def _current_task() -> object:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 def _is_parent_implementation_of_logged_call(guardrail: object, method: object, method_name: str) -> bool:
     being_logged: Final = _guardrail_being_logged.get()
     if being_logged is None:
         return False
-    logged_guardrail, logged_method, logged_method_name = being_logged
-    return logged_guardrail is guardrail and logged_method is not method and logged_method_name == method_name
-
-
-def _is_parent_error_raised_again(error: Exception, parent_outcome: object) -> bool:
-    return parent_outcome is error or (
-        parent_outcome in (error.__cause__, error.__context__) and isinstance(error, type(parent_outcome))
+    logged_guardrail, logged_method, logged_method_name, logged_task = being_logged
+    return (
+        logged_guardrail is guardrail
+        and logged_method is not method
+        and logged_method_name == method_name
+        and logged_task is _current_task()
     )
 
 
-def _error_is_already_logged(error: Exception) -> bool:
-    return _guardrail_self_recorded.get() or any(
-        isinstance(outcome, Exception) and _is_parent_error_raised_again(error, outcome)
-        for outcome in _guardrail_parent_outcomes.get()
-    )
-
-
-def _hand_outcome_to_child_call(outcome: object) -> None:
-    _guardrail_parent_outcomes.set((*_guardrail_parent_outcomes.get(), outcome))
-
-
-async def _await_handing_outcome_to_child_call(parent_call: Awaitable[object]) -> object:
+@contextlib.contextmanager
+def _leaving_the_logging_to_the_child_call() -> Generator[None]:
+    self_recorded_token: Final = _guardrail_self_recorded.set(False)
     try:
-        response: Final = await parent_call
-    except Exception as e:
-        _hand_outcome_to_child_call(e)
-        raise
-    _hand_outcome_to_child_call(response)
-    return response
+        yield
+    finally:
+        _guardrail_self_recorded.reset(self_recorded_token)
 
 
-def _call_handing_outcome_to_child_call(parent_call: Callable[[], object], is_async: bool) -> object:
-    if is_async:
-        return _await_handing_outcome_to_child_call(
-            cast("Awaitable[object]", parent_call())  # cast-ok: an async method returns an awaitable
-        )
-    try:
-        response: Final = parent_call()
-    except Exception as e:
-        _hand_outcome_to_child_call(e)
-        raise
-    _hand_outcome_to_child_call(response)
-    return response
+async def _await_logging_unless_the_child_call_does(
+    func: Callable[..., Awaitable[object]],
+    logged_func: Callable[..., Awaitable[object]],
+    method: tuple[object, str],
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+) -> object:
+    if _is_parent_implementation_of_logged_call(args[0], *method):
+        with _leaving_the_logging_to_the_child_call():
+            return await func(*args, **kwargs)
+    return await logged_func(*args, **kwargs)
+
+
+def _call_logging_unless_the_child_call_does(
+    func: Callable[..., object],
+    logged_func: Callable[..., object],
+    method: tuple[object, str],
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+) -> object:
+    if _is_parent_implementation_of_logged_call(args[0], *method):
+        with _leaving_the_logging_to_the_child_call():
+            return func(*args, **kwargs)
+    return logged_func(*args, **kwargs)
 
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
@@ -2259,8 +2262,8 @@ def log_guardrail_information(func):
 
     @functools.wraps(func)
     async def async_wrapper(*args, **kwargs):
-        start_time: Final = datetime.now()  # Move start_time inside the wrapper
         self: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
+        start_time: Final = datetime.now()  # Move start_time inside the wrapper
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2274,16 +2277,14 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
-        being_logged_token: Final = _guardrail_being_logged.set((self, method, method_name))
-        parent_outcomes_token: Final = _guardrail_parent_outcomes.set(())
+        was_handed_request_data: Final = kwargs.get("data") is not None or kwargs.get("request_data") is not None
+        being_logged_token: Final = _guardrail_being_logged.set(
+            (self, method, method_name, _current_task()) if was_handed_request_data else None
+        )
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = await func(*args, **kwargs)
-            if (
-                self.records_own_guardrail_information
-                or _guardrail_self_recorded.get()
-                or any(outcome is response for outcome in _guardrail_parent_outcomes.get())
-            ):
+            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
                 return response
             return self._process_response(
                 response=response,
@@ -2295,7 +2296,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _error_is_already_logged(e):
+            if _guardrail_self_recorded.get():
                 raise
             return self._process_error(
                 e=e,
@@ -2307,14 +2308,13 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_self_recorded.reset(self_recorded_token)
-            _guardrail_parent_outcomes.reset(parent_outcomes_token)
             _guardrail_being_logged.reset(being_logged_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
     def sync_wrapper(*args, **kwargs):
-        start_time: Final = datetime.now()  # Move start_time inside the wrapper
         self: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
+        start_time: Final = datetime.now()  # Move start_time inside the wrapper
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2328,16 +2328,14 @@ def log_guardrail_information(func):
         original_inputs: Final = _original_inputs_for(func.__name__, kwargs, request_data, event_type)
 
         logging_obj: Final = kwargs.get("logging_obj") or request_data.get("litellm_logging_obj")
-        being_logged_token: Final = _guardrail_being_logged.set((self, method, method_name))
-        parent_outcomes_token: Final = _guardrail_parent_outcomes.set(())
+        was_handed_request_data: Final = kwargs.get("data") is not None or kwargs.get("request_data") is not None
+        being_logged_token: Final = _guardrail_being_logged.set(
+            (self, method, method_name, _current_task()) if was_handed_request_data else None
+        )
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = func(*args, **kwargs)
-            if (
-                self.records_own_guardrail_information
-                or _guardrail_self_recorded.get()
-                or any(outcome is response for outcome in _guardrail_parent_outcomes.get())
-            ):
+            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
                 return response
             return self._process_response(
                 response=response,
@@ -2347,7 +2345,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _error_is_already_logged(e):
+            if _guardrail_self_recorded.get():
                 raise
             return self._process_error(
                 e=e,
@@ -2357,23 +2355,25 @@ def log_guardrail_information(func):
             )
         finally:
             _guardrail_self_recorded.reset(self_recorded_token)
-            _guardrail_parent_outcomes.reset(parent_outcomes_token)
             _guardrail_being_logged.reset(being_logged_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
 
     @functools.wraps(func)
     def wrapper(*args: object, **kwargs: object):
-        is_async: Final = inspect.iscoroutinefunction(func)
-        logged_func: Final = async_wrapper if is_async else sync_wrapper
-        hands_outcome_to_child_call: Final = _is_parent_implementation_of_logged_call(
-            args[0], method, method_name
-        ) and (kwargs.get("data") is not None or kwargs.get("request_data") is not None)
-        parent_call: Final = cast(  # cast-ok: the decorated method is untyped
-            "Callable[[], object]",
-            functools.partial(logged_func, *args, **kwargs),
-        )
-        return (
-            _call_handing_outcome_to_child_call(parent_call, is_async) if hands_outcome_to_child_call else parent_call()
+        if inspect.iscoroutinefunction(func):
+            return _await_logging_unless_the_child_call_does(
+                cast("Callable[..., Awaitable[object]]", func),  # cast-ok: the decorated method is untyped
+                cast("Callable[..., Awaitable[object]]", async_wrapper),  # cast-ok: the decorated method is untyped
+                (method, method_name),
+                args,
+                kwargs,
+            )
+        return _call_logging_unless_the_child_call_does(
+            cast("Callable[..., object]", func),  # cast-ok: the decorated method is untyped
+            cast("Callable[..., object]", sync_wrapper),  # cast-ok: the decorated method is untyped
+            (method, method_name),
+            args,
+            kwargs,
         )
 
     vars(wrapper)[LOGS_GUARDRAIL_INFORMATION_MARKER] = True
