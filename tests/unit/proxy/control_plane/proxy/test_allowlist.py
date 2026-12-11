@@ -6,6 +6,7 @@ from fastapi import APIRouter, FastAPI, params
 from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute
 
+from litellm.proxy.auth.route_checks import _SELF_SCOPED_CREDENTIAL_ROUTES
 from litellm.proxy.control_plane.proxy.allowlist import (
     NOT_SERVED,
     Allowed,
@@ -77,6 +78,12 @@ def test_no_allowed_dataplane_route_is_an_oauth_route(dataplane_routes: tuple[Ba
         {route.path for route in _api_routes(dataplane_routes) if _has_oauth_segment(route) and _allowed(route)}
     )
     assert oauth == [], f"OAuth routes never go through the control plane, mark these routes auth: {oauth}"
+
+
+@pytest.mark.parametrize(("method", "template"), _SELF_SCOPED_CREDENTIAL_ROUTES)
+def test_routes_that_only_write_the_callers_own_credentials_stay_on_the_dataplane(method: str, template: str) -> None:
+    path: Final = re.sub(r"\{[^}]+\}", "sample", template)
+    assert isinstance(decide(method, path), Denied), f"{method} {template} writes the caller's own credential row"
 
 
 def test_a_new_route_is_reported_until_it_declares_a_category_and_then_follows_it() -> None:
@@ -228,6 +235,8 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
         ("POST", "/guardrails/apply_guardrail", "run models, guardrails or code"),
         ("POST", "/v1/mcp/server/sample/user-credential", "per-user credentials"),
         ("DELETE", "/v1/mcp/server/sample/user-credential", "per-user credentials"),
+        ("POST", "/credentials/sample/user_connection/start", "per-user credentials"),
+        ("GET", "/credentials/user_connections", "per-user credentials"),
         ("GET", "/v1/mcp/server/sample/user-env-vars", "per-user credentials"),
         ("POST", "/v1/mcp/server/sample/user-env-vars", "per-user credentials"),
         ("DELETE", "/v1/mcp/server/sample/user-env-vars", "per-user credentials"),
