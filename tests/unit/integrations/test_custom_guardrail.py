@@ -3977,3 +3977,66 @@ def test_responses_guardrail_messages_name_namespaced_calls_by_their_full_name()
     assert [call["function"]["name"] for call in tool_calls] == [
         "mcp__codex_apps__github_enterprise_connector_prod__search_issues_in_repository"
     ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_forwards_litellm_session_id_for_incremental_scanning() -> None:
+    from litellm.caching import DualCache
+
+    cache: Final = DualCache()
+    scanned_per_turn: Final[list[list[str]]] = []  # mutable-ok: captures texts scanned across turns
+
+    class _IncrementalLoggingOnlyGuardrail(CustomGuardrail):
+        def __init__(self) -> None:
+            super().__init__(
+                guardrail_name="inc-log-only",
+                event_hook=GuardrailEventHooks.logging_only,
+                default_on=True,
+                only_scan_new_messages=True,
+            )
+            self.logging_only_scope = "input"
+
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: "LiteLLMLoggingObj | None" = None,
+        ) -> GenericGuardrailAPIInputs:
+            texts: Final = list(inputs.get("texts") or [])
+            new_texts: Final = await self.filter_new_texts_for_session(
+                texts=texts, request_data=request_data, cache=cache
+            )
+            to_scan: Final = texts if new_texts is None else new_texts
+            scanned_per_turn.append(to_scan)
+            if new_texts is not None:
+                await self.mark_texts_scanned(texts=texts, request_data=request_data, cache=cache)
+            return inputs
+
+    guardrail: Final = _IncrementalLoggingOnlyGuardrail()
+    response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="ok"))])
+
+    turn_1_kwargs: Final[dict[str, object]] = {
+        "call_type": CallTypes.acompletion.value,
+        "model": "gpt-5.6",
+        "litellm_session_id": "log-sess-1",
+        "messages": [{"role": "user", "content": "turn 1"}],
+        "litellm_params": {"metadata": {}},
+        "standard_logging_object": {},
+    }
+    turn_2_kwargs: Final[dict[str, object]] = {
+        "call_type": CallTypes.acompletion.value,
+        "model": "gpt-5.6",
+        "messages": [
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "turn 2"},
+        ],
+        "litellm_params": {"litellm_session_id": "log-sess-1", "metadata": {}},
+        "standard_logging_object": {},
+    }
+
+    await guardrail.async_logging_hook(turn_1_kwargs, response, CallTypes.acompletion.value)
+    await guardrail.async_logging_hook(turn_2_kwargs, response, CallTypes.acompletion.value)
+
+    assert scanned_per_turn == [["turn 1"], ["ok", "turn 2"]]
