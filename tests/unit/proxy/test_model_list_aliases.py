@@ -829,3 +829,50 @@ async def test_claude_code_is_listed_another_teams_alias_under_the_name_auth_sel
     caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
 
     assert "b-fast" in await _v1_models(caller, request=_claude_code_request())
+
+
+async def _anthropic_descriptions(
+    team: LiteLLM_TeamTableCachedObj, groups: Sequence[str]
+) -> list[tuple[str, str | None]]:
+    caller: Final = UserAPIKeyAuth(
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team.team_id,
+        jwt_claims={"groups": list(groups)},
+        **team_grants(team, None, "u"),
+    )
+    response: Final = await proxy_server.model_list(user_api_key_dict=caller, request=_anthropic_request())
+    return [(row["id"], row.get("description")) for row in response["data"]]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_listing_describes_each_row_as_the_listing_of_the_team_that_adds_it_does(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    described: Final = Router(
+        model_list=[
+            _deployment("gpt-4.1-mini", id="b-mini", team_id="team-b", description="team b's mini"),
+            _deployment("gpt-4.1-mini", description="everyone's mini"),
+            _deployment("gpt-4.1", model="openai/gpt-4.1", id="b-undescribed", team_id="team-b"),
+            _deployment("gpt-4.1", model="openai/gpt-4.1", description="everyone's 4.1"),
+            _deployment(
+                "model_name_team-b_x",
+                model="openai/gpt-4.1",
+                team_id="team-b",
+                team_public_model_name="b-chat",
+                description="team b's own model",
+            ),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", described)
+    monkeypatch.setattr(proxy_server, "llm_model_list", described.model_list)
+    team_a: Final = _team("team-a", ["gpt-4.1-mini"], {})
+    team_b: Final = _team("team-b", ["gpt-4.1-mini", "gpt-4.1", "model_name_team-b_x"], {})
+    await _store_teams(team_rows, team_a, team_b)
+
+    own: Final = await _anthropic_descriptions(team_a, ["team-a"])
+    other: Final = await _anthropic_descriptions(team_b, ["team-b"])
+    union: Final = await _anthropic_descriptions(team_a, ["team-a", "team-b"])
+
+    assert ("b-chat", "team b's own model") in union, union
+    assert union == [*own, *(row for row in other if row[0] not in dict(own))]

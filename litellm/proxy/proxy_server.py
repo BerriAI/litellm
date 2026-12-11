@@ -37,7 +37,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from itertools import chain
+from itertools import accumulate, chain, pairwise
 from types import MappingProxyType, TracebackType, UnionType
 from typing import (
     TYPE_CHECKING,
@@ -353,7 +353,7 @@ def generate_feedback_box():
 import contextlib
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import lru_cache, partial, reduce
+from functools import lru_cache, partial
 
 import litellm
 import litellm._redis
@@ -13037,19 +13037,19 @@ async def _team_model_listing(
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str,
     list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
-) -> _KeyModelListing | None:
+) -> tuple[str, _KeyModelListing] | None:
     from litellm.proxy.utils import listing_auth_for_team
 
     as_team: Final = await listing_auth_for_team(
         user_api_key_dict, team_id, prisma_client, user_api_key_cache, proxy_logging_obj
     )
-    return None if as_team is None else await list_models(as_team, await request_caller_aliases(as_team))
+    return None if as_team is None else (team_id, await list_models(as_team, await request_caller_aliases(as_team)))
 
 
 async def _model_selected_team_listings(
     user_api_key_dict: UserAPIKeyAuth,
     list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
-) -> tuple[_KeyModelListing, ...]:
+) -> tuple[tuple[str, _KeyModelListing], ...]:
     """What `/v1/models` lists for the other teams JWT auth picks between by a request's model."""
     team_ids: Final = await proxy_jwt.model_selected_teams(
         user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
@@ -13062,6 +13062,17 @@ async def _model_selected_team_listings(
         )
     )
     return tuple(listing for listing in listings if listing is not None)
+
+
+def _added_row_descriptions(
+    merged: Sequence[_KeyModelListing], added_by: Sequence[tuple[str, _KeyModelListing]]
+) -> MappingProxyType[str, str]:
+    """The descriptions of the rows each other team added to the listing, read as that team reads them."""
+    added: Final = chain.from_iterable(
+        configured_descriptions(after.labels[len(before.labels) :], llm_router, team_id=team_id).items()
+        for (before, after), (team_id, _) in zip(pairwise(merged), added_by, strict=True)
+    )
+    return MappingProxyType(dict(added))
 
 
 async def accessible_model_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
@@ -13310,11 +13321,9 @@ async def model_list(
         or auth_core.team_header(client_headers) is not None
     )
     own_listing: Final = await list_models(user_api_key_dict, caller_aliases, team_id=team_id)
-    key_listing: Final = reduce(
-        _with_unlisted_ids,
-        () if lists_one_team else await _model_selected_team_listings(user_api_key_dict, list_models),
-        own_listing,
-    )
+    other_teams: Final = () if lists_one_team else await _model_selected_team_listings(user_api_key_dict, list_models)
+    merged: Final = tuple(accumulate((listing for _, listing in other_teams), _with_unlisted_ids, initial=own_listing))
+    key_listing: Final = merged[-1]
     listing: Final = key_listing.rows
     entries: Final = key_listing.entries
     labels: Final = key_listing.labels
@@ -13340,11 +13349,12 @@ async def model_list(
             listing,
             display_names=configured_display_names(labels, llm_router),
             descriptions=configured_descriptions(
-                labels,
+                own_listing.labels,
                 llm_router,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
-            ),
+            )
+            | _added_row_descriptions(merged, other_teams),
             listed_ids=claude_code_view_ids(
                 listing,
                 client_headers,
