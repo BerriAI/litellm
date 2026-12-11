@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import functools
+import hashlib
 import itertools
 import json
 import logging
@@ -2755,6 +2756,74 @@ async def test_update_database_records_a_non_finite_response_cost_as_zero(respon
     (team_row,) = daily_team.values()
     assert (user_row["api_requests"], user_row["spend"]) == (1, 0)
     assert (team_row["api_requests"], team_row["spend"]) == (1, 0)
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logged_key", "key_alias", "key_spend"),
+    [
+        pytest.param("jwt-session-alice", None, {}, id="jwt_session_queues_no_key_spend"),
+        pytest.param(
+            "cli-session-alice", "cli-session-alice", {"cli-session-alice": 0.1}, id="cli_session_still_queues_its_key"
+        ),
+        pytest.param(_VIRTUAL_KEY_HASH, None, {_VIRTUAL_KEY_HASH: 0.1}, id="virtual_key_still_queues_its_key"),
+    ],
+)
+async def test_update_database_queues_no_key_spend_for_a_jwt_session_and_every_other_charge_stays(
+    logged_key: str, key_alias: str | None, key_spend: Mapping[str, float]
+) -> None:
+    db_writer: Final = DBSpendUpdateWriter()
+    prisma: Final = _tool_usage_prisma()
+    prisma.get_request_status = MagicMock(return_value="success")
+    with (
+        patch("litellm.proxy.proxy_server.disable_spend_logs", False),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+        patch("litellm.proxy.proxy_server.litellm_proxy_budget_name", "test-budget"),
+    ):
+        await db_writer.update_database(
+            token=logged_key,
+            user_id="alice",
+            end_user_id=None,
+            team_id="test-team",
+            org_id=None,
+            kwargs={
+                "model": "gpt-5.6-luna",
+                "custom_llm_provider": "openai",
+                "call_type": "acompletion",
+                "litellm_call_id": "req-jwt-session-key-spend",
+                "litellm_params": {
+                    "metadata": {
+                        "user_api_key": logged_key,
+                        "user_api_key_hash": logged_key,
+                        "user_api_key_alias": key_alias,
+                        "user_api_key_user_id": "alice",
+                        "user_api_key_team_id": "test-team",
+                    }
+                },
+            },
+            completion_response=litellm.ModelResponse(
+                model="gpt-5.6-luna", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            ),
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            response_cost=0.1,
+        )
+        await drain_logging_tasks()
+
+    spend: Final = await db_writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+    daily_team: Final = (
+        await db_writer.daily_team_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
+    )
+    assert spend["key_list_transactions"] == key_spend
+    assert spend["user_list_transactions"] == {"alice": 0.1}
+    assert spend["team_list_transactions"] == {"test-team": 0.1}
+    assert [row["api_key"] for row in prisma.spend_log_transactions] == [logged_key]
+    assert daily_team is not None
+    assert [(row["api_key"], row["spend"]) for row in daily_team.values()] == [(logged_key, 0.1)]
 
 
 @pytest.mark.asyncio
