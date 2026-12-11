@@ -17,6 +17,7 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
+from litellm.litellm_core_utils.get_retry_from_policy import get_num_retries_from_retry_policy
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
@@ -29,6 +30,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import OutputCodeInterpreterCall
+from litellm.types.router import RetryPolicy
 from litellm.types.utils import ChatCompletionDeltaToolCall, ChatCompletionMessageToolCall, Choices, ModelResponseStream
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
@@ -109,6 +111,52 @@ async def test_streamed_text_keeps_unicode_line_separators(sync_stream: bool) ->
     chunks: Final = await _streamed_chunks(sync_stream, _LINE_SEPARATED_TEXT)
 
     assert _streamed_text(chunks) == _LINE_SEPARATED_TEXT
+
+
+_RELAYED_MODEL_DENIAL: Final = {
+    "type": "error",
+    "error": {
+        "type": "not_found_error",
+        "message": "The requested model 'claude-haiku-5-5' is not available for this API key.",
+        "litellm_error_type": "team_model_access_denied",
+    },
+}
+_UNKNOWN_MODEL: Final = {"type": "error", "error": {"type": "not_found_error", "message": "model: claude-haiku-5-5"}}
+_NOT_FOUND_RETRY_POLICY: Final = RetryPolicy(NotFoundErrorRetries=3, DefaultRetries=1)
+
+
+async def _completion_answer(sync_call: bool, stream: bool, reply: Mapping[str, object]) -> object:
+    transport: Final = httpx.MockTransport(lambda request: httpx.Response(404, json=reply))
+    call_args: Final = {
+        "model": "anthropic/claude-haiku-5-5",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "sk-ant-unit-test",
+        "stream": stream,
+    }
+    if sync_call:
+        sync_answer: Final = litellm.completion(**call_args, client=HTTPHandler(client=httpx.Client(transport=transport)))
+        return list(sync_answer) if stream else sync_answer
+    async_answer: Final = await litellm.acompletion(**call_args, client=AsyncHTTPHandler(transport=transport))
+    return [chunk async for chunk in async_answer] if stream else async_answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("sync_call", [True, False])
+@pytest.mark.parametrize(
+    ("reply", "retries"),
+    [
+        (_RELAYED_MODEL_DENIAL, _NOT_FOUND_RETRY_POLICY.DefaultRetries),
+        (_UNKNOWN_MODEL, _NOT_FOUND_RETRY_POLICY.NotFoundErrorRetries),
+    ],
+)
+async def test_a_relayed_model_denial_keeps_its_retry_budget_on_streamed_calls(
+    sync_call: bool, stream: bool, reply: Mapping[str, object], retries: int
+) -> None:
+    with pytest.raises(litellm.NotFoundError) as caught:
+        await _completion_answer(sync_call, stream, reply)
+
+    assert get_num_retries_from_retry_policy(caught.value, retry_policy=_NOT_FOUND_RETRY_POLICY) == retries
 
 
 def test_anthropic_completion_does_not_send_deployment_default_limits():
