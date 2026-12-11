@@ -1530,44 +1530,44 @@ if TYPE_CHECKING:
 from litellm.types.utils import LlmProviders
 
 ## Lazy loading this is not straightforward, will leave it here for now.
-from .main import *
-from .compression import compress
+# poc-lazy: from .main import *
+# poc-lazy: from .compression import compress
 
 # Skills API
-from .skills.main import (
-    create_skill,
-    acreate_skill,
-    list_skills,
-    alist_skills,
-    get_skill,
-    aget_skill,
-    delete_skill,
-    adelete_skill,
-)
-from .evals.main import (
-    create_eval,
-    acreate_eval,
-    list_evals,
-    alist_evals,
-    get_eval,
-    aget_eval,
-    delete_eval,
-    adelete_eval,
-    cancel_eval,
-    acancel_eval,
-    create_run,
-    acreate_run,
-    list_runs,
-    alist_runs,
-    get_run,
-    aget_run,
-    delete_run,
-    adelete_run,
-    cancel_run,
-    acancel_run,
-)
-from .integrations import *
-from .llms.custom_httpx.async_client_cleanup import close_litellm_async_clients
+# poc-lazy: from .skills.main import (
+# poc-lazy:     create_skill,
+# poc-lazy:     acreate_skill,
+# poc-lazy:     list_skills,
+# poc-lazy:     alist_skills,
+# poc-lazy:     get_skill,
+# poc-lazy:     aget_skill,
+# poc-lazy:     delete_skill,
+# poc-lazy:     adelete_skill,
+# poc-lazy: )
+# poc-lazy: from .evals.main import (
+# poc-lazy:     create_eval,
+# poc-lazy:     acreate_eval,
+# poc-lazy:     list_evals,
+# poc-lazy:     alist_evals,
+# poc-lazy:     get_eval,
+# poc-lazy:     aget_eval,
+# poc-lazy:     delete_eval,
+# poc-lazy:     adelete_eval,
+# poc-lazy:     cancel_eval,
+# poc-lazy:     acancel_eval,
+# poc-lazy:     create_run,
+# poc-lazy:     acreate_run,
+# poc-lazy:     list_runs,
+# poc-lazy:     alist_runs,
+# poc-lazy:     get_run,
+# poc-lazy:     aget_run,
+# poc-lazy:     delete_run,
+# poc-lazy:     adelete_run,
+# poc-lazy:     cancel_run,
+# poc-lazy:     acancel_run,
+# poc-lazy: )
+# poc-lazy: from .integrations import *
+# poc-lazy: from .llms.custom_httpx.async_client_cleanup import close_litellm_async_clients
 from .exceptions import (
     AuthenticationError,
     CallerCredentialAuthenticationError as CallerCredentialAuthenticationError,
@@ -1605,83 +1605,83 @@ from .exceptions import (
     MockException,
     ModelNotMappedError as ModelNotMappedError,
 )
-from .budget_manager import BudgetManager
-from .assistants.main import *
-from .batches.main import *
-from .images.main import *
-from .videos.main import *
-from .batch_completion.main import *
-from .rerank_api.main import *
-from .responses.dispatch import *
-from .responses.main import (
-    acancel_responses,
-    acompact_responses,
-    adelete_responses,
-    aget_responses,
-    alist_input_items,
-    aresponses_api_with_mcp,
-    cancel_responses,
-    compact_responses,
-    delete_responses,
-    get_responses,
-    list_input_items,
-    mock_responses_api_response,
-)
+# poc-lazy: from .budget_manager import BudgetManager
+# poc-lazy: from .assistants.main import *
+# poc-lazy: from .batches.main import *
+# poc-lazy: from .images.main import *
+# poc-lazy: from .videos.main import *
+# poc-lazy: from .batch_completion.main import *
+# poc-lazy: from .rerank_api.main import *
+# poc-lazy: from .responses.dispatch import *
+# poc-lazy: from .responses.main import (
+# poc-lazy:     acancel_responses,
+# poc-lazy:     acompact_responses,
+# poc-lazy:     adelete_responses,
+# poc-lazy:     aget_responses,
+# poc-lazy:     alist_input_items,
+# poc-lazy:     aresponses_api_with_mcp,
+# poc-lazy:     cancel_responses,
+# poc-lazy:     compact_responses,
+# poc-lazy:     delete_responses,
+# poc-lazy:     get_responses,
+# poc-lazy:     list_input_items,
+# poc-lazy:     mock_responses_api_response,
+# poc-lazy: )
 
 # Interactions API is available as litellm.interactions module
 # Usage: litellm.interactions.create(), litellm.interactions.get(), etc.
-from . import interactions
-from .interactions.agents.main import (
-    acreate as acreate_agent,
-    create as create_agent,
-    alist as alist_agents,
-    list as list_agents,
-    aget as aget_agent,
-    get as get_agent,
-    adelete as adelete_agent,
-    delete as delete_agent,
-    alist_versions as alist_agent_versions,
-    list_versions as list_agent_versions,
-)
-from .skills.main import (
-    create_skill,
-    acreate_skill,
-    list_skills,
-    alist_skills,
-    get_skill,
-    aget_skill,
-    delete_skill,
-    adelete_skill,
-)
-from .containers.main import *
-from .ocr.dispatch import *
-from .chat_completions.dispatch import *
-from .embeddings.dispatch import *
-from .rust_bridge import rust
-from .rag.main import *
-from .sandbox.main import *
-from .decisions.main import *
-from .systemone.main import *
-from .extraction.main import *
-from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
-from .search.main import *
-from .responses.main import _aresponses_websocket
+# poc-lazy: from . import interactions
+# poc-lazy: from .interactions.agents.main import (
+# poc-lazy:     acreate as acreate_agent,
+# poc-lazy:     create as create_agent,
+# poc-lazy:     alist as alist_agents,
+# poc-lazy:     list as list_agents,
+# poc-lazy:     aget as aget_agent,
+# poc-lazy:     get as get_agent,
+# poc-lazy:     adelete as adelete_agent,
+# poc-lazy:     delete as delete_agent,
+# poc-lazy:     alist_versions as alist_agent_versions,
+# poc-lazy:     list_versions as list_agent_versions,
+# poc-lazy: )
+# poc-lazy: from .skills.main import (
+# poc-lazy:     create_skill,
+# poc-lazy:     acreate_skill,
+# poc-lazy:     list_skills,
+# poc-lazy:     alist_skills,
+# poc-lazy:     get_skill,
+# poc-lazy:     aget_skill,
+# poc-lazy:     delete_skill,
+# poc-lazy:     adelete_skill,
+# poc-lazy: )
+# poc-lazy: from .containers.main import *
+# poc-lazy: from .ocr.dispatch import *
+# poc-lazy: from .chat_completions.dispatch import *
+# poc-lazy: from .embeddings.dispatch import *
+# poc-lazy: from .rust_bridge import rust
+# poc-lazy: from .rag.main import *
+# poc-lazy: from .sandbox.main import *
+# poc-lazy: from .decisions.main import *
+# poc-lazy: from .systemone.main import *
+# poc-lazy: from .extraction.main import *
+# poc-lazy: from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
+# poc-lazy: from .search.main import *
+# poc-lazy: from .responses.main import _aresponses_websocket
 
-from .vector_store_files.main import (
-    acreate as avector_store_file_create,
-    adelete as avector_store_file_delete,
-    alist as avector_store_file_list,
-    aretrieve as avector_store_file_retrieve,
-    aretrieve_content as avector_store_file_content,
-    aupdate as avector_store_file_update,
-    create as vector_store_file_create,
-    delete as vector_store_file_delete,
-    list as vector_store_file_list,
-    retrieve as vector_store_file_retrieve,
-    retrieve_content as vector_store_file_content,
-    update as vector_store_file_update,
-)
-from .scheduler import *
+# poc-lazy: from .vector_store_files.main import (
+# poc-lazy:     acreate as avector_store_file_create,
+# poc-lazy:     adelete as avector_store_file_delete,
+# poc-lazy:     alist as avector_store_file_list,
+# poc-lazy:     aretrieve as avector_store_file_retrieve,
+# poc-lazy:     aretrieve_content as avector_store_file_content,
+# poc-lazy:     aupdate as avector_store_file_update,
+# poc-lazy:     create as vector_store_file_create,
+# poc-lazy:     delete as vector_store_file_delete,
+# poc-lazy:     list as vector_store_file_list,
+# poc-lazy:     retrieve as vector_store_file_retrieve,
+# poc-lazy:     retrieve_content as vector_store_file_content,
+# poc-lazy:     update as vector_store_file_update,
+# poc-lazy: )
+# poc-lazy: from .scheduler import *
 
 ### ADAPTERS ###
 from .types.adapter import AdapterItem
@@ -1689,10 +1689,10 @@ from .types.adapter import AdapterItem
 adapters: List[AdapterItem] = []
 
 ### Vector Store Registry ###
-from .vector_stores.vector_store_registry import (
-    VectorStoreRegistry,
-    VectorStoreIndexRegistry,
-)
+# poc-lazy: from .vector_stores.vector_store_registry import (
+# poc-lazy:     VectorStoreRegistry,
+# poc-lazy:     VectorStoreIndexRegistry,
+# poc-lazy: )
 from .types.vector_stores import VectorStoreSearchFailureMode
 
 vector_store_registry: Optional[VectorStoreRegistry] = None
@@ -1700,7 +1700,7 @@ vector_store_index_registry: Optional[VectorStoreIndexRegistry] = None
 vector_store_search_failure_mode: VectorStoreSearchFailureMode = "annotate"
 
 ### RAG ###
-from . import rag
+# poc-lazy: from . import rag
 
 ### CUSTOM LLMs ###
 from .types.llms.custom_llm import CustomLLMItem
@@ -1716,12 +1716,12 @@ disable_hf_tokenizer_download: Optional[bool] = (
 global_disable_no_log_param: bool = False
 
 ### CLI UTILITIES ###
-from litellm.litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key
+# poc-lazy: from litellm.litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key
 
 ### PASSTHROUGH ###
-from .passthrough import allm_passthrough_route, llm_passthrough_route
-from .google_genai import agenerate_content
-from .google_genai import generate_content as generate_content  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
+# poc-lazy: from .passthrough import allm_passthrough_route, llm_passthrough_route
+# poc-lazy: from .google_genai import agenerate_content
+# poc-lazy: from .google_genai import generate_content as generate_content  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
 
 ### GLOBAL CONFIG ###
 global_bitbucket_config: Optional[Mapping[str, object]] = None
@@ -2626,14 +2626,51 @@ def _register_async_client_cleanup_once() -> None:
         _async_client_cleanup_registered = True
 
 
+def _shadowing_function(name: str, module_path: str) -> property:
+    def load(module: object) -> object:
+        import importlib
+
+        return getattr(importlib.import_module(module_path), name)
+
+    return property(load, lambda module, value: None)
+
+
+def _keep_functions_over_their_packages() -> None:
+    import sys
+    import types
+
+    from ._toplevel_registry import SUBMODULES, TOPLEVEL
+
+    shadowing = {n: _shadowing_function(n, m) for n, (m, a) in TOPLEVEL.items() if n in SUBMODULES and a}
+    sys.modules[__name__].__class__ = type("_LitellmModule", (types.ModuleType,), shadowing)
+
+
+_keep_functions_over_their_packages()
+
+
 def __getattr__(name: str) -> Any:
     _register_async_client_cleanup_once()
 
     from ._lazy_imports import resolve_lazy_attribute
+    from ._toplevel_registry import SUBMODULES, TOPLEVEL
 
+    if name in SUBMODULES and name not in TOPLEVEL:
+        import importlib
+
+        return importlib.import_module(f"litellm.{name}")
     try:
         return resolve_lazy_attribute(__name__, name)
     except AttributeError:
+        from ._toplevel_registry import TOPLEVEL
+
+        location = TOPLEVEL.get(name)
+        if location is not None:
+            import importlib
+
+            module = importlib.import_module(location[0])
+            value = getattr(module, location[1]) if location[1] else module
+            globals()[name] = value
+            return value
         from ._providers import providers
 
         return getattr(providers, name)
