@@ -6,6 +6,7 @@ import json
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Dict, Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,8 +20,8 @@ from fastapi.testclient import TestClient
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.credentials import CredentialItem
+from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
-
 from litellm.proxy._types import (
     LiteLLM_ModelTable,
     LiteLLM_ProxyModelTable,
@@ -35,6 +36,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helpe
 from litellm.proxy.management_endpoints.model_management_endpoints import (
     KubernetesPodsResponse,
     ModelManagementAuthChecks,
+    _effective_strategy_router_params,
     _get_team_deployments,
     _raise_if_model_update_adds_missing_rate_limits,
     _raise_if_rate_limits_required_but_missing,
@@ -9310,6 +9312,530 @@ class TestTeamMemberAutoRouterWrites:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    @pytest.mark.parametrize("restricted", ["team", "key", "org", "project", "scopes-allow", "proxy-admin", None])
+    @pytest.mark.parametrize(
+        ("kind", "target_fields"),
+        [
+            ("complexity_router", {"complexity_router_config": {"tiers": {"SIMPLE": [{"model_name": "target"}]}}}),
+            ("complexity_router", {
+                "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
+                "complexity_router_default_model": "target",
+            }),
+            pytest.param("complexity_router", {
+                "complexity_router_config": {},
+                "complexity_router_default_model": "allowed",
+            }, id="runtime-default-tiers"),
+            ("complexity_router", {"complexity_router_config": {
+                "tiers": {"SIMPLE": "allowed"}, "default_model": "target",
+            }}),
+            ("adaptive_router", {"adaptive_router_config": {"available_models": ["target"]}}),
+            ("quality_router", {"quality_router_config": {"available_models": ["allowed"], "default_model": "target"}}),
+            pytest.param("quality_router", {
+                "quality_router_config": {"available_models": ["allowed"], "default_model": "target"},
+                "auto_router_config_path": "/unused/routes.json",
+            }, id="quality-with-unused-semantic-path"),
+            ("switchyard", {"switchyard_router_config": {"models": {"capable": "target", "efficient": "allowed"}}}),
+            pytest.param(
+                "switchyard",
+                {"switchyard_router_config": {"models": {"capable": " target ", "efficient": "allowed"}}},
+                id="switchyard-padded-target",
+            ),
+            ("semantic", {
+                "auto_router_config": '{"routes":[]}',
+                "auto_router_default_model": "target",
+                "auto_router_embedding_model": "allowed",
+            }),
+            ("semantic", {
+                "auto_router_config": '{"routes":[{"name":"target","utterances":["example"]}]}',
+                "auto_router_default_model": "allowed",
+                "auto_router_embedding_model": "allowed",
+            }),
+            pytest.param("semantic", {
+                "auto_router_config": r'{"routes":[{"name":"target","utterances":["example"]}],"unused":"\ud800"}',
+                "auto_router_default_model": "allowed",
+                "auto_router_embedding_model": "allowed",
+            }, id="runtime-json"),
+        ],
+    )
+    async def test_team_admin_router_write_authorizes_effective_targets(
+        self, endpoint: str, restricted: str | None, kind: str, target_fields: Mapping[str, object]
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        model: Final = f"auto_router/{kind}"
+        is_default_tier_case: Final = target_fields.get("complexity_router_config") == {}
+        target: Final = "gpt-4o-mini" if is_default_tier_case else "target"
+        allowed: Final = (
+            ["allowed", "gpt-4o", "claude-sonnet-4-20250514"]
+            if is_default_tier_case
+            else ["allowed", " target "] if kind == "switchyard" else ["allowed"]
+        )
+        row: Final = self._row().model_copy(update={
+            "created_by": "peer",
+            "litellm_params": {"model": encrypt_value_helper(model), **{
+                field: encrypt_value_helper(value) for field, value in target_fields.items()
+            }},
+        })
+        team: Final = self._team(enabled=False).model_copy(update={
+            "members_with_roles": [Member(user_id="owner", role="admin")],
+            "models": allowed if restricted in ("team", "proxy-admin") else [*allowed, target],
+            "organization_id": "router-org" if restricted in ("org", "scopes-allow", "proxy-admin") else None,
+        })
+        actor: Final = UserAPIKeyAuth(
+            user_id="owner",
+            user_role=LitellmUserRoles.PROXY_ADMIN if restricted == "proxy-admin" else LitellmUserRoles.INTERNAL_USER,
+            team_id=team.team_id,
+            models=allowed if restricted == "key" else ["all-team-models"],
+            project_id="router-project" if restricted in ("project", "scopes-allow", "proxy-admin") else None,
+        )
+        database: Final = self._database(team, row)
+        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=LiteLLM_OrganizationTable(
+            organization_id="router-org", budget_id="router-budget", created_by="owner", updated_by="owner",
+            models=[*allowed, target] if restricted == "scopes-allow" else allowed,
+        ))
+        database.db.litellm_projecttable.find_unique = AsyncMock(return_value=LiteLLM_ProjectTable(
+            project_id="router-project", team_id=team.team_id,
+            models=[*allowed, target] if restricted == "scopes-allow" else allowed,
+        ))
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=team)
+        catalog: Final = Router(model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}}
+            for name in (*allowed, target)
+        ])
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(max_tokens=100), model_info=ModelInfo(id=row.model_id)
+        )
+        operation: Final = (
+            add_new_model(Deployment(
+                model_name="new-router", litellm_params=LiteLLM_Params(model=model, **target_fields),
+                model_info=ModelInfo(id=row.model_id, team_id=team.team_id),
+            ), actor)
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+        )
+        table: Final = database.db.litellm_proxymodeltable
+        with (
+            self._environment(database, row),
+            patch.object(proxy_server, "llm_router", catalog),  # test-quality-ok: [TQ008] inject catalog
+            patch.object(proxy_server.proxy_config, "add_deployment", new=AsyncMock(
+                return_value=ReconcileOutcome(
+                    still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+                )
+            )),  # test-quality-ok: [TQ008] model reload I/O boundary
+        ):
+            if restricted in (None, "scopes-allow", "proxy-admin"):
+                await operation
+                (table.create if endpoint == "create" else table.update).assert_awaited_once()
+                return
+            with pytest.raises(ProxyException) as denied:
+                await operation
+        expected_type: Final = f"{restricted}_model_access_denied"
+        assert (denied.value.code, denied.value.type) == ("403", expected_type)
+        table.create.assert_not_awaited()
+        table.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("config", ["{", '{"routes":[{}]}', "[]", "42", '{"routes":[42]}', '{"routes":"x"}'])
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    async def test_team_admin_rejects_unenumerable_semantic_routes(
+        self, endpoint: str, config: str
+    ) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        params: Final = LiteLLM_Params(
+            model="auto_router/semantic",
+            auto_router_default_model="allowed",
+            auto_router_embedding_model="allowed",
+            auto_router_config=config,
+        )
+        row: Final = self._row().model_copy(update={
+            "litellm_params": {
+                field: encrypt_value_helper(value)
+                for field, value in params.model_dump(exclude_none=True).items()
+            },
+        })
+        team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        actor: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        database: Final = self._database(team, row)
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=team)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(max_tokens=100), model_info=ModelInfo(id=row.model_id)
+        )
+        operation: Final = (
+            add_new_model(Deployment(
+                model_name="new-router", litellm_params=params, model_info=ModelInfo(team_id=team.team_id),
+            ), actor)
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+        )
+        with self._environment(database, row), pytest.raises((HTTPException, ProxyException)) as denied:
+            await operation
+        failure: Final = denied.value
+        assert (
+            (failure.status_code, failure.detail)
+            if isinstance(failure, HTTPException)
+            else (int(failure.code), failure.message)
+        ) == (403, "Auto-router dependencies could not be enumerated.")
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_team_admin_auto_router_project_lookup_fails_closed(self) -> None:
+        from litellm.proxy.management_helpers.auto_router_permissions import (
+            authorize_auto_router_dependencies,
+        )
+
+        team = self._team()
+        actor = UserAPIKeyAuth(
+            user_id="owner",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            project_id="missing-project",
+        )
+        database = self._database(team, self._row())
+        database.db.litellm_projecttable.find_unique = AsyncMock(return_value=None)
+        with pytest.raises(HTTPException) as denied:
+            await authorize_auto_router_dependencies(
+                litellm_params={
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
+                },
+                user_api_key_dict=actor,
+                team=team,
+                prisma_client=database,
+                llm_router=self._catalog(),
+            )
+        assert denied.value.status_code == 403
+        assert denied.value.detail == "The auto router's project is unavailable."
+
+    @pytest.mark.asyncio
+    async def test_team_admin_auto_router_organization_lookup_fails_closed(self) -> None:
+        from litellm.proxy.management_helpers.auto_router_permissions import (
+            _load_auto_router_dependency_objects,
+        )
+
+        team = self._team().model_copy(update={"organization_id": "missing-org"})
+        database = self._database(team, self._row())
+        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=None)
+        with pytest.raises(HTTPException) as denied:
+            await _load_auto_router_dependency_objects(
+                user_api_key_dict=UserAPIKeyAuth(
+                    user_id="owner",
+                    user_role=LitellmUserRoles.INTERNAL_USER,
+                ),
+                team=team,
+                prisma_client=database,
+                enforce_member_access=False,
+            )
+        assert denied.value.status_code == 403
+        assert denied.value.detail == "The auto router's organization is unavailable."
+
+    @pytest.mark.asyncio
+    async def test_team_admin_auto_router_write_requires_catalog(self) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        team = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        row = self._row()
+        database = self._database(team, row)
+        actor = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        deployment = Deployment(
+            model_name="new-router",
+            litellm_params=LiteLLM_Params(
+                model="auto_router/complexity_router",
+                complexity_router_config={"tiers": {"SIMPLE": "allowed"}},
+            ),
+            model_info=ModelInfo(team_id=team.team_id),
+        )
+        with (
+            self._environment(database, row),
+            patch("litellm.proxy.proxy_server.llm_router", None),
+            pytest.raises(ProxyException) as denied,
+        ):
+            await add_new_model(deployment, actor)
+        assert (denied.value.code, denied.value.message) == (
+            "400",
+            "An auto-router model catalog is required.",
+        )
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+
+    def test_effective_router_params_apply_removals_and_incoming_nested_config(self) -> None:
+        stored = LiteLLM_Params(
+            model="auto_router/complexity_router",
+            complexity_router_config={
+                "classifier_type": "oss_classifier",
+                "opensource_classifier_config": {
+                    "model": "stored-classifier",
+                    "provider": "jev",
+                    "api_base": "stored-base",
+                },
+            },
+            complexity_router_default_model="stored",
+            auto_router_embedding_model="stored-embedding",
+        )
+        incoming = updateLiteLLMParams(
+            complexity_router_config={
+                "classifier_type": "oss_classifier",
+                "opensource_classifier_config": {"model": "incoming-classifier", "provider": "jev"},
+            },
+            auto_router_embedding_model="incoming-embedding",
+        )
+        effective = _effective_strategy_router_params(
+            incoming, stored, ("complexity_router_default_model",)
+        )
+        assert effective["complexity_router_config"] == {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {
+                "model": "incoming-classifier",
+                "provider": "jev",
+                "api_base": "stored-base",
+            },
+        }
+        assert effective["auto_router_embedding_model"] == "incoming-embedding"
+        assert "complexity_router_default_model" not in effective
+
+    @pytest.mark.asyncio
+    async def test_team_admin_router_patch_applies_removed_fields_before_acl_check(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row = self._row().model_copy(
+            update={
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "allowed"}},
+                    "complexity_router_default_model": "target",
+                }
+            }
+        )
+        team = self._team().model_copy(
+            update={"members_with_roles": [Member(user_id="owner", role="admin")]}
+        )
+        database = self._database(team, row)
+        actor = UserAPIKeyAuth(
+            user_id="owner",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            team_id=team.team_id,
+        )
+        request = PatchModelRequest(
+            litellm_params=updateLiteLLMParams(
+                complexity_router_config={"tiers": {"SIMPLE": "allowed"}}
+            ),
+            litellm_params_to_remove=("complexity_router_default_model",),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+        written = database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]
+        assert "complexity_router_default_model" not in json.loads(written["litellm_params"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "patch-retained", "legacy", "legacy-retained"])
+    async def test_team_admin_rejects_file_backed_router_writes(self, endpoint: str, tmp_path: Path) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        path: Final = str(tmp_path / "routes.json")
+        base_params: Final = LiteLLM_Params(
+            model="auto_router/semantic",
+            auto_router_default_model="allowed",
+            auto_router_embedding_model="allowed",
+            auto_router_config='{"routes":[]}',
+        )
+        retained: Final = endpoint.endswith("-retained")
+        row: Final = self._row().model_copy(update={
+            "litellm_params": {
+                **base_params.model_dump(exclude_none=True),
+                **({"auto_router_config_path": encrypt_value_helper(path)} if retained else {}),
+            },
+        })
+        team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        actor: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        database: Final = self._database(team, row)
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=team)
+        request: Final = updateDeployment(
+            litellm_params=(
+                updateLiteLLMParams(max_tokens=100) if retained else updateLiteLLMParams(auto_router_config_path=path)
+            ),
+            model_info=ModelInfo(id=row.model_id),
+        )
+        operation: Final = (
+            add_new_model(Deployment(
+                model_name="new-router",
+                litellm_params=base_params.model_copy(update={"auto_router_config_path": path}),
+                model_info=ModelInfo(team_id=team.team_id),
+            ), actor)
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor)
+            if endpoint.startswith("patch")
+            else update_model(request, actor)
+        )
+        with (
+            self._environment(database, row),
+            patch.object(Path, "is_file", autospec=True, side_effect=Path.is_file) as stat_file,
+            patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read_file,
+            pytest.raises((HTTPException, ProxyException)) as denied,
+        ):
+            await operation
+        failure: Final = denied.value
+        assert (
+            (failure.status_code, failure.detail)
+            if isinstance(failure, HTTPException)
+            else (int(failure.code), failure.message)
+        ) == (403, "File-backed auto-router configs require a proxy admin.")
+        assert all(call.args[0] != Path(path) for call in stat_file.call_args_list)
+        assert all(call.args[0] != Path(path) for call in read_file.call_args_list)
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("role", "scope"), [("admin", "team"), ("admin", "org"), ("user", "team")])
+    async def test_router_transfer_rejects_denied_destination(
+        self, role: Literal["admin", "user"], scope: Literal["team", "org"]
+    ) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        source: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role=role)]})
+        destination: Final = source.model_copy(update={
+            "team_id": "destination-team",
+            "models": ["allowed"] if scope == "org" else ["another-model"],
+            "organization_id": "destination-org" if scope == "org" else None,
+        })
+        row: Final = self._row()
+        database: Final = self._database(source, row)
+        database.db.litellm_organizationtable.find_unique = AsyncMock(return_value=LiteLLM_OrganizationTable(
+            organization_id="destination-org", budget_id="router-budget", created_by="owner", updated_by="owner",
+            models=["another-model"],
+        ))
+        teams: Final = {source.team_id: source, destination.team_id: destination}
+        find_team: Final = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
+        database.db.litellm_teamtable.find_unique = find_team
+        database.transaction.litellm_teamtable.find_unique = find_team
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=destination)
+        actor: Final = UserAPIKeyAuth(
+            user_id="owner",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            team_id=source.team_id,
+            models=["all-team-models"],
+        )
+        request: Final = PatchModelRequest(
+            litellm_params=updateLiteLLMParams(complexity_router_config={"tiers": {"SIMPLE": "allowed"}}),
+            model_info=ModelInfo(team_id=destination.team_id),
+        )
+        with self._environment(database, row):
+            if role == "admin":
+                with pytest.raises(ProxyException) as denied:
+                    await patch_model(row.model_id, request, actor)
+                assert (denied.value.code, denied.value.type) == ("403", f"{scope}_model_access_denied")
+            else:
+                with pytest.raises(HTTPException) as member_denied:
+                    await patch_model(row.model_id, request, actor)
+                assert (member_denied.value.status_code, member_denied.value.detail) == (
+                    403, "Team members cannot change model ownership or administrative settings.",
+                )
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_router_transfer_reuses_destination_team_before_persistence(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        source: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        destination: Final = source.model_copy(update={"team_id": "destination-team"})
+        row: Final = self._row()
+        database: Final = self._database(source, row)
+        teams: Final = {source.team_id: source, destination.team_id: destination}
+        find_team: Final = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
+        database.db.litellm_teamtable.find_unique = find_team
+        database.transaction.litellm_teamtable.find_unique = find_team
+        database.db.execute_raw = AsyncMock()
+        database.db.litellm_teamtable.update = AsyncMock(return_value=destination)
+        actor: Final = UserAPIKeyAuth(
+            user_id="owner",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            team_id=source.team_id,
+            models=["all-team-models"],
+        )
+        request: Final = PatchModelRequest(model_info=ModelInfo(team_id=destination.team_id))
+
+        def write_model(**_: object) -> LiteLLM_ProxyModelTable:
+            assert [lookup.kwargs["where"] for lookup in find_team.await_args_list] == [
+                {"team_id": source.team_id}, {"team_id": destination.team_id},
+            ]
+            return row
+
+        database.db.litellm_proxymodeltable.update.side_effect = write_model
+        with self._environment(database, row):
+            await patch_model(row.model_id, request, actor)
+        database.db.litellm_proxymodeltable.update.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_router_transfer_checks_destination_team_admin(self) -> None:
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        source = self._team().model_copy(
+            update={"members_with_roles": [Member(user_id="owner", role="admin")]}
+        )
+        destination = source.model_copy(
+            update={
+                "team_id": "destination-team",
+                "members_with_roles": [Member(user_id="owner", role="user")],
+            }
+        )
+        row = self._row()
+        database = self._database(source, row)
+        teams = {source.team_id: source, destination.team_id: destination}
+        find_team = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
+        database.db.litellm_teamtable.find_unique = find_team
+        database.transaction.litellm_teamtable.find_unique = find_team
+        actor = UserAPIKeyAuth(
+            user_id="owner",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            team_id=source.team_id,
+            models=["all-team-models"],
+        )
+        request = PatchModelRequest(
+            litellm_params=updateLiteLLMParams(
+                complexity_router_config={"tiers": {"SIMPLE": "allowed"}}
+            ),
+            model_info=ModelInfo(team_id=destination.team_id),
+        )
+        with self._environment(database, row), pytest.raises(HTTPException) as denied:
+            await patch_model(row.model_id, request, actor)
+        assert denied.value.status_code == 403
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_update_team_model_rechecks_mismatched_authorized_destination(self) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import _update_team_model_in_db
+        from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
+
+        row = Deployment(
+            model_name="router",
+            litellm_params=LiteLLM_Params(model="openai/test"),
+            model_info=ModelInfo(id="router-id", team_id="source-team"),
+        )
+        patch_data = PatchModelRequest(model_info=ModelInfo(team_id="destination-team"))
+        authorized = self._team().model_copy(update={"team_id": "source-team"})
+        actor = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        destination = self._team().model_copy(update={"team_id": "destination-team"})
+        stored_row = self._row()
+        database = self._database(destination, stored_row)
+        write_row = AsyncMock(return_value=stored_row)
+        with self._environment(database, stored_row), pytest.raises(HTTPException) as denied:
+            await _update_team_model_in_db(
+                db_model=row,
+                patch_data=patch_data,
+                user_api_key_dict=actor,
+                prisma_client=database,
+                write_row=write_row,
+                authorized_destination=authorized,
+            )
+        assert denied.value.status_code == 403
+        write_row.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
     @pytest.mark.parametrize("legacy", [False, True])
     @pytest.mark.parametrize("field", ["api_key", "api_base"])
     async def test_team_admin_classifier_writes_reject_environment_references(
@@ -9362,7 +9888,10 @@ class TestTeamMemberAutoRouterWrites:
         row: Final = self._row().model_copy(update={"litellm_params": {
             "model": "auto_router/complexity_router", "complexity_router_config": stored_config,
         }})
-        team: Final = self._team().model_copy(update={"members_with_roles": [Member(user_id="owner", role="admin")]})
+        team: Final = self._team().model_copy(update={
+            "members_with_roles": [Member(user_id="owner", role="admin")],
+            "models": ["allowed", "typesafe/jev-latest"],
+        })
         database: Final = self._database(team, row)
         actor: Final = UserAPIKeyAuth(user_id="owner", user_role=LitellmUserRoles.INTERNAL_USER)
         params: Final = (

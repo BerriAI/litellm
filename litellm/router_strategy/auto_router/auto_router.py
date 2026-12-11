@@ -3,6 +3,7 @@ Auto-Routing Strategy that works with a Semantic Router Config
 """
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Optional
 
@@ -49,6 +50,23 @@ else:
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+def load_inline_semantic_router_routes(auto_router_config: str) -> list[Route]:  # pyright: ignore[reportUnknownParameterType]  # optional semantic-router extra
+    from semantic_router.routers.base import (
+        Route,  # pyright: ignore[reportUnknownVariableType]  # optional semantic-router extra
+    )
+
+    loaded_config: Final = decoded_json_object(_DECODED_JSON.validate_python(json.loads(auto_router_config)))
+    return [  # pyright: ignore[reportUnknownVariableType]  # optional semantic-router extra
+        Route(
+            name=route_config.get("name"),
+            description=route_config.get("description"),
+            utterances=route_config.get("utterances", []),
+            score_threshold=route_config.get("score_threshold"),
+        )
+        for route_config in (decoded_json_object(route) for route in iter_items(loaded_config.get("routes", [])))
+    ]
 
 
 class _CallerMetadata(LiteLLMBaseModel):
@@ -132,30 +150,9 @@ class AutoRouter(CustomLogger):
         if self.auto_router_config_path:
             return SemanticRouter.from_json(self.auto_router_config_path).routes
         elif self.auto_router_config:
-            return self._load_auto_router_routes_from_config_json()
+            return load_inline_semantic_router_routes(self.auto_router_config)
         else:
             raise ValueError("No router config provided")
-
-    def _load_auto_router_routes_from_config_json(self) -> list[Route]:
-        import json
-
-        from semantic_router.routers.base import Route
-
-        if self.auto_router_config is None:
-            raise ValueError("No auto router config provided")
-        auto_router_routes: Final[list[Route]] = []
-        loaded_config: Final = decoded_json_object(_DECODED_JSON.validate_python(json.loads(self.auto_router_config)))
-        for route in iter_items(loaded_config.get("routes", [])):
-            route_config = decoded_json_object(route)
-            auto_router_routes.append(
-                Route(
-                    name=route_config.get("name"),
-                    description=route_config.get("description"),
-                    utterances=route_config.get("utterances", []),
-                    score_threshold=route_config.get("score_threshold"),
-                )
-            )
-        return auto_router_routes
 
     def _build_routelayer(self) -> "SemanticRouter":
         """Synchronous (embeds every route's utterances); run only via `_ensure_routelayer`."""
