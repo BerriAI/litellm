@@ -115,7 +115,7 @@ class BackgroundTasks:
         return task
 
 
-_BACKGROUND: Final = BackgroundTasks()
+DEFAULT_BACKGROUND: Final = BackgroundTasks()
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,7 +380,7 @@ async def run_hook(
     source: SurfaceSource,
     caps_host: CapabilityHost,
     max_rounds: int = DEFAULT_MAX_ROUNDS,
-    background: BackgroundTasks = _BACKGROUND,
+    background: BackgroundTasks = DEFAULT_BACKGROUND,
 ) -> HookOutcome:
     stages: Final = tuple(stage for stage in (*plan.writer_stages, plan.validators, plan.awaited) if stage)
     done: Final = await _run_blocking(

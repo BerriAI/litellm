@@ -1,8 +1,9 @@
 import itertools
-import math
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
+
+from pydantic import TypeAdapter
 
 from litellm.integrations.custom_logger_v3.capabilities.ops import (
     BackendOp,
@@ -16,6 +17,8 @@ from litellm.integrations.custom_logger_v3.capabilities.ops import (
     KvSet,
 )
 from litellm.integrations.custom_logger_v3.capabilities.results import CapabilityFailed, ReserveResult
+
+_REPLY_LIST: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 class RedisPipeline(Protocol):
@@ -79,7 +82,7 @@ def _many(replies: Sequence[object], keys: tuple[str, ...]) -> Sequence[object] 
         return ()
     reply: Final = replies[0]
     if isinstance(reply, list | tuple):
-        return reply
+        return _REPLY_LIST.validate_python(reply)
     return _failure(reply) or CapabilityFailed(reason=f"unexpected redis reply {reply!r}")
 
 
@@ -137,7 +140,7 @@ def _reserve(op: CounterReserve, replies: Sequence[object]) -> ReserveResult | C
         return after
     if isinstance(previous, CapabilityFailed):
         return previous
-    estimate: Final = after + math.ceil((previous or 0) * op.previous_weight)
+    estimate: Final = after + op.previous_share(previous or 0)
     if estimate > op.limit:
         return ReserveResult(allowed=False, current=estimate - op.amount, limit=op.limit, reservation=None)
     return ReserveResult(allowed=True, current=estimate, limit=op.limit, reservation=op.reservation())

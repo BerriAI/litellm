@@ -1,7 +1,7 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final, TypeVar
+from typing import Final, TypeAlias, TypeVar
 
 from litellm.integrations.custom_logger_v3.capabilities.ledger import CapabilityRef, OpQueue
 from litellm.integrations.custom_logger_v3.capabilities.ops import (
@@ -64,7 +64,7 @@ class CountersHandle:
             ttl_s=ttl_s,
             window=None,
             previous_key=None,
-            previous_weight=0.0,
+            previous_overlap_s=0.0,
             result=result,
         )
         self.queue.add(self.ref, self.target, op)
@@ -87,7 +87,7 @@ class CountersHandle:
             ttl_s=2 * window_s,
             window=WindowInfo(window_s=window_s, index=index),
             previous_key=self.ref.window_key(key, window_s, index - 1),
-            previous_weight=1 - (now - index * window_s) / window_s,
+            previous_overlap_s=(index + 1) * window_s - now,
             result=result,
         )
         self.queue.add(self.ref, self.target, op)
@@ -95,7 +95,9 @@ class CountersHandle:
 
     def settle(self, reservation: Reservation, actual: int) -> Pending[int]:
         if (reservation.callback, reservation.capability) != (self.ref.callback, self.ref.name):
-            return _failed_op(self.queue, self.ref, CapabilityFailed(reason="reservation belongs to another capability"))
+            return _failed_op(
+                self.queue, self.ref, CapabilityFailed(reason="reservation belongs to another capability")
+            )
         result: Final[Pending[int]] = Pending()
         self.queue.add(self.ref, self.target, CounterAdjust(reservation.key, actual - reservation.amount, result))
         return result
@@ -160,4 +162,4 @@ class SecretsHandle:
         return _failed_op(self.queue, self.ref, NOT_IMPLEMENTED)
 
 
-CapabilityHandle = CountersHandle | KvHandle | LookupHandle | SinkHandle | HttpHandle | SecretsHandle
+CapabilityHandle: TypeAlias = CountersHandle | KvHandle | LookupHandle | SinkHandle | HttpHandle | SecretsHandle

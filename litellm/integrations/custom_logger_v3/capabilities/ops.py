@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias
@@ -23,8 +24,8 @@ class CounterGetMany:
 
 @dataclass(frozen=True, slots=True)
 class CounterReserve:
-    """A reservation of ``amount`` against ``limit``. ``previous_key`` and ``previous_weight`` are set for a sliding
-    window: the estimate is the current bucket plus the previous bucket scaled by how much of it still overlaps."""
+    """A reservation of ``amount`` against ``limit``. For a sliding window the estimate is the current bucket plus the
+    previous bucket scaled by the seconds of it the sliding window still overlaps."""
 
     callback: str
     capability: str
@@ -34,8 +35,13 @@ class CounterReserve:
     ttl_s: int | None
     window: WindowInfo | None
     previous_key: str | None
-    previous_weight: float
+    previous_overlap_s: float
     result: Pending[ReserveResult]
+
+    def previous_share(self, previous: int) -> int:
+        if self.window is None:
+            return 0
+        return math.ceil(previous * self.previous_overlap_s / self.window.window_s)
 
     def reservation(self) -> Reservation:
         return Reservation(

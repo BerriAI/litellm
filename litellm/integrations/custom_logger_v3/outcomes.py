@@ -78,3 +78,16 @@ class Ask:
 Step: TypeAlias = Result | Ask
 
 EMPTY_PATCH: Final = Patch()
+
+
+@dataclass(frozen=True, slots=True)
+class CallSucceeded:
+    response: object
+
+
+@dataclass(frozen=True, slots=True)
+class CallFailed:
+    error: Exception
+
+
+CallResult: TypeAlias = CallSucceeded | CallFailed

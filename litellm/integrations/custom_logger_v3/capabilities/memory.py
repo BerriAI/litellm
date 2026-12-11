@@ -1,4 +1,3 @@
-import math
 import time
 from collections.abc import Hashable
 from dataclasses import dataclass, field
@@ -82,7 +81,7 @@ class InMemoryStore:
             return current
         if isinstance(previous, CapabilityFailed):
             return previous
-        before: Final = (current or 0) + math.ceil((previous or 0) * op.previous_weight)
+        before: Final = (current or 0) + op.previous_share(previous or 0)
         if before + op.amount > op.limit:
             return ReserveResult(allowed=False, current=before, limit=op.limit, reservation=None)
         added: Final = self._add(op.key, op.amount, op.ttl_s, now)

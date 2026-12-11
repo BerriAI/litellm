@@ -1,9 +1,10 @@
 from dataclasses import dataclass
+from typing import Final, TypeAlias
 
 from litellm.integrations.custom_logger_v3.contract import CapabilityKind, FailPolicy
 from litellm.integrations.custom_logger_v3.manifest import CapabilityDecl
 
-DEFAULT_DEADLINE_MS = 50
+DEFAULT_DEADLINE_MS: Final = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,7 +14,9 @@ class Counters:
     deadline_ms: int = DEFAULT_DEADLINE_MS
 
     def decl(self, attribute_name: str) -> CapabilityDecl:
-        return CapabilityDecl(CapabilityKind.counters, attribute_name, self.namespace, self.fail_policy, self.deadline_ms)
+        return CapabilityDecl(
+            CapabilityKind.counters, attribute_name, self.namespace, self.fail_policy, self.deadline_ms
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +69,9 @@ class Secrets:
     deadline_ms: int = DEFAULT_DEADLINE_MS
 
     def decl(self, attribute_name: str) -> CapabilityDecl:
-        return CapabilityDecl(CapabilityKind.secrets, attribute_name, self.namespace, self.fail_policy, self.deadline_ms)
+        return CapabilityDecl(
+            CapabilityKind.secrets, attribute_name, self.namespace, self.fail_policy, self.deadline_ms
+        )
 
 
-CapabilityDeclaration = Counters | Kv | Lookup | Sink | Http | Secrets
+CapabilityDeclaration: TypeAlias = Counters | Kv | Lookup | Sink | Http | Secrets

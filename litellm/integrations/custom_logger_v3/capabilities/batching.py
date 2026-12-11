@@ -16,9 +16,7 @@ class QueuedOp:
 
 def _group(queued: Sequence[QueuedOp]) -> tuple[tuple[QueuedOp, ...], ...]:
     identities: Final[tuple[Hashable, ...]] = tuple(dict.fromkeys(item.target.batch_identity for item in queued))
-    return tuple(
-        tuple(item for item in queued if item.target.batch_identity == identity) for identity in identities
-    )
+    return tuple(tuple(item for item in queued if item.target.batch_identity == identity) for identity in identities)
 
 
 def _fail_unresolved(batch: Sequence[QueuedOp], failure: CapabilityFailed) -> None:
