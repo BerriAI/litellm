@@ -77,14 +77,15 @@ from litellm.litellm_core_utils.core_helpers import (
     is_github_copilot_chat_user_agent,
     is_opencode_user_agent,
     iter_items,
-    keyword_arguments,
     normalize_drop_params,
     require_attributes,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+    REQUEST_READABLE_CALLBACK_PARAMS,
     TRUSTED_CALLBACK_VARS_FIELD,
     _request_blocked_callback_params,
+    is_callback_env_reference,
     iter_client_callback_metadata_dicts,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
@@ -109,7 +110,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
-from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
+from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars, object_sequence
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
     get_metadata_variable_name_from_kwargs,
@@ -489,7 +490,7 @@ from litellm.proxy.pricing_currency import (
     usd_request_prices,
 )
 from litellm.router import Router
-from litellm.secret_managers.main import get_secret_bool
+from litellm.secret_managers.main import get_secret_bool, str_to_bool
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     PROMPT_MANAGEMENT_APPLIED_FIELD,
@@ -1507,28 +1508,235 @@ def convert_key_logging_metadata_to_callback(
     return team_callback_settings_obj
 
 
-class _CallbackModelFields(TypedDict, total=False, extra_items=object):
-    pass
+def _is_valid_logging_callback_var(name: str, value: object) -> bool:
+    try:
+        AddTeamCallback.model_validate({"callback_name": "", "callback_vars": {name: value}})
+    except PydanticValidationError:
+        return False
+    return True
+
+
+def _invalid_logging_callback_fields(error: PydanticValidationError, item: Mapping[str, object]) -> str:
+    located: Final = tuple(
+        ".".join(str(part) for part in detail["loc"])
+        for detail in error.errors(include_url=False, include_context=False, include_input=False)
+        if detail["loc"]
+    )
+    variables: Final = as_str_mapping(item.get("callback_vars")) or {}
+    invalid_vars: Final = tuple(
+        f"callback_vars.{name}" for name, value in variables.items() if not _is_valid_logging_callback_var(name, value)
+    )
+    return _sanitize_for_log(", ".join((*located, *invalid_vars)) or "callback_vars")
+
+
+def _detached_logging_entry(entry: Mapping[str, object]) -> Mapping[str, object]:
+    variables: Final = as_str_mapping(entry.get("callback_vars"))
+    return entry if variables is None else {**entry, "callback_vars": dict(variables)}
 
 
 def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCallback | None:
-    if not isinstance(item, Mapping):
+    entry: Final = as_str_mapping(item)
+    if entry is None:
         verbose_proxy_logger.warning("Ignoring invalid %s callback metadata, expected an object", source)
         return None
-    if has_invalid_logging_callback_vars(item):
+    if has_invalid_logging_callback_vars(entry):
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata, expected callback_vars to be an object", source
         )
         return None
     try:
-        return AddTeamCallback.model_validate(item)
-    except (PydanticValidationError, ValueError) as e:
+        return AddTeamCallback.model_validate(_detached_logging_entry(entry))
+    except PydanticValidationError as e:
         verbose_proxy_logger.warning(
-            "Ignoring invalid %s callback metadata: %s",
+            "Ignoring invalid %s callback metadata, invalid fields: %s",
             source,
-            _sanitize_for_log(str(e)),
+            _invalid_logging_callback_fields(e, entry),
         )
         return None
+
+
+_TEAM_CALLBACK_LIST_FIELDS: Final = ("success_callback", "failure_callback", "callbacks")
+_TEAM_CALLBACK_VAR_NAMES: Final = frozenset(StandardCallbackDynamicParams.__annotations__)
+
+
+def _team_callback_names(value: object) -> tuple[str, ...] | None:
+    if isinstance(value, str):
+        return (value,)
+    items: Final = object_sequence(value)
+    return None if items is None else tuple(name for name in items if isinstance(name, str))
+
+
+def _drops_team_callback_names(value: object) -> bool:
+    if value is None or isinstance(value, str):
+        return False
+    items: Final = object_sequence(value)
+    return items is None or not all(isinstance(name, str) for name in items)
+
+
+def _team_redaction_flag(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return "True" if is_callback_env_reference(value) else value
+    if isinstance(value, (bool, int, float)):
+        return str(bool(value))
+    return "True"
+
+
+def _team_callback_var(name: str, value: object) -> str | None:
+    if name == "turn_off_message_logging":
+        return _team_redaction_flag(value)
+    if is_callback_env_reference(value) and name in REQUEST_READABLE_CALLBACK_PARAMS:
+        return None
+    if name in _TEAM_CALLBACK_VAR_NAMES and isinstance(value, (str, bool, int, float)):
+        return str(value)
+    return None
+
+
+def _team_callback_vars(value: object) -> Mapping[str, str]:
+    variables: Final = as_str_mapping(value) or {}
+    return MappingProxyType(
+        {name: kept for name, raw in variables.items() if (kept := _team_callback_var(name, raw)) is not None}
+    )
+
+
+def _dropped_team_callback_vars(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    variables: Final = as_str_mapping(value)
+    if variables is None:
+        return ("callback_vars",)
+    return tuple(f"callback_vars.{name}" for name, raw in variables.items() if _team_callback_var(name, raw) is None)
+
+
+def _team_redaction_only_vars(fields: Mapping[str, object]) -> Mapping[str, str]:
+    variables: Final = as_str_mapping(fields.get("callback_vars")) or {}
+    flag: Final = _team_redaction_flag(variables.get("turn_off_message_logging"))
+    return MappingProxyType({"turn_off_message_logging": flag} if flag is not None and str_to_bool(flag) else {})
+
+
+def _is_guessed_redaction_flag(value: object) -> bool:
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    return not isinstance(value, str) or is_callback_env_reference(value)
+
+
+def _with_redaction_of_invalid_entry(
+    item: object, settings: TeamCallbackMetadata | None
+) -> TeamCallbackMetadata | None:
+    redaction: Final = _team_redaction_only_vars(as_str_mapping(item) or {})
+    if not redaction:
+        return settings
+    current: Final = settings or TeamCallbackMetadata()
+    return current.model_copy(update={"callback_vars": {**(current.callback_vars or {}), **redaction}})
+
+
+def _parsed_team_callbacks(owner: str, fields: Mapping[str, object]) -> TeamCallbackMetadata | None:
+    variables: Final = as_str_mapping(fields.get("callback_vars")) or {}
+    if _is_guessed_redaction_flag(variables.get("turn_off_message_logging")):
+        verbose_proxy_logger.warning(
+            "Treating callback_vars.turn_off_message_logging of %s as on, expected a boolean", _sanitize_for_log(owner)
+        )
+    dropped_vars: Final = _dropped_team_callback_vars(fields.get("callback_vars"))
+    if dropped_vars:
+        verbose_proxy_logger.warning(
+            "Ignoring the callbacks and callback_vars of %s except turn_off_message_logging, invalid fields: %s",
+            _sanitize_for_log(owner),
+            _sanitize_for_log(", ".join(dropped_vars)),
+        )
+        return None
+    dropped_names: Final = tuple(
+        name for name in _TEAM_CALLBACK_LIST_FIELDS if _drops_team_callback_names(fields.get(name))
+    )
+    if dropped_names:
+        verbose_proxy_logger.warning(
+            "Ignoring invalid callback names of %s, fields: %s",
+            _sanitize_for_log(owner),
+            _sanitize_for_log(", ".join(dropped_names)),
+        )
+    return TeamCallbackMetadata.model_validate(
+        {
+            **{
+                name: names
+                for name in _TEAM_CALLBACK_LIST_FIELDS
+                if (names := _team_callback_names(fields.get(name))) is not None
+            },
+            "callback_vars": dict(_team_callback_vars(fields.get("callback_vars"))),
+        }
+    )
+
+
+_CONFIG_TEAM_SETTING_NAMES: Final = frozenset({"team_id", "success_callback", "failure_callback", "max_budget"})
+
+
+def _resolved_config_callback_var(value: object) -> str:
+    if not isinstance(value, str):
+        return str(value)
+    resolved: Final = litellm.utils.get_secret(value, default_value=value)
+    return str(resolved) if isinstance(resolved, bool) else resolved or value
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredTeamCallbackSettings:
+    fallback: TeamCallbackMetadata | None
+
+
+def _kept_team_callback_settings(
+    resolved: TeamCallbackMetadata | IgnoredTeamCallbackSettings | None,
+) -> TeamCallbackMetadata | None:
+    return resolved.fallback if isinstance(resolved, IgnoredTeamCallbackSettings) else resolved
+
+
+def _usable_config_team_callbacks(
+    team_id: str, team_config: Mapping[str, object], callback_vars: object
+) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings:
+    fields: Final = {
+        "success_callback": team_config.get("success_callback"),
+        "failure_callback": team_config.get("failure_callback"),
+        "callback_vars": callback_vars,
+    }
+    parsed: Final = _parsed_team_callbacks(f"config.yaml team {team_id}", fields)
+    if parsed is not None:
+        return parsed
+    return IgnoredTeamCallbackSettings(
+        fallback=TeamCallbackMetadata.model_validate({"callback_vars": dict(_team_redaction_only_vars(fields))})
+    )
+
+
+def _config_team_callback_settings(
+    team_id: str | None, proxy_config: ProxyConfig
+) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings | None:
+    if team_id is None:
+        return None
+    return LiteLLMProxyRequestSetup.team_callbacks_from_config(team_id=team_id, proxy_config=proxy_config)
+
+
+def _fallback_beside_invalid_team_vars(
+    fields: Mapping[str, object], team_id: str | None, proxy_config: ProxyConfig
+) -> TeamCallbackMetadata:
+    redaction: Final = _team_redaction_only_vars(fields)
+    config: Final = _kept_team_callback_settings(_config_team_callback_settings(team_id, proxy_config))
+    if config is None:
+        return TeamCallbackMetadata.model_validate({"callback_vars": dict(redaction)})
+    return config.model_copy(update={"callback_vars": {**(config.callback_vars or {}), **redaction}})
+
+
+def _stored_team_callback_settings(
+    team_metadata: Mapping[str, object], team_id: str | None, proxy_config: ProxyConfig
+) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings:
+    if team_metadata["callback_settings"] and as_str_mapping(team_metadata["callback_settings"]) is None:
+        verbose_proxy_logger.warning(
+            "Ignoring invalid callback_settings of team %s, expected an object", _sanitize_for_log(str(team_id))
+        )
+        return IgnoredTeamCallbackSettings(
+            fallback=_kept_team_callback_settings(_config_team_callback_settings(team_id, proxy_config))
+        )
+    decrypted: Final = decoded_json_object(decrypted_callback_metadata(team_metadata))
+    fields: Final = decoded_json_object(decrypted.get("callback_settings") or {})
+    parsed: Final = _parsed_team_callbacks(f"team {team_id}", fields)
+    if parsed is None:
+        return IgnoredTeamCallbackSettings(fallback=_fallback_beside_invalid_team_vars(fields, team_id, proxy_config))
+    return parsed
 
 
 _get_validated_callback_metadata: Final = get_validated_callback_metadata
@@ -1553,9 +1761,9 @@ class KeyAndTeamLoggingSettings:
         return None
 
 
-def get_dynamic_logging_metadata(
+def resolve_dynamic_logging_metadata(
     user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
-) -> TeamCallbackMetadata | None:
+) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings | None:
     callback_settings_obj: TeamCallbackMetadata | None = None
     key_dynamic_logging_settings: Final = KeyAndTeamLoggingSettings.get_key_dynamic_logging_settings(user_api_key_dict)
     team_dynamic_logging_settings: Final = KeyAndTeamLoggingSettings.get_team_dynamic_logging_settings(
@@ -1568,6 +1776,7 @@ def get_dynamic_logging_metadata(
         for item in iter_items(key_dynamic_logging_settings):
             callback = get_validated_callback_metadata(item=item, source="key-level")
             if callback is None:
+                callback_settings_obj = _with_redaction_of_invalid_entry(item, callback_settings_obj)
                 continue
             callback_settings_obj = convert_key_logging_metadata_to_callback(
                 data=callback,
@@ -1580,6 +1789,7 @@ def get_dynamic_logging_metadata(
         for item in iter_items(team_dynamic_logging_settings):
             callback = get_validated_callback_metadata(item=item, source="team-level")
             if callback is None:
+                callback_settings_obj = _with_redaction_of_invalid_entry(item, callback_settings_obj)
                 continue
             callback_settings_obj = convert_key_logging_metadata_to_callback(
                 data=callback,
@@ -1589,29 +1799,19 @@ def get_dynamic_logging_metadata(
     # Deprecated format - maintained for backwards compatibility
     #########################################################################################
     elif user_api_key_dict.team_metadata is not None and "callback_settings" in user_api_key_dict.team_metadata:
-        """
-        callback_settings = {
-            {
-            'callback_vars': {'langfuse_public_key': 'pk', 'langfuse_secret_key': 'sk_'},
-            'failure_callback': [],
-            'success_callback': ['langfuse', 'langfuse']
-        }
-        }
-        """
-        team_metadata: Final = decoded_json_object(decrypted_callback_metadata(user_api_key_dict.team_metadata))
-        callback_settings: Final = team_metadata.get("callback_settings", None) or {}
-        callback_settings_obj = TeamCallbackMetadata(
-            **_CallbackModelFields(**keyword_arguments(callback_settings, TeamCallbackMetadata))
-        )
-        verbose_proxy_logger.debug("Team callback settings activated: %s", callback_settings_obj)
+        return _stored_team_callback_settings(user_api_key_dict.team_metadata, user_api_key_dict.team_id, proxy_config)
     #########################################################################################
     # Enter here when configured on the config.yaml file.
     #########################################################################################
-    elif user_api_key_dict.team_id is not None:
-        callback_settings_obj = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-            team_id=user_api_key_dict.team_id, proxy_config=proxy_config
-        )
+    else:
+        return _config_team_callback_settings(user_api_key_dict.team_id, proxy_config)
     return callback_settings_obj
+
+
+def get_dynamic_logging_metadata(
+    user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
+) -> TeamCallbackMetadata | None:
+    return _kept_team_callback_settings(resolve_dynamic_logging_metadata(user_api_key_dict, proxy_config))
 
 
 def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Mapping[str, object]:
@@ -1623,21 +1823,42 @@ def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Ma
     }
 
 
+def refused_request_logging_fields(
+    user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig
+) -> Mapping[str, object]:
+    try:
+        return key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
+    except Exception as e:  # noqa: BLE001  # a refused request keeps its 401 or 429 whatever the logging settings raise
+        verbose_proxy_logger.warning(
+            "Logging a refused request of team %s with message logging off, its logging settings failed to load: %s",
+            _sanitize_for_log(str(user_api_key_dict.team_id)),
+            type(e).__name__,
+        )
+        return MappingProxyType(
+            {
+                **_callback_settings_fields(TeamCallbackMetadata(callback_vars={"turn_off_message_logging": "True"})),
+                **_key_disabled_callbacks_fields(user_api_key_dict),
+            }
+        )
+
+
 def key_and_team_logging_fields(user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig) -> Mapping[str, object]:
     callback_settings_obj: Final = get_dynamic_logging_metadata(
         user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
     )
-    disabled_callbacks: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
     return MappingProxyType(
         {
             **(_callback_settings_fields(callback_settings_obj) if callback_settings_obj is not None else {}),
-            **(
-                {"litellm_disabled_callbacks": disabled_callbacks}
-                if disabled_callbacks and isinstance(disabled_callbacks, list)
-                else {}
-            ),
+            **_key_disabled_callbacks_fields(user_api_key_dict),
         }
     )
+
+
+def _key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    disabled_callbacks: Final = (user_api_key_dict.metadata or {}).get("litellm_disabled_callbacks")
+    if disabled_callbacks and isinstance(disabled_callbacks, list):
+        return MappingProxyType({"litellm_disabled_callbacks": disabled_callbacks})
+    return MappingProxyType({})
 
 
 _get_dynamic_logging_metadata: Final = get_dynamic_logging_metadata
@@ -2966,28 +3187,28 @@ class LiteLLMProxyRequestSetup:
         """
         Add team-based callbacks from the config
         """
-        team_config: Final = proxy_config.load_team_config(team_id=team_id)
-        if not isinstance(team_config, dict) or len(team_config) == 0:
-            return None
-
-        callback_vars_dict = {**team_config.get("callback_vars", team_config)}
-        callback_vars_dict.pop("team_id", None)
-        callback_vars_dict.pop("success_callback", None)
-        callback_vars_dict.pop("failure_callback", None)
-        callback_vars_dict = {
-            key: (
-                litellm.utils.get_secret(value, default_value=value) or value if isinstance(value, str) else str(value)
-            )
-            for key, value in callback_vars_dict.items()
-        }
-
-        return TeamCallbackMetadata(
-            success_callback=team_config.get("success_callback", None),
-            failure_callback=team_config.get("failure_callback", None),
-            callback_vars=cast(  # cast-ok: callback_vars_dict values are str-coerced above
-                "dict[str, str]", callback_vars_dict
-            ),
+        return _kept_team_callback_settings(
+            LiteLLMProxyRequestSetup.team_callbacks_from_config(team_id=team_id, proxy_config=proxy_config)
         )
+
+    @staticmethod
+    def team_callbacks_from_config(
+        team_id: str,
+        proxy_config: ProxyConfig,
+    ) -> TeamCallbackMetadata | IgnoredTeamCallbackSettings | None:
+        team_config: Final = as_str_mapping(proxy_config.load_team_config(team_id=team_id))
+        if not team_config:
+            return None
+        raw_vars: Final = team_config.get("callback_vars", team_config)
+        variables: Final = as_str_mapping({} if raw_vars is None else raw_vars)
+        if variables is None:
+            return _usable_config_team_callbacks(team_id, team_config, raw_vars)
+        resolved_vars: Final = {
+            key: _resolved_config_callback_var(value)
+            for key, value in variables.items()
+            if key not in _CONFIG_TEAM_SETTING_NAMES
+        }
+        return _usable_config_team_callbacks(team_id, team_config, resolved_vars)
 
     @staticmethod
     def add_request_tag_to_metadata(

@@ -43,6 +43,7 @@ RENAMED_UNRELEASED_FIELDS: Final = frozenset(
         ("LiteLLM_SpendLogs", "ai_tool"),
         ("LiteLLM_DailyTeamSpend", "user_id"),
         ("LiteLLM_DailyTeamSpend", "ai_tool"),
+        ("LiteLLM_ArtifactPageTable", "html"),
     }
 )
 

@@ -1,6 +1,6 @@
 from typing import Final
 
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.image_token_cost import (
     ImageTokenCostReporter,
     calculate_image_response_cost_from_usage,
     flat_image_cost,
