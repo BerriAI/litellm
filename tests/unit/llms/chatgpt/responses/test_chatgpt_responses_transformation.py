@@ -863,3 +863,30 @@ def test_non_stream_chat_cut_off_by_max_tokens_returns_the_partial_answer() -> N
 
     assert response.choices[0].finish_reason == "length"
     assert response.choices[0].message.content == '{"capitals": ["Paris", "Ber'
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+def test_unmapped_chatgpt_model_keeps_stream_true_on_the_outbound_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "chatgpt/gpt-5.4-mini"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {key: value for key, value in litellm.model_cost.items() if key != model},
+    )
+    litellm.get_model_info.cache_clear()
+
+    assert litellm.utils.supports_native_streaming(model=model, custom_llm_provider="chatgpt") is False
+    config: Final = ProviderConfigManager.get_provider_responses_api_config(
+        model=model,
+        provider=LlmProviders.CHATGPT,
+    )
+    assert config is not None
+    assert config.should_fake_stream(model=model, stream=True, custom_llm_provider="chatgpt") is False
+
+    upstream: Final = _completed_codex_upstream("ok")
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream)))
+    litellm.responses(model=model, input="reply ok", stream=True, client=client)
+
+    assert json.loads(upstream.call_args.args[0].content)["stream"] is True
