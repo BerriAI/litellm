@@ -3729,8 +3729,10 @@ def _built_async_pool(**settings: object) -> CredentialProvider:
     [
         ({"host": "redis-host", "port": 6379, "password": "os.environ/CACHE_SECRET"}, "CACHE_SECRET", "{}"),
         ({"url": "os.environ/CACHE_SECRET"}, "CACHE_SECRET", "redis://:{}@redis-host:6379"),
+        ({"url": "os.environ/CACHE_SECRET"}, "CACHE_SECRET", "unix://:{}@/tmp/redis.sock?db=0"),
+        ({"url": "os.environ/CACHE_SECRET"}, "CACHE_SECRET", "unix:///tmp/redis.sock?db=0&password={}"),
     ],
-    ids=["host and port", "url"],
+    ids=["host and port", "url", "unix socket url", "unix socket url with the password in its query"],
 )
 def test_password_refresh_reaches_every_client_the_cache_builds(
     clean_redis_environment: None,
