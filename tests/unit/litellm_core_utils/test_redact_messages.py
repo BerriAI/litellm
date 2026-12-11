@@ -2887,6 +2887,7 @@ def test_proxy_request_opt_in_reads_the_body_flag_and_the_enable_header():
         is False
     )
 
+
 def _token_ids_answer(content: str) -> dict[str, object]:
     return {
         "choices": [

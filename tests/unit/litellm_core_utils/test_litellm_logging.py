@@ -11103,9 +11103,7 @@ def test_turn_off_message_logging_redacts_prompt_and_reply_in_debug_logs(logging
 
 @pytest.mark.parametrize("private", [False, True])
 @pytest.mark.parametrize("style", ["exc_info", "argument", "message"])
-def test_message_privacy_survives_a_host_handler(
-    private: bool, style: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_message_privacy_survives_a_host_handler(private: bool, style: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from io import StringIO
 
     from litellm._logging import MessageContentLogFilter
