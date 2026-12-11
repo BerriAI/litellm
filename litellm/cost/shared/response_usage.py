@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SE
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.rust_bridge._rust import billable_service_tier
 from litellm.types.agents import LiteLLMSendMessageResponse
-from litellm.types.decisions import (
+from litellm.types.decisions_response import (
     DecisionsResponse,
     DecisionsUsage,
     OpenAIDecisionCacheWriteTokensDetails,

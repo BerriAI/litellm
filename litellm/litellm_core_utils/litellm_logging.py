@@ -224,7 +224,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.agents import LiteLLMSendMessageResponse
-from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
+from litellm.types.decisions_response import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.generic_litellm_params import RouterRateLimitError, SilentExperimentFlag
 from litellm.types.integrations.custom_logger_v2 import Outcome
