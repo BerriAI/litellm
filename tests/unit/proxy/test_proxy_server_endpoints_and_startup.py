@@ -136,6 +136,13 @@ def test_cors_exposes_cache_key_header_to_browser_js():
     assert "x-litellm-cache-key" in cors_middleware.kwargs["expose_headers"]
 
 
+def test_cors_lets_a_dashboard_on_another_origin_read_the_db_read_timeout_header():
+    response = TestClient(app).get("/health/liveliness", headers={"origin": "https://dashboard.example.com"})
+
+    exposed = {name.strip() for name in response.headers["access-control-expose-headers"].split(",")}
+    assert "x-litellm-db-read-timeout" in exposed
+
+
 def test_login_v2_returns_redirect_url_and_sets_cookie(monkeypatch):
     mock_login_result = {"user_id": "test-user"}
     mock_prisma_client = MagicMock()

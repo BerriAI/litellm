@@ -362,6 +362,7 @@ MCP_STDIO_ALLOWED_COMMANDS: Final[frozenset] = frozenset(
 MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE: Final = get_env_int("MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE", 500)
 
 SEMANTIC_CACHE_SCOPE_HEADER: Final = "x-litellm-cache-scope"
+DB_READ_TIMEOUT_HEADER: Final = "x-litellm-db-read-timeout"
 LITELLM_UI_ALLOW_HEADERS: Final = [
     "x-litellm-semantic-filter",
     "x-litellm-semantic-filter-tools",
@@ -371,6 +372,7 @@ LITELLM_UI_ALLOW_HEADERS: Final = [
     "x-litellm-guardrail-scan-metadata",
     "x-litellm-cache-key",
     SEMANTIC_CACHE_SCOPE_HEADER,
+    DB_READ_TIMEOUT_HEADER,
 ]
 
 # Gemini model-specific minimal thinking budget constants
@@ -2249,7 +2251,6 @@ SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL: Final = 30
 SPEND_LOG_KEY_METADATA_CACHE_MAX_ITEMS: Final = 10000
 SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS: Final = 5000
 SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS: Final = 30
-DB_READ_TIMEOUT_HEADER: Final = "x-litellm-db-read-timeout"
 SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE: Final = 100
 # Short TTL for negative MCP access-group existence lookups. Keeps unauthenticated
 # callers from forcing a DB query per request for unknown names, while bounding
