@@ -5102,6 +5102,50 @@ async def test_a_raw_logging_only_scan_of_a_call_type_without_a_translation_leav
 
 
 @pytest.mark.asyncio
+async def test_a_logging_only_guardrail_whose_run_check_raises_does_not_stop_redacted_success_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class BrokenGuardrail(CustomGuardrail):
+        def should_run_guardrail(self, data: object, event_type: GuardrailEventHooks) -> bool:
+            raise ImportError("tag-based guardrails need litellm-enterprise")
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="broken-guardrail",
+        function_id="broken-guardrail",
+        dynamic_async_success_callbacks=[
+            BrokenGuardrail(guardrail_name="broken", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    assert len(logged) == 1
+    assert "raw prompt" not in json.dumps(logged[0], default=str)
+
+
+@pytest.mark.asyncio
 async def test_a_guardrail_stand_in_without_a_logging_hook_does_not_stop_redacted_success_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

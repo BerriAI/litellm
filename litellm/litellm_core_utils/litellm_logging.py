@@ -5645,16 +5645,23 @@ class Logging(LiteLLMLoggingBaseClass):
         await flush_post_call_redis_batches()
 
     def _runs_raw_logging_only_scan(self, callbacks: Iterable[object]) -> bool:
-        from litellm.types.guardrails import GuardrailEventHooks
-
         return should_redact_message_logging(self.model_call_details) and any(
             isinstance(callback, CustomGuardrail)
             and _scans_with_generic_logging_hook(callback)
-            and callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # data is untyped
-                data=self.model_call_details, event_type=GuardrailEventHooks.logging_only
-            )
+            and self._runs_logging_only_guardrail(callback)
             for callback in callbacks
         )
+
+    def _runs_logging_only_guardrail(self, guardrail: CustomGuardrail) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        try:
+            return guardrail.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # data is untyped
+                data=self.model_call_details, event_type=GuardrailEventHooks.logging_only
+            )
+        except Exception:  # noqa: BLE001  # its own logging hook reports the same error per callback
+            verbose_logger.debug("Skipping the raw logging_only scan for %s", guardrail.guardrail_name, exc_info=True)
+            return False
 
     def _raw_call_for_logging_only_scan(
         self, callbacks: Iterable[object], result: object, raw_streaming_response: object
