@@ -2740,11 +2740,15 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
         {
             **merged_metadata,
             "tags": [
-                *(tag for tag in _OBJECT_LIST.validate_python(merged_tags or []) if not is_system_tag(tag)),
+                *(
+                    tag
+                    for tag in _OBJECT_LIST.validate_python(merged_tags if isinstance(merged_tags, list) else [])
+                    if not is_system_tag(tag)
+                ),
                 *verified_tags,
             ],
         }
-        if isinstance(merged_tags, list) or (merged_tags is None and verified_tags)
+        if isinstance(merged_tags, list) or verified_tags
         else merged_metadata
     )
     request_data: Final[dict[str, object]] = {  # mutable-ok: legacy enrichment writes this wrapper
