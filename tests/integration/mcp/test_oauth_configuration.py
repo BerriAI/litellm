@@ -18,7 +18,7 @@ from integration._support.client import Gateway, Scenario, eventually, until_ass
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, register_mcp, tool_names
 from integration._support.oauth_server import oauth_server
-from integration._support.process import owned_proxy
+from integration._support.process import owned_proxy, refused_boot_log
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import TypeAdapter
 
@@ -865,3 +865,32 @@ def test_config_file_identity_binding_carries_its_inline_jwks(gateway: Gateway, 
             loaded: Final = candidate.get(f"/v1/mcp/server/{server_id}")
 
         assert TypeAdapter(dict[str, object]).validate_python(loaded["oauth_identity_binding"])["jwks"] == jwks
+
+
+def test_config_file_identity_binding_missing_a_field_keeps_the_pinned_keys_out_of_the_boot_log(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    private: Final = TypeAdapter(dict[str, object]).validate_json(
+        jwt.algorithms.RSAAlgorithm.to_jwk(generate_private_key(public_exponent=65537, key_size=2048))
+    )
+    binding: Final = {"mode": "enforce", "issuer": "https://idp.invalid", "jwks": {"keys": [private]}}
+    server: Final = {
+        "url": "http://127.0.0.1:9/mcp",
+        "transport": "http",
+        "auth_type": "oauth2",
+        "oauth2_flow": "authorization_code",
+        "authorization_url": "https://idp.invalid/authorize",
+        "token_url": "https://idp.invalid/token",
+        "oauth_identity_binding": binding,
+    }
+    base: Final = TypeAdapter(dict[str, object]).validate_python(
+        yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+    )
+    config_path: Final = tmp_path / "binding-without-audiences.yaml"
+    config_path.write_text(yaml.safe_dump({**base, "mcp_servers": {"no_audiences": server}}, sort_keys=False))
+
+    log: Final = refused_boot_log(gateway, tmp_path, {}, config=config_path)
+
+    assert "oauth_identity_binding.audiences" in log, log[-4000:]
+    leaked: Final = tuple(member for member in ("d", "p", "q", "dp", "dq", "qi") if str(private[member])[-16:] in log)
+    assert leaked == (), "the boot log echoed key material"
