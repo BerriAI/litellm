@@ -3183,6 +3183,172 @@ class TestRefusalText:
         assert chunk.choices[0].delta.refusal == "write to <EMAIL>"
 
 
+class TestJsonModePreambleText:
+    @staticmethod
+    def _response(
+        content: str | None = '{"answer": 42}',
+        preamble: str = "Let me check alice@example.com first.",
+    ) -> ModelResponse:
+        return ModelResponse(
+            id="chatcmpl-preamble",
+            created=1,
+            model="bedrock/us.anthropic.claude-opus-5-5",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=Message(
+                        role="assistant",
+                        content=content,
+                        provider_specific_fields={
+                            "json_mode_preamble_text": preamble,
+                            "stop_reason": "tool_use",
+                        },
+                    ),
+                )
+            ],
+        )
+
+    @staticmethod
+    def _stream_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-preamble",
+            created=1,
+            model="bedrock/us.anthropic.claude-opus-5-5",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        )
+
+    def _ended_fake_stream(self) -> list[ModelResponseStream]:
+        return [
+            self._stream_chunk(
+                Delta(
+                    role="assistant",
+                    content='{"answer": 42}',
+                    provider_specific_fields={
+                        "json_mode_preamble_text": "Let me check alice@example.com first.",
+                        "stop_reason": "tool_use",
+                    },
+                )
+            ),
+            self._stream_chunk(Delta(), finish_reason="stop"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_preamble_and_keeps_json_content(self) -> None:
+        response: Final = self._response()
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        message: Final = response.choices[0].message
+        assert message.content == '{"answer": 42}'
+        assert message.provider_specific_fields == {
+            "json_mode_preamble_text": "Let me check <EMAIL> first.",
+            "stop_reason": "tool_use",
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_preamble_with_benign_json_content(self) -> None:
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=self._response(),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_delivers_masked_preamble_and_keeps_sibling_fields(self) -> None:
+        chunks: Final = self._ended_fake_stream()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert chunks[0].choices[0].delta.content == '{"answer": 42}'
+        assert chunks[0].choices[0].delta.provider_specific_fields == {
+            "json_mode_preamble_text": "Let me check <EMAIL> first.",
+            "stop_reason": "tool_use",
+        }
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_clears_a_preamble_the_guardrail_empties(self) -> None:
+        chunks: Final = self._ended_fake_stream()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailClearingGuardrail(guardrail_name="clear"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert chunks[0].choices[0].delta.provider_specific_fields == {
+            "json_mode_preamble_text": "",
+            "stop_reason": "tool_use",
+        }
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_a_streamed_preamble(self) -> None:
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                responses_so_far=self._ended_fake_stream(),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+                litellm_logging_obj=None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_mid_stream_scan_masks_the_preamble_on_the_chunk_it_scanned(self) -> None:
+        chunk: Final = self._stream_chunk(
+            Delta(
+                content='{"answer": 42}',
+                provider_specific_fields={"json_mode_preamble_text": "write to alice@example.com"},
+            )
+        )
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[chunk],
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+        )
+
+        assert chunk.choices[0].delta.provider_specific_fields == {"json_mode_preamble_text": "write to <EMAIL>"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_a_note_and_a_preamble_are_each_masked_in_their_own_field(self, streaming: bool) -> None:
+        fields: Final = {
+            "commentary": "Note for alice@example.com",
+            "json_mode_preamble_text": "Preamble for alice@example.com",
+        }
+        expected: Final = {
+            "commentary": "Note for <EMAIL>",
+            "json_mode_preamble_text": "Preamble for <EMAIL>",
+        }
+        handler: Final = OpenAIChatCompletionsHandler()
+        guardrail: Final = _EmailMaskingGuardrail(guardrail_name="mask")
+        if streaming:
+            chunks: Final = [
+                self._stream_chunk(Delta(content='{"answer": 42}', provider_specific_fields=fields)),
+                self._stream_chunk(Delta(), finish_reason="stop"),
+            ]
+            await handler.process_output_streaming_response(
+                chunks, guardrail, litellm_logging_obj=None, deliver_ended_stream_rewrites=True
+            )
+            assert chunks[0].choices[0].delta.provider_specific_fields == expected
+            return
+        response: Final = ModelResponse(
+            choices=[Choices(message=Message(content='{"answer": 42}', provider_specific_fields=fields))]
+        )
+        await handler.process_output_response(response=response, guardrail_to_apply=guardrail)
+        assert response.choices[0].message.provider_specific_fields == expected
+
+
 class _FirstTextOnlyGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
