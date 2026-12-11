@@ -35,6 +35,39 @@ def test_a_documented_created_response_satisfies_the_success_schema_rule() -> No
     assert checker.violations({"paths": {"/v1/thing": {"post": operation}}}) == ()
 
 
+def test_reusable_request_and_created_response_components_supply_schemas() -> None:
+    spec: Final = {
+        "paths": {"/v1/thing": {"post": {
+            "description": "Creates a thing",
+            "requestBody": {"$ref": "#/components/requestBodies/CreateAlias"},
+            "responses": {"201": {"$ref": "#/components/responses/Created"}},
+        }}},
+        "components": {
+            "requestBodies": {"CreateAlias": {"$ref": "#/components/requestBodies/Create"}, "Create": _BODY},
+            "responses": {"Created": _RESPONSES["200"]},
+        },
+    }
+    assert checker.violations(spec) == ()
+
+
+@pytest.mark.parametrize("ref", (
+    "#/components/requestBodies/Missing",
+    "#/components/requestBodies/Loop",
+    "#/components/responses/Created",
+    "other.yaml#/components/requestBodies/Create",
+))
+def test_unusable_request_body_references_still_report_missing_schema(ref: str) -> None:
+    operation: Final = {**_DOCUMENTED, "requestBody": {"$ref": ref}}
+    spec: Final = {
+        "paths": {"/v1/thing": {"post": operation}},
+        "components": {
+            "requestBodies": {"Loop": {"$ref": "#/components/requestBodies/Loop"}},
+            "responses": {"Created": _RESPONSES["200"]},
+        },
+    }
+    assert checker.violations(spec) == (checker.Violation("POST", "/v1/thing", "OA001"),)
+
+
 @pytest.mark.parametrize("responses", (
     {},
     {"201": {"description": "Created"}},
