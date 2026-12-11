@@ -34,6 +34,7 @@ on:
       - "litellm/responses/dispatch.py"
       - "litellm/llms/base_llm/ocr/**"
       - "litellm/llms/custom_httpx/llm_http_handler.py"
+      - "litellm/llms/base_llm/auth/identity_source.py"
       - "Makefile"
       - "litellm/rust/.cargo/**"
       - "pyproject.toml"

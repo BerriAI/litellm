@@ -370,6 +370,7 @@ impl Sent {
     "request_timeout_beside_router_request_timeout"
 )]
 #[case::pre_call_checks("pre_call_checks")]
+#[case::api_key_secret_references("api_key_secret_references")]
 #[case::claude_only_providers("claude_only_providers")]
 #[case::cache_control_injection_points("cache_control_injection_points")]
 #[case::claude_code_model_ids("claude_code_model_ids")]
@@ -423,11 +424,62 @@ impl Sent {
 #[case::customer_apps_unread("customer_apps_unread")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
-    litellm_gateway::install_crypto_provider();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/admit/{name}.yaml"));
     let text = std::fs::read_to_string(&path).unwrap();
-    let scenario: Scenario =
-        serde_yaml_ng::from_value(litellm_yaml::from_str(&text).unwrap()).unwrap();
+    answers_as_it_says(serde_yaml_ng::from_value(litellm_yaml::from_str(&text).unwrap()).unwrap())
+        .await;
+}
+
+fn python_secret_reference_prefixes() -> Vec<&'static str> {
+    let source = include_str!("../../../../llms/base_llm/auth/identity_source.py");
+    let (_, after) = source
+        .split_once("_POINTER_REF_PREFIXES: Final = (")
+        .expect("identity_source.py defines _POINTER_REF_PREFIXES");
+    let (tuple, _) = after.split_once("\n)").expect("the tuple closes");
+    tuple.split('"').skip(1).step_by(2).collect()
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_api_key_python_takes_as_a_secret_reference_goes_to_python() {
+    let prefixes = python_secret_reference_prefixes();
+    assert!(!prefixes.is_empty());
+    let models: Vec<_> = prefixes
+        .iter()
+        .enumerate()
+        .map(|(index, prefix)| {
+            serde_json::json!({
+                "model_name": format!("reference-{index}"),
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-5-5",
+                    "api_key": format!("{prefix}NAME"),
+                },
+            })
+        })
+        .collect();
+    let requests: Vec<_> = prefixes
+        .iter()
+        .enumerate()
+        .map(|(index, prefix)| {
+            serde_json::json!({
+                "name": prefix,
+                "headers": {"authorization": "Bearer gateway-key"},
+                "body": {"model": format!("reference-{index}"), "max_tokens": 16, "messages": []},
+                "expect": "python",
+                "reason": "model",
+                "over": "model_list.litellm_params.api_key secret reference",
+            })
+        })
+        .collect();
+    let scenario = serde_json::json!({
+        "config": {"model_list": models, "general_settings": {"master_key": "gateway-key"}},
+        "requests": requests,
+    });
+    answers_as_it_says(serde_json::from_value(scenario).unwrap()).await;
+}
+
+async fn answers_as_it_says(scenario: Scenario) {
+    litellm_gateway::install_crypto_provider();
     let nothing_held = scenario.keys.is_empty()
         && scenario.teams.is_empty()
         && scenario.users.is_empty()
