@@ -3,19 +3,23 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
+import jwt
 import psycopg
 import pytest
 import yaml
 from anthropic import Anthropic, AsyncAnthropic
+from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import (
     JSON_OBJECT,
     Gateway,
@@ -33,6 +37,7 @@ from integration._support.process import OwnedProxy, graceful_stop_seconds, owne
 from integration._support.upstream import delete_scenario, register_scenario
 from integration._support.wire import Reply, Request, Wire, wire_server
 from integration.cost_calculation.cost_tracking_case import JsonResponse, SseResponse
+from jwt.algorithms import RSAAlgorithm
 from openai import AsyncOpenAI, OpenAI
 from pydantic import JsonValue
 
@@ -43,6 +48,8 @@ QUIET_SECONDS: Final = 3
 SOFT_BUDGET: Final = 0.5
 SPEND: Final = 1.0
 REPLY: Final = "soft budget reply"
+JWT_AUDIENCE: Final = "litellm-user-soft-budget"
+JWT_KEY_ID: Final = "user-soft-budget-signer"
 RESPONSE: Final[dict[str, JsonValue]] = {
     "id": "resp_$UNIQUE_ID",
     "object": "response",
@@ -112,6 +119,21 @@ class MailingProxy:
 
 
 @dataclass(frozen=True, slots=True)
+class JwtAlertingProxy:
+    alerting: AlertingProxy
+    signer: rsa.RSAPrivateKey
+
+    def token(self, user_id: str) -> str:
+        now: Final = int(time.time())
+        return jwt.encode(
+            {"sub": user_id, "aud": JWT_AUDIENCE, "iat": now, "exp": now + 300},
+            self.signer,
+            algorithm="RS256",
+            headers={"kid": JWT_KEY_ID},
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ChaosProxy:
     proxy: OwnedProxy
     sink_port: int
@@ -149,13 +171,18 @@ def alerting_config(directory: Path, name: str, **general_settings: JsonValue) -
 
 
 @contextmanager
-def slack_alerting(directory: Path, name: str, **general_settings: JsonValue) -> Iterator[AlertingProxy]:
+def slack_alerting(
+    directory: Path,
+    name: str,
+    environment: Mapping[str, str] = MappingProxyType({}),
+    **general_settings: JsonValue,
+) -> Iterator[AlertingProxy]:
     controls: Final = SinkControls(threading.Event(), threading.Event(), threading.Event())
     with gateway_from_environment() as shared, wire_server(alert_reply(controls)) as alerts:
         with owned_proxy(
             shared,
             directory,
-            {"SLACK_WEBHOOK_URL": alerts.url, "DEFAULT_FLUSH_INTERVAL_SECONDS": "1"},
+            {"SLACK_WEBHOOK_URL": alerts.url, "DEFAULT_FLUSH_INTERVAL_SECONDS": "1", **environment},
             config=alerting_config(directory, name, **general_settings),
         ) as gateway:
             yield AlertingProxy(gateway, AlertLog(alerts), controls)
@@ -179,6 +206,22 @@ def fail_closed_alerting(tmp_path_factory: pytest.TempPathFactory) -> Iterator[A
     directory: Final = tmp_path_factory.mktemp("user-soft-budget-fail-closed")
     with slack_alerting(directory, "fail-closed", fail_closed_budget_enforcement=True) as proxy:
         yield proxy
+
+
+@pytest.fixture(scope="module")
+def jwt_alerting(tmp_path_factory: pytest.TempPathFactory) -> Iterator[JwtAlertingProxy]:
+    signer: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk: Final = json.loads(RSAAlgorithm.to_jwk(signer.public_key()))
+    jwks: Final = json.dumps({"keys": [{**public_jwk, "kid": JWT_KEY_ID, "use": "sig", "alg": "RS256"}]}).encode()
+    with wire_server(lambda request: Reply(body=jwks)) as issuer:
+        with slack_alerting(
+            tmp_path_factory.mktemp("user-soft-budget-jwt"),
+            "jwt",
+            {"JWT_PUBLIC_KEY_URL": issuer.url + "/jwks", "JWT_AUDIENCE": JWT_AUDIENCE},
+            enable_jwt_auth=True,
+            litellm_jwtauth={"user_id_jwt_field": "sub"},
+        ) as proxy:
+            yield JwtAlertingProxy(proxy, signer)
 
 
 @pytest.fixture(scope="module")
@@ -690,6 +733,21 @@ def test_user_over_soft_budget_gets_alert_and_request_still_succeeds(
         key: Final = scenario.key(user_id=user_id)
 
         response: Final = gateway.chat(model, key=key)
+
+        assert response["choices"], response
+        assert_user_soft_budget_alert(exactly_one_alert_naming(alerting.alerts, user_id), user_id, SOFT_BUDGET, SPEND)
+
+
+def test_user_a_jwt_signs_in_gets_its_soft_budget_alert_and_the_request_still_succeeds(
+    jwt_alerting: JwtAlertingProxy,
+) -> None:
+    """A JWT names the user itself, so auth reads the user through the Rust user store, not a key's owner row."""
+    alerting: Final = jwt_alerting.alerting
+    with alerting.gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        user_id: Final = crossing_user(scenario)
+
+        response: Final = alerting.gateway.chat(model, key=jwt_alerting.token(user_id))
 
         assert response["choices"], response
         assert_user_soft_budget_alert(exactly_one_alert_naming(alerting.alerts, user_id), user_id, SOFT_BUDGET, SPEND)

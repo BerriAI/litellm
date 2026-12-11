@@ -27,6 +27,7 @@ pub struct User {
     pub teams: Vec<String>,
     pub user_role: Option<String>,
     pub max_budget: Option<f64>,
+    pub soft_budget: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollover_max_budget: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -382,6 +383,7 @@ mod tests {
                 "teams": [],
                 "user_role": null,
                 "max_budget": null,
+                "soft_budget": null,
                 "budget_limits": null,
                 "spend": 0.0,
                 "user_email": "a@example.com",
@@ -1175,6 +1177,7 @@ mod tests {
                 "teams": [],
                 "user_role": "internal_user_viewer",
                 "max_budget": 12.5,
+                "soft_budget": null,
                 "budget_limits": [{"budget_duration": "1d", "max_budget": 1.0}],
                 "spend": 0.0,
                 "user_email": "New@Example.com",
