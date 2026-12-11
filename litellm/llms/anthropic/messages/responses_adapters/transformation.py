@@ -401,7 +401,10 @@ def _with_url_sources_only(call: Mapping[str, object]) -> Mapping[str, object]:
     sources: Final = as_object_list(action.get("sources")) if action is not None else None
     if action is None or sources is None:
         return call
-    return {**call, "action": {**action, "sources": tuple(filter(_is_url_source, sources))}}
+    url_sources: Final = tuple(filter(_is_url_source, sources))
+    if sources and not url_sources:
+        return {**call, "action": {**action, "sources": None}}
+    return {**call, "action": {**action, "sources": url_sources}}
 
 
 def _with_deprecated_query_filled(call: Mapping[str, object]) -> Mapping[str, object]:
@@ -884,7 +887,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     ) -> tuple[dict[str, object], dict[str, object]] | None:  # mutable-ok: API payload
         """Each Responses search becomes the ``server_tool_use`` and ``web_search_tool_result`` pair Anthropic
         returns per search, which is what clients count searches by. A completed search that came back without
-        its sources has no results to show, so it gets no pair."""
+        web page sources has no results to show, so it gets no pair."""
         if call is None or not isinstance(call.action, ActionSearch):
             return None
         if call.status == "completed" and call.action.sources is None:

@@ -2073,12 +2073,17 @@ def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer
     ]
 
 
-def test_a_search_that_came_back_without_its_sources_streams_only_the_answer() -> None:
+@pytest.mark.parametrize(
+    "sources",
+    [{}, {"sources": [{"type": "api", "name": "oai-weather"}]}],
+    ids=["no_sources", "only_api_sources"],
+)
+def test_a_search_that_came_back_without_its_sources_streams_only_the_answer(sources: Mapping[str, object]) -> None:
     search: Final = {
         "type": "web_search_call",
         "id": "ws_0abc",
         "status": "completed",
-        "action": {"type": "search", "query": "latest Python release"},
+        "action": {"type": "search", "query": "latest Python release", **sources},
     }
 
     chunks: Final = _process_all(

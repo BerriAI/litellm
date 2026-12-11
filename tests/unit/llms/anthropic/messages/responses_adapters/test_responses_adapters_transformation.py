@@ -3484,10 +3484,17 @@ def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
     assert result["stop_reason"] == "end_turn"
 
 
-def test_a_search_that_came_back_without_its_sources_shows_only_the_answer() -> None:
-    response: Final = _make_mock_response(
-        output=[PYTHON_SEARCH_CALL, _make_output_message(["Python 3.15.3 is the latest."])]
-    )
+@pytest.mark.parametrize(
+    "sources",
+    [{}, {"sources": [{"type": "api", "name": "oai-weather"}]}],
+    ids=["no_sources", "only_api_sources"],
+)
+def test_a_search_that_came_back_without_its_sources_shows_only_the_answer(sources: Mapping[str, object]) -> None:
+    search: Final = {
+        **PYTHON_SEARCH_CALL,
+        "action": {**cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]), **sources},
+    }
+    response: Final = _make_mock_response(output=[search, _make_output_message(["Python 3.15.3 is the latest."])])
 
     result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
 
