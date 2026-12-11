@@ -962,7 +962,8 @@ def update_litellm_params_for_health_check(
     - merges `model_info.health_check_params` into the probe request, so a deployment whose provider
       requires a payload field litellm does not synthesize (e.g. `mediaSource` for Bedrock TwelveLabs
       Pegasus) can supply it. The dedicated knobs below are applied afterwards and win on conflict.
-    - gets a short `messages` param for health check
+    - gets a short `messages` param for health check, or `model_info.health_check_messages` when the deployment
+      sets one (e.g. a classifier that only accepts a JSON payload)
     - adds a bounded `max_tokens` when the deployment is a chat-style mode
       (`chat`, `completion`, `responses`) or the operator explicitly opts in
       via `model_info.health_check_supports_max_tokens`. Non-chat endpoints
@@ -996,7 +997,7 @@ def update_litellm_params_for_health_check(
             type(_health_check_params).__name__,
         )
 
-    litellm_params["messages"] = _get_random_llm_message()
+    litellm_params["messages"] = model_info.get("health_check_messages") or _get_random_llm_message()
     if _should_inject_health_check_max_tokens(
         model_info,
         mode,  # any-ok: untyped router config dict
