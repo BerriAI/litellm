@@ -560,20 +560,30 @@ async def get_litellm_blog_posts() -> BlogPostsResponse:
     Falls back to the bundled local backup on any failure.
     Returns no posts and fetches nothing when the deployment sets ``disable_blog_posts``.
     """
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled, forget_cached_ui_settings
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled
 
     try:
         if await blog_posts_disabled():
             return BlogPostsResponse(posts=())
-        if GetBlogPosts.refresh_due() and await blog_posts_disabled(from_primary=True):
-            forget_cached_ui_settings()
-            return BlogPostsResponse(posts=())
         return BlogPostsResponse(
-            posts=await GetBlogPosts.aget_blog_posts(url=litellm.blog_posts_url, fetch=_fetch_remote_bytes)
+            posts=await GetBlogPosts.aget_blog_posts(
+                url=litellm.blog_posts_url, fetch=_fetch_remote_bytes, refresh_allowed=_blog_feed_allowed
+            )
         )
     except Exception as e:
         verbose_logger.warning("LiteLLM: get_litellm_blog_posts endpoint fallback triggered: %s", str(e))
         return BlogPostsResponse(posts=GetBlogPosts.load_local_blog_posts())
+
+
+async def _blog_feed_allowed() -> bool:
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import blog_posts_disabled, forget_cached_ui_settings
+
+    if await blog_posts_disabled():
+        return False
+    if not await blog_posts_disabled(from_primary=True):
+        return True
+    forget_cached_ui_settings()
+    return False
 
 
 _AUTOROUTER_PRESETS_ADAPTER: Final = TypeAdapter(dict[str, AutoRouterPresetRecord])

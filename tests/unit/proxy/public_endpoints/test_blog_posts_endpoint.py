@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from litellm.litellm_core_utils.get_blog_posts import BLOG_POSTS_TTL_SECONDS, BlogPost, GetBlogPosts
+from litellm.litellm_core_utils.get_blog_posts import BLOG_POSTS_TTL_SECONDS, BlogPost, BlogPostsResponse, GetBlogPosts
 from litellm.proxy.public_endpoints.public_endpoints import get_litellm_blog_posts
 
 SAMPLE_POSTS = (
@@ -22,6 +22,10 @@ SAMPLE_POSTS = (
         tags=("anthropic", "day 0 support"),
     ),
 )
+
+
+async def _refresh_allowed() -> bool:
+    return True
 
 
 @pytest.fixture
@@ -190,7 +194,8 @@ async def test_concurrent_blog_refresh_is_shared(expired: bool, fails: bool) -> 
     GetBlogPosts._cached_posts = SAMPLE_POSTS if expired else None
     GetBlogPosts._last_fetch_time = 0.0
     tasks: Final = tuple(
-        asyncio.create_task(GetBlogPosts.aget_blog_posts("https://example.test/rss", fetcher)) for _ in range(32)
+        asyncio.create_task(GetBlogPosts.aget_blog_posts("https://example.test/rss", fetcher, _refresh_allowed))
+        for _ in range(32)
     )
     try:
         await started.wait()
@@ -219,9 +224,13 @@ async def test_cancelled_blog_refresh_does_not_wedge_waiters() -> None:
         )
 
     GetBlogPosts._cached_posts = None
-    first: Final = asyncio.create_task(GetBlogPosts.aget_blog_posts("https://example.test/rss", fetch))
+    first: Final = asyncio.create_task(
+        GetBlogPosts.aget_blog_posts("https://example.test/rss", fetch, _refresh_allowed)
+    )
     await started.wait()
-    second: Final = asyncio.create_task(GetBlogPosts.aget_blog_posts("https://example.test/rss", fetch))
+    second: Final = asyncio.create_task(
+        GetBlogPosts.aget_blog_posts("https://example.test/rss", fetch, _refresh_allowed)
+    )
     try:
         await asyncio.sleep(0)
         first.cancel()
@@ -325,4 +334,92 @@ async def test_local_blog_posts_mode_skips_the_primary_recheck(monkeypatch: pyte
         assert response.posts == GetBlogPosts.load_local_blog_posts()
         primary.litellm_uisettings.find_unique.assert_not_awaited()
     finally:
+        GetBlogPosts._cached_posts = None
+
+
+async def _burst(count: int, opened: asyncio.Event, release: asyncio.Event) -> tuple[BlogPostsResponse, ...]:
+    requests: Final = tuple(asyncio.create_task(get_litellm_blog_posts()) for _ in range(count))
+    try:
+        await asyncio.wait_for(opened.wait(), timeout=5)
+        await asyncio.sleep(0)
+        release.set()
+        return tuple(await asyncio.wait_for(asyncio.gather(*requests), timeout=5))
+    finally:
+        release.set()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cold_burst_reads_the_primary_once_and_fetches_once() -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
+
+    fetching: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    rss: Final = b"<rss><channel><item><title>Live</title><link>https://example.test/post</link></item></channel></rss>"
+
+    async def fetch(url: str) -> bytes:
+        fetching.set()
+        await release.wait()
+        return rss
+
+    fetcher: Final = AsyncMock(side_effect=fetch)
+    primary: Final = _uisettings_table({"disable_blog_posts": False})
+    prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({}))
+    await proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value={})
+    GetBlogPosts._cached_posts = None
+    GetBlogPosts._last_fetch_time = 0.0
+    try:
+        with (
+            patch.dict(proxy_server.general_settings, {}, clear=True),
+            patch.object(proxy_server, "prisma_client", prisma),
+            patch("litellm.proxy.public_endpoints.public_endpoints._fetch_remote_bytes", fetcher),
+        ):
+            responses: Final = await _burst(50, fetching, release)
+        assert all(response.posts == GetBlogPosts.parse_rss_to_posts(rss) for response in responses)
+        assert fetcher.await_count == 1
+        assert primary.litellm_uisettings.find_unique.await_count == 1
+    finally:
+        await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
+        GetBlogPosts._cached_posts = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired_posts", [None, SAMPLE_POSTS])
+async def test_burst_refused_by_the_primary_reads_it_once_and_leaves_the_feed_cache_alone(
+    expired_posts: tuple[BlogPost, ...] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY
+
+    reading: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def saved_on_primary(**kwargs: object) -> SimpleNamespace:
+        reading.set()
+        await release.wait()
+        return SimpleNamespace(ui_settings={"disable_blog_posts": True})
+
+    fetcher: Final = AsyncMock(return_value=b"<rss><channel /></rss>")
+    primary: Final = SimpleNamespace(
+        litellm_uisettings=SimpleNamespace(find_unique=AsyncMock(side_effect=saved_on_primary))
+    )
+    prisma: Final = SimpleNamespace(writer_db=primary, db=_uisettings_table({"disable_blog_posts": True}))
+    await proxy_server.ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value={})
+    GetBlogPosts._cached_posts = expired_posts
+    GetBlogPosts._last_fetch_time = 0.0
+    try:
+        with (
+            patch.dict(proxy_server.general_settings, {}, clear=True),
+            patch.object(proxy_server, "prisma_client", prisma),
+            patch("litellm.proxy.public_endpoints.public_endpoints._fetch_remote_bytes", fetcher),
+        ):
+            responses: Final = await _burst(50, reading, release)
+        assert all(response.posts == () for response in responses)
+        assert fetcher.await_count == 0
+        assert primary.litellm_uisettings.find_unique.await_count == 1
+        assert GetBlogPosts._cached_posts == expired_posts
+        assert GetBlogPosts._last_fetch_time == 0.0
+    finally:
+        await proxy_server.ui_settings_cache.async_delete_cache(key=UI_SETTINGS_CACHE_KEY)
         GetBlogPosts._cached_posts = None
