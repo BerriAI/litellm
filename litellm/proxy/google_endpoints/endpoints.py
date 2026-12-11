@@ -4,7 +4,7 @@ from types import MappingProxyType
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, ORJSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
@@ -21,6 +21,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
 from litellm.proxy.common_utils.token_count_log import rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
@@ -396,13 +397,13 @@ async def google_count_tokens(request: Request, model_name: str):
 @router.post(
     "/v1beta/interactions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.post(
     "/interactions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def create_interaction(
@@ -482,13 +483,13 @@ async def create_interaction(
 @router.get(
     "/v1beta/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.get(
     "/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def get_interaction(
@@ -550,13 +551,13 @@ async def get_interaction(
 @router.delete(
     "/v1beta/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.delete(
     "/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def delete_interaction(
@@ -618,13 +619,13 @@ async def delete_interaction(
 @router.post(
     "/v1beta/interactions/{interaction_id}/cancel",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.post(
     "/interactions/{interaction_id}/cancel",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def cancel_interaction(
