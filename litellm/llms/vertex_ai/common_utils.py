@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial, reduce
-from itertools import accumulate, chain, starmap, takewhile
+from itertools import accumulate, chain, islice, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
@@ -1130,6 +1130,22 @@ def build_vertex_schema(
     Returns:
         parameters: dict - the input parameters, modified in place
     """
+    return build_vertex_schema_within(
+        parameters,
+        MAX_ANYOF_MERGE_GROWTH_BYTES,
+        add_property_ordering=add_property_ordering,
+        send_integer_enums=send_integer_enums,
+        pin_consts=pin_consts,
+    )[0]
+
+
+def build_vertex_schema_within(
+    parameters: dict[str, object],
+    anyof_merge_bytes_left: int,
+    add_property_ordering: bool = False,
+    send_integer_enums: bool = False,
+    pin_consts: bool = True,
+) -> tuple[dict[str, object], int]:
     # Get valid fields from Schema TypedDict
     valid_schema_fields: Final = set(get_type_hints(Schema).keys())
 
@@ -1138,14 +1154,14 @@ def build_vertex_schema(
     # Note: We don't pre-flatten defs as that causes exponential memory growth
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
-    unpack_defs(parameters, defs)
+    unpack_defs(parameters, defs if isinstance(defs, dict) else {})
     if pin_consts:
         _pin_scalar_consts(
             cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
             pins_empty_string=False,
         )
 
-    _convert_schema_types(parameters)
+    bytes_left: Final = _convert_schema_types(parameters, anyof_merge_bytes_left)
 
     # 5. Nullable fields:
     #     * https://github.com/pydantic/pydantic/issues/1270
@@ -1165,12 +1181,12 @@ def build_vertex_schema(
     # Postprocessing
     # Filter out fields that don't exist in Schema
 
-    parameters = filter_schema_fields(parameters, valid_schema_fields)
+    filtered: Final = filter_schema_fields(parameters, valid_schema_fields)
 
     if add_property_ordering:
-        set_schema_property_ordering(parameters)
+        set_schema_property_ordering(filtered)
 
-    return parameters
+    return filtered, bytes_left
 
 
 _build_vertex_schema = build_vertex_schema
@@ -1252,35 +1268,41 @@ def _forces(function_calling_config: JsonValue, name: JsonValue) -> bool:
             return False
 
 
-def _vertex_parameters(json_schema: Mapping[str, JsonValue], send_integer_enums: bool) -> Mapping[str, JsonValue]:
+def _vertex_parameters(
+    json_schema: Mapping[str, JsonValue], send_integer_enums: bool, anyof_merge_bytes_left: int
+) -> tuple[Mapping[str, JsonValue], int]:
     stripped: Final = remove_strict_from_schema(remove_additional_properties(deepcopy(dict(json_schema))))
-    return _JSON_SCHEMA.validate_python(
-        build_vertex_schema(stripped, send_integer_enums=send_integer_enums, pin_consts=False)
+    built, bytes_left = build_vertex_schema_within(
+        {**stripped}, anyof_merge_bytes_left, send_integer_enums=send_integer_enums, pin_consts=False
     )
+    return _JSON_SCHEMA.validate_python(built), bytes_left
 
 
-def _declaration_for(declaration: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool) -> JsonValue:
+def _declaration_for(
+    declaration: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool, anyof_merge_bytes_left: int
+) -> tuple[JsonValue, int]:
     if not isinstance(declaration, dict):
-        return declaration
+        return declaration, anyof_merge_bytes_left
     json_schema: Final = declaration.get("parametersJsonSchema")
     if not isinstance(json_schema, dict) or not has_bare_root_union(json_schema):
-        return declaration
+        return declaration, anyof_merge_bytes_left
     if not _forces(function_calling_config, declaration.get("name")):
-        return declaration
+        return declaration, anyof_merge_bytes_left
     kept: Final = {key: value for key, value in declaration.items() if key != "parametersJsonSchema"}
-    return {**kept, "parameters": dict(_vertex_parameters(json_schema, send_integer_enums))}
+    parameters, bytes_left = _vertex_parameters(json_schema, send_integer_enums, anyof_merge_bytes_left)
+    return {**kept, "parameters": dict(parameters)}, bytes_left
 
 
 def _tool_for(tool: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool) -> JsonValue:
     declarations: Final = tool.get("function_declarations") if isinstance(tool, dict) else None
     if not isinstance(tool, dict) or not isinstance(declarations, list):
         return tool
-    return {
-        **tool,
-        "function_declarations": [
-            _declaration_for(item, function_calling_config, send_integer_enums) for item in declarations
-        ],
-    }
+    converted: Final = accumulate(
+        declarations,
+        lambda done, item: _declaration_for(item, function_calling_config, send_integer_enums, done[1]),
+        initial=(tool, MAX_ANYOF_MERGE_GROWTH_BYTES),
+    )
+    return {**tool, "function_declarations": [declaration for declaration, _ in islice(converted, 1, None)]}
 
 
 def with_forced_bare_root_unions_on_parameters(
@@ -1622,19 +1644,24 @@ def _narrowed_schema(parent: object, branch: object, depth: int = 0) -> object:
     parent_schema: Final = cast("Mapping[str, object]", parent)  # cast-ok: a JSON Schema object
     branch_schema: Final = cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
     parent_properties: Final = _dict_field(parent_schema, "properties")
+    properties: Final = {
+        **parent_properties,
+        **{
+            name: _narrowed_schema(parent_properties.get(name), value, depth + 1)
+            for name, value in _dict_field(branch_schema, "properties").items()
+        },
+    }
     narrowed: Final = {
         **parent_schema,
         **branch_schema,
-        "properties": {
-            **parent_properties,
-            **{
-                name: _narrowed_schema(parent_properties.get(name), value, depth + 1)
-                for name, value in _dict_field(branch_schema, "properties").items()
-            },
-        },
-        "required": list(
-            dict.fromkeys((*_list_field(parent_schema, "required"), *_list_field(branch_schema, "required")))
-        ),
+        "properties": properties,
+        "required": [
+            name
+            for name in dict.fromkeys(
+                (*_list_field(parent_schema, "required"), *_list_field(branch_schema, "required"))
+            )
+            if name in properties
+        ],
         **(
             {"items": _narrowed_schema(parent_schema.get("items"), branch_schema["items"], depth + 1)}
             if "items" in branch_schema
@@ -1644,19 +1671,34 @@ def _narrowed_schema(parent: object, branch: object, depth: int = 0) -> object:
     return {key: value for key, value in narrowed.items() if value or key not in ("properties", "required")}
 
 
+def _json_type_holds(json_type: str, value: object) -> bool:
+    match value:
+        case bool():
+            return json_type == "boolean"
+        case int():
+            return json_type in ("integer", "number")
+        case float():
+            return json_type == "number" or (json_type == "integer" and value.is_integer())
+        case str():
+            return json_type == "string"
+        case _:
+            return False
+
+
 def _branch_of_type(
     type_branch: Mapping[str, object], branch: Mapping[str, object], json_type: str
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | None:
     fields: Final = {
         key: value
         for key, value in branch.items()
         if json_type in ("object", "array") or key not in _OBJECT_AND_ARRAY_FIELDS
     }
     narrowed: Final = cast("Mapping[str, object]", _narrowed_schema(type_branch, fields))  # cast-ok: both are dicts
-    properties: Final = _dict_field(narrowed, "properties")
-    required: Final = [name for name in _list_field(narrowed, "required") if name in properties]
-    merged: Final = {**narrowed, "type": json_type, "required": required}
-    return deepcopy({key: value for key, value in merged.items() if value or key != "required"})
+    enum: Final = narrowed.get("enum")
+    if not isinstance(enum, list) or json_type not in ("boolean", "integer", "number", "string"):
+        return deepcopy({**narrowed, "type": json_type})
+    held: Final = [value for value in _list_field(narrowed, "enum") if _json_type_holds(json_type, value)]
+    return deepcopy({**narrowed, "type": json_type, "enum": held}) if held else None
 
 
 def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
@@ -1669,7 +1711,7 @@ def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
 def _merged_type(branch_types: Sequence[str], listed_type: str) -> str | None:
     if not branch_types or listed_type in branch_types:
         return listed_type
-    if listed_type == "number" and "integer" in branch_types:
+    if listed_type in ("integer", "number") and not {"integer", "number"}.isdisjoint(branch_types):
         return "integer"
     return None
 
@@ -1679,14 +1721,15 @@ def _branches_for_types(branch: object, type_branches: Sequence[Mapping[str, obj
         return (branch,)
     typed_branch: Final = cast("Mapping[str, object]", branch)  # cast-ok: a JSON Schema object
     branch_types: Final = _branch_types(typed_branch)
-    return tuple(
+    candidates: Final = (
         _branch_of_type(type_branch, typed_branch, json_type)
         for type_branch in type_branches
         if (json_type := _merged_type(branch_types, str(type_branch["type"]))) is not None
     )
+    return tuple(candidate for candidate in candidates if candidate is not None)
 
 
-_MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 10_000
+MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 10_000
 _END_OF_BRANCHES: Final = object()
 
 
@@ -1703,6 +1746,10 @@ def _type_branch(node: Mapping[str, object], json_type: str) -> dict[str, object
     if json_type == "integer" and isinstance(node.get("enum"), list):
         return {"type": json_type, "enum": [value for value in _list_field(node, "enum") if value is not None]}
     return {"type": json_type}
+
+
+def _without_enum(schema: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in schema.items() if key != "enum"}
 
 
 def _add_branch_bytes(total: tuple[object, int], new: tuple[object, int]) -> tuple[object, int]:
@@ -1725,7 +1772,7 @@ def _merged_branches(
     growth_bytes_left: int,
 ) -> tuple[Sequence[object], int] | None:
     parent_fields: Final = _fields_for_anyof_branches(node)
-    with_parent_fields: Final = tuple({**parent_fields, **type_branch} for type_branch in type_branches)
+    with_parent_fields: Final = tuple({**_without_enum(parent_fields), **type_branch} for type_branch in type_branches)
     branches: Final = (dict[str, object](),) if any(map(_is_vacuous, existing_branches)) else existing_branches
     unmerged_bytes: Final = _json_bytes(with_parent_fields)
     built: Final = _within_bytes(
@@ -1741,19 +1788,21 @@ class _MergeBudget:
     skipped_a_merge: bool = False
 
 
-def _convert_schema_types(schema: object, depth: int = 0) -> None:
+def _convert_schema_types(schema: object, anyof_merge_bytes_left: int = MAX_ANYOF_MERGE_GROWTH_BYTES) -> int:
     """
     Convert type arrays and lowercase types for Vertex AI compatibility.
 
     Transforms OpenAI-style schemas to Vertex AI format by converting type arrays
     like ["string", "number"] to anyOf format and converting all types to uppercase.
     """
-    if _convert_schema_types_within(schema, depth, _MergeBudget(_MAX_ANYOF_MERGE_GROWTH_BYTES)).skipped_a_merge:
+    budget: Final = _convert_schema_types_within(schema, 0, _MergeBudget(anyof_merge_bytes_left))
+    if budget.skipped_a_merge:
         verbose_logger.warning(
             "Vertex AI: left some anyOf branches next to a type unmerged, "
-            "since merging them would send over %s more bytes of tool schema than before",
-            _MAX_ANYOF_MERGE_GROWTH_BYTES,
+            "since merging them would send over %s more bytes of tool schema in this request than before",
+            MAX_ANYOF_MERGE_GROWTH_BYTES,
         )
+    return budget.bytes_left
 
 
 def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudget) -> _MergeBudget:

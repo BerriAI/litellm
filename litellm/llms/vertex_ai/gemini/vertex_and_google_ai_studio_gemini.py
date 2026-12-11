@@ -124,9 +124,11 @@ from litellm.utils import (
 
 from ....utils import remove_additional_properties, remove_strict_from_schema
 from ..common_utils import (
+    MAX_ANYOF_MERGE_GROWTH_BYTES,
     VertexAIError,
     build_json_schema,
     build_vertex_schema,
+    build_vertex_schema_within,
     enums_fit,
     gemini_media_capability,
     has_bare_root_union,
@@ -1736,6 +1738,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         remove_strict_from_schema(schema_value)
 
         inlined_tools: Final = _with_namespace_members_inlined(schema_value, outside_declarations)
+        anyof_merge_bytes_left = MAX_ANYOF_MERGE_GROWTH_BYTES  # rebind-ok: the request's tools share one merge budget
         for index, parameters_json_schema in enumerate(parameters_json_schemas):
             tool = cast(list[dict], inlined_tools)[index]  # cast-ok: a deep copy keeps the caller's tool shape
             openai_function_object: ChatCompletionToolParamFunctionChunk | None = None
@@ -1748,11 +1751,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     and _openai_function_object["parameters"] is not None
                     and isinstance(_openai_function_object["parameters"], dict)
                 ):  # OPENAI accepts JSON Schema, Google accepts OpenAPI schema.
-                    _openai_function_object["parameters"] = build_vertex_schema(
+                    built_parameters, anyof_merge_bytes_left = build_vertex_schema_within(
                         _openai_function_object["parameters"],
+                        anyof_merge_bytes_left,
                         send_integer_enums=send_integer_enums,
                         pin_consts=pin_consts,
                     )
+                    _openai_function_object["parameters"] = built_parameters
 
                 openai_function_object = _openai_function_object
 
