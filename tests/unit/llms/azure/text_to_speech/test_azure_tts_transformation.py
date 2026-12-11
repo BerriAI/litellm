@@ -755,16 +755,19 @@ async def test_azure_ava_tts_prefers_deployment_entra_over_ambient_azure_api_key
     assert "Ocp-Apim-Subscription-Key" not in request.headers
 
     # Ensure failed-health/diagnostic logging never leaks auth headers inside raw_request_body
-    captured_complete_input: list[dict[str, object]] = []
-    orig_pre_call = litellm.litellm_core_utils.litellm_logging.Logging.pre_call
+    from datetime import datetime
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
-    def _spy_pre_call(self: object, *args: object, **kwargs: object) -> object:
-        additional = kwargs.get("additional_args")
-        if isinstance(additional, dict) and isinstance(additional.get("complete_input_dict"), dict):
-            captured_complete_input.append(additional["complete_input_dict"])
-        return orig_pre_call(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging.Logging, "pre_call", _spy_pre_call)
+    logging_obj: Final = Logging(
+        model="azure/speech/tts",
+        messages=[],
+        stream=False,
+        call_type="aspeech",
+        litellm_call_id="test-call-id",
+        start_time=datetime(2026, 1, 1),
+        function_id="test-fn-id",
+        log_raw_request_response=True,
+    )
     await litellm.aspeech(
         model="azure/speech/tts",
         voice="alloy",
@@ -773,7 +776,11 @@ async def test_azure_ava_tts_prefers_deployment_entra_over_ambient_azure_api_key
         azure_ad_token="entra-speech-token",
         custom_llm_provider="azure",
         response_format="mp3",
+        litellm_logging_obj=logging_obj,
     )
-    assert captured_complete_input
-    assert "headers" not in captured_complete_input[-1]
-    assert "entra-speech-token" not in str(captured_complete_input[-1])
+    raw_request: Final = logging_obj.model_call_details.get("raw_request_typed_dict")
+    assert isinstance(raw_request, dict)
+    raw_body: Final = raw_request.get("raw_request_body")
+    assert isinstance(raw_body, dict)
+    assert "headers" not in raw_body
+    assert "entra-speech-token" not in str(raw_body)
