@@ -1135,6 +1135,21 @@ def router_pricing_provider(litellm_params: object) -> str | None:
     return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
+class _PreservingOriginalRequestForReplay:
+    __slots__ = ("_logging_obj", "_previous")
+
+    def __init__(self, logging_obj: "Logging") -> None:
+        self._logging_obj: Final = logging_obj
+        self._previous: bool = False
+
+    def __enter__(self) -> None:
+        self._previous = self._logging_obj.replaying_recovered_request
+        self._logging_obj.replaying_recovered_request = True
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self._logging_obj.replaying_recovered_request = self._previous
+
+
 class Logging(LiteLLMLoggingBaseClass):
     global \
         supabaseClient, \
@@ -1258,6 +1273,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.stream = stream
         self.passthrough_model_parameters: Mapping[str, object] | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
+        self.replaying_recovered_request: bool = False
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.start_time = start_time  # log the call start time
@@ -1715,6 +1731,9 @@ class Logging(LiteLLMLoggingBaseClass):
             }
         )
 
+    def preserving_original_request_for_replay(self) -> _PreservingOriginalRequestForReplay:
+        return _PreservingOriginalRequestForReplay(self)
+
     def update_environment_variables(
         self,
         litellm_params: dict,
@@ -1723,6 +1742,8 @@ class Logging(LiteLLMLoggingBaseClass):
         user: object = None,
         **additional_params: object,
     ):
+        if self.replaying_recovered_request and "optional_params" in self.model_call_details:
+            return
         logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
@@ -1883,6 +1904,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Allows pre-call hooks to update the messages before the call is made
         """
+        if self.replaying_recovered_request and self.messages is not None:
+            return
         logged: Final = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
         self.messages = logged
         self.model_call_details["messages"] = logged
@@ -2242,10 +2265,25 @@ class Logging(LiteLLMLoggingBaseClass):
         self.record_call_credential(api_key, headers)
         self.model_call_details["litellm_params"]["api_base"] = self._get_masked_api_base(api_base)
 
-    def _pre_call(self, input: object, api_key: object, model: object = None, additional_args={}):
+    def _pre_call(
+        self,
+        input: object,
+        api_key: object,
+        model: object = None,
+        additional_args: Mapping[str, object] = EMPTY_MAPPING,
+    ):
         """
         Common helper function across the sync + async pre-call function
         """
+        if self.replaying_recovered_request:
+            request_args: Final = as_str_mapping(additional_args)
+            complete_input_dict: Final = (
+                as_str_mapping(request_args.get("complete_input_dict")) if request_args is not None else None
+            )
+            if complete_input_dict is not None:
+                self.model_call_details["retried_request_body"] = copy.deepcopy(dict(complete_input_dict))
+            if "input" in self.model_call_details and "additional_args" in self.model_call_details:
+                return
 
         self.model_call_details["input"] = input
         self.model_call_details["api_key"] = api_key
@@ -2286,7 +2324,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 additional_args=additional_args,
             )
             # log raw request to provider (like LangFuse) -- if opted in.
-            if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
+            if (self.log_raw_request_response is True or litellm.log_raw_request_response is True) and not (
+                self.replaying_recovered_request and "raw_request_typed_dict" in self.model_call_details
+            ):
                 _litellm_params: Final = require_attributes(
                     self._model_call_details_view.get("litellm_params", dict[str, object]()), _ParamsLookup, "get"
                 )
@@ -2518,10 +2558,16 @@ class Logging(LiteLLMLoggingBaseClass):
                 else _ORIGINAL_RESPONSE_NOT_RETAINED
             )
         try:
-            self.model_call_details["input"] = input
-            self.model_call_details["api_key"] = api_key
+            preserve_original: Final = (
+                self.replaying_recovered_request
+                and "input" in self.model_call_details
+                and "additional_args" in self.model_call_details
+            )
+            if not preserve_original:
+                self.model_call_details["input"] = input
+                self.model_call_details["api_key"] = api_key
+                self.model_call_details["additional_args"] = additional_args
             self.model_call_details["original_response"] = original_response
-            self.model_call_details["additional_args"] = additional_args
             self.model_call_details["log_event_type"] = "post_api_call"
 
             attr: Literal["warning", "debug"]
