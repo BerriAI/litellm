@@ -4496,12 +4496,13 @@ class ProxyLogging:
                 return "passed"
             case _:
                 pass
-        if status == "guardrail_intervened":
-            return "blocked"
         if response == "allow":
             return "passed"
         if response == "mask" or any(ProxyLogging._masked_entity_names(entry)):
             return "masked"
+        # Bedrock uses the same provider action for a streaming block and a successful mask.
+        if status == "guardrail_intervened":
+            return "blocked"
         if (
             provider_action == "GUARDRAIL_INTERVENED"
             or _as_str_mapping(response).get("action") == "GUARDRAIL_INTERVENED"

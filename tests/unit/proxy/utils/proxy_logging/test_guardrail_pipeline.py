@@ -4515,8 +4515,12 @@ async def test_logging_guardrail_skips_content_comparisons_when_the_action_count
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "mask_verdict"),
+    [("success", False), ("guardrail_intervened", False), ("guardrail_intervened", True)],
+)
 async def test_guardrail_action_metric_records_masked_patterns_and_caller_aliases(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, status: str, mask_verdict: bool
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -4538,9 +4542,9 @@ async def test_guardrail_action_metric_records_masked_patterns_and_caller_aliase
         meta["standard_logging_guardrail_information"] = [
             {
                 "guardrail_name": "secret-redaction",
-                "guardrail_status": "success",
-                "masked_entity_count": {"aws_access_key": 2, "github_token": 1},
-                "guardrail_response": [],
+                "guardrail_status": status,
+                "masked_entity_count": {} if mask_verdict else {"aws_access_key": 2, "github_token": 1},
+                "guardrail_response": "mask" if mask_verdict else [],
             }
         ]
         return {"ok": True}
@@ -4557,7 +4561,7 @@ async def test_guardrail_action_metric_records_masked_patterns_and_caller_aliase
         _guardrail_action_sample(
             guardrail_name="secret-redaction",
             action="masked",
-            pattern_name="aws_access_key,github_token",
+            pattern_name="" if mask_verdict else "aws_access_key,github_token",
             team_alias="security-team",
             api_key_alias="ci-key",
             hook_type="pre_call",
