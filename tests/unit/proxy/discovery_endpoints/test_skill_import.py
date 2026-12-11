@@ -1,5 +1,6 @@
 import hashlib
 import io
+import socket
 import stat
 import struct
 import zipfile
@@ -423,3 +424,31 @@ async def test_download_error_status_never_leaks_access_token(
     assert result.status == expected_status
     if test_token is not None:
         assert test_token.get_secret_value() not in result.message
+
+
+@pytest.mark.asyncio
+async def test_custom_host_https_pins_validated_ip_when_ssl_verify_env_is_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source: Final = parse_skill_source("https://git.public.example/team/skills", skill=None, ref="HEAD", path=None)
+    assert isinstance(source, GitHubSkillSource)
+    monkeypatch.setattr(litellm, "ssl_verify", True)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setenv("SSL_VERIFY", "false")
+    monkeypatch.setattr(
+        "litellm.litellm_core_utils.url_utils.socket.getaddrinfo",
+        lambda host, port, proto=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    seen: list[httpx.Request] = []
+    archive_bytes: Final = repository_zip((("skills-main/SKILL.md", MANIFEST),))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=archive_bytes)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        result: Final = await fetch_skill_source(source, client)
+    assert result == archive_bytes
+    assert len(seen) == 1
+    assert str(seen[0].url) == "https://93.184.216.34/api/v4/projects/team%2Fskills/repository/archive.zip"
+    assert seen[0].headers["host"] == "git.public.example"

@@ -131,16 +131,11 @@ function SkillImportAuthFields({ form, sourceUrl }: { form: UseFormReturn<SkillF
   );
 }
 
-function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
-  const { t } = useTranslation();
-  const sourceUrl = form.watch("url");
-  const sourcePath = form.watch("path");
-  const sourceRef = form.watch("ref");
-  const gitHost = form.watch("gitHost");
-  const source =
-    mode === "import"
-      ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef, { gitHost })
-      : { preview: parseSkillSource(sourceUrl, sourcePath, sourceRef), skillFromUrl: undefined };
+function resolveSourceSelectorMeta(
+  mode: SkillFormValues["mode"],
+  source: { preview?: ReturnType<typeof parseSkillSource>; skillFromUrl?: string } | null,
+  sourceRef: string,
+) {
   const sourcePreview = source?.preview;
   const needsRef = requiresBrowserRefConfirmation(sourcePreview, sourceRef);
   const displayPreview = needsRef ? null : sourcePreview;
@@ -153,6 +148,24 @@ function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
     ...(pathLock ? { path: displayPreview?.parsed.path ?? "" } : {}),
     ...(source?.skillFromUrl ? { skill: source.skillFromUrl } : {}),
   };
+  return { displayPreview, needsRef, pathLock, sourceFields, lockedValues };
+}
+
+function SkillSourceSelectors({ form, mode }: SkillSourceSelectorsProps) {
+  const { t } = useTranslation();
+  const sourceUrl = form.watch("url");
+  const sourcePath = form.watch("path");
+  const sourceRef = form.watch("ref");
+  const gitHost = form.watch("gitHost");
+  const source =
+    mode === "import"
+      ? parseSkillImportSource(sourceUrl, sourcePath, sourceRef, { gitHost })
+      : { preview: parseSkillSource(sourceUrl, sourcePath, sourceRef), skillFromUrl: undefined };
+  const { displayPreview, needsRef, pathLock, sourceFields, lockedValues } = resolveSourceSelectorMeta(
+    mode,
+    source,
+    sourceRef,
+  );
   const sourceDescriptions: Partial<Record<keyof SkillFormValues, string>> = {
     skill: t(source?.skillFromUrl ? "skills.addForm.hints.skillFromUrl" : "skills.addForm.hints.skill"),
     path: t(pathLock ? `skills.addForm.subPathLock.${pathLock}` : "skills.addForm.hints.subPath"),

@@ -1,3 +1,4 @@
+import asyncio
 import io
 import re
 import zipfile
@@ -339,7 +340,7 @@ async def fetch_skill_source(
     if isinstance(token, SkillImportError):
         return token
     download: Final = _build_skill_download(source, token)
-    validated: Final = _validate_fetch_url(download.url)
+    validated: Final = await asyncio.to_thread(_validate_fetch_url, download.url)
     if isinstance(validated, SkillImportError):
         return validated
     target_url, host_header = validated
@@ -356,7 +357,7 @@ async def fetch_skill_source(
                 redirect_url: Final = _resolve_redirect(download.url, location)
                 if isinstance(redirect_url, SkillImportError):
                     return redirect_url
-                redirect_validated: Final = _validate_fetch_url(redirect_url)
+                redirect_validated: Final = await asyncio.to_thread(_validate_fetch_url, redirect_url)
                 if isinstance(redirect_validated, SkillImportError):
                     return redirect_validated
                 redirect_target, redirect_host_header = redirect_validated

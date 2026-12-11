@@ -207,6 +207,38 @@ describe("skill form validation", () => {
     });
   });
 
+  it("ignores stale custom-host gitHost when switching back to public hosts", () => {
+    const githubWithStaleGitLab = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://github.com/example/repo",
+      gitHost: "gitlab" as const,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(githubWithStaleGitLab))).toEqual({
+      url: "https://github.com/example/repo",
+    });
+
+    const gitlabWithStaleGitHub = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://gitlab.com/team/skills",
+      gitHost: "github" as const,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(gitlabWithStaleGitHub))).toEqual({
+      url: "https://gitlab.com/team/skills",
+    });
+
+    const skillsShWithStaleGitLab = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://skills.sh/example/repo/review",
+      gitHost: "gitlab" as const,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(skillsShWithStaleGitLab))).toEqual({
+      url: "https://skills.sh/example/repo/review",
+    });
+  });
+
   it.each([
     ["https://github.com/example/repo/tree/main/skills/review", "HEAD"],
     ["https://github.com/example/repo/blob/main/README.md", "main"],

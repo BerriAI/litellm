@@ -72,7 +72,9 @@ const parseRepoUrl = (raw: string): URL | null => {
   }
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   const url = toUrl(withScheme);
-  if (!url || url.protocol !== "https:" || url.username !== "" || url.password !== "" || !isSafeHost(url)) {
+  const validHttps = Boolean(url && url.protocol === "https:" && isSafeHost(url));
+  const hasCredentials = Boolean(url && (url.username !== "" || url.password !== ""));
+  if (!url || !validHttps || hasCredentials) {
     return null;
   }
   return url;
@@ -135,6 +137,33 @@ const browserLocation = (
   }
 };
 
+const buildGitHubRepoPreview = (
+  url: URL,
+  repoFull: string,
+  repoBase: string,
+): { repoUrl: string; repoPreview: SkillSourcePreview } => {
+  const host = withoutWww(url.host);
+  const repoUrl = `${url.protocol}//${host}/${repoFull}`;
+  if (host === GITHUB_HOST) {
+    return {
+      repoUrl,
+      repoPreview: {
+        parsed: { source: "github", repo: repoFull },
+        label: i18n.t("claudeCodePlugins.sources.githubRepo", { repo: repoFull }),
+        suggestedName: toKebabCase(repoBase),
+      },
+    };
+  }
+  return {
+    repoUrl,
+    repoPreview: {
+      parsed: { source: "url", url: repoUrl },
+      label: i18n.t("claudeCodePlugins.sources.gitRepo", { kind: "Git", url: repoUrl }),
+      suggestedName: toKebabCase(repoBase),
+    },
+  };
+};
+
 const parseGitHubSource = (
   url: URL,
   subPath?: string,
@@ -152,20 +181,7 @@ const parseGitHubSource = (
     return null;
   }
   const repoFull = `${org}/${repoBase}`;
-  const host = withoutWww(url.host);
-  const repoUrl = `${url.protocol}//${host}/${repoFull}`;
-  const repoPreview: SkillSourcePreview =
-    host === GITHUB_HOST
-      ? {
-          parsed: { source: "github", repo: repoFull },
-          label: i18n.t("claudeCodePlugins.sources.githubRepo", { repo: repoFull }),
-          suggestedName: toKebabCase(repoBase),
-        }
-      : {
-          parsed: { source: "url", url: repoUrl },
-          label: i18n.t("claudeCodePlugins.sources.gitRepo", { kind: "Git", url: repoUrl }),
-          suggestedName: toKebabCase(repoBase),
-        };
+  const { repoUrl, repoPreview } = buildGitHubRepoPreview(url, repoFull, repoBase);
 
   const kind = parts[2];
   const location = kind === "tree" || kind === "blob" ? browserLocation(parts.slice(3), kind, ref, subPath) : undefined;
@@ -255,7 +271,8 @@ const parseSshSource = (raw: string, subPath?: string): SkillSourcePreview | nul
     return null;
   }
   const url = toUrl(candidate);
-  if (!url || url.username === "" || url.password !== "" || !isSafeHost(url)) {
+  const validAuth = Boolean(url && url.username !== "" && url.password === "");
+  if (!url || !validAuth || !isSafeHost(url)) {
     return null;
   }
   const pathStart = candidate.indexOf("/", SSH_SCHEME.length);
@@ -338,12 +355,28 @@ const parseGitImportPreview = (
   options: { path?: string; ref?: string; gitHost?: "github" | "gitlab" | "" },
 ): SkillSourcePreview | null => {
   const { path, ref, gitHost } = options;
+  const effectiveGitHost = PUBLIC_IMPORT_HOSTS.has(host) ? undefined : gitHost;
   const isGitLabBrowser = /\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname);
-  if ((host === "gitlab.com" || isGitLabBrowser) && gitHost === "github") return null;
-  if (host === GITHUB_HOST && gitHost === "gitlab") return null;
-  if (host === GITHUB_HOST || gitHost === "github") return parseGitHubSource(url, path, ref, "portable");
+  if (isGitLabBrowser && effectiveGitHost === "github") return null;
+  if (host === GITHUB_HOST || effectiveGitHost === "github") return parseGitHubSource(url, path, ref, "portable");
   if (isGitLabBrowser) return parseGitLabBrowserSource(url, path, ref);
   return withGitRef(parseRawGitSource(url, path), ref);
+};
+
+const buildImportSelection = (
+  url: URL,
+  preview: SkillSourcePreview,
+  options: { skill?: string; gitHost?: "github" | "gitlab" },
+): SkillImportSource["selection"] => {
+  const source = preview.parsed;
+  const revision = source.sha ?? source.ref;
+  const targetUrl = source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href;
+  const selection: SkillImportSource["selection"] = { url: targetUrl };
+  if (options.skill?.trim()) selection.skill = options.skill.trim();
+  if (revision) selection.ref = revision;
+  if (source.path || preview.fileFromUrl) selection.path = source.path ?? "";
+  if (options.gitHost) selection.git_host = options.gitHost;
+  return selection;
 };
 
 export const parseSkillImportSource = (
@@ -357,20 +390,15 @@ export const parseSkillImportSource = (
   const url = parseSkillImportUrl(rawUrl);
   if (!url || url.search || url.hash) return null;
   const host = withoutWww(url.hostname);
-  if (host === "skills.sh") return gitHost === "gitlab" ? null : parseDirectorySkillSource(url, path, ref);
+  if (host === "skills.sh") return parseDirectorySkillSource(url, path, ref);
   const preview = parseGitImportPreview(url, host, { path, ref, gitHost });
   if (!preview || (preview.fileFromUrl && preview.fileFromUrl !== "SKILL.md")) return null;
-  const source = preview.parsed;
-  const revision = source.sha ?? source.ref;
   const customHost = !PUBLIC_IMPORT_HOSTS.has(host);
   return {
-    selection: {
-      url: source.source === "github" ? `https://github.com/${source.repo}` : source.url ?? url.href,
-      ...(skill?.trim() ? { skill: skill.trim() } : {}),
-      ...(revision ? { ref: revision } : {}),
-      ...(source.path || preview.fileFromUrl ? { path: source.path ?? "" } : {}),
-      ...(customHost && gitHost ? { git_host: gitHost } : {}),
-    },
+    selection: buildImportSelection(url, preview, {
+      skill,
+      gitHost: customHost && gitHost ? gitHost : undefined,
+    }),
     preview,
   };
 };
@@ -395,7 +423,7 @@ export const parseSkillSource = (rawUrl: string, subPath?: string, ref?: string)
   if (host === GITHUB_HOST && ["tree", "blob"].includes(pathSegments(url)[2])) {
     return parseGitHubSource(url, subPath, ref);
   }
-  if (/\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname)) {
+  if (host === "gitlab.com" && /\/-\/(?:tree|blob)(?:\/|$)/.test(url.pathname)) {
     return parseGitLabBrowserSource(url, subPath, ref);
   }
   if (ZIP_ARCHIVE_REGEX.test(url.pathname)) {
