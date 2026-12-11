@@ -390,6 +390,35 @@ async def test_a_price_registered_at_runtime_reaches_the_cached_deployment_price
         router.retire()
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+async def test_a_model_info_refresh_with_no_price_change_keeps_the_cached_deployment_price() -> None:
+    model: Final = "openai/unchanged-price-test"
+    litellm.register_model(
+        {model: {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}}
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "unchanged-price-group",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>"},
+                "model_info": {"id": "unchanged-price-deployment"},
+            }
+        ]
+    )
+    try:
+        registry: Final = router.registry()
+        await _refresh_discovering(router, 4096)
+        before: Final = registry.deployment_model_info("unchanged-price-deployment", model, cached=True)
+
+        await _refresh_discovering(router, 4096)
+        after: Final = registry.deployment_model_info("unchanged-price-deployment", model, cached=True)
+
+        assert before is not None
+        assert after is before
+    finally:
+        router.retire()
+
+
 async def test_a_model_re_added_under_the_same_id_gets_its_discovered_limits_after_the_next_refresh() -> None:
     router: Final = Router(model_list=[_local_deployment("local-group")])
     try:

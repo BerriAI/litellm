@@ -1002,6 +1002,7 @@ class HostRegistry(HostModelInfo):
         self.cached_deployment_tracks_usage: Callable[[str, str], bool] = model_cost_table.ScheduleCheckedCache(
             tracks_usage, tracks_usage.cache_clear, tracks_usage.cache_info
         )
+        self._deployment_prices_version: model_cost_table.ModelCostVersion = model_cost_table.model_cost_version()
         model_cost_table.when_scheduled_prices_move(self._invalidate_model_group_info_cache)
 
     def __getattr__(self, name: str) -> object:
@@ -1049,7 +1050,7 @@ class HostRegistry(HostModelInfo):
         )
         if any(workers_changed):
             self._invalidate_model_group_info_cache()
-        else:
+        elif self._deployment_prices_version != model_cost_table.model_cost_version():
             self._invalidate_deployment_price_caches()
 
     async def _arefresh_deployment_model_info_or_unchanged(
@@ -1249,6 +1250,7 @@ class HostRegistry(HostModelInfo):
         self._routing_group_rows = None
 
     def _invalidate_deployment_price_caches(self) -> None:
+        self._deployment_prices_version = model_cost_table.model_cost_version()
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
