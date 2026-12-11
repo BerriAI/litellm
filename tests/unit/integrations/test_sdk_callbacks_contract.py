@@ -239,8 +239,16 @@ def test_sync_stream_logs_the_assembled_response_once(monkeypatch: pytest.Monkey
         1,
         1,
     )
-    assert set(hook_counts) <= {"log_pre_api_call", "log_post_api_call", "log_success_event", "async_log_stream_event"}
-    stream_events = [payload for hook, payload in recorder.events if hook == "async_log_stream_event"]
+    assert set(hook_counts) <= {
+        "log_pre_api_call",
+        "log_post_api_call",
+        "log_success_event",
+        "log_stream_event",
+        "async_log_stream_event",
+    }
+    stream_events = [
+        payload for hook, payload in recorder.events if hook in {"log_stream_event", "async_log_stream_event"}
+    ]
     assert all(isinstance(event["response_obj"], litellm.ModelResponseStream) for event in stream_events)
 
 
