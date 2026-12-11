@@ -120,3 +120,11 @@ async def test_langfuse_trace_url_absent_when_trace_id_never_arrives(monkeypatch
     logging_obj.standard_callback_dynamic_params = {"langfuse_host": "http://127.0.0.1:1"}
 
     assert await add_langfuse_trace_id_to_alert({"litellm_logging_obj": logging_obj}) is None
+
+
+@pytest.mark.parametrize("alert_filter", ({"model": "gpt-6.1-sol"}, {"message_pattern": "("}))
+def test_llm_exception_filter_rejects_a_config_that_could_never_match_precisely(alert_filter: dict[str, str]) -> None:
+    from litellm.types.integrations.slack_alerting import SlackAlertingArgs
+
+    with pytest.raises(ValueError):
+        SlackAlertingArgs(llm_exception_filters=(alert_filter,))
