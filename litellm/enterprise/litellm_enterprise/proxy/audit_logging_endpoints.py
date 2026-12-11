@@ -17,6 +17,7 @@ from litellm_enterprise.types.proxy.audit_logging_endpoints import (
 )
 
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth, masked_audit_log_value
+from litellm.proxy.auth.auth_checks import get_user_object
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import AuditLogRepository
@@ -32,8 +33,36 @@ _AUDIT_READ_ROLES: Final = (
 )
 
 
-def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
-    if user_api_key_dict.user_role not in _AUDIT_READ_ROLES:
+async def _resolve_audit_log_role(user_api_key_dict: UserAPIKeyAuth) -> LitellmUserRoles | str | None:
+    if user_api_key_dict.user_role is not None:
+        return user_api_key_dict.user_role
+    if user_api_key_dict.user_id is None:
+        return None
+
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if prisma_client is None:
+        return None
+
+    try:
+        user: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # not-found and driver errors leave the role unresolved
+        return None
+    if user is None or user.user_id != user_api_key_dict.user_id:
+        return None
+    return user.user_role
+
+
+async def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
+    role: Final = await _resolve_audit_log_role(user_api_key_dict)
+    if role not in _AUDIT_READ_ROLES:
         raise HTTPException(
             status_code=403,
             detail={"error": "Only proxy admins can access audit logs."},
@@ -143,7 +172,7 @@ async def get_audit_logs(
     Note: object_team_id and object_key_hash use Prisma JSON path filtering,
     which requires PostgreSQL.
     """
-    _require_audit_log_admin(user_api_key_dict)
+    await _require_audit_log_admin(user_api_key_dict)
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -233,7 +262,7 @@ async def get_audit_log_by_id(
     Raises:
         HTTPException: If the audit log is not found or if there's a database connection error
     """
-    _require_audit_log_admin(user_api_key_dict)
+    await _require_audit_log_admin(user_api_key_dict)
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
