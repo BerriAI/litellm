@@ -126,13 +126,26 @@ def _is_parent_implementation_of_logged_call(guardrail: object, method: object, 
     )
 
 
+_guardrail_parent_call_recorded_and_returned: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_guardrail_parent_call_recorded_and_returned", default=False
+)
+
+
 @contextlib.contextmanager
 def _leaving_the_logging_to_the_child_call() -> Generator[None]:
     self_recorded_token: Final = _guardrail_self_recorded.set(False)
     try:
         yield
-    finally:
+    except Exception:
+        raised_after_recording: Final = _guardrail_self_recorded.get()
         _guardrail_self_recorded.reset(self_recorded_token)
+        if raised_after_recording:
+            _guardrail_self_recorded.set(True)
+        raise
+    returned_after_recording: Final = _guardrail_self_recorded.get()
+    _guardrail_self_recorded.reset(self_recorded_token)
+    if returned_after_recording:
+        _guardrail_parent_call_recorded_and_returned.set(True)
 
 
 async def _await_logging_unless_the_child_call_does(
@@ -2282,9 +2295,14 @@ def log_guardrail_information(func):
             (self, method, method_name, _current_task()) if was_handed_request_data else None
         )
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
+        parent_recorded_token: Final = _guardrail_parent_call_recorded_and_returned.set(False)
         try:
             response: Final = await func(*args, **kwargs)
-            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
+            if (
+                self.records_own_guardrail_information
+                or _guardrail_self_recorded.get()
+                or _guardrail_parent_call_recorded_and_returned.get()
+            ):
                 return response
             return self._process_response(
                 response=response,
@@ -2307,6 +2325,7 @@ def log_guardrail_information(func):
                 event_type=event_type,
             )
         finally:
+            _guardrail_parent_call_recorded_and_returned.reset(parent_recorded_token)
             _guardrail_self_recorded.reset(self_recorded_token)
             _guardrail_being_logged.reset(being_logged_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
@@ -2333,9 +2352,14 @@ def log_guardrail_information(func):
             (self, method, method_name, _current_task()) if was_handed_request_data else None
         )
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
+        parent_recorded_token: Final = _guardrail_parent_call_recorded_and_returned.set(False)
         try:
             response: Final = func(*args, **kwargs)
-            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
+            if (
+                self.records_own_guardrail_information
+                or _guardrail_self_recorded.get()
+                or _guardrail_parent_call_recorded_and_returned.get()
+            ):
                 return response
             return self._process_response(
                 response=response,
@@ -2354,6 +2378,7 @@ def log_guardrail_information(func):
                 event_type=event_type,
             )
         finally:
+            _guardrail_parent_call_recorded_and_returned.reset(parent_recorded_token)
             _guardrail_self_recorded.reset(self_recorded_token)
             _guardrail_being_logged.reset(being_logged_token)
             _sync_guardrail_info_to_logging_obj(request_data, logging_obj)
