@@ -3370,7 +3370,7 @@ def test_completion_forwards_logprobs_and_returns_the_reported_log_probabilities
     "model",
     [
         pytest.param("databricks-claude-sonnet-4-5", id="listed-without-the-logprobs-flag"),
-        pytest.param("my-claude-serving-endpoint", id="unlisted-claude-endpoint"),
+        pytest.param("my-custom-serving-endpoint", id="missing-from-the-cost-map"),
     ],
 )
 def test_models_that_do_not_report_log_probabilities_still_reject_logprobs(
@@ -3392,7 +3392,7 @@ def test_models_that_do_not_report_log_probabilities_still_reject_logprobs(
     assert upstream.call_count == 0
 
 
-def test_custom_serving_endpoint_missing_from_the_cost_map_forwards_logprobs(respx_mock: respx.MockRouter) -> None:
+def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(respx_mock: respx.MockRouter) -> None:
     upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
         return_value=httpx.Response(
             status_code=200,
@@ -3406,6 +3406,8 @@ def test_custom_serving_endpoint_missing_from_the_cost_map_forwards_logprobs(res
             },
         )
     )
+
+    litellm.register_model({"databricks/my-fine-tuned-endpoint": {"supports_logprobs": True}})
 
     litellm.completion(
         model="databricks/my-fine-tuned-endpoint",

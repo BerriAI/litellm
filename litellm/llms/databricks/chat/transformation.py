@@ -85,7 +85,7 @@ _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
 def _serves_logprobs(model: str) -> bool:
     catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
     row: Final = as_str_mapping(catalog.get(f"databricks/{model.removeprefix('databricks/')}"))
-    return "claude" not in model if row is None else row.get("supports_logprobs") is True
+    return row is not None and row.get("supports_logprobs") is True
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
