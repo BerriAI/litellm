@@ -123,8 +123,12 @@ def _carried_token(copy: str, original: str, change: str) -> str:
     return copy_lead + change.removeprefix(original_lead).removesuffix(original_trail) + copy_trail
 
 
+def _letters_and_digits(tokens: tuple[str, ...]) -> str:
+    return "".join(filter(str.isalnum, "".join(tokens))).casefold()
+
+
 def _spelled_alike(copies: tuple[str, ...], originals: tuple[str, ...]) -> bool:
-    return "".join(_normalized(copies)) == "".join(_normalized(originals))
+    return _letters_and_digits(copies) == _letters_and_digits(originals)
 
 
 def _carried_span(

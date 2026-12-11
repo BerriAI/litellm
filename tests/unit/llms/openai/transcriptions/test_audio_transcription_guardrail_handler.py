@@ -564,6 +564,24 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    async def test_words_split_at_inner_punctuation_keep_their_own_text_when_the_guardrail_returns_only_the_masked_first_text(
+        self,
+    ):
+        spoken = ["Dana", "paid", "12", "000", "for", "the", "follow", "up", "at", "9", "30"]
+        response = TranscriptionResponse(
+            text="Dana paid $12,000 for the follow-up at 9:30.",
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._first_text_only_name_mask()
+        )
+
+        assert [word["word"] for word in result.words] == [
+            "[PERSON]" if word == "Dana" else word for word in spoken
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_guardrail_keeping_line_breaks_keeps_each_segment_its_own_sentence(self):
         class NameAndAddressMask(CustomGuardrail):
             async def apply_guardrail(
