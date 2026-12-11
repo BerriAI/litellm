@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-fips = ["rustls/fips", "litellm-http/fips"]
+fips = ["rustls/fips", "litellm-http/fips", "litellm-auth-aws/fips"]
 
 [dependencies]
 rustls.workspace = true
@@ -21,6 +21,7 @@ thiserror.workspace = true
 futures-util.workspace = true
 litellm-gateway-auth.workspace = true
 litellm-gateway-ui.workspace = true
+litellm-auth-aws.workspace = true
 litellm-auth-types.workspace = true
 litellm-config.workspace = true
 litellm-http = { workspace = true, features = ["mcp"] }

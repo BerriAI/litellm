@@ -39,7 +39,7 @@ url.workspace = true
 
 [dev-dependencies]
 litellm-http = { workspace = true, features = ["test-support"] }
-aws-smithy-eventstream = "=0.61.4"
+aws-smithy-eventstream = "=0.61.6"
 aws-smithy-types = "1.6.1"
 rstest.workspace = true
 tokio.workspace = true
