@@ -1,5 +1,5 @@
 from asyncio import Future
-from collections.abc import Callable, Container, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
 from datetime import datetime
 from typing import (
     ClassVar,
@@ -2675,6 +2675,43 @@ class ModelCapacity:
     ) -> Future[dict[str, object]]: ...
 
 @final
+class LiveOutcome:
+    def __new__(cls, _uninstantiable: Never, /) -> Never: ...
+    @property
+    def events(self) -> list[dict[str, object]]: ...
+    @property
+    def billed_seconds(self) -> float: ...
+    @property
+    def ended_abnormally(self) -> bool: ...
+
+class _LiveRelayClient(Protocol):
+    async def receive(self) -> str | None: ...
+    async def send(self, frame: str, /) -> None: ...
+    async def close(self, code: int, reason: str, /) -> None: ...
+
+class _LiveRelayedFrame(Protocol):
+    @property
+    def frame(self) -> str: ...
+    @property
+    def denial(self) -> str | None: ...
+
+def relay_live_session(
+    *,
+    client: _LiveRelayClient,
+    gate: Callable[[str], Awaitable[_LiveRelayedFrame]] | None,
+    url: str,
+    headers: Mapping[str, str],
+    session_start: str | None,
+    model: str,
+    attach_session_id: str | None,
+    metered_seconds: float | None,
+    max_message_size: int | None,
+    elapsed_before_connect_seconds: float,
+) -> Future[LiveOutcome | None]: ...
+def parse_live_session_start(text: str) -> tuple[dict[str, object], str] | None: ...
+def openai_live_upstream(api_base: str, api_key: str) -> tuple[str, dict[str, str]]: ...
+
+@final
 class ResponsesWebSocketConnection:
     def __new__(cls, _uninstantiable: Never, /) -> Never: ...
     @classmethod
@@ -2825,6 +2862,7 @@ __all__ = [
     "GaugesAcquired",
     "GuardedReply",
     "HuggingFaceEncoding",
+    "LiveOutcome",
     "LocalSizes",
     "ModelCapacity",
     "ModelCapacityState",
@@ -2951,8 +2989,11 @@ __all__ = [
     "ocr",
     "ocr_health_check_document",
     "ocr_passthrough_response",
+    "openai_live_upstream",
+    "parse_live_session_start",
     "process_state_started",
     "redis_breaker_states",
+    "relay_live_session",
     "reserve_process_for_forking",
     "responses",
     "rust_log_lines_delivered",
