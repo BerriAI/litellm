@@ -527,8 +527,8 @@ class TestLoginCommand:
         ):
             result = self.runner.invoke(login, obj=mock_context.obj)
 
-            assert result.exit_code == 130
-            assert "Authentication cancelled by user" in result.output
+            assert result.exit_code == 1
+            assert "Error: Authentication cancelled by user." in result.output
 
     def test_login_no_api_key_in_response(self):
         """Test login when response doesn't contain API key"""
@@ -969,7 +969,7 @@ class TestCLIKeyRegenerationFlow:
         [
             ({"status": "ready", "user_id": "test-user-456"}, "2", "Error: The proxy sent no key for team team-beta."),
             ({"status": "pending"}, "2", "Error: Timed out waiting for the proxy to issue a key for team team-beta."),
-            ({"status": "pending"}, click.Abort(), "Aborted!"),
+            ({"status": "pending"}, click.Abort(), "Error: No team was picked, so the proxy issued no key."),
         ],
     )
     def test_login_fails_with_the_team_reason_when_the_team_key_never_comes(
@@ -1739,6 +1739,17 @@ class TestLoginConfigClaude:
         assert "even though the CLI itself could not keep it" in result.output
         assert "You can now use the CLI without specifying --api-key" not in result.output
 
+    def test_login_fails_when_the_cli_could_not_keep_the_credential_and_nothing_else_got_it(
+        self, tmp_path, monkeypatch
+    ):
+        result, _settings_path, _backup_path = self._run_login(
+            tmp_path, monkeypatch, [], stored=CredentialNotSaved("read-only ~/.litellm")
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "could not be saved" in result.output
+        assert "Error: The new login was not saved" in result.output
+
     def _run_pkce_login(self, tmp_path, monkeypatch, path, stored):
         settings_path = tmp_path / "claude" / "settings.json"
         self._isolate_default_settings(tmp_path, monkeypatch)
@@ -2119,7 +2130,10 @@ class TestPkceLoginCommand:
             )
         ) == (PKCE_BASE_URL, api_key, "genai", "gemini-team")
 
-    def test_terminal_login_exits_with_the_launched_tools_exit_code(self, isolated_home, monkeypatch):
+    @pytest.mark.parametrize(("returncode", "exit_code"), [(3, 3), (-9, 137)], ids=["exit-3", "killed-by-sigkill"])
+    def test_terminal_login_exits_with_the_launched_tools_exit_code(
+        self, isolated_home, monkeypatch, returncode, exit_code
+    ):
         from litellm.proxy.client.cli.commands import antigravity_setup
         from litellm.proxy.client.cli.presentation import inquirer
 
@@ -2136,11 +2150,11 @@ class TestPkceLoginCommand:
             patch.object(antigravity_setup.subprocess, "run") as launch,
         ):
             picker.return_value.execute.side_effect = ["antigravity", "gateway", "0"]
-            launch.return_value.returncode = 3
+            launch.return_value.returncode = returncode
             result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
 
         assert launch.call_args.args == (("agy",),)
-        assert result.exit_code == 3, result.output
+        assert result.exit_code == exit_code, result.output
         assert "Authentication failed" not in result.output
 
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):

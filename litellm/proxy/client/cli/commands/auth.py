@@ -158,7 +158,12 @@ class CliLoginFailure:
 LOGIN_TIMED_OUT: Final = CliLoginFailure(
     "Authentication timed out. The proxy never reported the browser sign-in as finished. "
     "Finish the sign-in on the page lite opened, then run `lite login` again. "
-    "If that page showed an error, check the proxy logs for details."
+    "If that page or the lines above showed an error, check the proxy logs for details."
+)
+
+TEAM_NOT_PICKED: Final = CliLoginFailure(
+    "No team was picked, so the proxy issued no key. Run `lite login` again and enter a team's index number "
+    "or 'skip' at the team prompt."
 )
 
 
@@ -797,6 +802,8 @@ def _handle_team_selection_during_polling(
     click.echo("Select a team for your CLI session...")
 
     team_id: Final = _render_and_prompt_for_team_selection(teams)
+    if isinstance(team_id, CliLoginFailure):
+        return team_id
     click.echo(f"\nGenerating JWT for team: {team_id}")
 
     poll_url: Final = f"{base_url}/sso/cli/poll/{key_id}?team_id={team_id}"
@@ -816,8 +823,8 @@ def _handle_team_selection_during_polling(
     return jwt_token
 
 
-def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str:
-    """Render teams table and prompt user for a team selection. Ctrl+C at the prompt raises click.Abort."""
+def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str | CliLoginFailure:
+    """Render teams table and prompt user for a team selection."""
     # Display teams as a simple list, but prefer showing aliases where
     # available while still keeping the underlying IDs intact.
     console: Final = Console()
@@ -856,6 +863,9 @@ def _render_and_prompt_for_team_selection(teams: list[CliTeam]) -> str:
             click.echo(f"Invalid selection. Please enter a number between 1 and {len(teams)}")
         except ValueError:
             click.echo("Invalid input. Please enter a number or 'skip'")
+        except click.Abort:
+            click.echo(err=True)
+            return TEAM_NOT_PICKED
 
 
 def _claude_credential(base_url: str, api_key: str, renews: bool, stored: SecretSave) -> ClaudeCredential:
@@ -938,6 +948,8 @@ def _finish_login(
     if not saved:
         if config_claude:
             click.echo("Claude Code was configured with this key even though the CLI itself could not keep it.")
+        elif isinstance(stored, CredentialNotSaved):
+            raise click.ClickException("The new login was not saved, so later lite commands will not use it.")
         return
     click.echo("You can now use the CLI without specifying --api-key")
     click.echo("\n" + "=" * 60)
@@ -1069,8 +1081,8 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
         _finish_login(base_url, api_key, config_claude, stored, renews=False, guided=guided, vault=vault)
 
     except KeyboardInterrupt:
-        click.echo("\nAuthentication cancelled by user.", err=True)
-        raise click.exceptions.Exit(130)
+        click.echo(err=True)
+        raise click.ClickException("Authentication cancelled by user.")
     except (click.ClickException, click.Abort, click.exceptions.Exit):
         raise
     except Exception as e:

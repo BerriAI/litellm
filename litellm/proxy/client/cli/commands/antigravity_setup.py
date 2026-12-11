@@ -178,5 +178,7 @@ def _run_agy(args: tuple[str, ...], env: Mapping[str, str]) -> None:
         raise click.ClickException("Install the Antigravity CLI (agy) and make sure it is on your PATH.") from e
     except OSError as e:
         raise click.ClickException("Could not start the Antigravity CLI (agy).") from e
+    if result.returncode < 0:
+        raise click.exceptions.Exit(128 - result.returncode)
     if result.returncode:
         raise click.exceptions.Exit(result.returncode)
