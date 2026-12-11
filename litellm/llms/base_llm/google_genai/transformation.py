@@ -20,7 +20,7 @@ else:
     LiteLLMLoggingObj = Any
     ToolConfigDict = Any
 
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS: Final = (
     "safetySettings",

@@ -21,7 +21,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared HTTP factory is private
 )
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.videos.main import (
     CharacterObject,

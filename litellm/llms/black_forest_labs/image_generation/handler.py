@@ -23,7 +23,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
 
 from ..common_utils import (

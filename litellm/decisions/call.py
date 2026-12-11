@@ -77,7 +77,7 @@ from litellm.types.decisions import (
     UnsupportedDecisionsRequest,
 )
 from litellm.types.llms.openai import ChatCompletionUserMessage
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders, ProviderSpecificHeader, is_decisions_model_mode
 from litellm.utils import ProviderConfigManager, get_model_cost_key
 

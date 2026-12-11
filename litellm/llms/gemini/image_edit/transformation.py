@@ -23,7 +23,7 @@ from litellm.llms.gemini.image_usage_transformation import (
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.llms.vertex_ai import GenerateContentResponseBody
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import (
     FileTypes,
     ImageObject,

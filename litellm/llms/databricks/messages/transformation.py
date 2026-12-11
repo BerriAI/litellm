@@ -18,7 +18,7 @@ from litellm.llms.databricks.common_utils import (
     DatabricksBase,
 )
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 DATABRICKS_UNSUPPORTED_SERVER_TOOL_PREFIXES: Final = ("web_search_", "web_fetch_", "code_execution_")
 DROP_CONTAINER_WARNING: Final = (

@@ -17,7 +17,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import float_of, require_attributes
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.utils import (
     exception_type,
     get_litellm_params,

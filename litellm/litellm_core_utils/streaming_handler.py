@@ -83,7 +83,7 @@ if TYPE_CHECKING:
 if TYPE_CHECKING:
     from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import (
     CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,

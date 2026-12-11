@@ -8,7 +8,7 @@ from httpx._types import RequestFiles
 
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.responses.main import *
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import FileTypes
 
 if TYPE_CHECKING:

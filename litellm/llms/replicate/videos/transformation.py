@@ -33,7 +33,7 @@ from litellm.llms.replicate.common_utils import (
     replicate_prediction_string,
     replicate_prediction_url,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.videos.main import CharacterObject, VideoCreateOptionalRequestParams, VideoObject
 from litellm.types.videos.utils import decode_video_id_with_provider, encode_video_id_with_provider

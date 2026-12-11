@@ -22,7 +22,7 @@ from litellm.types.llms.anthropic_skills import (
     ListSkillsResponse,
     Skill,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 _RAW_JSON_PAYLOAD: Final = TypeAdapter(object)

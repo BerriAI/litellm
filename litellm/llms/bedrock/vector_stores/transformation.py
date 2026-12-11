@@ -26,7 +26,7 @@ from litellm.types.integrations.rag.bedrock_knowledgebase import (
     BedrockKBRetrievalQuery,
     BedrockKBUserContext,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.vector_stores import (
     RETRIEVAL_QUERY_PARAMS,
     VECTOR_STORE_OPENAI_PARAMS,

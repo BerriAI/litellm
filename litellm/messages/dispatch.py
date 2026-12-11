@@ -33,7 +33,7 @@ from litellm.rust_bridge.public_call import (
     signature,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 __all__ = ("anthropic_messages", "anthropic_messages_handler")
 

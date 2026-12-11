@@ -14,7 +14,7 @@ from litellm.llms.openai.responses.instruction_items import SystemItemPlacement
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ResponseInputParam
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.utils import declares_system_first, deployment_model_info
 

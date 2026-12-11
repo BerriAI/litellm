@@ -20,7 +20,7 @@ from litellm.types.containers.main import (
     DeleteContainerResult,
     ExpiresAfter,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 from ...base_llm.containers.transformation import BaseContainerConfig
 from ..workload_identity import resolve_openai_bearer_token

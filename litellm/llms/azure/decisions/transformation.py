@@ -12,7 +12,7 @@ from litellm.llms.azure.common_utils import (
 )
 from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class AzureDecisionsConfig(OpenAIDecisionsConfig):

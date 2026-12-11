@@ -17,7 +17,7 @@ from litellm.llms.minimax.common_utils import (
 )
 from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
 from litellm.types.llms.openai import FileTypes
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
 
 if TYPE_CHECKING:

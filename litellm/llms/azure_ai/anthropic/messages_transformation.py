@@ -11,7 +11,7 @@ from litellm.llms.anthropic.messages.native.transformation import (
 )
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure_ai.anthropic.transformation import azure_anthropic_messages_url
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class AzureAnthropicMessagesConfig(AnthropicMessagesConfig):

@@ -37,7 +37,7 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
     is gated automatically — plus a fixed list of kwargs-only fields that
     aren't declared on the typed model.
     """
-    from litellm.types.router import CredentialLiteLLMParams
+    from litellm.types.generic_litellm_params import CredentialLiteLLMParams
 
     typed_fields: Final = [f for f in CredentialLiteLLMParams.model_fields if f not in clientside_credential_keys]
     kwargs_only_fields: Final = [

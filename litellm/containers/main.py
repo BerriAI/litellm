@@ -36,7 +36,7 @@ from litellm.types.containers.main import (
     DeleteContainerResult,
 )
 from litellm.types.llms.openai import FileTypes
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import CallTypes
 from litellm.utils import ProviderConfigManager, client
 

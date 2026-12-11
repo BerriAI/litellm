@@ -23,7 +23,7 @@ from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountTokensConfig,
 )
 from litellm.llms.azure.common_utils import BaseAzureLLM
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class AzureAIAnthropicCountTokensConfig(AnthropicCountTokensConfig):

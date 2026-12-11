@@ -14,7 +14,7 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.llms.recraft import RecraftImageEditRequestParams
 from litellm.types.responses.main import *
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import FileTypes, ImageObject, ImageResponse
 
 if TYPE_CHECKING:

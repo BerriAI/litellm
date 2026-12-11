@@ -8,7 +8,7 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.azure.common_utils import get_azure_ad_token
 from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 _CALLER_AUTH_HEADERS: Final = frozenset({"authorization", "api-key"})
 

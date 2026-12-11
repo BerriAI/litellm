@@ -26,7 +26,7 @@ from litellm.types.extraction import (
     ExtractionRequestBody,
     ExtractionResponse,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders, is_litellm_owned_kwarg
 from litellm.utils import (
     ProviderConfigManager,

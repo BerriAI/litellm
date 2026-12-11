@@ -18,7 +18,7 @@ from litellm.llms.tencent.image_generation.transformation import (
     tokenhub_image_url,
 )
 from litellm.types.images.main import ImageEditOptionalRequestParams
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
 
 if TYPE_CHECKING:

@@ -60,7 +60,7 @@ from litellm.types.interactions import (
     InteractionsAPIStreamingResponse,
     InteractionTool,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.utils import client
 
 # ============================================================

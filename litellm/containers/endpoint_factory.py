@@ -28,7 +28,7 @@ from litellm.types.containers.main import (
     ContainerFileObject,
     DeleteContainerFileResponse,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.utils import ProviderConfigManager, client
 
 # Response type mapping

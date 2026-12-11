@@ -13,7 +13,7 @@ from litellm.llms.openai_like.messages.transformation import (
     OpenAILikeAnthropicMessagesConfig,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 from ..common_utils import (
     bigmodel_json_body,

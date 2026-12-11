@@ -58,7 +58,7 @@ from litellm.llms.openai.openai import OpenAIChatCompletionResponseIterator, Ope
 from litellm.llms.xai.chat.transformation import XAIChatConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues, PromptCacheBreakpoint
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse, ModelResponseStream, ProviderField
 from litellm.utils import (
     add_path_to_api_base,

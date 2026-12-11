@@ -10,6 +10,9 @@ if _os.environ.get("LITELLM_LAZY_FROM_IMPORTS"):
     from litellm._lazy_from_imports import install as _install_lazy_from_imports
 
     _install_lazy_from_imports()
+    from litellm._dataclass_code_cache import install as _install_dataclass_code_cache
+
+    _install_dataclass_code_cache()
 
 from litellm._providers import providers as _lazy_providers
 

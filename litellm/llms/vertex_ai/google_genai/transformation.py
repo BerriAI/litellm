@@ -8,7 +8,7 @@ from typing import Final, Literal
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.vertex_ai.common_utils import vertex_top_level_request_fields
 from litellm.llms.vertex_ai.request_labels import without_caller_labels_header
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):

@@ -8,7 +8,7 @@ from litellm.llms.vertex_ai.common_utils import validate_vertex_location, vertex
 from litellm.llms.vertex_ai.request_labels import without_caller_labels_header
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 VERTEX_INTERACTIONS_API_VERSION: Final = "v1beta1"

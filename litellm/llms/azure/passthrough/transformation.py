@@ -16,7 +16,7 @@ from litellm.llms.base_llm.passthrough.transformation import (
 from litellm.llms.openai_like.passthrough.transformation import logged_openai_like_response, logged_openai_like_stream
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 if TYPE_CHECKING:
     from httpx import URL

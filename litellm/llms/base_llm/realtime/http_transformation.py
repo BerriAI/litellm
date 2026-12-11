@@ -13,7 +13,7 @@ from typing import Final
 import httpx
 
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class BaseRealtimeHTTPConfig(ABC):

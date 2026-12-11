@@ -10,7 +10,7 @@ from litellm.llms.sail.common_utils import (
     without_keys,
 )
 from litellm.types.llms.openai import ResponseInputParam
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class SailResponsesAPIConfig(create_responses_config_class(sail_provider_config())):

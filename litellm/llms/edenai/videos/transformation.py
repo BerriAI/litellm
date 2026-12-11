@@ -14,7 +14,7 @@ from httpx._types import RequestFiles
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoObject
 
 from ..common_utils import EdenAIException, authorized_headers, endpoint_url, reported_cost

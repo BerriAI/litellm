@@ -7,7 +7,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
 
 from .transformation import GoogleGenAIAdapter

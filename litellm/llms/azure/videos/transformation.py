@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 
 if TYPE_CHECKING:

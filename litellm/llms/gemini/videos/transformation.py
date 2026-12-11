@@ -21,7 +21,7 @@ from litellm.types.llms.gemini import (
     GeminiVideoGenerationParameters,
     GeminiVideoGenerationRequest,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoObject
 from litellm.types.videos.utils import (
     encode_video_id_with_provider,

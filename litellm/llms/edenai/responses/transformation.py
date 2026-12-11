@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 from ..common_utils import EdenAIException, authorized_headers, resolve_api_base

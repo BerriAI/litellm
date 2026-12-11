@@ -122,7 +122,7 @@ from litellm.rust_bridge.public_call import NativeCall, known_params, optional_s
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.custom_logger import WEBSEARCH_CONVERTED_STREAM_KEY
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import (
     CallTypes,
     ProviderSpecificHeader,

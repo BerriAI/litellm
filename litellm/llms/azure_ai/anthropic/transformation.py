@@ -13,7 +13,7 @@ from litellm.llms.anthropic.chat.transformation import AnthropicConfig, admitted
 from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 _PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 

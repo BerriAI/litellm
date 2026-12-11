@@ -29,7 +29,7 @@ from litellm.types.containers.main import (
     ContainerFileObject,
     DeleteContainerFileResponse,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import FileTypes
 
 if TYPE_CHECKING:

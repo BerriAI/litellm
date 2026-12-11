@@ -18,7 +18,7 @@ from litellm.llms.base_llm.vector_store.transformation import (
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import EmbeddingResponse
 from litellm.types.vector_stores import (
     BaseVectorStoreAuthCredentials,

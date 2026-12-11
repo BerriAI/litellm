@@ -19,7 +19,7 @@ from litellm.llms.volcengine.image_generation.transformation import (
     drop_params_requested,
 )
 from litellm.types.images.main import ImageEditOptionalRequestParams
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
 
 if TYPE_CHECKING:

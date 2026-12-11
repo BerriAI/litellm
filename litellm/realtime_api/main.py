@@ -40,7 +40,7 @@ from litellm.types.realtime import (
     RealtimeSessionConfig,
     RealtimeTranscriptionSessionRequest,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import (
     ModelInfoLookupMiss,

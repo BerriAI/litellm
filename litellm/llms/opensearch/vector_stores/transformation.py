@@ -28,7 +28,7 @@ from litellm.llms.bedrock.web_identity_session_policy import (
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsAuthParams
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import EmbeddingResponse
 from litellm.types.vector_stores import (
     BaseVectorStoreAuthCredentials,

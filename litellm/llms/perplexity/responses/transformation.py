@@ -23,7 +23,7 @@ from litellm.llms.base_llm.responses.transformation import STANDARD_MODE_REASONI
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, drops_params
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIResponse
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 _DECODED_JSON: Final = TypeAdapter(object)

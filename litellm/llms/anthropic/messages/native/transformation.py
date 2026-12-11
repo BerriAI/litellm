@@ -46,7 +46,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
 from litellm.types.llms.anthropic_tool_search import get_tool_search_beta_header
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 from ...common_utils import (
     NATIVE_COMPACTION_PROVIDERS,

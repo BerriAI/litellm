@@ -20,7 +20,7 @@ from litellm.llms.vertex_ai.common_utils import (
     with_enums_that_fit,
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig, VertexLLM
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 if TYPE_CHECKING:
     from litellm.types.google_genai.main import (

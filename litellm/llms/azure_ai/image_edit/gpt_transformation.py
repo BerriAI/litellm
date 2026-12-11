@@ -8,7 +8,7 @@ from litellm.llms.azure_ai.common_utils import (
     get_azure_ai_auth_headers,
 )
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 AZURE_AI_GPT_IMAGE_EDIT_DEFAULT_API_VERSION: Final = "2025-04-01-preview"
 

@@ -66,7 +66,7 @@ from litellm.types.llms.anthropic_messages.anthropic_request import AnthropicMet
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import CallTypes, LlmProvidersSet
 from litellm.utils import client
 

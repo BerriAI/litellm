@@ -23,7 +23,7 @@ from litellm.llms.dashscope.image_generation.transformation import (
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
 
 if TYPE_CHECKING:

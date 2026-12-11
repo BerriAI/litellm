@@ -7,7 +7,7 @@ import httpx
 from httpx._types import FileContent, RequestFiles
 
 from litellm.types.responses.main import *
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 
 if TYPE_CHECKING:

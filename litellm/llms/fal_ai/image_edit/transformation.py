@@ -15,7 +15,7 @@ from litellm.llms.fal_ai.image_generation.gpt_image_2_transformation import (
 from litellm.llms.fal_ai.image_generation.transformation import fal_images_to_image_objects
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import FileTypes, ImageResponse
 
 if TYPE_CHECKING:

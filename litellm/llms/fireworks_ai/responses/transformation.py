@@ -29,7 +29,7 @@ from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_add
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ALL_RESPONSES_API_TOOL_PARAMS, ResponseInputParam
 from litellm.types.responses.main import DeleteResponseResult
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.utils import (
     declared_mid_conversation_system_support,

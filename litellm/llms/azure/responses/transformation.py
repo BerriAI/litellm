@@ -24,7 +24,7 @@ from litellm.llms.base_llm.responses.transformation import SUMMARY_ONLY_REASONIN
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, list_input_items_query_params
 from litellm.types.llms.openai import *
 from litellm.types.responses.main import *
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 if TYPE_CHECKING:

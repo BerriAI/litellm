@@ -33,7 +33,7 @@ from litellm.secret_managers.get_azure_ad_token_provider import (
     single_flight_bearer_token_provider,
 )
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.secret_managers.get_azure_ad_token_provider import AzureCredentialType
 from litellm.utils import add_path_to_api_base
 

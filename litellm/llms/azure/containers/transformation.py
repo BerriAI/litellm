@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.openai.containers.transformation import OpenAIContainerConfig
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 # Endpoint-specific path suffixes that may appear in a deployment's api_base
 # (e.g. the responses endpoint URL is stored as api_base for Azure models).

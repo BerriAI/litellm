@@ -3,7 +3,7 @@ from typing import Final
 
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.openai.vector_stores.transformation import OpenAIVectorStoreConfig
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class AzureOpenAIVectorStoreConfig(OpenAIVectorStoreConfig):

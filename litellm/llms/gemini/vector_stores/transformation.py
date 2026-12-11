@@ -20,7 +20,7 @@ from litellm.llms.gemini.common_utils import (
     GeminiModelInfo,
     get_api_key_from_env,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.vector_stores import (
     VECTOR_STORE_OPENAI_PARAMS,
     BaseVectorStoreAuthCredentials,

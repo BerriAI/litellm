@@ -12,7 +12,7 @@ import litellm
 from litellm.constants import request_timeout
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_store_files import (
     VectorStoreFileContentResponse,

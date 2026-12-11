@@ -24,7 +24,7 @@ from litellm.types.agents import (
     AgentListResponse,
     AgentVersionsResponse,
 )
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 
 
 class AgentsHTTPHandler(InteractionsHTTPHandler):

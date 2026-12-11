@@ -10,7 +10,7 @@ from litellm.llms.base_llm.vector_store_files.transformation import (
 )
 from litellm.llms.openai.workload_identity import resolve_openai_bearer_token
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.vector_store_files import (
     VectorStoreFileAuthCredentials,
     VectorStoreFileContentResponse,
