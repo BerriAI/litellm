@@ -842,6 +842,10 @@ class ResponsesAPIRequestUtils:
         items[:] = (item for item in stripped if item is not None)
 
     @staticmethod
+    def is_encrypted_reasoning_item(item: object) -> bool:
+        return ResponsesAPIRequestUtils._encrypted_reasoning_item(item) is not None
+
+    @staticmethod
     def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
         if isinstance(item, BaseModel):
             return ResponsesAPIRequestUtils._encrypted_reasoning_item(item.model_dump(exclude_none=True, mode="json"))
