@@ -5,6 +5,7 @@ once the queue is back."""
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain, product
 from typing import Final
 
 import pytest
@@ -30,8 +31,7 @@ def _burst(rig: Rig, label: str) -> tuple[str, ...]:
     """Fire `PER_SURFACE` image requests at every surface at once, half of them streaming; returns their markers."""
     jobs: Final = tuple(
         (surface, f"{ACCEPTED}-{label}-{uuid.uuid4().hex}", index % 2 == 1)
-        for surface in SURFACES
-        for index in range(PER_SURFACE)
+        for surface, index in product(SURFACES, range(PER_SURFACE))
     )
 
     def call(job: tuple[str, str, bool]) -> int:
@@ -70,6 +70,6 @@ def test_sqs_outage_burst_keeps_every_image_for_the_other_callback(rig: Rig) -> 
     assert [attachments(rig.handed(marker)[0]["current"]) for marker in every] == [1] * len(every)
     assert _offers(rig, refused) == [1] * len(refused)
 
-    held: Final = [payload for marker in every for payload in rig.held(marker)]
+    held: Final = list(chain.from_iterable(rig.held(marker) for marker in every))
     assert len(held) >= len(every)
     assert [attachments(payload) for payload in held] == [1] * len(held)
