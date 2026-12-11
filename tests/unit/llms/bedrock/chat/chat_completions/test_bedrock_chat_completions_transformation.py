@@ -396,6 +396,16 @@ def test_native_chat_sends_the_client_cache_breakpoint_untouched_without_drop_pa
         ("global.openai.gpt-7-sol", None, False),
         ("vendor.native-model-v1:0", {"supports_openai_prompt_cache_breakpoint": True}, True),
         ("global.openai.gpt-6.1-sol", {"supports_openai_prompt_cache_breakpoint": False}, False),
+        (
+            "global.openai.gpt-6.1-sol",
+            {"supports_openai_prompt_cache_breakpoint": True, "supports_prompt_cache_breakpoint": False},
+            False,
+        ),
+        (
+            "global.openai.gpt-6.1-sol",
+            {"supports_openai_prompt_cache_breakpoint": False, "supports_prompt_cache_breakpoint": True},
+            False,
+        ),
         ("global.openai.gpt-5.5", None, False),
         ("openai.gpt-oss-20b-1:0", None, False),
         ("us.xai.grok-4.6", None, False),
@@ -437,6 +447,26 @@ async def test_native_chat_reads_breakpoint_support_from_the_catalog_for_any_mod
         {"type": "text", "text": "stable prefix", **marker},
         {"type": "text", "text": "variable suffix"},
     ]
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ({"supports_openai_prompt_cache_breakpoint": True}, True),
+        ({"supports_prompt_cache_breakpoint": True}, True),
+        ({"supports_openai_prompt_cache_breakpoint": True, "supports_prompt_cache_breakpoint": False}, False),
+        ({"supports_openai_prompt_cache_breakpoint": False, "supports_prompt_cache_breakpoint": True}, False),
+    ],
+)
+def test_openai_prompt_cache_breakpoint_support_reads_both_flag_names_with_false_precedence(
+    monkeypatch: pytest.MonkeyPatch, flags: Mapping[str, bool], expected: bool
+) -> None:
+    from litellm.integrations.anthropic_cache_control_hook import openai_prompt_cache_breakpoint_support
+
+    model: Final = "vendor.remote-map-model-v1:0"
+    monkeypatch.setattr(litellm, "model_cost", {model: {"litellm_provider": "bedrock", **flags}})
+
+    assert openai_prompt_cache_breakpoint_support(model, "bedrock") is expected
 
 
 @pytest.mark.parametrize(

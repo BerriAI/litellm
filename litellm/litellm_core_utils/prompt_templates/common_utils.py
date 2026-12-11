@@ -2197,7 +2197,7 @@ _PROMPT_CACHE_BREAKPOINT: Final = TypeAdapter(PromptCacheBreakpoint)
 _CHAT_COMPLETION_PROMPT_CACHE_BREAKPOINT: Final = TypeAdapter(ChatCompletionPromptCacheBreakpoint)
 
 
-def _chat_completion_prompt_cache_breakpoint_for_wire(marker: object, drop_params: bool) -> object:
+def chat_completion_prompt_cache_breakpoint_for_wire(marker: object, drop_params: bool) -> object:
     if marker is None or not drop_params:
         return marker
     try:
@@ -2262,7 +2262,7 @@ def _part_with_chat_completion_prompt_cache_breakpoint(part: object) -> object:
     if marker is None:
         return fields
     unmarked: Final = {key: item for key, item in fields.items() if key != "prompt_cache_breakpoint"}
-    return with_prompt_cache_breakpoint(unmarked, _chat_completion_prompt_cache_breakpoint_for_wire(marker, True))
+    return with_prompt_cache_breakpoint(unmarked, chat_completion_prompt_cache_breakpoint_for_wire(marker, True))
 
 
 def chat_completion_prompt_cache_breakpoints_for_wire(message: _MarkedT, drop_params: bool) -> _MarkedT:

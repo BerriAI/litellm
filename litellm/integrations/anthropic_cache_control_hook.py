@@ -314,9 +314,14 @@ def _served_provider_for_model(model: str, api_base: object = None) -> str | Non
     return provider
 
 
-def _openai_breakpoint_flag(entry: Mapping[object, object]) -> object:
-    dedicated: Final = entry.get("supports_openai_prompt_cache_breakpoint")
-    return entry.get("supports_prompt_cache_breakpoint") if dedicated is None else dedicated
+def _openai_breakpoint_flag(entry: Mapping[str, object] | Mapping[object, object]) -> object:
+    flags: Final = (
+        entry.get("supports_openai_prompt_cache_breakpoint"),
+        entry.get("supports_prompt_cache_breakpoint"),
+    )
+    if any(flag is False for flag in flags):
+        return False
+    return next((flag for flag in flags if flag is not None), None)
 
 
 def _catalog_openai_breakpoint_flag(model: str, custom_llm_provider: str) -> bool | None:
@@ -417,12 +422,12 @@ def _model_map_prompt_cache_breakpoint_flag(model: str) -> bool | None:
     import litellm
 
     entries: Final = (litellm.model_cost.get(key) for key in (model, model.rsplit("/", 1)[-1]))
-    flags: Final = (entry.get("supports_prompt_cache_breakpoint") for entry in entries if isinstance(entry, dict))
+    flags: Final = (_openai_breakpoint_flag(entry) for entry in entries if isinstance(entry, dict))
     return next((flag is True for flag in flags if flag is not None), None)
 
 
 def _hosted_entry_flag(entry: Mapping[str, object], resolve_provider: Callable[[], str | None]) -> bool | None:
-    flag: Final = entry.get("supports_prompt_cache_breakpoint")
+    flag: Final = _openai_breakpoint_flag(entry)
     entry_provider: Final = entry.get("litellm_provider")
     if flag is None or entry_provider is None or entry_provider == "openai":
         return None
