@@ -549,13 +549,13 @@ def _reference_name(value: object) -> str | None:
 def refreshed_reference_key(
     params: Mapping[str, object], password_key: str = "password", url_key: str = "url"
 ) -> str | None:
-    """The setting whose `os.environ/` reference password refresh re-reads: the password, or the url when no
-    password is set."""
-    if _reference_name(params.get(password_key)) is not None:
-        return password_key
-    if params.get(password_key) is None and _reference_name(params.get(url_key)) is not None:
-        return url_key
-    return None
+    """The setting whose `os.environ/` reference password refresh re-reads: the url when one is set, since a url
+    replaces the password setting outside a cluster, and the password otherwise."""
+    uses_the_url: Final = params.get(url_key) is not None and not any(
+        params.get(key) for key in ("startup_nodes", "redis_startup_nodes")
+    )
+    kept: Final = url_key if uses_the_url else password_key
+    return kept if _reference_name(params.get(kept)) is not None else None
 
 
 def resolve_secret_references(params: Mapping[str, object], kept_reference: str | None) -> Mapping[str, object]:

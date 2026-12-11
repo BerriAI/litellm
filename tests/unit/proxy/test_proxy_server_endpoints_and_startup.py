@@ -14191,10 +14191,20 @@ def test_config_load_keeps_a_refreshed_router_redis_password_as_its_reference(
     assert config["router_settings"]["redis_host"] == "router-redis"
 
 
-def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password():
-    block = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True}
+@pytest.mark.parametrize(
+    "password",
+    [
+        pytest.param({}, id="no password setting"),
+        pytest.param({"password": "os.environ/OTHER"}, id="password setting too"),
+    ],
+)
+def test_config_load_keeps_a_refreshed_redis_url_as_its_reference_when_it_holds_the_password(password):
+    block = {"type": "redis", "url": "os.environ/CACHE_REDIS_URL", "password_refresh": True, **password}
     raw = _redis_blocks_config(block, {"url": "os.environ/CACHE_REDIS_URL", "password": "os.environ/OTHER"})
-    resolved = _redis_blocks_config({**block, "url": "resolved-url"}, {"url": "resolved-url", "password": "resolved"})
+    resolved = _redis_blocks_config(
+        {**block, **{key: "resolved" for key in password}, "url": "resolved-url"},
+        {"url": "resolved-url", "password": "resolved"},
+    )
 
     config = proxy_server_module.keeping_refreshed_redis_passwords(resolved=resolved, raw=raw)
 
