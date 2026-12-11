@@ -335,6 +335,8 @@ def test_only_agent_session_rpcs_are_exposed(client: TestClient, respx_mock: res
     [
         {"models": ["allowed-model"]},
         {"team_models": ["allowed-model"]},
+        {"disallowed_models": ["denied-model"]},
+        {"disallowed_models": ["*"]},
         {"tpm_limit": 100},
         {"team_tpm_limit": 100},
         {"metadata": {"guardrails": ["must-inspect"]}},

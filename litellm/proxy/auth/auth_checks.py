@@ -1275,7 +1275,9 @@ def check_opaque_inference_controls(value: object, *, depth: int = 0) -> None:
     for name, control in fields.items():
         if control in (None, {}, [], ()):
             continue
-        if name in {"models", "team_models", "allowed_models"} and "*" not in (_opaque_control_items(control)):
+        if name == "disallowed_models" or (
+            name in {"models", "team_models", "allowed_models"} and "*" not in (_opaque_control_items(control))
+        ):
             raise HTTPException(status_code=403, detail="Opaque inference cannot enforce model restrictions")
         if name.endswith(("tpm_limit", "tpd_limit", "max_budget", "model_rpm_limit")) or name in {
             "tpm_limit_per_model",
