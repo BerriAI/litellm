@@ -186,6 +186,7 @@ class CustomCodeGuardrail(CustomGuardrail):
             GuardrailEventHooks.post_call,
             GuardrailEventHooks.pre_mcp_call,
             GuardrailEventHooks.during_mcp_call,
+            GuardrailEventHooks.post_mcp_call,
             GuardrailEventHooks.logging_only,
         ]
 
