@@ -470,10 +470,15 @@ class _InMemoryRedis:
     async def async_delete_cache(self, key: str) -> int:
         return 1 if self.store.pop(key, None) is not None else 0
 
-    async def push_all(self, entries: Sequence[tuple[str, Sequence[str]]]) -> list[int]:
+    async def push_all(self, entries: Sequence[tuple[str, Sequence[str]]], max_len: int = 0, ttl: int = 0) -> list[int]:
+        lengths: list[int] = []
         for queue, values in entries:
-            self.lists.setdefault(queue, []).extend(values)
-        return [len(self.lists[queue]) for queue, _values in entries]
+            stored = self.lists.setdefault(queue, [])
+            stored.extend(values)
+            lengths.append(len(stored))
+            if max_len > 0:
+                del stored[:-max_len]
+        return lengths
 
     async def pop_all(self, takes: Sequence[tuple[str, int]]) -> list[list[object]]:
         return [self.lists.pop(queue, []) for queue, _count in takes]

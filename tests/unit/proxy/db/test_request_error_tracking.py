@@ -363,7 +363,7 @@ async def test_redis_buffer_round_trips_and_leader_commits() -> None:
 @pytest.mark.asyncio
 async def test_redis_buffer_follower_leaves_rows_in_redis() -> None:
     redis_buffer: Final = MagicMock()
-    redis_buffer.push_trimmed = AsyncMock()
+    redis_buffer.push_trimmed = AsyncMock(return_value=1)
     redis_buffer.pop = AsyncMock()
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=False)

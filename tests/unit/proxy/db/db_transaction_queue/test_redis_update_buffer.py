@@ -1139,5 +1139,5 @@ async def test_spend_logs_and_daily_tag_pass_positive_ttl_and_emit_gauges(
     assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] > 0
     assert emitted == [
         (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 2),
-        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 3),
+        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 1),
     ]
