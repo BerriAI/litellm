@@ -5,6 +5,7 @@ This module provides guardrail translation support for OpenAI's audio transcript
 The handler processes the output transcribed text (input is audio, so no text to guardrail).
 """
 
+import re
 import string
 from collections import Counter
 from collections.abc import Iterator, Mapping
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
 _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _ENTRY_TEXT_KEYS: Final = (("segments", "text", "\n"), ("words", "word", " "))
+_SENTENCE_ENDS: Final = ".,;:!?"
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -112,7 +114,7 @@ def _punctuation_around(token: str) -> tuple[str, str]:
 
 
 def _carried_token(copy: str, original: str, change: str) -> str:
-    if original == change:
+    if _normalized((original,)) == _normalized((change,)):
         return copy
     if copy == original:
         return change
@@ -121,10 +123,14 @@ def _carried_token(copy: str, original: str, change: str) -> str:
     return copy_lead + change.removeprefix(original_lead).removesuffix(original_trail) + copy_trail
 
 
+def _spelled_alike(copies: tuple[str, ...], originals: tuple[str, ...]) -> bool:
+    return "".join(_normalized(copies)) == "".join(_normalized(originals))
+
+
 def _carried_span(
     tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...]
 ) -> tuple[str, ...]:
-    if originals == changes:
+    if originals == changes and (tag == "equal" or _spelled_alike(copies, originals)):
         return copies
     if tag == "equal":
         return tuple(_carried_token(*token) for token in zip(copies, originals, changes))
@@ -148,6 +154,11 @@ def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...
     return _with_tokens(copy, iter(carried))
 
 
+def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...]) -> bool:
+    kept: Final = sum(original == change for original, change in zip(_normalized(originals), _normalized(changes)))
+    return 2 * kept >= len(originals)
+
+
 def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
     if returned_texts == sent_texts[: len(returned_texts)]:
         return sent_texts
@@ -156,6 +167,8 @@ def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...])
     originals: Final = tuple(sent_texts[0].split())
     changes: Final = _aligned_texts(originals, tuple(returned_texts[0].split()))
     unreturned: Final = sent_texts[len(returned_texts) :]
+    if not _mostly_kept(originals, changes):
+        return (*returned_texts, *("" for _ in unreturned))
     return (*returned_texts, *(_carried_text(copy, originals, changes) for copy in unreturned))
 
 
@@ -166,10 +179,8 @@ def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int
 
 def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
     original_joined: Final = separator.join(texts)
-    original_tokens: Final = tuple(original_joined.split())
-    guardrailed_tokens: Final = tuple(joined.split())
-    if len(guardrailed_tokens) == len(original_tokens) or joined.count(separator) != original_joined.count(separator):
-        tokens: Final = iter(_aligned_texts(original_tokens, guardrailed_tokens))
+    if joined.count(separator) != original_joined.count(separator):
+        tokens: Final = iter(_aligned_texts(tuple(original_joined.split()), tuple(joined.split())))
         return (_with_tokens(text, tokens) for text in texts)
     original_lines: Final = tuple(original_joined.split(separator))
     aligned_lines: Final = _aligned_texts(original_lines, tuple(joined.split(separator)))
@@ -181,9 +192,17 @@ def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
     return (polished,) if isinstance(polished, str) else ()
 
 
+def _tidied(original: str, text: str) -> str:
+    if text == original or not original.strip():
+        return text
+    spaced: Final = re.sub(" {2,}", " ", text)
+    trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
+    return trimmed if original.rstrip()[-1] in _SENTENCE_ENDS else trimmed.rstrip(_SENTENCE_ENDS)
+
+
 def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Iterator[str]) -> Mapping[str, object]:
     original: Final = entry.get(key)
-    return {**entry, key: next(guardrailed, original)} if isinstance(original, str) else entry
+    return {**entry, key: _tidied(original, next(guardrailed, original))} if isinstance(original, str) else entry
 
 
 def _guardrailed_entries(
