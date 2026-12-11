@@ -823,7 +823,7 @@ class ContextCachingEndpoints(VertexBase):
             )
             cached_content_request_body: Final = (
                 await asyncify(transform)()
-                if openai_messages_may_need_sync_media_fetch(inlined_turns, custom_llm_provider, target.model)
+                if openai_messages_may_need_sync_media_fetch(inlined_turns, custom_llm_provider)
                 else transform()
             )
 

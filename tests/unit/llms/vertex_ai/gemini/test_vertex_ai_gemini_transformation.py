@@ -3745,7 +3745,7 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
             content,
         ],
     })
-    assert openai_messages_may_need_sync_media_fetch([tool_message], "vertex_ai", "gemini-3.8-flash")
+    assert openai_messages_may_need_sync_media_fetch([tool_message], "vertex_ai")
     result: Final = convert_to_gemini_tool_call_result(
         tool_message, None, supports_multimodal_function_responses=nested,
         custom_llm_provider="vertex_ai", model="gemini-3.8-flash",

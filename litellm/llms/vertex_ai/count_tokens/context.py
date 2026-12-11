@@ -198,7 +198,7 @@ def _chat_messages(
                 custom_llm_provider=custom_llm_provider,
             )
         case "openai":
-            return copy.deepcopy(list(messages))  # pyright: ignore[reportReturnType]  # chat messages from the request, copied because the AI Studio conversion rewrites them in place
+            return copy.deepcopy(list(messages))  # pyright: ignore[reportReturnType]  # chat messages from the request, copied so the conversion works on its own list
         case _:
             assert_never(messages_format)
 
