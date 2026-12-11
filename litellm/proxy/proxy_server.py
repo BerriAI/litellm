@@ -833,6 +833,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
+    should_auto_drop_params_for_agentic_cli,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -16836,6 +16837,9 @@ async def token_counter(
         user_api_key_dict: the caller, whose team picks the deployment the count runs on
     """
     call_id: Final = resolve_litellm_call_id(litellm_call_id)
+    auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
+        http_request.headers.get("user-agent", ""), "drop_params" in request.model_fields_set, proxy_config
+    )
     match google_token_count_request(request):
         case ProxyException() as invalid_body:
             raise with_litellm_call_id(rejected_token_count(invalid_body, call_id, request.model), call_id)
@@ -16848,7 +16852,7 @@ async def token_counter(
                         {
                             name: value
                             for name, value in (
-                                ("drop_params", counted_request.drop_params),
+                                ("drop_params", True if auto_drop_params else counted_request.drop_params),
                                 ("additional_drop_params", counted_request.additional_drop_params),
                                 ("allowed_openai_params", counted_request.allowed_openai_params),
                                 ("instructions", counted_request.instructions),

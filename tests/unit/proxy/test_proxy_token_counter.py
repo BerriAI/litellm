@@ -10292,6 +10292,119 @@ async def test_responses_input_tokens_drops_an_unreadable_pdf_when_the_request_s
     assert (with_pdf > question_alone) is pdf_counted
 
 
+async def _utils_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    pdf_part: Final[dict[str, JsonValue]] = {
+        "type": "file",
+        "file": {"filename": "invoice.pdf", "file_data": f"data:application/pdf;base64,{_PDF_PAGE}"},
+    }
+    content: Final = [*((pdf_part,) if with_pdf else ()), _PDF_QUESTION]
+    counted: Final = await token_counter(
+        request=TokenCountRequest.model_validate(
+            {"model": "pdf-blind", "messages": [{"role": "user", "content": content}], **fields}
+        ),
+        http_request=_json_request({}, user_agent),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return counted.total_tokens
+
+
+async def _responses_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    content: Final = [*((_RESPONSES_PDF,) if with_pdf else ()), _RESPONSES_QUESTION]
+    counted: Final = await responses_input_tokens(
+        request=_json_request(
+            {"model": "pdf-blind", "input": [{"role": "user", "content": content}], **fields}, user_agent
+        ),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+async def _google_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    from litellm.proxy.google_endpoints.endpoints import google_count_tokens
+
+    pdf_part: Final[dict[str, JsonValue]] = {"inlineData": {"mimeType": "application/pdf", "data": _PDF_PAGE}}
+    parts: Final = [*((pdf_part,) if with_pdf else ()), {"text": "What is the invoice total?"}]
+    counted: Final = await google_count_tokens(
+        _json_request({"contents": [{"role": "user", "parts": parts}], **fields}, user_agent),
+        "pdf-blind",
+        Response(),
+        UserAPIKeyAuth(),
+    )
+    assert isinstance(counted, dict)
+    return counted["totalTokens"]
+
+
+async def _anthropic_pdf_count(user_agent: str, fields: Mapping[str, JsonValue], with_pdf: bool) -> int:
+    document: Final[dict[str, JsonValue]] = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_PAGE},
+    }
+    content: Final = [*((document,) if with_pdf else ()), _PDF_QUESTION]
+    counted: Final = await anthropic_count_tokens(
+        _json_request({"model": "pdf-blind", "messages": [{"role": "user", "content": content}], **fields}, user_agent),
+        Response(),
+        UserAPIKeyAuth(),
+    )
+    assert isinstance(counted, dict) and isinstance(counted["input_tokens"], int)
+    return counted["input_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pdf_count",
+    (_utils_pdf_count, _responses_pdf_count, _google_pdf_count, _anthropic_pdf_count),
+    ids=("utils", "responses", "google", "anthropic"),
+)
+@pytest.mark.parametrize(
+    ("user_agent", "fields", "pdf_counted"),
+    (
+        pytest.param("codex_cli_rs/0.98.0", {}, False, id="agentic_cli_defaults_drop_params_on"),
+        pytest.param("codex_cli_rs/0.98.0", {"drop_params": False}, True, id="caller_drop_params_wins"),
+        pytest.param("python-httpx/0.28.1", {}, True, id="other_clients_keep_drop_params_off"),
+        pytest.param("python-httpx/0.28.1", {"drop_params": True}, False, id="caller_sets_drop_params"),
+    ),
+)
+async def test_count_routes_drop_an_unreadable_pdf_when_inference_drops_it_for_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    pdf_count: Callable[[str, Mapping[str, JsonValue], bool], Coroutine[None, None, int]],
+    user_agent: str,
+    fields: Mapping[str, JsonValue],
+    pdf_counted: bool,
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "pdf-blind",
+                    "litellm_params": {
+                        "model": _PDF_BLIND_MODEL,
+                        "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                        "api_key": "test-key",
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with_pdf: Final = await pdf_count(user_agent, fields, True)
+    question_alone: Final = await pdf_count(user_agent, fields, False)
+
+    assert (with_pdf > question_alone) is pdf_counted
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("last_turn", "rejected"),
