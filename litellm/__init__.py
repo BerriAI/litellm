@@ -41,7 +41,7 @@ from typing import (
 from collections.abc import Mapping
 # poc-lazy: from litellm.types.integrations.datadog import DatadogInitParams
 # poc-lazy: from litellm.types.integrations.newrelic import NewRelicInitParams
-from litellm.litellm_core_utils.core_helpers import drop_params_env_flag, env_flag
+from litellm.litellm_core_utils.env_flags import drop_params_env_flag, env_flag
 # poc-lazy: from litellm.types.integrations.pointfive import PointFiveInitParams
 # poc-lazy: from litellm.types.integrations.zerobus import ZerobusInitParams
 from litellm._logging import (
@@ -1568,43 +1568,43 @@ if TYPE_CHECKING:
 # poc-lazy: )
 # poc-lazy: from .integrations import *
 # poc-lazy: from .llms.custom_httpx.async_client_cleanup import close_litellm_async_clients
-from .exceptions import (
-    AuthenticationError,
-    CallerCredentialAuthenticationError as CallerCredentialAuthenticationError,
-    CallerCredentialRateLimitError as CallerCredentialRateLimitError,
-    InvalidRequestError,
-    BadRequestError,
-    DocumentFetchError as DocumentFetchError,
-    ImageFetchError,
-    MalformedRequestFieldError as MalformedRequestFieldError,
-    MissingMessageRoleError as MissingMessageRoleError,
-    VectorStoreSearchError,
-    NotFoundError,
-    PermissionDeniedError,
-    RateLimitError,
-    RateLimitErrorCategory,
-    RateLimitType,
-    RequestOverDeploymentTpmError as RequestOverDeploymentTpmError,
-    ServiceUnavailableError,
-    BadGatewayError,
-    OpenAIError,
-    ContextWindowExceededError,
-    PaymentRequiredError as PaymentRequiredError,
-    ContentPolicyViolationError,
-    BudgetExceededError,
-    APIError,
-    Timeout,
-    APIConnectionError,
-    UnsupportedParamsError,
-    UnsupportedEndpointError as UnsupportedEndpointError,
-    APIResponseValidationError,
-    UnprocessableEntityError,
-    InternalServerError,
-    JSONSchemaValidationError,
-    LITELLM_EXCEPTION_TYPES,
-    MockException,
-    ModelNotMappedError as ModelNotMappedError,
-)
+# poc-lazy: from .exceptions import (
+# poc-lazy:     AuthenticationError,
+# poc-lazy:     CallerCredentialAuthenticationError as CallerCredentialAuthenticationError,
+# poc-lazy:     CallerCredentialRateLimitError as CallerCredentialRateLimitError,
+# poc-lazy:     InvalidRequestError,
+# poc-lazy:     BadRequestError,
+# poc-lazy:     DocumentFetchError as DocumentFetchError,
+# poc-lazy:     ImageFetchError,
+# poc-lazy:     MalformedRequestFieldError as MalformedRequestFieldError,
+# poc-lazy:     MissingMessageRoleError as MissingMessageRoleError,
+# poc-lazy:     VectorStoreSearchError,
+# poc-lazy:     NotFoundError,
+# poc-lazy:     PermissionDeniedError,
+# poc-lazy:     RateLimitError,
+# poc-lazy:     RateLimitErrorCategory,
+# poc-lazy:     RateLimitType,
+# poc-lazy:     RequestOverDeploymentTpmError as RequestOverDeploymentTpmError,
+# poc-lazy:     ServiceUnavailableError,
+# poc-lazy:     BadGatewayError,
+# poc-lazy:     OpenAIError,
+# poc-lazy:     ContextWindowExceededError,
+# poc-lazy:     PaymentRequiredError as PaymentRequiredError,
+# poc-lazy:     ContentPolicyViolationError,
+# poc-lazy:     BudgetExceededError,
+# poc-lazy:     APIError,
+# poc-lazy:     Timeout,
+# poc-lazy:     APIConnectionError,
+# poc-lazy:     UnsupportedParamsError,
+# poc-lazy:     UnsupportedEndpointError as UnsupportedEndpointError,
+# poc-lazy:     APIResponseValidationError,
+# poc-lazy:     UnprocessableEntityError,
+# poc-lazy:     InternalServerError,
+# poc-lazy:     JSONSchemaValidationError,
+# poc-lazy:     LITELLM_EXCEPTION_TYPES,
+# poc-lazy:     MockException,
+# poc-lazy:     ModelNotMappedError as ModelNotMappedError,
+# poc-lazy: )
 # poc-lazy: from .budget_manager import BudgetManager
 # poc-lazy: from .assistants.main import *
 # poc-lazy: from .batches.main import *
@@ -1684,7 +1684,7 @@ from .exceptions import (
 # poc-lazy: from .scheduler import *
 
 ### ADAPTERS ###
-from .types.adapter import AdapterItem
+# poc-lazy: from .types.adapter import AdapterItem
 
 adapters: List[AdapterItem] = []
 
@@ -1693,7 +1693,7 @@ adapters: List[AdapterItem] = []
 # poc-lazy:     VectorStoreRegistry,
 # poc-lazy:     VectorStoreIndexRegistry,
 # poc-lazy: )
-from .types.vector_stores import VectorStoreSearchFailureMode
+# poc-lazy: from .types.vector_stores import VectorStoreSearchFailureMode
 
 vector_store_registry: Optional[VectorStoreRegistry] = None
 vector_store_index_registry: Optional[VectorStoreIndexRegistry] = None
@@ -1703,7 +1703,7 @@ vector_store_search_failure_mode: VectorStoreSearchFailureMode = "annotate"
 # poc-lazy: from . import rag
 
 ### CUSTOM LLMs ###
-from .types.llms.custom_llm import CustomLLMItem
+# poc-lazy: from .types.llms.custom_llm import CustomLLMItem
 
 _turn_on_debug = turn_on_debug
 _turn_on_json = turn_on_json

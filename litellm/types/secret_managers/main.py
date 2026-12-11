@@ -1,7 +1,7 @@
 import enum
 from typing import Literal
 
-from litellm.types.llms.base import LiteLLMPydanticObjectBase
+from litellm.types.llms.pydantic_base import LiteLLMPydanticObjectBase
 
 
 class KeyManagementSystem(enum.Enum):

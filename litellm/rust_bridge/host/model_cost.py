@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final
 
 from litellm.litellm_core_utils import fallback_generalizations, model_cost_table
-from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.litellm_core_utils.env_flags import as_object_list
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, Landing
 
 
