@@ -62,6 +62,8 @@ from ..llms.azure.common_utils import get_azure_ad_token, get_azure_credentials
 from ..llms.azure.live.handler import AzureLiveApiBaseMissing, azure_live_upstream
 from ..llms.azure.realtime.handler import AzureOpenAIRealtime, azure_realtime_protocol_for_client
 from ..llms.bedrock.realtime.handler import BedrockRealtime, raise_if_session_committed
+from ..llms.boson.common_utils import boson_api_base, boson_api_key
+from ..llms.boson.realtime.handler import BosonRealtime
 from ..llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, realtime_ssl_for_url
 from ..llms.openai.common_utils import is_openai_backed_api_base
 from ..llms.openai.live.handler import (
@@ -98,6 +100,7 @@ openai_realtime: Final = OpenAIRealtime()
 openai_live_sessions: Final = OpenAILiveSessions()
 bedrock_realtime: Final = BedrockRealtime()
 xai_realtime: Final = XAIRealtime()
+boson_realtime: Final = BosonRealtime()
 vertex_llm_base: Final = VertexBase()
 base_llm_http_handler = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -961,7 +964,7 @@ async def live_session_upstream(deployment_params: Mapping[str, object]) -> tupl
 
 
 @wrapper_client
-async def _arealtime(
+async def _arealtime(  # noqa: C901  # provider dispatch table, one branch per provider
     model: str,
     websocket: "WebSocket",  # fastapi websocket
     api_base: str | None = None,
@@ -1214,6 +1217,19 @@ async def _arealtime(
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
         )
+    elif _custom_llm_provider == "boson":
+        await boson_realtime.async_realtime(
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            api_base=boson_api_base(dynamic_api_base or litellm_params.api_base),
+            api_key=boson_api_key(dynamic_api_key),
+            client=None,
+            timeout=timeout,
+            query_params=query_params,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),
+            litellm_metadata=session_litellm_metadata,
+        )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = _vertex_credentials_of(
             kwargs.get("vertex_credentials")
@@ -1446,6 +1462,10 @@ async def realtime_health_check(
     elif custom_llm_provider == "xai":
         url = xai_realtime.construct_url(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
+        )
+    elif custom_llm_provider == "boson":
+        url = boson_realtime.construct_url(  # rebind-ok: one of the per-provider branches
+            api_base=boson_api_base(resolved_api_base), query_params={"model": model}
         )
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):

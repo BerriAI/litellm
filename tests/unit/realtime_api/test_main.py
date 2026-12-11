@@ -792,6 +792,7 @@ async def test_azure_health_check_resolves_stored_credentials(monkeypatch):
     ("custom_llm_provider", "model", "expected_url"),
     [
         ("xai", "grok-voice-latest", "wss://api.x.ai/v1/realtime?model=grok-voice-latest"),
+        ("boson", "higgs-realtime-1.5", "wss://api.boson.ai/v1/realtime?model=higgs-realtime-1.5"),
         ("openai", "gpt-realtime", "wss://api.openai.com/v1/realtime?model=gpt-realtime"),
     ],
 )
