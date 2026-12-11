@@ -1528,6 +1528,7 @@ class ComplexityRouter(CustomLogger):
         # construct the index and fire duplicate embedding calls.
         self._semantic_routelayer: SemanticRouter | None = None
         self._semantic_routelayer_lock = asyncio.Lock()
+        self._semantic_routelayer_build_task: asyncio.Task[object] | None = None
 
         # Pre-compile regex patterns for efficiency
         # Use non-greedy .*? to prevent ReDoS on pathological inputs
@@ -4234,21 +4235,37 @@ class ComplexityRouter(CustomLogger):
         self._semantic_routelayer = routelayer
         return routelayer
 
+    def _clear_semantic_build_task_on_failure(self, build_task: asyncio.Task[object]) -> None:
+        """Runs even with no caller left awaiting, so a failure never stays cached forever."""
+        if build_task is self._semantic_routelayer_build_task and not build_task.cancelled() and build_task.exception():
+            self._semantic_routelayer_build_task = None
+
     async def _ensure_semantic_routelayer(self) -> SemanticRouter:
         """Return the cached route layer, building it once under a lock if needed.
 
         The build embeds the static route utterances via the encoder's synchronous path,
-        so it runs in a worker thread to avoid blocking the event loop. A double-checked
-        asyncio lock ensures concurrent cold-start requests build it exactly once rather
-        than each firing duplicate embedding calls.
+        so it runs in a worker thread to avoid blocking the event loop. A shared task
+        (not a bare `asyncio.to_thread` awaited under the lock) survives one caller's
+        cancellation, so `cancel_on_disconnect` can't free a second caller into starting
+        a duplicate build.
         """
         if self._semantic_routelayer is not None:
             return self._semantic_routelayer
         async with self._semantic_routelayer_lock:
-            routelayer = self._semantic_routelayer
-            if routelayer is None:
-                routelayer = await asyncio.to_thread(self._get_or_create_semantic_routelayer)
-            return routelayer
+            if self._semantic_routelayer is not None:
+                return self._semantic_routelayer
+            build_task = self._semantic_routelayer_build_task
+            if build_task is None:
+
+                def _build() -> object:
+                    return self._get_or_create_semantic_routelayer()
+
+                build_task = asyncio.ensure_future(asyncio.to_thread(_build))
+                build_task.add_done_callback(self._clear_semantic_build_task_on_failure)
+                self._semantic_routelayer_build_task = build_task
+        return cast(  # cast-ok: the build task only runs _get_or_create_semantic_routelayer
+            SemanticRouter, await asyncio.shield(build_task)
+        )
 
     async def _semantic_tier_override(
         self, user_message: str, request_kwargs: dict[str, object]
