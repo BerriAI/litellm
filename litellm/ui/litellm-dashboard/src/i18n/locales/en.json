@@ -13586,6 +13586,23 @@
       }
     },
     "createMcpServer": {
+      "commandRequired": "Enter the command that launches this MCP server.",
+      "connectionSettings": "Connection settings",
+      "checkFields": "Check the highlighted field.",
+      "addPreset": "Add {{name}}",
+      "backToCatalog": "Back to catalog",
+      "manualStdio": "Paste the launch configuration from your MCP server. This provider requires a custom command.",
+      "advancedSettings": "Server settings and permissions",
+      "toolsAndCosts": "Test connection, tools and costs",
+      "oauthOptions": "OAuth client and advanced settings",
+      "clientIdRequired": "Enter your OAuth app’s client ID.",
+      "clientSecretRequired": "Enter your OAuth app’s client secret.",
+      "registeredApp": "Use a registered {{name}} OAuth app.",
+      "appSetup": "App setup instructions",
+      "redirectUrl": "Register this redirect URL in the app settings.",
+      "signInDescription": "Sign in to test this connection now, or add the server and sign in later.",
+      "signInProvider": "Sign in with {{name}}",
+      "replacePlaceholder": "Replace {{placeholder}} in the launch configuration.",
       "payloadErrors": {
         "invalidToolDisplayName": "Tool display name \"{{displayName}}\" is invalid. Only letters, digits, underscores, and hyphens are allowed (no spaces).",
         "invalidStdioJson": "Invalid JSON in stdio configuration",
@@ -13649,6 +13666,7 @@
         "typePlaceholder": "Select auth type",
         "valueLabel": "Authentication Value",
         "valueTooltip": "Token, password, or header value to send with each request for the selected auth type.",
+        "valueRequired": "Enter the credential for this server.",
         "valueWhitespace": "Authentication value cannot be empty whitespace",
         "valuePlaceholder": "Enter token or secret"
       },
@@ -14358,6 +14376,8 @@
       }
     },
     "discovery": {
+      "requiresStdio": "Requires stdio",
+      "manualSetup": "Custom setup",
       "title": "Add MCP Server",
       "logoAlt": "MCP Logo",
       "customServer": "+ Custom Server",

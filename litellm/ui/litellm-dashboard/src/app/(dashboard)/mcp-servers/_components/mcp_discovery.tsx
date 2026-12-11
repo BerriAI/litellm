@@ -29,6 +29,7 @@ const CATEGORY_LABELS = new Map<string, ParseKeys>([
 
 interface MCPDiscoveryProps {
   isVisible: boolean;
+  stdioEnabled?: boolean;
   onClose: () => void;
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
@@ -54,6 +55,7 @@ function getInitialAvatar(name: string) {
 
 const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   isVisible,
+  stdioEnabled = true,
   onClose,
   onSelectServer,
   onCustomServer,
@@ -77,7 +79,13 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
       setError(null);
       fetchDiscoverableMCPServers(accessToken)
         .then((data: DiscoverMCPServersResponse) => {
-          setServers(data.servers || []);
+          setServers(
+            (data.servers || []).map((server) =>
+              server.oauth_client && data.oauth_callback_url
+                ? { ...server, oauth_client: { ...server.oauth_client, redirect_uri: data.oauth_callback_url } }
+                : server,
+            ),
+          );
           setCategories(data.categories || []);
         })
         .catch((err: Error) => {
@@ -206,14 +214,19 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                 <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
                   {categoryLabel(category)}
                 </div>
-                <div className="grid grid-cols-2 gap-x-4">
+                <div className="grid gap-x-4 sm:grid-cols-2">
                   {categoryServers.map((server) => {
+                    const unavailable = server.transport === "stdio" && !stdioEnabled;
                     const avatar = getInitialAvatar(server.title || server.name);
                     return (
-                      <div
+                      <button
+                        type="button"
+                        disabled={unavailable}
+                        aria-label={server.title || server.name}
+                        title={unavailable ? t("mcpServers.stdioAvailability.disabledMessage") : undefined}
                         key={server.name}
                         onClick={() => onSelectServer(server)}
-                        className="flex cursor-pointer items-center rounded-md px-2.5 py-2 transition-colors hover:bg-accent"
+                        className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors enabled:hover:bg-accent disabled:text-muted-foreground"
                       >
                         {server.icon_url ? (
                           <img
@@ -238,8 +251,18 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                           {avatar.initial}
                         </div>
                         <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
-                        <span className="ml-2 shrink-0 text-sm text-muted-foreground">&#8250;</span>
-                      </div>
+                        {unavailable || server.manual_setup ? (
+                          <span className="ml-2 shrink-0 text-xs text-muted-foreground">
+                            {unavailable
+                              ? t("mcpServers.discovery.requiresStdio")
+                              : t("mcpServers.discovery.manualSetup")}
+                          </span>
+                        ) : (
+                          <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
+                            &#8250;
+                          </span>
+                        )}
+                      </button>
                     );
                   })}
                 </div>

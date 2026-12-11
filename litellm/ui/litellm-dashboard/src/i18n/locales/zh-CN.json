@@ -13541,6 +13541,23 @@
       }
     },
     "createMcpServer": {
+      "commandRequired": "请输入用于启动此 MCP 服务器的命令。",
+      "connectionSettings": "连接设置",
+      "checkFields": "请检查突出显示的字段。",
+      "addPreset": "添加 {{name}}",
+      "backToCatalog": "返回目录",
+      "manualStdio": "请粘贴 MCP 服务器的启动配置。此服务需要自定义命令。",
+      "advancedSettings": "服务器设置和权限",
+      "toolsAndCosts": "测试连接、工具和费用",
+      "oauthOptions": "OAuth 客户端和高级设置",
+      "clientIdRequired": "请输入 OAuth 应用的客户端 ID。",
+      "clientSecretRequired": "请输入 OAuth 应用的客户端密钥。",
+      "registeredApp": "请使用已注册的 {{name}} OAuth 应用。",
+      "appSetup": "应用设置说明",
+      "redirectUrl": "请在应用设置中注册此重定向 URL。",
+      "signInDescription": "可立即登录以测试连接，也可在添加服务器后登录。",
+      "signInProvider": "使用 {{name}} 登录",
+      "replacePlaceholder": "请替换启动配置中的 {{placeholder}}。",
       "payloadErrors": {
         "invalidToolDisplayName": "工具显示名称“{{displayName}}”无效。仅允许字母、数字、下划线和连字符（不能包含空格）。",
         "invalidStdioJson": "stdio 配置中的 JSON 无效",
@@ -13604,6 +13621,7 @@
         "typePlaceholder": "选择认证类型",
         "valueLabel": "认证值",
         "valueTooltip": "按所选认证方式，在每次请求中发送的令牌、密码或请求头值。",
+        "valueRequired": "请输入此服务器的凭据。",
         "valueWhitespace": "认证值不能仅包含空白字符",
         "valuePlaceholder": "输入令牌或密钥"
       },
@@ -14313,6 +14331,8 @@
       }
     },
     "discovery": {
+      "requiresStdio": "需要 stdio",
+      "manualSetup": "自定义设置",
       "title": "添加 MCP 服务器",
       "logoAlt": "MCP 徽标",
       "customServer": "+ 自定义服务器",

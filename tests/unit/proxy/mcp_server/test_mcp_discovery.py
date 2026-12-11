@@ -62,14 +62,12 @@ class TestMCPRegistryFile:
                 server["transport"] in valid_transports
             ), f"Server {server['name']} has invalid transport '{server['transport']}'"
 
-    def test_stdio_servers_have_command(self, registry_path):
+    def test_stdio_servers_have_a_launch_command_or_require_custom_setup(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         for server in data["servers"]:
             if server["transport"] == "stdio":
-                assert (
-                    "command" in server and server["command"]
-                ), f"stdio server {server['name']} missing 'command'"
+                assert bool(server.get("command")) != bool(server.get("manual_setup")), server["name"]
 
     def test_http_servers_have_url(self, registry_path):
         with open(registry_path, "r") as f:
@@ -94,11 +92,12 @@ class TestMCPRegistryFile:
 
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
-        with_auth: Final = tuple(server for server in data["servers"] if "auth_type" in server)
-        assert with_auth, "expected at least one catalog entry to carry a default auth_type"
-        for server in with_auth:
-            assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
-            assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
+        supported: Final = {auth.value for auth in MCPAuth}
+        for server in data["servers"]:
+            if server["transport"] == "stdio":
+                assert "auth_type" not in server, server["name"]
+            else:
+                assert server["auth_type"] in supported, server["name"]
 
     @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
@@ -115,19 +114,11 @@ class TestMCPRegistryFile:
         parallel_search: Final = next(
             server for server in data["servers"] if server["name"] == "parallel_search"
         )
-        assert parallel_search == {
-            "name": "parallel_search",
-            "title": "Parallel Search",
-            "description": "AI-optimized web search and extraction for agents",
-            "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-            "category": "Search",
-            "registry_url": None,
-            "transport": "http",
-            # Parallel's MCP quickstart (checked 2026-11-16) names this URL for new installs and says
-            # web_search and web_fetch need no API key https://docs.parallel.ai/integrations/mcp/quickstart
-            "url": "https://mcp.parallel.ai/mcp",
-            "env_vars": [],
-        }
+        # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
+        # https://docs.parallel.ai/integrations/mcp/search-mcp
+        assert parallel_search["url"] == "https://search.parallel.ai/mcp"
+        assert parallel_search["transport"] == "http"
+        assert parallel_search["auth_type"] == "none"
 
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""

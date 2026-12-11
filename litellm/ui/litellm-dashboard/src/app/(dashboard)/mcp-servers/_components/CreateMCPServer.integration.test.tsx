@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +31,7 @@ vi.mock("./OpenAPIQuickPicker", () => ({
 const oauthHook = vi.hoisted(() => ({
   tokenResponse: null as Record<string, unknown> | null,
   reset: vi.fn(),
+  start: vi.fn(),
   onTokenReceived: null as
     | ((
         token: Record<string, unknown> | null,
@@ -49,7 +54,7 @@ vi.mock("@/hooks/useMcpOAuthFlow", () => ({
     oauthHook.getCredentials = opts.getCredentials ?? null;
     oauthHook.getTemporaryPayload = opts.getTemporaryPayload ?? null;
     return {
-      startOAuthFlow: vi.fn(),
+      startOAuthFlow: oauthHook.start,
       status: "idle",
       error: null,
       tokenResponse: oauthHook.tokenResponse,
@@ -92,10 +97,6 @@ vi.mock("./mcp_connection_status", () => ({
   default: ({ tools }: { tools?: any[] }) => (
     <div data-testid="mcp-connection-status" data-tool-count={tools?.length ?? 0} />
   ),
-}));
-
-vi.mock("./StdioConfiguration", () => ({
-  default: () => <div data-testid="stdio-config" />,
 }));
 
 const defaultProps = {
@@ -1972,6 +1973,111 @@ describe("CreateMCPServer", () => {
   });
 
   describe("when prefillData is provided", () => {
+    it("opens Slack with its hosted connection and asks for the app credentials before authorizing", async () => {
+      const registry = JSON.parse(
+        readFileSync(
+          resolve(dirname(fileURLToPath(import.meta.url)), "../../../../../../../proxy/mcp_registry.json"),
+          "utf8",
+        ),
+      ) as { servers: DiscoverableMCPServer[] };
+      const slack = registry.servers.find((entry) => entry.name === "slack")!;
+      render(<CreateMCPServer {...defaultProps} prefillData={slack} />);
+
+      const signIn = await screen.findByRole("button", { name: "Sign in with Slack" });
+      const clientId = screen.getByLabelText("Client ID", { exact: true });
+      const secret = screen.getByLabelText("Client Secret", { exact: true });
+      expect(clientId).toBeVisible();
+      expect(screen.getByLabelText("MCP Server URL")).not.toBeVisible();
+      await userEvent.click(signIn);
+      await waitFor(() => expect(clientId).toHaveFocus());
+      expect(oauthHook.start).not.toHaveBeenCalled();
+      fireEvent.change(clientId, { target: { value: "example-client" } });
+      fireEvent.change(secret, { target: { value: "example-secret" } });
+      await userEvent.click(signIn);
+      expect(oauthHook.start).toHaveBeenCalledOnce();
+      expect(oauthHook.getTemporaryPayload?.()).toMatchObject({
+        url: "https://mcp.slack.com/mcp",
+        transport: "http",
+        auth_type: "oauth2",
+        credentials: { client_id: "example-client", client_secret: "example-secret" },
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      await waitFor(() =>
+        expect(networking.createMCPServer).toHaveBeenCalledWith(
+          defaultProps.accessToken,
+          expect.objectContaining({
+            server_name: "slack",
+            url: slack.url,
+            transport: "http",
+            auth_type: "oauth2",
+            credentials: expect.objectContaining({ client_id: "example-client", scopes: slack.oauth_client!.scopes }),
+          }),
+        ),
+      );
+    });
+
+    it("starts a manual stdio preset with an empty command after another server was saved", async () => {
+      const local = {
+        name: "local",
+        title: "Local",
+        description: "",
+        category: "Other",
+        transport: "stdio",
+        command: "node",
+        args: ["old-server.js"],
+      };
+      const manual = {
+        name: "manual",
+        title: "Manual",
+        description: "",
+        category: "Other",
+        transport: "stdio",
+        manual_setup: true,
+      };
+      const { rerender } = render(<CreateMCPServer {...defaultProps} prefillData={local} />);
+      const label = "Stdio Configuration (JSON)";
+      expect(await screen.findByLabelText(label)).toHaveValue(
+        JSON.stringify({ command: "node", args: ["old-server.js"] }, null, 2),
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledOnce());
+      rerender(<CreateMCPServer {...defaultProps} isModalVisible={false} prefillData={local} />);
+      rerender(<CreateMCPServer {...defaultProps} prefillData={manual} />);
+      const config = await screen.findByLabelText(label);
+      expect(config).toHaveValue("");
+      fireEvent.change(config, { target: { value: "{}" } });
+      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      expect(await screen.findByText("Enter the command that launches this MCP server.")).toBeVisible();
+      expect(networking.createMCPServer).toHaveBeenCalledOnce();
+    });
+
+    it("reveals and focuses an invalid field after its settings have been collapsed", async () => {
+      render(
+        <CreateMCPServer
+          {...defaultProps}
+          prefillData={{
+            name: "sample",
+            title: "Sample",
+            description: "",
+            category: "Other",
+            transport: "http",
+            url: "https://example.com/mcp",
+            auth_type: "none",
+          }}
+        />,
+      );
+      const settings = screen.getByText("Server settings and permissions");
+      await userEvent.click(settings);
+      const alias = screen.getByLabelText("Alias");
+      fireEvent.change(alias, { target: { value: "invalid alias" } });
+      await userEvent.click(settings);
+      expect(alias).not.toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      await waitFor(() => expect(alias).toHaveFocus());
+      expect(alias).toBeVisible();
+      expect(networking.createMCPServer).not.toHaveBeenCalled();
+    });
+
     it("should populate form fields from discovery data", async () => {
       const prefillData = {
         name: "github-mcp",

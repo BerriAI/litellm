@@ -6,10 +6,13 @@ import { SimpleTooltip } from "@/components/ui/tooltip";
 import { McpFormField as MountedFormField } from "./McpFormField";
 import { requiredRule } from "@/components/common_components/formRules";
 import { Textarea } from "@/components/ui/textarea";
+import { parseStdioConfig } from "./createServerPayload";
 import { parsesAsJson, textControl } from "./mcpFieldRules";
 
 interface StdioConfigurationProps {
   isVisible: boolean;
+  catalogTemplate?: string;
+  manualSetup?: boolean;
   /**
    * When true, stdio_config is required + validated as JSON.
    * Edit screen can set this to false when using dedicated command/args/env fields.
@@ -30,7 +33,12 @@ const PLACEHOLDER = `{
   }
 }`;
 
-const StdioConfiguration: React.FC<StdioConfigurationProps> = ({ isVisible, required = true }) => {
+const StdioConfiguration: React.FC<StdioConfigurationProps> = ({
+  isVisible,
+  required = true,
+  catalogTemplate,
+  manualSetup,
+}) => {
   const { t } = useTranslation();
   if (!isVisible) return null;
 
@@ -50,6 +58,22 @@ const StdioConfiguration: React.FC<StdioConfigurationProps> = ({ isVisible, requ
         validate: {
           ...(required ? { required: requiredRule(t("mcpServers.stdioConfiguration.errors.required")) } : {}),
           json: parsesAsJson(t("mcpServers.stdioConfiguration.errors.invalidJson")),
+          command: (value) => {
+            if (!manualSetup || typeof value !== "string" || !value) return true;
+            const parsed = parseStdioConfig(value);
+            return (
+              (parsed.kind === "ok" &&
+                typeof parsed.fields.command === "string" &&
+                parsed.fields.command.trim().length > 0) ||
+              t("mcpServers.createMcpServer.commandRequired")
+            );
+          },
+          placeholders: (value) => {
+            const unfilled = catalogTemplate
+              ?.match(/<[^<>]+>/g)
+              ?.find((placeholder) => typeof value === "string" && value.includes(placeholder));
+            return unfilled ? t("mcpServers.createMcpServer.replacePlaceholder", { placeholder: unfilled }) : true;
+          },
         },
       }}
     >

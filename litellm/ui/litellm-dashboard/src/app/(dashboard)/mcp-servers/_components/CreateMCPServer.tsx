@@ -3,9 +3,10 @@ import React, { useState } from "react";
 import { useWatch } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, Info } from "lucide-react";
+import { Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { SetupSection } from "./SetupSection";
+import { catalogServerDraft } from "./catalogServerDraft";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -366,55 +367,66 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     setPendingRestoredValues(null);
   }, [pendingRestoredValues, form, transportType]);
 
+  const catalogDraft = React.useMemo(() => (prefillData ? catalogServerDraft(prefillData) : undefined), [prefillData]);
+
   // Pre-fill form from discovery selection
   React.useEffect(() => {
-    if (!isModalVisible || !prefillData) {
+    if (!isModalVisible || !prefillData || !catalogDraft) {
       return;
     }
-    // Sanitize server name: strip vendor prefix, replace hyphens with underscores
-    const sanitizedName = (prefillData.name || "")
-      .replace(/[^a-zA-Z0-9_]/g, "_")
-      .replace(/_+/g, "_")
-      .replace(/^_|_$/g, "");
-
-    const transport = prefillData.transport || "";
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Apply the catalog draft when the dialog opens.
-    setTransportType(transport);
-
-    const prefillValues: Record<string, any> = {
-      server_name: sanitizedName,
-      alias: sanitizedName,
-      description: prefillData.description || "",
-      transport: transport,
-    };
-
-    if (transport === "stdio") {
-      const stdioObj: Record<string, any> = {};
-      if (prefillData.command) stdioObj.command = prefillData.command;
-      if (prefillData.args && prefillData.args.length > 0) stdioObj.args = prefillData.args;
-      if (prefillData.env_vars && prefillData.env_vars.length > 0) {
-        const envObj: Record<string, string> = {};
-        for (const v of prefillData.env_vars) {
-          envObj[v.name] = v.description ? `<${v.description}>` : "";
-        }
-        stdioObj.env = envObj;
-      }
-      if (Object.keys(stdioObj).length > 0) {
-        prefillValues.stdio_config = JSON.stringify(stdioObj, null, 2);
-      }
-    } else {
-      if (prefillData.url) prefillValues.url = prefillData.url;
-      prefillValues.auth_type = prefillData.auth_type || null;
-    }
-
-    setFieldsValue(form, prefillValues);
-    setFormValues(prefillValues);
+    setTransportType(prefillData.transport);
+    form.reset({ ...CREATE_DEFAULTS, ...catalogDraft });
+    setFormValues(catalogDraft);
     setAliasManuallyEdited(false);
-  }, [isModalVisible, prefillData, form]);
+  }, [isModalVisible, prefillData, catalogDraft, form]);
+
+  const formElement = React.useRef<HTMLFormElement>(null);
+  const revealField = (name: string) => {
+    const field = document.getElementById(name);
+    if (!field || !formElement.current?.contains(field)) return;
+    for (let parent = field.parentElement; parent && parent !== formElement.current; parent = parent.parentElement) {
+      if (parent instanceof HTMLDetailsElement) parent.open = true;
+      if (parent.matches('[data-slot="collapsible-content"][hidden]')) {
+        parent.parentElement?.querySelector<HTMLButtonElement>('[data-slot="collapsible-trigger"]')?.click();
+      }
+    }
+    requestAnimationFrame(() => {
+      field.focus({ preventScroll: true });
+      field.scrollIntoView?.({ block: "nearest" });
+    });
+  };
+
+  const validateFields = async (names: string[]) => {
+    if (await form.trigger(names)) return true;
+    const errors = names.filter((name) => form.getFieldState(name).error);
+    const first =
+      Array.from(formElement.current?.querySelectorAll("[id]") ?? []).find((el) => errors.includes(el.id))?.id ??
+      errors[0];
+    if (first) {
+      toast.error(form.getFieldState(first).error?.message || t("mcpServers.createMcpServer.checkFields"));
+      revealField(first);
+    }
+    return false;
+  };
+
+  const usesCatalogConnection =
+    !!prefillData && prefillData.url === formValues.url && transportType === prefillData.transport;
+  const catalogClient = usesCatalogConnection && isOAuthAuthType ? prefillData?.oauth_client : undefined;
+  const authorize = async () => {
+    const fields = [transportType === TRANSPORT.OPENAPI ? "spec_path" : "url", "transport"];
+    if (catalogClient) fields.push("credentials.client_id", "credentials.client_secret");
+    if (await validateFields(fields)) await startOAuthFlow();
+  };
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    const isValid = await form.trigger(mountedPaths(registry) as string[]);
+    if (transportType === TRANSPORT.STDIO && !stdioEnabled) {
+      toast.error(t("mcpServers.stdioAvailability.disabledMessage"));
+      revealField("transport");
+      return;
+    }
+    const isValid = await validateFields(mountedPaths(registry) as string[]);
     if (!isValid) {
       return;
     }
@@ -430,6 +442,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     if (duplicate) {
       form.setError(duplicate.field, { type: "duplicate", message: t(DUPLICATE_IDENTIFIER_MESSAGE_KEY) });
       toast.fromError(t(DUPLICATE_IDENTIFIER_MESSAGE_KEY));
+      revealField(duplicate.field);
       return;
     }
     const built = buildCreateServerPayload(values, {
@@ -531,14 +544,19 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   const handleTransportChange = (value: string) => {
     setTransportType(value);
     // Clear fields that are not relevant for the selected transport
-    const transportValues =
-      value === "stdio"
-        ? { url: undefined, spec_path: undefined, auth_type: undefined, credentials: undefined }
-        : value === TRANSPORT.OPENAPI
-          ? { url: undefined, command: undefined, args: undefined, env: undefined }
-          : { spec_path: undefined, command: undefined, args: undefined, env: undefined };
-
-    setFieldsValue(form, transportValues);
+    if (value === TRANSPORT.STDIO) {
+      setFieldsValue(form, { url: undefined, spec_path: undefined, auth_type: undefined, credentials: undefined });
+    } else {
+      const inactiveUrl = value === TRANSPORT.OPENAPI ? "url" : "spec_path";
+      setFieldsValue(form, { [inactiveUrl]: undefined, command: undefined, args: undefined, env: undefined });
+    }
+    if (transportType === TRANSPORT.STDIO && prefillData?.transport === value && catalogDraft) {
+      setFieldsValue(form, {
+        url: catalogDraft.url,
+        auth_type: catalogDraft.auth_type,
+        credentials: catalogDraft.credentials,
+      });
+    }
     if (isHeldOAuthTokenStale(allFieldsValue(form), authorizedIdentity)) {
       clearHeldOAuthToken();
     }
@@ -578,6 +596,15 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       form.reset(CREATE_DEFAULTS);
       setFormValues({});
       setOauthAccessToken(null);
+      setCostConfig({});
+      setLogoUrl(undefined);
+      setAllowedTools([]);
+      setToolNameToDisplayName({});
+      setToolNameToDescription({});
+      setKeyTools([]);
+      setHasToolAllowlistInteraction(false);
+      setAliasManuallyEdited(false);
+      setOauthDocsUrl(null);
       clearTools();
       resetOAuthFlow();
       setAuthorizedIdentity(undefined);
@@ -638,273 +665,188 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     return () => subscription.unsubscribe();
   }, [form, registry]);
 
+  const createTitle = prefillData
+    ? t("mcpServers.createMcpServer.addPreset", { name: prefillData.title })
+    : t("mcpServers.createMcpServer.title.admin");
+
+  const connectionFields = (
+    <>
+      <MountedFormField
+        label={
+          <span className="text-sm font-medium text-foreground flex items-center">
+            {t("mcpServers.createMcpServer.serverName.label")}
+            <SimpleTooltip content={t("mcpServers.createMcpServer.serverName.tooltip")}>
+              <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
+            </SimpleTooltip>
+          </span>
+        }
+        name="server_name"
+        rules={{ validate: validatorRules({ validator: (_, value) => validateMCPServerName(value, t) }) }}
+      >
+        {(control) => (
+          <Input
+            {...textControl(control)}
+            placeholder={t("mcpServers.createMcpServer.serverName.placeholder")}
+            className="rounded-lg border-border focus:border-info focus:ring-ring"
+          />
+        )}
+      </MountedFormField>
+
+      <MountedFormField
+        label={
+          <span className="text-sm font-medium text-foreground">{t("mcpServers.createMcpServer.transport.label")}</span>
+        }
+        name="transport"
+        required
+        rules={{
+          validate: { required: requiredRule(t("mcpServers.createMcpServer.transport.required")) },
+        }}
+      >
+        {(control) => (
+          <Select
+            items={TRANSPORT_ITEMS.map((item) => ({ ...item, label: t(item.label) }))}
+            value={(control.value as string | undefined) ?? null}
+            onValueChange={handleTransportSelected(control.onChange)}
+          >
+            <SelectTrigger {...selectTriggerControl(control)} className="w-full rounded-lg">
+              <SelectValue placeholder={t("mcpServers.createMcpServer.transport.placeholder")} />
+            </SelectTrigger>
+            <SelectContent>
+              <TransportSelectItems stdioEnabled={stdioEnabled} />
+            </SelectContent>
+          </Select>
+        )}
+      </MountedFormField>
+
+      {/* URL field - only show for HTTP and SSE */}
+      {(transportType === "http" || transportType === "sse") && (
+        <MountedFormField
+          label={
+            <span className="text-sm font-medium text-foreground">{t("mcpServers.createMcpServer.url.label")}</span>
+          }
+          name="url"
+          required
+          rules={{
+            validate: {
+              required: requiredRule(t("mcpServers.createMcpServer.url.required")),
+              ...validatorRules({ validator: (_, value) => validateMCPServerUrl(value, t) }),
+            },
+          }}
+        >
+          {(control) => (
+            <Input
+              {...textControl(control)}
+              placeholder="https://your-mcp-server.com"
+              className="rounded-lg border-border focus:border-info focus:ring-ring"
+            />
+          )}
+        </MountedFormField>
+      )}
+
+      {/* OpenAPI: logo picker + spec URL input */}
+      {transportType === TRANSPORT.OPENAPI && (
+        <OpenAPIFormSection
+          form={form}
+          accessToken={isModalVisible ? accessToken : null}
+          onValuesChange={(updates) => handleFormValuesChange(updates, { ...allFieldsValue(form), ...updates })}
+          onKeyToolsChange={setKeyTools}
+          onLogoUrlChange={setLogoUrl}
+          onOAuthDocsUrlChange={setOauthDocsUrl}
+        />
+      )}
+
+      {/* BYOK toggle - only for OpenAPI */}
+      {transportType === TRANSPORT.OPENAPI && <OpenApiByokFields />}
+
+      {/* Authentication - show for HTTP, SSE, and OpenAPI */}
+      {authSectionMounted && (
+        <MountedFormField
+          label={t("mcpServers.createMcpServer.auth.typeLabel")}
+          name="auth_type"
+          required
+          rules={{
+            validate: { required: requiredRule(t("mcpServers.createMcpServer.auth.typeRequired")) },
+          }}
+        >
+          {(control) => (
+            <Select {...selectControl<string>(control)} items={authTypeItems}>
+              <SelectTrigger {...selectTriggerControl(control)} className="w-full rounded-lg">
+                <SelectValue placeholder={t("mcpServers.createMcpServer.auth.typePlaceholder")} />
+              </SelectTrigger>
+              <SelectContent>
+                {authTypeItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </MountedFormField>
+      )}
+    </>
+  );
+
   // rendering
   return (
     <Dialog open={isModalVisible} onOpenChange={(open) => !open && handleCancel()}>
-      <DialogContent className="top-8 max-h-[calc(100dvh-4rem)] translate-y-0 overflow-y-auto sm:max-w-[1000px]">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden sm:max-w-2xl">
+        <DialogHeader className="shrink-0">
           <div className="flex items-center gap-3 border-b border-border pb-4">
             {onBackToDiscovery && (
-              <Button variant="link" size="sm" className="shrink-0 px-0" onClick={onBackToDiscovery}>
+              <Button
+                variant="link"
+                size="sm"
+                aria-label={t("mcpServers.createMcpServer.backToCatalog")}
+                className="shrink-0 px-0"
+                onClick={onBackToDiscovery}
+              >
                 &#8592;
               </Button>
             )}
             <img src={mcpLogoImg} alt={t("mcpServers.createMcpServer.logoAlt")} className="size-5 object-contain" />
             <DialogTitle className="text-xl font-semibold">
-              {isAdmin
-                ? t("mcpServers.createMcpServer.title.admin")
-                : t("mcpServers.createMcpServer.title.submitForReview")}
+              {isAdmin ? createTitle : t("mcpServers.createMcpServer.title.submitForReview")}
             </DialogTitle>
           </div>
         </DialogHeader>
 
-        <div className="mt-6">
+        <div className="flex min-h-0 flex-col">
           <McpFormProvider form={form} registerValidation={registerValidation}>
             <MountedFormProvider value={{ control: form.control, registry }}>
-              <form onSubmit={handleSubmit} className="space-y-6">
-                {!isAdmin && (
-                  <div className="rounded-md bg-info/10 border border-info/20 px-4 py-3 text-sm text-info">
-                    {t("mcpServers.createMcpServer.reviewNotice")}
-                  </div>
-                )}
-                <div className="grid grid-cols-1 gap-6">
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground flex items-center">
-                        {t("mcpServers.createMcpServer.serverName.label")}
-                        <SimpleTooltip content={t("mcpServers.createMcpServer.serverName.tooltip")}>
-                          <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
-                        </SimpleTooltip>
-                      </span>
-                    }
-                    name="server_name"
-                    rules={{ validate: validatorRules({ validator: (_, value) => validateMCPServerName(value, t) }) }}
-                  >
-                    {(control) => (
-                      <Input
-                        {...textControl(control)}
-                        placeholder={t("mcpServers.createMcpServer.serverName.placeholder")}
-                        className="rounded-lg border-border focus:border-info focus:ring-ring"
-                      />
-                    )}
-                  </MountedFormField>
-
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground flex items-center">
-                        {t("mcpServers.createMcpServer.alias.label")}
-                        <SimpleTooltip content={t("mcpServers.createMcpServer.alias.tooltip")}>
-                          <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
-                        </SimpleTooltip>
-                      </span>
-                    }
-                    name="alias"
-                    rules={{ validate: validatorRules({ validator: (_, value) => validateMCPServerName(value, t) }) }}
-                  >
-                    {(control) => (
-                      <Input
-                        {...textControl(control)}
-                        placeholder={t("mcpServers.createMcpServer.alias.placeholder")}
-                        className="rounded-lg border-border focus:border-info focus:ring-ring"
-                        onChange={(event) => {
-                          control.onChange(event);
-                          setAliasManuallyEdited(true);
-                        }}
-                      />
-                    )}
-                  </MountedFormField>
-
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground">
-                        {t("mcpServers.createMcpServer.description.label")}
-                      </span>
-                    }
-                    name="description"
-                  >
-                    {(control) => (
-                      <Input
-                        {...textControl(control)}
-                        placeholder={t("mcpServers.createMcpServer.description.placeholder")}
-                        className="rounded-lg border-border focus:border-info focus:ring-ring"
-                      />
-                    )}
-                  </MountedFormField>
-
-                  <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} />
-
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground">
-                        {t("mcpServers.createMcpServer.sourceUrl.label")}
-                      </span>
-                    }
-                    name="source_url"
-                  >
-                    {(control) => (
-                      <Input
-                        {...textControl(control)}
-                        placeholder="https://github.com/org/mcp-server"
-                        className="rounded-lg border-border focus:border-info focus:ring-ring"
-                      />
-                    )}
-                  </MountedFormField>
-
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground">
-                        {t("mcpServers.createMcpServer.transport.label")}
-                      </span>
-                    }
-                    name="transport"
-                    required
-                    rules={{ validate: { required: requiredRule(t("mcpServers.createMcpServer.transport.required")) } }}
-                  >
-                    {(control) => (
-                      <Select
-                        items={TRANSPORT_ITEMS.map((item) => ({ ...item, label: t(item.label) }))}
-                        value={(control.value as string | undefined) ?? null}
-                        onValueChange={handleTransportSelected(control.onChange)}
+              <form
+                ref={formElement}
+                onSubmit={handleSubmit}
+                onInvalidCapture={(event) => revealField((event.target as HTMLElement).id)}
+                className="flex min-h-0 flex-col"
+              >
+                <div className="min-h-0 space-y-4 overflow-y-auto px-1 pb-2">
+                  {prefillData && <p className="text-sm text-muted-foreground">{prefillData.description}</p>}
+                  {!isAdmin && (
+                    <div className="rounded-md bg-info/10 border border-info/20 px-4 py-3 text-sm text-info">
+                      {t("mcpServers.createMcpServer.reviewNotice")}
+                    </div>
+                  )}
+                  <div className="grid gap-4">
+                    {prefillData?.url && prefillData.auth_type && !prefillData.self_hosted ? (
+                      <SetupSection
+                        title={t("mcpServers.createMcpServer.connectionSettings")}
+                        description={formValues.url}
                       >
-                        <SelectTrigger {...selectTriggerControl(control)} className="w-full rounded-lg">
-                          <SelectValue placeholder={t("mcpServers.createMcpServer.transport.placeholder")} />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <TransportSelectItems stdioEnabled={stdioEnabled} />
-                        </SelectContent>
-                      </Select>
+                        {connectionFields}
+                      </SetupSection>
+                    ) : (
+                      connectionFields
                     )}
-                  </MountedFormField>
-
-                  {/* URL field - only show for HTTP and SSE */}
-                  {(transportType === "http" || transportType === "sse") && (
-                    <MountedFormField
-                      label={
-                        <span className="text-sm font-medium text-foreground">
-                          {t("mcpServers.createMcpServer.url.label")}
-                        </span>
-                      }
-                      name="url"
-                      required
-                      rules={{
-                        validate: {
-                          required: requiredRule(t("mcpServers.createMcpServer.url.required")),
-                          ...validatorRules({ validator: (_, value) => validateMCPServerUrl(value, t) }),
-                        },
-                      }}
-                    >
-                      {(control) => (
-                        <Input
-                          {...textControl(control)}
-                          placeholder="https://your-mcp-server.com"
-                          className="rounded-lg border-border focus:border-info focus:ring-ring"
-                        />
-                      )}
-                    </MountedFormField>
-                  )}
-
-                  {/* OpenAPI: logo picker + spec URL input */}
-                  {transportType === TRANSPORT.OPENAPI && (
-                    <OpenAPIFormSection
-                      form={form}
-                      accessToken={isModalVisible ? accessToken : null}
-                      onValuesChange={(updates) =>
-                        handleFormValuesChange(updates, { ...allFieldsValue(form), ...updates })
-                      }
-                      onKeyToolsChange={setKeyTools}
-                      onLogoUrlChange={setLogoUrl}
-                      onOAuthDocsUrlChange={setOauthDocsUrl}
-                    />
-                  )}
-
-                  {/* BYOK toggle - only for OpenAPI */}
-                  {transportType === TRANSPORT.OPENAPI && <OpenApiByokFields />}
-
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground flex items-center">
-                        {t("mcpServers.createMcpServer.maxConcurrentRequests.label")}
-                        <SimpleTooltip content={t("mcpServers.createMcpServer.maxConcurrentRequests.tooltip")}>
-                          <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
-                        </SimpleTooltip>
-                      </span>
-                    }
-                    name="max_concurrent_requests"
-                  >
-                    {(control) => (
-                      <Input
-                        {...numberControl(control, 0)}
-                        min={1}
-                        step={1}
-                        placeholder={t("mcpServers.createMcpServer.maxConcurrentRequests.placeholder")}
-                        className="w-full rounded-lg"
-                      />
-                    )}
-                  </MountedFormField>
-
-                  <MountedFormField
-                    label={
-                      <span className="text-sm font-medium text-foreground flex items-center">
-                        {t("mcpServers.createMcpServer.rpm.label")}
-                        <SimpleTooltip content={t("mcpServers.createMcpServer.rpm.tooltip")}>
-                          <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
-                        </SimpleTooltip>
-                      </span>
-                    }
-                    name="rpm"
-                  >
-                    {(control) => (
-                      <Input
-                        {...numberControl(control, 0)}
-                        min={0}
-                        step={1}
-                        placeholder={t("mcpServers.createMcpServer.rpm.placeholder")}
-                        className="w-full rounded-lg"
-                      />
-                    )}
-                  </MountedFormField>
-
-                  {/* Authentication - show for HTTP, SSE, and OpenAPI */}
-                  {transportType !== "stdio" && transportType !== "" && (
-                    <Collapsible defaultOpen className="mb-4">
-                      <CollapsibleTrigger className="group flex w-full items-center justify-between gap-4 py-2 text-left">
-                        <span className="text-sm font-semibold text-foreground">
-                          {t("mcpServers.createMcpServer.auth.sectionTitle")}
-                        </span>
-                        <ChevronDown className="size-4 text-muted-foreground transition-transform group-data-[panel-open]:rotate-180" />
-                      </CollapsibleTrigger>
-                      <CollapsibleContent keepMounted className="space-y-6 pt-2">
-                        <MountedFormField
-                          label={t("mcpServers.createMcpServer.auth.typeLabel")}
-                          name="auth_type"
-                          required
-                          rules={{
-                            validate: { required: requiredRule(t("mcpServers.createMcpServer.auth.typeRequired")) },
-                          }}
-                        >
-                          {(control) => (
-                            <Select {...selectControl<string>(control)} items={authTypeItems}>
-                              <SelectTrigger {...selectTriggerControl(control)} className="w-full rounded-lg">
-                                <SelectValue placeholder={t("mcpServers.createMcpServer.auth.typePlaceholder")} />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {authTypeItems.map((item) => (
-                                  <SelectItem key={item.value} value={item.value}>
-                                    {item.label}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          )}
-                        </MountedFormField>
-
+                    {authSectionMounted && (
+                      <>
                         <TruePassthroughWarning authType={authType} />
 
                         <PassthroughAuthorizeSection
                           authType={authType}
                           dcrBridgeInitialChecked
                           oauthFlow={{
-                            startOAuthFlow,
+                            startOAuthFlow: authorize,
                             status: oauthStatus,
                             error: oauthError,
                             tokenResponse: oauthTokenResponse,
@@ -923,8 +865,13 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                               </span>
                             }
                             name={["credentials", "auth_value"]}
+                            required={usesCatalogConnection && prefillData?.auth_type === authType}
                             rules={{
                               validate: {
+                                ...(usesCatalogConnection &&
+                                  prefillData?.auth_type === authType && {
+                                    required: requiredRule(t("mcpServers.createMcpServer.auth.valueRequired")),
+                                  }),
                                 notWhitespace: notOnlyWhitespace(t("mcpServers.createMcpServer.auth.valueWhitespace")),
                               },
                             }}
@@ -943,9 +890,11 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                           <OAuthFormFields
                             isM2M={isM2MFlow}
                             initialFlowType={OAUTH_FLOW.INTERACTIVE}
-                            docsUrl={oauthDocsUrl}
+                            catalogClient={catalogClient}
+                            providerName={usesCatalogConnection ? prefillData?.title : undefined}
+                            docsUrl={catalogClient?.setup_url || oauthDocsUrl}
                             oauthFlow={{
-                              startOAuthFlow,
+                              startOAuthFlow: authorize,
                               status: oauthStatus,
                               error: oauthError,
                               tokenResponse: oauthTokenResponse,
@@ -956,79 +905,207 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
                         {isTokenExchangeAuthType && <TokenExchangeFormFields />}
 
                         {isIdJagAuthType && <IdJagFormFields />}
-                      </CollapsibleContent>
-                    </Collapsible>
-                  )}
+                      </>
+                    )}
 
-                  {authSectionMounted && isAwsSigV4AuthType && <AwsSigV4Fields />}
+                    {authSectionMounted && isAwsSigV4AuthType && <AwsSigV4Fields />}
 
-                  {/* Stdio Configuration - only show for stdio transport */}
-                  {transportType === "stdio" && !stdioEnabled && <StdioDisabledBanner />}
-                  <StdioConfiguration isVisible={transportType === "stdio"} />
+                    {/* Stdio Configuration - only show for stdio transport */}
+                    {transportType === "stdio" && !stdioEnabled && <StdioDisabledBanner />}
+                    {transportType === "stdio" && prefillData?.manual_setup && (
+                      <p className="text-sm text-muted-foreground">
+                        {t("mcpServers.createMcpServer.manualStdio")}{" "}
+                        {prefillData.registry_url && (
+                          <a
+                            href={prefillData.registry_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-info underline"
+                          >
+                            {t("mcpServers.createMcpServer.appSetup")}
+                          </a>
+                        )}
+                      </p>
+                    )}
+                    <StdioConfiguration
+                      isVisible={transportType === "stdio"}
+                      catalogTemplate={
+                        typeof catalogDraft?.stdio_config === "string" ? catalogDraft.stdio_config : undefined
+                      }
+                      manualSetup={prefillData?.manual_setup}
+                    />
+                  </div>
+
+                  <SetupSection title={t("mcpServers.createMcpServer.advancedSettings")}>
+                    <MountedFormField
+                      label={
+                        <span className="text-sm font-medium text-foreground flex items-center">
+                          {t("mcpServers.createMcpServer.alias.label")}
+                          <SimpleTooltip content={t("mcpServers.createMcpServer.alias.tooltip")}>
+                            <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
+                          </SimpleTooltip>
+                        </span>
+                      }
+                      name="alias"
+                      rules={{ validate: validatorRules({ validator: (_, value) => validateMCPServerName(value, t) }) }}
+                    >
+                      {(control) => (
+                        <Input
+                          {...textControl(control)}
+                          placeholder={t("mcpServers.createMcpServer.alias.placeholder")}
+                          className="rounded-lg border-border focus:border-info focus:ring-ring"
+                          onChange={(event) => {
+                            control.onChange(event);
+                            setAliasManuallyEdited(true);
+                          }}
+                        />
+                      )}
+                    </MountedFormField>
+
+                    <MountedFormField
+                      label={
+                        <span className="text-sm font-medium text-foreground">
+                          {t("mcpServers.createMcpServer.description.label")}
+                        </span>
+                      }
+                      name="description"
+                    >
+                      {(control) => (
+                        <Input
+                          {...textControl(control)}
+                          placeholder={t("mcpServers.createMcpServer.description.placeholder")}
+                          className="rounded-lg border-border focus:border-info focus:ring-ring"
+                        />
+                      )}
+                    </MountedFormField>
+
+                    <MCPLogoSelector value={logoUrl} onChange={setLogoUrl} />
+
+                    <MountedFormField
+                      label={
+                        <span className="text-sm font-medium text-foreground">
+                          {t("mcpServers.createMcpServer.sourceUrl.label")}
+                        </span>
+                      }
+                      name="source_url"
+                    >
+                      {(control) => (
+                        <Input
+                          {...textControl(control)}
+                          placeholder="https://github.com/org/mcp-server"
+                          className="rounded-lg border-border focus:border-info focus:ring-ring"
+                        />
+                      )}
+                    </MountedFormField>
+
+                    <MountedFormField
+                      label={
+                        <span className="text-sm font-medium text-foreground flex items-center">
+                          {t("mcpServers.createMcpServer.maxConcurrentRequests.label")}
+                          <SimpleTooltip content={t("mcpServers.createMcpServer.maxConcurrentRequests.tooltip")}>
+                            <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
+                          </SimpleTooltip>
+                        </span>
+                      }
+                      name="max_concurrent_requests"
+                    >
+                      {(control) => (
+                        <Input
+                          {...numberControl(control, 0)}
+                          min={1}
+                          step={1}
+                          placeholder={t("mcpServers.createMcpServer.maxConcurrentRequests.placeholder")}
+                          className="w-full rounded-lg"
+                        />
+                      )}
+                    </MountedFormField>
+
+                    <MountedFormField
+                      label={
+                        <span className="text-sm font-medium text-foreground flex items-center">
+                          {t("mcpServers.createMcpServer.rpm.label")}
+                          <SimpleTooltip content={t("mcpServers.createMcpServer.rpm.tooltip")}>
+                            <Info className="ml-2 size-4 text-info hover:text-info/80 cursor-help" />
+                          </SimpleTooltip>
+                        </span>
+                      }
+                      name="rpm"
+                    >
+                      {(control) => (
+                        <Input
+                          {...numberControl(control, 0)}
+                          min={0}
+                          step={1}
+                          placeholder={t("mcpServers.createMcpServer.rpm.placeholder")}
+                          className="w-full rounded-lg"
+                        />
+                      )}
+                    </MountedFormField>
+
+                    {/* Environment Variables Section */}
+                    <div className="mt-8">
+                      <EnvVarsSection />
+                    </div>
+
+                    {/* Permission Management / Access Control Section */}
+                    <div className="mt-8">
+                      <MCPPermissionManagement
+                        availableAccessGroups={availableAccessGroups}
+                        mcpServer={null}
+                        mountedAuthType={authSectionMounted ? watchedAuthType : undefined}
+                      />
+                    </div>
+                  </SetupSection>
+                  <SetupSection title={t("mcpServers.createMcpServer.toolsAndCosts")}>
+                    {/* Connection Status Section */}
+                    <div className="mt-8 pt-6 border-t border-border">
+                      <MCPConnectionStatus
+                        formValues={formValues}
+                        tools={tools}
+                        isLoadingTools={isLoadingTools}
+                        toolsError={toolsError}
+                        toolsErrorStatus={toolsErrorStatus}
+                        toolsErrorStackTrace={toolsErrorStackTrace}
+                        canFetchTools={canFetchTools}
+                        fetchTools={fetchTools}
+                      />
+                    </div>
+
+                    {/* Tool Configuration Section */}
+                    <div className="mt-6">
+                      <MCPToolConfiguration
+                        accessToken={accessToken}
+                        formValues={formValues}
+                        allowedTools={allowedTools}
+                        existingAllowedTools={null}
+                        onAllowedToolsChange={setAllowedTools}
+                        hasToolAllowlistInteraction={hasToolAllowlistInteraction}
+                        onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
+                        toolNameToDisplayName={toolNameToDisplayName}
+                        toolNameToDescription={toolNameToDescription}
+                        onToolNameToDisplayNameChange={setToolNameToDisplayName}
+                        onToolNameToDescriptionChange={setToolNameToDescription}
+                        keyTools={keyTools}
+                        externalTools={tools}
+                        externalIsLoading={isLoadingTools}
+                        externalError={toolsError}
+                        externalErrorStatus={toolsErrorStatus}
+                        externalCanFetch={canFetchTools}
+                      />
+                    </div>
+
+                    {/* Cost Configuration Section */}
+                    <div className="mt-6">
+                      <MCPServerCostConfig
+                        value={costConfig}
+                        onChange={setCostConfig}
+                        tools={tools.filter((tool) => allowedTools.includes(tool.name))}
+                        disabled={false}
+                      />
+                    </div>
+                  </SetupSection>
                 </div>
-
-                {/* Environment Variables Section */}
-                <div className="mt-8">
-                  <EnvVarsSection />
-                </div>
-
-                {/* Permission Management / Access Control Section */}
-                <div className="mt-8">
-                  <MCPPermissionManagement
-                    availableAccessGroups={availableAccessGroups}
-                    mcpServer={null}
-                    mountedAuthType={authSectionMounted ? watchedAuthType : undefined}
-                  />
-                </div>
-
-                {/* Connection Status Section */}
-                <div className="mt-8 pt-6 border-t border-border">
-                  <MCPConnectionStatus
-                    formValues={formValues}
-                    tools={tools}
-                    isLoadingTools={isLoadingTools}
-                    toolsError={toolsError}
-                    toolsErrorStatus={toolsErrorStatus}
-                    toolsErrorStackTrace={toolsErrorStackTrace}
-                    canFetchTools={canFetchTools}
-                    fetchTools={fetchTools}
-                  />
-                </div>
-
-                {/* Tool Configuration Section */}
-                <div className="mt-6">
-                  <MCPToolConfiguration
-                    accessToken={accessToken}
-                    formValues={formValues}
-                    allowedTools={allowedTools}
-                    existingAllowedTools={null}
-                    onAllowedToolsChange={setAllowedTools}
-                    hasToolAllowlistInteraction={hasToolAllowlistInteraction}
-                    onToolAllowlistInteraction={() => setHasToolAllowlistInteraction(true)}
-                    toolNameToDisplayName={toolNameToDisplayName}
-                    toolNameToDescription={toolNameToDescription}
-                    onToolNameToDisplayNameChange={setToolNameToDisplayName}
-                    onToolNameToDescriptionChange={setToolNameToDescription}
-                    keyTools={keyTools}
-                    externalTools={tools}
-                    externalIsLoading={isLoadingTools}
-                    externalError={toolsError}
-                    externalErrorStatus={toolsErrorStatus}
-                    externalCanFetch={canFetchTools}
-                  />
-                </div>
-
-                {/* Cost Configuration Section */}
-                <div className="mt-6">
-                  <MCPServerCostConfig
-                    value={costConfig}
-                    onChange={setCostConfig}
-                    tools={tools.filter((tool) => allowedTools.includes(tool.name))}
-                    disabled={false}
-                  />
-                </div>
-
-                <div className="flex items-center justify-end space-x-3 pt-6 border-t border-border">
+                <div className="flex shrink-0 items-center justify-end gap-3 border-t border-border pt-4">
                   <Button variant="secondary" onClick={handleCancel}>
                     {t("mcpServers.createMcpServer.actions.cancel")}
                   </Button>

@@ -576,12 +576,16 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  manual_setup?: boolean;
+  self_hosted?: boolean;
+  oauth_client?: { setup_url: string; scopes: string[]; redirect_uri?: string };
   command?: string | null;
   args?: string[] | null;
   env_vars?: Array<{ name: string; description?: string; secret?: boolean }> | null;
 }
 
 export interface DiscoverMCPServersResponse {
+  oauth_callback_url?: string;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }

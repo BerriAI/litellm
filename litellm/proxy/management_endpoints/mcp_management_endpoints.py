@@ -3498,6 +3498,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
     )
     async def discover_mcp_servers(
+        request: Request,
         query: str | None = Query(None, description="Search filter for server names and descriptions"),
         category: str | None = Query(None, description="Filter by category"),
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -3541,6 +3542,7 @@ if MCP_AVAILABLE:
         return {
             "servers": servers,
             "categories": categories,
+            "oauth_callback_url": f"{get_request_base_url(request)}/callback",
         }
 
     # --- OpenAPI Registry ---

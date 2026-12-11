@@ -158,6 +158,44 @@ describe("MCPDiscovery", () => {
     expect(onSelectServer).toHaveBeenCalledWith(githubServer);
   });
 
+  it("passes the gateway callback to presets that need a registered OAuth app", async () => {
+    const server = {
+      ...slackServer,
+      transport: "http",
+      oauth_client: { setup_url: "https://example.com/setup", scopes: [] },
+    };
+    const callback = "https://gateway.example.com/team/callback";
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [server],
+      categories: [],
+      oauth_callback_url: callback,
+    });
+    const onSelectServer = vi.fn();
+    render(<MCPDiscovery {...defaultProps} onSelectServer={onSelectServer} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Slack" }));
+    expect(onSelectServer).toHaveBeenCalledWith({
+      ...server,
+      oauth_client: { ...server.oauth_client, redirect_uri: callback },
+    });
+  });
+
+  it("keeps local servers searchable and enables selection only when the proxy supports stdio", async () => {
+    const local = { ...slackServer, name: "local", title: "Local server", transport: "stdio" };
+    vi.mocked(fetchDiscoverableMCPServers).mockResolvedValue({ servers: [githubServer, local], categories: [] });
+    const onSelectServer = vi.fn();
+    const { rerender } = render(
+      <MCPDiscovery {...defaultProps} stdioEnabled={false} onSelectServer={onSelectServer} />,
+    );
+
+    const localButton = await screen.findByRole("button", { name: "Local server" });
+    expect(localButton).toBeDisabled();
+    expect(localButton).toHaveTextContent("Requires stdio");
+    expect(screen.getByRole("button", { name: "GitHub" })).toBeEnabled();
+    rerender(<MCPDiscovery {...defaultProps} stdioEnabled onSelectServer={onSelectServer} />);
+    await userEvent.click(localButton);
+    expect(onSelectServer).toHaveBeenCalledWith(local);
+  });
+
   it("offers a custom-server escape hatch", async () => {
     const onCustomServer = vi.fn();
     render(<MCPDiscovery {...defaultProps} onCustomServer={onCustomServer} />);
