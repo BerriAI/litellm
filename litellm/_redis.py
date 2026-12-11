@@ -37,7 +37,7 @@ from litellm.constants import (
     REDIS_CONNECTION_POOL_TIMEOUT,
     REDIS_SOCKET_TIMEOUT,
 )
-from litellm.litellm_core_utils.env_utils import get_env_float
+from litellm.litellm_core_utils.env_utils import get_env_float_in_range
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.secret_managers.main import (
     read_fresh_secret_from_manager,
@@ -589,7 +589,9 @@ def _refreshing_password_provider(
     return RefreshingPasswordCredentialProvider(
         secret_name=secret_name,
         read=_read_refreshed_url_password if holds_a_url else _read_refreshed_password,
-        refresh_seconds=get_env_float("REDIS_PASSWORD_REFRESH_SECONDS", DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS),
+        refresh_seconds=get_env_float_in_range(
+            "REDIS_PASSWORD_REFRESH_SECONDS", DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS, 0.0, 86400.0
+        ),
         username=username,
     )
 
@@ -653,6 +655,11 @@ def _with_refreshing_password(
     password: Final = _setting_text(merged, "password")
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
+    if merged.get("sentinel_password") is not None:
+        _warn_once(
+            "Redis password_refresh re-reads the Redis password, but the Sentinel monitors' own password "
+            "(sentinel_password) is read once at startup and stays fixed."
+        )
     if _setting_text(merged, "url") is not None and not merged.get("startup_nodes"):
         if not url_password:
             return merged

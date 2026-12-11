@@ -3943,6 +3943,38 @@ def test_password_refresh_reads_past_a_secret_manager_clients_own_cache(
     assert (before, provider.get_credentials()) == (("before-rotation",), ("after-rotation",))
 
 
+def test_password_refresh_falls_back_to_its_default_window_for_a_negative_one(clean_redis_environment):
+    litellm._redis._refreshing_password_provider.cache_clear()
+    with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH_SECONDS": "-5", "CACHE_PASSWORD": "secret-value"}):
+        provider = _get_redis_client_logic(
+            host="redis-host", port=6379, password="os.environ/CACHE_PASSWORD", password_refresh=True
+        )["credential_provider"]
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert provider.refresh_seconds == 30.0
+
+
+def test_password_refresh_says_the_sentinel_monitor_password_stays_fixed(
+    clean_redis_environment, password_read_every_connection, caplog
+):
+    litellm._redis._warn_once.cache_clear()
+    settings = {
+        "sentinel_nodes": [["sentinel-a", 26379]],
+        "service_name": "primary",
+        "sentinel_password": "monitor-" + "secret",
+        "password": "os.environ/CACHE_PASSWORD",
+        "password_refresh": True,
+    }
+
+    with patch.dict(os.environ, {"CACHE_PASSWORD": "data-node-password"}), caplog.at_level("WARNING", logger="LiteLLM"):
+        merge_redis_kwargs(settings)
+        merge_redis_kwargs(settings)
+
+    warnings = [record.getMessage() for record in caplog.records if "sentinel_password" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "monitor-secret" not in caplog.text
+
+
 def test_password_refresh_takes_its_window_from_the_environment_when_the_client_is_built(clean_redis_environment):
     litellm._redis._refreshing_password_provider.cache_clear()
     with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH_SECONDS": "7", "CACHE_PASSWORD": "secret-value"}):
