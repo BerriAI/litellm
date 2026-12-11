@@ -1227,6 +1227,7 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
         ({"store": False}, {}, {}, False),
         ({"store": False}, {}, {"store": True}, True),
         ({"store": False}, {}, {"extra_body": {"store": True}}, True),
+        ({"store": False}, {}, {"extra_body": {"user": "someone"}}, False),
     ],
     ids=[
         "deployment-extra-body",
@@ -1234,6 +1235,7 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
         "shadow-sets-nothing",
         "caller-overrides-top-level",
         "caller-overrides-in-extra-body",
+        "caller-extra-body-beside-top-level",
     ],
 )
 async def test_generic_silent_model_stores_only_what_the_primary_deployment_stores(
