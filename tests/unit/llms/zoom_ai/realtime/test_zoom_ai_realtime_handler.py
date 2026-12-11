@@ -128,3 +128,20 @@ async def test_the_health_check_opens_the_v2_voice_agent_with_the_env_key_like_a
     assert voice_agent.handshakes[0].headers["Authorization"] == "Bearer <ZOOM_ENV_KEY>"
     assert voice_agent.handshakes[0].headers["x-zm-trackingid"].startswith(ZOOM_AI_TRACKING_ID_PREFIX)
     assert voice_agent.subprotocols == ["voice-agent.zoom.v2"]
+
+
+@pytest.mark.asyncio
+async def test_the_health_check_refuses_a_deployment_every_session_would_refuse() -> None:
+    voice_agent: Final = _FakeVoiceAgent()
+
+    async with voice_agent.serve() as server:
+        with pytest.raises(ValueError, match="need model zoom_ai/voice-agent-byol"):
+            await realtime_health_check(
+                model="voice-agent",
+                custom_llm_provider="zoom_ai",
+                api_key="<ZOOM_KEY>",
+                api_base=_voice_agent_url(server),
+                model_params={"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"},
+            )
+
+    assert voice_agent.handshakes == []

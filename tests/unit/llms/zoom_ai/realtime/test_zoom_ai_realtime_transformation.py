@@ -15,7 +15,7 @@ from litellm.llms.zoom_ai.realtime.transformation import (
 _JSON: Final = TypeAdapter(object)
 _TOOL: Final[Mapping[str, object]] = {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}}
 _BYOL: Final = ZoomAIThinkProvider.model_validate(
-    {"type": "anthropic", "model": "claude-haiku-5-5", "api_key": "<BYOL_KEY>"}
+    {"byol_provider": "anthropic", "byol_model": "claude-haiku-5-5", "byol_api_key": "<BYOL_KEY>"}
 )
 _ZOOM_SESSION_CREATED: Final = {
     "type": "session.created",
@@ -308,9 +308,11 @@ def test_byol_params_on_the_standard_voice_agent_are_refused_so_billing_matches_
     assert "<BYOL_KEY>" not in str(rejection.value)
 
 
-def test_a_byol_deployment_without_its_llm_is_refused() -> None:
-    with pytest.raises(ValidationError):
+def test_a_byol_deployment_without_its_llm_is_refused_naming_the_missing_params() -> None:
+    with pytest.raises(ValidationError) as rejection:
         zoom_ai_think_provider("voice-agent-byol", {"model": "zoom_ai/voice-agent-byol", "api_key": "<ZOOM_KEY>"})
+
+    assert [error["loc"] for error in rejection.value.errors()] == [("byol_provider",), ("byol_model",), ("byol_api_key",)]
 
 
 def test_a_rejected_byol_config_never_echoes_the_key() -> None:

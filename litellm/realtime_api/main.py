@@ -1453,7 +1453,9 @@ async def realtime_health_check(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
         )
     elif custom_llm_provider == "zoom_ai":
-        return await ZoomAIRealtime().health_check(api_base=resolved_api_base, api_key=health_check_api_key)
+        return await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, resolved_params)).health_check(
+            api_base=resolved_api_base, api_key=health_check_api_key
+        )
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):
             raise ValueError(

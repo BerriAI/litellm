@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping
 from types import MappingProxyType, TracebackType
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object, without
 from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
@@ -36,9 +36,9 @@ class ZoomAIThinkProvider(BaseModel):
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    type: Literal["openai", "anthropic"]
-    model: str
-    api_key: SecretStr
+    type: Literal["openai", "anthropic"] = Field(validation_alias="byol_provider")
+    model: str = Field(validation_alias="byol_model")
+    api_key: SecretStr = Field(validation_alias="byol_api_key")
 
     def session_field(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -50,19 +50,16 @@ class ZoomAIThinkProvider(BaseModel):
         )
 
 
-_THINK_PROVIDER_PARAMS: Final = MappingProxyType(
-    {"type": "byol_provider", "model": "byol_model", "api_key": "byol_api_key"}
-)
+_BYOL_PARAMS: Final = ("byol_provider", "byol_model", "byol_api_key")
 
 
 def zoom_ai_think_provider(model: str, litellm_params: Mapping[str, object]) -> ZoomAIThinkProvider | None:
     """The deployment's own LLM on voice-agent-byol, or None to let voice-agent run its built-in one"""
-    byol_params: Final = {field: litellm_params.get(param) for field, param in _THINK_PROVIDER_PARAMS.items()}
     if model == ZOOM_AI_VOICE_AGENT_BYOL_MODEL:
-        return ZoomAIThinkProvider.model_validate(byol_params)
-    if any(value is not None for value in byol_params.values()):
+        return ZoomAIThinkProvider.model_validate(litellm_params)
+    if any(litellm_params.get(param) is not None for param in _BYOL_PARAMS):
         raise ValueError(
-            f"{', '.join(_THINK_PROVIDER_PARAMS.values())} need model zoom_ai/{ZOOM_AI_VOICE_AGENT_BYOL_MODEL},"
+            f"{', '.join(_BYOL_PARAMS)} need model zoom_ai/{ZOOM_AI_VOICE_AGENT_BYOL_MODEL},"
             f" which Zoom bills at its bring-your-own-LLM rate, not zoom_ai/{model}"
         )
     return None
