@@ -2,20 +2,27 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from codex.run import CodexRun
+
 RESULTS_PATH_ENV: Final = "CODEX_COMPAT_RESULTS_PATH"
+REVISION_FILE: Final = ".litellm-revision"
 DETAIL_LIMIT: Final = 500
 _ROW_FILE_PREFIX: Final = "test_"
 _ROW_FILE_SUFFIX: Final = "_e2e.py"
 _ROW_CLASS_PREFIX: Final = "TestCodex"
 _WORD_BOUNDARY: Final = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_RUN_DUMP_PREFIX: Final = f"{CodexRun.__name__}("
+_STDERR_TAIL: Final = 400
+_WARNING_PREFIX: Final = "WARNING:"
 
 
 class _Frozen(BaseModel):
@@ -52,6 +59,7 @@ class CellResult(_Frozen):
     row_name: str
     setup: str
     outcome: Outcome
+    litellm_revision: str | None = None
 
 
 _CELL_RESULT: Final = TypeAdapter(CellResult)
@@ -78,10 +86,17 @@ def pytest_runtest_makereport(
 
 def cell_result(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> CellResult | None:
     cell: Final = _cell(item)
-    outcome: Final = _outcome(call, report)
+    outcome: Final = _outcome(item, call, report)
     if cell is None or outcome is None:
         return None
-    return CellResult(nodeid=report.nodeid, row=cell.row, row_name=cell.row_name, setup=cell.setup, outcome=outcome)
+    return CellResult(
+        nodeid=report.nodeid,
+        row=cell.row,
+        row_name=cell.row_name,
+        setup=cell.setup,
+        outcome=outcome,
+        litellm_revision=_tested_revision(item.config.rootpath / REVISION_FILE),
+    )
 
 
 def row_name(class_name: str) -> str:
@@ -100,6 +115,12 @@ def read_results(path: Path) -> tuple[CellResult, ...]:
     return tuple(_CELL_RESULT.validate_json(line) for line in path.read_text().splitlines() if line.strip())
 
 
+def _tested_revision(revision_file: Path) -> str | None:
+    if not revision_file.is_file():
+        return None
+    return revision_file.read_text().strip() or None
+
+
 def _cell(item: pytest.Item) -> _Cell | None:
     name: Final = item.path.name
     row_class: Final = item.getparent(pytest.Class)
@@ -115,7 +136,7 @@ def _cell(item: pytest.Item) -> _Cell | None:
     )
 
 
-def _outcome(call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome | None:
+def _outcome(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome | None:
     expected_failure: Final[object] = vars(report).get("wasxfail")
     match report.when, report.outcome:
         case "teardown", _:
@@ -123,7 +144,7 @@ def _outcome(call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome 
         case _, "skipped" if isinstance(expected_failure, str):
             return KnownGap(reason=expected_failure or "marked as an expected failure")
         case _, "failed":
-            return Failed(error=_failure(call, report))
+            return Failed(error=_failure(item, call, report))
         case _, "skipped":
             return NotTested(reason=_skip_reason(report))
         case "call", "passed":
@@ -132,10 +153,38 @@ def _outcome(call: pytest.CallInfo[None], report: pytest.TestReport) -> Outcome 
             return None
 
 
-def _failure(call: pytest.CallInfo[None], report: pytest.TestReport) -> str:
-    text: Final = call.excinfo.exconly() if call.excinfo is not None else report.longreprtext
-    first_line: Final = next((line.strip() for line in text.splitlines() if line.strip()), f"{report.when} failed")
+def _failure(item: pytest.Item, call: pytest.CallInfo[None], report: pytest.TestReport) -> str:
+    text: Final = _exception_failure(item, call.excinfo) if call.excinfo is not None else report.longreprtext
+    first_line: Final = _first_line(text) or f"{report.when} failed"
     return first_line if len(first_line) <= DETAIL_LIMIT else f"{first_line[: DETAIL_LIMIT - 3]}..."
+
+
+def _exception_failure(item: pytest.Item, excinfo: pytest.ExceptionInfo[BaseException]) -> str:
+    test_entries: Final = tuple(entry for entry in excinfo.traceback if entry.path == item.path)
+    runs: Final = tuple(chain.from_iterable(_codex_runs(entry.locals) for entry in test_entries))
+    stops: Final = tuple(dict.fromkeys(_stop_cause(run) for run in runs if run.exit_code != 0))
+    if stops:
+        return "; ".join(stops)
+    detail: Final = excinfo.exconly()
+    if test_entries and _RUN_DUMP_PREFIX in (_first_line(detail) or ""):
+        return f"This check failed: {' '.join(str(test_entries[-1].statement).split())}"
+    return detail
+
+
+def _first_line(text: str) -> str | None:
+    return next((line.strip() for line in text.splitlines() if line.strip()), None)
+
+
+def _stop_cause(run: CodexRun) -> str:
+    if run.errors:
+        return f"Codex stopped with the error: {run.errors[-1].message}"
+    output: Final = (line for line in run.stderr.splitlines() if not line.lstrip().startswith(_WARNING_PREFIX))
+    stderr_tail: Final = " ".join(" ".join(output).split())[-_STDERR_TAIL:]
+    return f"Codex exited with code {run.exit_code}: {stderr_tail}".removesuffix(": ")
+
+
+def _codex_runs(frame_locals: Mapping[str, object]) -> tuple[CodexRun, ...]:
+    return tuple(value for value in frame_locals.values() if isinstance(value, CodexRun))
 
 
 def _skip_reason(report: pytest.TestReport) -> str | None:

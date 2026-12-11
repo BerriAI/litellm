@@ -40,7 +40,7 @@ def _heartbeat_thread(marker: str) -> ResponseInputParam:
 
 
 @pytest.mark.parametrize("deployment", SETUPS)
-class TestCodexHeartbeatWithNoCallId:
+class TestCodexHeartbeatWithNoCallID:
     def test_answers_the_heartbeat(self, setup: ModelSetup) -> None:
         marker: Final = unique_marker()
         client: Final = build_sdk_clients().openai(setup.api_key)

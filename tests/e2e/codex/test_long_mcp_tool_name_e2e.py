@@ -17,7 +17,7 @@ LONG_TOOL_NAME: Final = "read_the_current_secret_value_from_the_vault_that_this_
 
 
 @pytest.mark.parametrize("deployment", SETUPS)
-class TestCodexLongMcpToolName:
+class TestCodexLongMCPToolName:
     def test_calls_an_mcp_tool_whose_name_is_over_64_characters(self, codex: CodexHarness, setup: ModelSetup) -> None:
         marker: Final = unique_marker()
         secret: Final = codex.home / "secret.txt"
