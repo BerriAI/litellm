@@ -2,6 +2,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
@@ -18,10 +19,12 @@ from tests.integration._support.wire import Reply, Request, wire_server
 
 _KEY_ID: Final = "stale-fallback-signing-key"
 _PUBLIC_KEY_TTL_SECONDS: Final = 2
+_REFRESH_WINDOW_TTL_SECONDS: Final = 5
+_DURING_REFRESH_TIMEOUT_SECONDS: Final = 3
 _JWK: Final = TypeAdapter(dict[str, JsonValue])
 
 
-def _proxy_config(directory: Path) -> Path:
+def _proxy_config(directory: Path, public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS) -> Path:
     config: Final = directory / "jwt_jwks_stale_fallback_config.yaml"
     config.write_text(
         json.dumps(
@@ -31,7 +34,7 @@ def _proxy_config(directory: Path) -> Path:
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "database_url": "os.environ/DATABASE_URL",
                     "enable_jwt_auth": True,
-                    "litellm_jwtauth": {"public_key_ttl": _PUBLIC_KEY_TTL_SECONDS},
+                    "litellm_jwtauth": {"public_key_ttl": public_key_ttl},
                 },
             }
         )
@@ -42,11 +45,15 @@ def _proxy_config(directory: Path) -> Path:
 _DISCOVERY_TARGET: Final = "/.well-known/openid-configuration"
 
 
+def _signing_keys(private_key: rsa.RSAPrivateKey) -> bytes:
+    public_jwk: Final = _JWK.validate_json(RSAAlgorithm.to_jwk(private_key.public_key()))
+    return json.dumps({"keys": [{**public_jwk, "kid": _KEY_ID, "use": "sig", "alg": "RS256"}]}).encode()
+
+
 def _idp_respond(
     private_key: rsa.RSAPrivateKey, failing: threading.Event, failing_target: str, failure_status: int
 ) -> Callable[[Request], Reply]:
-    public_jwk: Final = _JWK.validate_json(RSAAlgorithm.to_jwk(private_key.public_key()))
-    keys: Final = json.dumps({"keys": [{**public_jwk, "kid": _KEY_ID, "use": "sig", "alg": "RS256"}]}).encode()
+    keys: Final = _signing_keys(private_key)
 
     def respond(request: Request) -> Reply:
         assert request.target in ("/jwks", _DISCOVERY_TARGET)
@@ -97,9 +104,58 @@ def test_jwks_5xx_after_expiry_serves_stale_keys_and_backs_off(tmp_path: Path) -
         assert fetched_again == refetched
 
 
+def test_jwt_request_during_a_jwks_refresh_is_served_the_stale_keys_without_waiting(tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys: Final = _signing_keys(private_key)
+    token: Final = _admin_jwt(private_key)
+    holding, refresh_held, released = threading.Event(), threading.Event(), threading.Event()
+
+    def respond(request: Request) -> Reply:
+        assert request.target == "/jwks"
+        if holding.is_set():
+            refresh_held.set()
+            _ = released.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 5)
+        return Reply(body=keys)
+
+    with (
+        gateway_from_environment() as base,
+        wire_server(respond) as jwks,
+        owned_proxy(
+            base,
+            tmp_path / "proxy",
+            {"JWT_PUBLIC_KEY_URL": f"{jwks.url}/jwks"},
+            config=_proxy_config(tmp_path, _REFRESH_WINDOW_TTL_SECONDS),
+        ) as gateway,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = gateway.request("GET", "/v1/models", key=token)
+            return response, jwks.received.qsize()
+
+        warm, fetched = models_then_fetches()
+        assert warm.status_code == 200, warm.text
+        holding.set()
+        refreshing: Final = pool.submit(
+            eventually, models_then_fetches, lambda seen: seen[1] > fetched, _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = gateway.client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {token}"}, timeout=_DURING_REFRESH_TIMEOUT_SECONDS
+            )
+        finally:
+            released.set()
+        refreshed, refetched = refreshing.result()
+
+        assert during.status_code == 200, during.text
+        assert refreshed.status_code == 200, refreshed.text
+        assert refetched == fetched + 1
+
+
 def _expired_reply_after_idp_fails(
     tmp_path: Path, key_path: str, failing_target: str, failure_status: int
-) -> tuple[httpx.Response, httpx.Response]:
+) -> tuple[httpx.Response, httpx.Response, httpx.Response]:
     private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     failing: Final = threading.Event()
     token: Final = _admin_jwt(private_key)
@@ -120,28 +176,29 @@ def _expired_reply_after_idp_fails(
         expired, _ = eventually(
             models_then_fetches, lambda seen: seen[1] > fetched, seconds=_PUBLIC_KEY_TTL_SECONDS * 15
         )
-        return warm, expired
+        again, _ = models_then_fetches()
+        return warm, expired, again
 
 
 def test_oidc_discovery_5xx_after_expiry_serves_stale_keys(tmp_path: Path) -> None:
-    warm, expired = _expired_reply_after_idp_fails(tmp_path, _DISCOVERY_TARGET, _DISCOVERY_TARGET, 503)
+    warm, expired, _ = _expired_reply_after_idp_fails(tmp_path, _DISCOVERY_TARGET, _DISCOVERY_TARGET, 503)
 
     assert warm.status_code == 200, warm.text
     assert expired.status_code == 200, expired.text
 
 
 def test_jwks_429_after_expiry_serves_stale_keys(tmp_path: Path) -> None:
-    warm, expired = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 429)
+    warm, expired, _ = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 429)
 
     assert warm.status_code == 200, warm.text
     assert expired.status_code == 200, expired.text
 
 
 def test_jwks_404_after_expiry_still_denies_with_401(tmp_path: Path) -> None:
-    warm, expired = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 404)
+    warm, expired, again = _expired_reply_after_idp_fails(tmp_path, "/jwks", "/jwks", 404)
 
     assert warm.status_code == 200, warm.text
-    assert expired.status_code == 401, expired.text
+    assert (expired.status_code, again.status_code) == (401, 401), (expired.text, again.text)
     assert "returned status 404" in expired.text
 
 
