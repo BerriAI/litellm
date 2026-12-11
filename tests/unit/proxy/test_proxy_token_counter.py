@@ -10407,6 +10407,52 @@ async def test_count_routes_drop_an_unreadable_pdf_when_inference_drops_it_for_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("pdf_count", "fields", "pdf_counted"),
+    (
+        pytest.param(_utils_pdf_count, {}, False, id="utils_deployment_drops"),
+        pytest.param(_utils_pdf_count, {"drop_params": None}, True, id="utils_null_overrides"),
+        pytest.param(_responses_pdf_count, {}, False, id="responses_deployment_drops"),
+        pytest.param(_responses_pdf_count, {"drop_params": None}, True, id="responses_null_overrides"),
+        pytest.param(_google_pdf_count, {}, False, id="google_deployment_drops"),
+        pytest.param(_google_pdf_count, {"drop_params": None}, True, id="google_null_overrides"),
+        pytest.param(_google_pdf_count, {"drop_params": "maybe"}, True, id="google_non_flag_overrides"),
+        pytest.param(_anthropic_pdf_count, {}, False, id="anthropic_deployment_drops"),
+        pytest.param(_anthropic_pdf_count, {"drop_params": None}, True, id="anthropic_null_overrides"),
+    ),
+)
+async def test_count_routes_let_a_body_drop_params_override_the_deployments_like_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    pdf_count: Callable[[str, Mapping[str, JsonValue], bool], Coroutine[None, None, int]],
+    fields: Mapping[str, JsonValue],
+    pdf_counted: bool,
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "pdf-blind",
+                    "litellm_params": {
+                        "model": _PDF_BLIND_MODEL,
+                        "api_base": "https://pdf-blind.eastus2.models.ai.azure.com",
+                        "api_key": "test-key",
+                        "drop_params": True,
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with_pdf: Final = await pdf_count("python-httpx/0.28.1", fields, True)
+    question_alone: Final = await pdf_count("python-httpx/0.28.1", fields, False)
+
+    assert (with_pdf > question_alone) is pdf_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("last_turn", "rejected"),
     (
         pytest.param([], True, id="only_a_tool_result"),

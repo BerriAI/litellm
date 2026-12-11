@@ -16837,8 +16837,16 @@ async def token_counter(
         user_api_key_dict: the caller, whose team picks the deployment the count runs on
     """
     call_id: Final = resolve_litellm_call_id(litellm_call_id)
+    caller_set_drop_params: Final = "drop_params" in request.model_fields_set
     auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
-        http_request.headers.get("user-agent", ""), "drop_params" in request.model_fields_set, proxy_config
+        http_request.headers.get("user-agent", ""), caller_set_drop_params, proxy_config
+    )
+    sent_drop_params: Final = (
+        {"drop_params": True}
+        if auto_drop_params
+        else {"drop_params": request.drop_params}
+        if caller_set_drop_params
+        else {}
     )
     match google_token_count_request(request):
         case ProxyException() as invalid_body:
@@ -16850,14 +16858,16 @@ async def token_counter(
                     call_endpoint=call_endpoint,
                     request_litellm_params=MappingProxyType(
                         {
-                            name: value
-                            for name, value in (
-                                ("drop_params", True if auto_drop_params else counted_request.drop_params),
-                                ("additional_drop_params", counted_request.additional_drop_params),
-                                ("allowed_openai_params", counted_request.allowed_openai_params),
-                                ("instructions", counted_request.instructions),
-                            )
-                            if value is not None
+                            **{
+                                name: value
+                                for name, value in (
+                                    ("additional_drop_params", counted_request.additional_drop_params),
+                                    ("allowed_openai_params", counted_request.allowed_openai_params),
+                                    ("instructions", counted_request.instructions),
+                                )
+                                if value is not None
+                            },
+                            **sent_drop_params,
                         }
                     ),
                     litellm_call_id=call_id,

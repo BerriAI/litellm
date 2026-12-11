@@ -484,13 +484,15 @@ async def _google_count_tokens(
     from litellm.proxy.proxy_server import count_request_tokens, proxy_config
 
     data: Final = await read_request_body(request=request)
-    sent_drop_params: Final = _REQUEST_BODY.validate_python(data).get("drop_params")
-    drop_params: Final = (
-        True
+    body: Final = _REQUEST_BODY.validate_python(data)
+    sent_drop_params: Final = (
+        {"drop_params": True}
         if should_auto_drop_params_for_agentic_cli(
-            request.headers.get("user-agent", ""), "drop_params" in data, proxy_config
+            request.headers.get("user-agent", ""), "drop_params" in body, proxy_config
         )
-        else normalize_drop_params(sent_drop_params)
+        else {"drop_params": normalize_drop_params(body["drop_params"])}
+        if "drop_params" in body
+        else {}
     )
     try:
         token_request: Final = _google_count_tokens_request(model_name, data)
@@ -513,7 +515,7 @@ async def _google_count_tokens(
         token_response: Final = await count_request_tokens(
             request=token_request,
             call_endpoint=True,
-            request_litellm_params=MappingProxyType({} if drop_params is None else {"drop_params": drop_params}),
+            request_litellm_params=MappingProxyType(sent_drop_params),
             litellm_call_id=litellm_call_id,
             caller=caller,
             request_routing=request_routing_metadata(request, _COUNT_REQUEST_FIELDS.validate_python(data), caller),
