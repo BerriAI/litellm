@@ -1036,6 +1036,44 @@ def test_build_responses_kwargs_keeps_the_deployment_include_next_to_encrypted_r
     assert responses_kwargs["include"] == ["reasoning.encrypted_content", "file_search_call.results"]
 
 
+_CLIENT_WEB_SEARCH_FUNCTION: Final = {
+    "name": "web_search",
+    "description": "Search the team's notes",
+    "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+}
+
+
+@pytest.mark.parametrize(
+    "provider, tools, tool_choice, asks_for_sources",
+    [
+        ("openai", [{"type": "web_search_20250305", "name": "web_search"}], None, True),
+        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], None, True),
+        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], {"type": "tool", "name": "web_search"}, False),
+        ("openai", None, None, False),
+        ("azure", [{"type": "web_search_20250305", "name": "web_search"}], None, False),
+    ],
+    ids=["hosted_search", "client_function_sent_as_search", "forced_client_function", "no_search", "azure"],
+)
+def test_build_responses_kwargs_asks_openai_for_search_sources_only_when_it_sends_hosted_search(
+    provider: str,
+    tools: list[AllAnthropicToolsValues | dict[str, object]] | None,
+    tool_choice: dict[str, object] | None,
+    asks_for_sources: bool,
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=f"{provider}/gpt-5.6-luna",
+        tools=tools,
+        tool_choice=tool_choice,
+        extra_kwargs={"custom_llm_provider": provider},
+    )
+    include: Final = responses_kwargs.get("include")
+
+    assert isinstance(include, list) and "reasoning.encrypted_content" in include
+    assert ("web_search_call.action.sources" in include) == asks_for_sources
+
+
 def test_build_responses_kwargs_without_metadata_sets_no_prompt_cache_key():
     responses_kwargs = _build_responses_kwargs(
         max_tokens=1024,

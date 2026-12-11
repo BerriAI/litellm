@@ -99,6 +99,8 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
     ResponsesAPIStreamingResponse,
+    ResponsesToolUsage,
+    WebSearchToolUsage,
     replayable_responses_input,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
@@ -1270,10 +1272,18 @@ class BaseResponsesAPIStreamingIterator:
                 "status": "incomplete",
                 "usage": usage,
                 "output": [*_partial_output_items(self._generated_content), *self._relayed_web_search_calls],
+                **self._relayed_search_tool_usage(),
             }
         )
         stamp_responses_usage_cost(partial, self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
+
+    def _relayed_search_tool_usage(self) -> Mapping[str, ResponsesToolUsage]:
+        """response.created reports zero web searches, so the partial reports the relayed searches that ran."""
+        if not self._relayed_web_search_calls:
+            return {}
+        searches_run: Final = sum(1 for call in self._relayed_web_search_calls if call.status == "completed")
+        return {"tool_usage": ResponsesToolUsage(web_search=WebSearchToolUsage(num_requests=searches_run))}
 
     @property
     def relayed_no_billable_output(self) -> bool:

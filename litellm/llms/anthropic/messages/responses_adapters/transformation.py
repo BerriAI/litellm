@@ -89,6 +89,7 @@ from litellm.types.llms.openai import (
 
 REASONING_SUMMARY_PART_SEPARATOR: Final = "\n\n"
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
+RESPONSES_INCLUDE_WEB_SEARCH_SOURCES: Final = "web_search_call.action.sources"
 _DECODED_JSON: Final = TypeAdapter(object)
 _MCP_TOOLSET_TYPE: Final = "mcp_toolset"
 _MCP_TOOLSET: Final = TypeAdapter(AnthropicMcpToolset)
@@ -1315,6 +1316,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         include_encrypted_reasoning: bool = True,
         auto_summary_level: str = "detailed",
         *,
+        include_web_search_sources: bool = False,
         drop_params: bool = True,
         preserve_system_instructions: bool = False,
         deferred_tools: DeferredToolsMode = "drop",
@@ -1328,8 +1330,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         ``include_encrypted_reasoning`` asks the provider for ``reasoning.encrypted_content``
         on every call, so a reasoning model's items can be replayed intact next turn even
         when the client sent no ``thinking`` block; pass False for a provider whose
-        Responses API rejects ``include``. ``auto_summary_level`` is the ``reasoning.summary`` the
-        opt-in auto summary injects when the client sent none.
+        Responses API rejects ``include``. ``include_web_search_sources`` also asks for each web search's
+        sources, which become the search result's URLs, for a provider known to accept that ``include`` value.
+        ``auto_summary_level`` is the ``reasoning.summary`` the opt-in auto summary injects when the client sent none.
         """
         model: Final[str] = anthropic_request["model"]
         messages_list: Final = cast(
@@ -1339,6 +1342,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
 
         tools: Final = anthropic_request.get("tools")
         request_tools: Final = cast(list[AllAnthropicToolsValues], tools or [])
+        forced_tool_name: Final = _forced_tool_name(anthropic_request)
         tool_search_name: Final = client_tool_search_name(request_tools) if deferred_tools == "native" else None
         input_items: Final = self.translate_messages_to_responses_input(
             messages_list,
@@ -1348,7 +1352,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
                 messages_list,
                 cast(Sequence[Mapping[str, object]], request_tools),  # cast-ok: TypedDict upcast
                 tool_search_name,
-                _forced_tool_name(anthropic_request),
+                forced_tool_name,
             ),
         )
         system: Final = system_without_claude_code_billing_header(anthropic_request.get("system"))
@@ -1380,8 +1384,14 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             "model": model,
             "input": input_items,
         }
+        asks_for_search_sources: Final = include_web_search_sources and any(
+            _sends_hosted_web_search(tool, forced_tool_name) for tool in request_tools
+        )
         if include_encrypted_reasoning:
-            responses_kwargs["include"] = [RESPONSES_INCLUDE_ENCRYPTED_REASONING]
+            responses_kwargs["include"] = [
+                RESPONSES_INCLUDE_ENCRYPTED_REASONING,
+                *((RESPONSES_INCLUDE_WEB_SEARCH_SOURCES,) if asks_for_search_sources else ()),
+            ]
 
         if system and not developer_parts:
             if isinstance(system, str):

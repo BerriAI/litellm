@@ -256,10 +256,11 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: object) -> bool:
-    provider: Final = (
-        custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
-    )
+def _responses_provider(model: str, custom_llm_provider: object) -> str:
+    return custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
+
+
+def _provider_returns_encrypted_reasoning(model: str, provider: str) -> bool:
     provider_model: Final = local_model_name(model, provider)
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(provider, provider_model)
     return responses_config is not None and "include" in responses_config.get_supported_openai_params(provider_model)
@@ -680,12 +681,12 @@ def _build_responses_kwargs(
     drop_params: Final = drops_unsupported_params(forwarded_kwargs.get("drop_params"))
     auto_summary_level: Final = auto_reasoning_summary(model, forwarded_kwargs.get("custom_llm_provider"))
     deployment_effort: Final = reasoning_effort_level(forwarded_kwargs.get("reasoning_effort"))
+    responses_provider: Final = _responses_provider(model, forwarded_kwargs.get("custom_llm_provider"))
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
-        include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
-            model, forwarded_kwargs.get("custom_llm_provider")
-        ),
+        include_encrypted_reasoning=_provider_returns_encrypted_reasoning(model, responses_provider),
         auto_summary_level=auto_summary_level,
+        include_web_search_sources=responses_provider == LlmProviders.OPENAI.value,
         drop_params=drop_params,
         preserve_system_instructions=preserves_system_instructions(forwarded_kwargs),
         deferred_tools=usable_deferred_tools_mode(

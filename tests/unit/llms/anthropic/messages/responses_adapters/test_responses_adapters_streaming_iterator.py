@@ -1523,11 +1523,14 @@ def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_
 
 
 class _SearchesThenHangingProviderStream(httpx.AsyncByteStream):
-    def __init__(self, searches: tuple[Mapping[str, object], ...]) -> None:
+    def __init__(
+        self, searches: tuple[Mapping[str, object], ...], created: Mapping[str, object] = _CREATED_TOOL_RESPONSE_EVENT
+    ) -> None:
         self._searches: Final = searches
+        self._created: Final = created
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        yield f"data: {json.dumps(_CREATED_TOOL_RESPONSE_EVENT)}\n\n".encode()
+        yield f"data: {json.dumps(self._created)}\n\n".encode()
         for output_index, search in enumerate(self._searches):
             added: Final = {"type": "web_search_call", "id": search["id"], "status": "in_progress"}
             for event in (
@@ -1562,6 +1565,108 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
         return tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch))
 
     assert asyncio.run(_disconnect_after_the_search_blocks()) == ("ws_0abc", "ws_0def")
+
+
+# Shape of OpenAI's response.created for a gpt-5-mini web search, observed live 2026-12-10, reports zero searches
+_OPENAI_SEARCH_RESPONSE_CREATED: Final[Mapping[str, object]] = {
+    "type": "response.created",
+    "sequence_number": 0,
+    "response": {
+        "id": "resp_search",
+        "object": "response",
+        "created_at": 1700000000.0,
+        "model": "gpt-5-mini",
+        "status": "in_progress",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "tool_usage": {"web_search": {"num_requests": 0}},
+    },
+}
+
+
+def _search_that_ended(call_id: str, status: Literal["completed", "failed"]) -> Mapping[str, object]:
+    return {"type": "web_search_call", "id": call_id, "status": status, "action": {"type": "search", "query": call_id}}
+
+
+def _bill_on_disconnect_after(searches: tuple[Mapping[str, object], ...]) -> float | None:
+    async def _disconnect_after_the_search_blocks() -> float | None:
+        logging_obj: Final = LitellmLogging(
+            model="gpt-5-mini",
+            messages=[{"role": "user", "content": "what is the latest Python release?"}],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="search-bill-test",
+            function_id="search-bill-test",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-5-mini", optional_params={"stream": True}, litellm_params={"custom_llm_provider": "openai"}
+        )
+        upstream: Final = ResponsesAPIStreamingIterator(
+            response=httpx.Response(
+                200, stream=_SearchesThenHangingProviderStream(searches, created=_OPENAI_SEARCH_RESPONSE_CREATED)
+            ),
+            model="gpt-5-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-5-mini", "input": "what is the latest Python release?"},
+            custom_llm_provider="openai",
+        )
+        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+        await _read_until_blocks_close(sse, 2 * len(searches))
+        partial: Final = sse.partial_response_on_disconnect()
+        await sse.aclose()
+        return partial.response.usage.cost if partial is not None and partial.response.usage else None
+
+    return asyncio.run(_disconnect_after_the_search_blocks())
+
+
+def test_a_disconnect_after_the_search_blocks_bills_one_search_fee_per_search_that_ran() -> None:
+    one: Final = _bill_on_disconnect_after((_search_that_ended("ws_1", "completed"),))
+    two: Final = _bill_on_disconnect_after(
+        (_search_that_ended("ws_1", "completed"), _search_that_ended("ws_2", "completed"))
+    )
+    three: Final = _bill_on_disconnect_after(
+        (
+            _search_that_ended("ws_1", "completed"),
+            _search_that_ended("ws_2", "completed"),
+            _search_that_ended("ws_3", "completed"),
+        )
+    )
+    one_and_a_failed: Final = _bill_on_disconnect_after(
+        (_search_that_ended("ws_1", "completed"), _search_that_ended("ws_2", "failed"))
+    )
+
+    assert one is not None and two is not None and three is not None
+    assert two > one
+    assert three - two == pytest.approx(two - one)
+    assert one_and_a_failed == pytest.approx(one)
+
+
+def test_searches_from_the_mcp_tool_loop_stream_as_search_blocks_and_are_billed_on_disconnect() -> None:
+    searches: Final = (_search_that_ended("ws_1", "completed"), _search_that_ended("ws_2", "completed"))
+
+    async def _disconnect_after_the_search_blocks() -> tuple[str, ...] | None:
+        provider_stream: Final = ResponsesAPIStreamingIterator(
+            response=httpx.Response(200, stream=_SearchesThenHangingProviderStream(searches)),
+            model="gpt-5.4-nano",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+            request_data={"model": "gpt-5.4-nano", "input": "what is the latest Python release?"},
+            custom_llm_provider="openai",
+        )
+        upstream: Final = MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
+        sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+        await _read_until_blocks_close(sse, 2 * len(searches))
+        partial: Final = provider_stream.partial_response_on_disconnect()
+        await provider_stream.aclose()
+        if partial is None:
+            return None
+        return tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch))
+
+    assert asyncio.run(_disconnect_after_the_search_blocks()) == ("ws_1", "ws_2")
 
 
 class _ProviderStreamThatHangsAfterAWholeReasoningItem(httpx.AsyncByteStream):
