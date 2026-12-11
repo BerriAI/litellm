@@ -12049,7 +12049,10 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
 @pytest.mark.asyncio
 async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secret_manager_without_env(
     monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: object,
 ) -> None:
+    import base64
+
     from fastapi.responses import RedirectResponse
     from fastapi.testclient import TestClient
 
@@ -12065,10 +12068,20 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
         def __init__(self, values: dict[str, str]) -> None:
             self._values = values
 
-        def sync_read_secret(self, secret_name: str, optional_params=None, timeout=None) -> str | None:
+        def sync_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
             return self._values.get(secret_name)
 
-        async def async_read_secret(self, secret_name: str, optional_params=None, timeout=None) -> str | None:
+        async def async_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
             return self._values.get(secret_name)
 
     sm_secret: Final = "sm-unit-ms-secret-value"
@@ -12092,36 +12105,54 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
             assert sm_secret not in readiness.text
             assert "MICROSOFT_CLIENT_SECRET" not in os.environ
 
-            with patch(  # test-quality-ok: stubs upstream IdP authorization redirect boundary
-                "fastapi_sso.sso.microsoft.MicrosoftSSO.get_login_redirect",
-                autospec=True,
-                return_value=RedirectResponse(url="https://idp.example/authorize"),
-            ) as idp_redirect:
-                await SSOAuthenticationHandler.get_sso_login_redirect(
-                    redirect_url="http://localhost:4000/sso/callback",
-                    microsoft_client_id="ms-cid",
-                )
-            provider: Final = idp_redirect.await_args.args[0]
-            assert provider.client_secret == sm_secret
+            redirect: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+                redirect_url="http://localhost:4000/sso/callback",
+                microsoft_client_id="ms-cid",
+            )
+            assert isinstance(redirect, RedirectResponse)
+            assert "login.microsoftonline.com/ms-tenant" in redirect.headers["location"]
             assert "MICROSOFT_CLIENT_SECRET" not in os.environ
 
-            callback_request: Final = MagicMock()
-            seen_cb_secrets: list[str] = []
+            seen_token_secrets: list[str] = []
 
-            async def _fake_verify_and_process(self_sso: object, **kwargs: object) -> dict[str, object]:
-                seen_cb_secrets.append(str(getattr(self_sso, "client_secret", "")))
-                return {"id": "oid-1", "mail": "user@example.com", "displayName": "User"}
+            def _token_handler(request: httpx.Request) -> httpx.Response:
+                auth_header = request.headers.get("authorization", "")
+                if auth_header.startswith("Basic "):
+                    decoded = base64.b64decode(auth_header.split(" ", 1)[1]).decode("utf-8")
+                    _, _, secret_part = decoded.partition(":")
+                    seen_token_secrets.append(secret_part)
+                return httpx.Response(200, json={"access_token": "graph-access-token", "token_type": "Bearer"})
 
-            with patch(  # test-quality-ok: stubs upstream IdP token/userinfo boundary
-                "litellm.proxy.management_endpoints.sso.custom_microsoft_sso.CustomMicrosoftSSO.verify_and_process",
-                new=_fake_verify_and_process,
-            ):
+            callback_request: Final = Request(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/sso/callback",
+                    "query_string": b"code=test-code&state=test-state",
+                    "headers": [],
+                    "scheme": "http",
+                    "server": ("localhost", 4000),
+                }
+            )
+            with respx.mock:
+                respx.post("https://login.microsoftonline.com/ms-tenant/oauth2/v2.0/token").mock(
+                    side_effect=_token_handler
+                )
+                respx.get("https://graph.microsoft.com/v1.0/me").mock(
+                    return_value=httpx.Response(
+                        200,
+                        json={"id": "oid-1", "mail": "user@example.com", "displayName": "User"},
+                    )
+                )
+                respx.get("https://graph.microsoft.com/v1.0/me/memberOf").mock(
+                    return_value=httpx.Response(200, json={"value": []})
+                )
                 openid, _ = await MicrosoftSSOHandler.get_microsoft_callback_response(
                     request=callback_request,
                     microsoft_client_id="ms-cid",
                     redirect_url="http://localhost:4000/sso/callback",
                 )
-            assert seen_cb_secrets == [sm_secret]
+            assert seen_token_secrets == [sm_secret]
             assert openid.email == "user@example.com"
             assert "MICROSOFT_CLIENT_SECRET" not in os.environ
 

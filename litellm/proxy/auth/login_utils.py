@@ -272,7 +272,9 @@ async def authenticate_user(
     client id is present, so an incomplete SSO setup can never disable the
     only working login path.
     """
-    if general_settings.get("disable_password_login_when_sso_enabled") is True and is_sso_provider_fully_configured():
+    if general_settings.get("disable_password_login_when_sso_enabled") is True and await asyncio.to_thread(
+        is_sso_provider_fully_configured
+    ):
         raise ProxyException(
             message=(
                 "Username/password login is disabled because SSO is configured "

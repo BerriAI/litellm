@@ -806,10 +806,20 @@ def test_microsoft_sso_client_config_reads_secret_from_secret_manager_and_falls_
         def __init__(self, values: dict[str, str]) -> None:
             self._values = values
 
-        def sync_read_secret(self, secret_name: str, optional_params=None, timeout=None) -> str | None:
+        def sync_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
             return self._values.get(secret_name)
 
-        async def async_read_secret(self, secret_name: str, optional_params=None, timeout=None) -> str | None:
+        async def async_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
             return self._values.get(secret_name)
 
     store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}

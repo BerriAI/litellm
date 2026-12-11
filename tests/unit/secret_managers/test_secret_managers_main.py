@@ -19,6 +19,7 @@ from litellm._logging import redact_internal_details_from_client_message
 from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.secret_managers.main import (
     _cached_azure_oidc_token_provider,
+    async_get_secret_str_with_env_fallback,
     get_secret,
     get_secret_str_with_env_fallback,
     normalize_nonempty_secret_str,
@@ -631,3 +632,54 @@ def test_get_secret_str_with_env_fallback_falls_back_to_env_when_manager_misses_
 
     monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") is None
+
+
+@pytest.mark.asyncio
+async def test_async_get_secret_str_with_env_fallback_runs_manager_read_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_threads: list[int] = []
+
+    class _ThreadRecordingSecretManager(CustomSecretManager):
+        def __init__(self, values: dict[str, str]) -> None:
+            self._values = values
+
+        def sync_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
+            seen_threads.append(threading.get_ident())
+            return self._values.get(secret_name)
+
+        async def async_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
+            return self._values.get(secret_name)
+
+    store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-async-ms-value"}
+    monkeypatch.setattr(litellm, "secret_manager_client", _ThreadRecordingSecretManager(store))
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+
+    loop_thread_id = threading.get_ident()
+    resolved = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
+    assert resolved == "sm-async-ms-value"
+    assert seen_threads and seen_threads[0] != loop_thread_id
+    assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    store.clear()
+    fallback = await async_get_secret_str_with_env_fallback(
+        "MICROSOFT_CLIENT_SECRET",
+        env={"MICROSOFT_CLIENT_SECRET": "env-async-fallback"},
+    )
+    assert fallback == "env-async-fallback"

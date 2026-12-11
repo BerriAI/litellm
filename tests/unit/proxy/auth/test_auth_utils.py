@@ -5658,7 +5658,9 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
         assert is_sso_provider_fully_configured() is True
 
-    def test_microsoft_ready_reads_secret_from_secret_manager_without_env(self, monkeypatch):
+    def test_microsoft_ready_reads_secret_from_secret_manager_without_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         import os
 
         import litellm
@@ -5667,13 +5669,23 @@ class TestIsSsoProviderFullyConfigured:
         from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
         class _MapSecretManager(CustomSecretManager):
-            def __init__(self, values: dict[str, str]):
+            def __init__(self, values: dict[str, str]) -> None:
                 self._values = values
 
-            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
                 return self._values.get(secret_name)
 
-            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
                 return self._values.get(secret_name)
 
         monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
@@ -5694,17 +5706,29 @@ class TestIsSsoProviderFullyConfigured:
         assert is_sso_provider_fully_configured() is True
         assert "MICROSOFT_CLIENT_SECRET" not in os.environ
 
-    def test_microsoft_ready_falls_back_to_env_when_secret_manager_misses(self, monkeypatch):
+    def test_microsoft_ready_falls_back_to_env_when_secret_manager_misses(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         import litellm
         from litellm.integrations.custom_secret_manager import CustomSecretManager
         from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
         from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
         class _EmptySecretManager(CustomSecretManager):
-            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
                 return None
 
-            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
                 return None
 
         monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")

@@ -2234,7 +2234,7 @@ async def _get_health_readiness_details(
         log_level_name: Final = logging.getLevelName(verbose_logger.getEffectiveLevel())
         is_detailed_debug: Final = verbose_logger.isEnabledFor(logging.DEBUG)
         show_no_redis_warning: Final = await _show_no_redis_warning()
-        show_env_credential_login_warning: Final = env_credential_login_enabled()
+        show_env_credential_login_warning: Final = await asyncio.to_thread(env_credential_login_enabled)
 
         # check DB
         if database is not None:

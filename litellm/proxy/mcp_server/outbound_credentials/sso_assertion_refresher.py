@@ -42,6 +42,7 @@ recorded. On the refusal path, the loser pays for one retry before that challeng
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -316,7 +317,7 @@ class SSOAssertionRefresher:
                 user_id,
             )
             return Error(RefreshFailure.of_rejected("no refresh token was captured at sign-in"))
-        config: Final = self._client_config()
+        config: Final = await asyncio.to_thread(self._client_config)
         if config is None:
             verbose_proxy_logger.warning(
                 "ID-JAG: the stored IdP identity assertion for user_id=%s has expired and cannot be renewed "

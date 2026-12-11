@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import base64
 import os
 import time
@@ -215,6 +216,18 @@ def get_secret_str_with_env_fallback(
         secret: Final = _read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
         if isinstance(secret, str) and secret:
             return secret
+    return env_map.get(env_key)
+
+
+async def async_get_secret_str_with_env_fallback(
+    secret_name: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Async counterpart to ``get_secret_str_with_env_fallback`` that runs manager reads off the event loop."""
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        return await asyncio.to_thread(get_secret_str_with_env_fallback, secret_name, env_map)
     return env_map.get(env_key)
 
 
