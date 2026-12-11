@@ -733,6 +733,7 @@ openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+blockrun_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
@@ -918,6 +919,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "kyma": kyma_models,
             "streamlake": streamlake_models,
             "resetdata": resetdata_models,
+            "blockrun": blockrun_models,
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
@@ -1256,6 +1258,7 @@ def _known_models() -> frozenset[str]:
         | kyma_models
         | streamlake_models
         | resetdata_models
+        | blockrun_models
         | wally_models
         | huawei_maas_models
         | lyceum_models
@@ -1399,6 +1402,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "kyma": kyma_models,
         "streamlake": streamlake_models,
         "resetdata": resetdata_models,
+        "blockrun": blockrun_models,
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
