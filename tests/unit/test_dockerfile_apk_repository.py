@@ -18,14 +18,16 @@ DOCKERFILE_PATH = os.path.join(
     os.path.dirname(__file__),
     "..",
     "..",
-    "Dockerfile",
+    "litellm/deploy/docker/Dockerfile",
 )
 
 
 def _runtime_stage(dockerfile_text: str) -> str:
-    """Return the contents of the final `FROM ... AS runtime` build stage."""
-    match = re.search(r"^FROM .*\bAS runtime\b(.*)\Z", dockerfile_text, re.MULTILINE | re.DOTALL)
-    assert match, "Dockerfile has no `FROM ... AS runtime` stage"
+    """Return the contents of the standard image's `FROM ... AS runtime-os-standard` build stage."""
+    match = re.search(
+        r"^FROM [^\n]*\bAS runtime-os-standard\n(.*?)(?=^FROM |\Z)", dockerfile_text, re.MULTILINE | re.DOTALL
+    )
+    assert match, "Dockerfile has no `FROM ... AS runtime-os-standard` stage"
     return match.group(1)
 
 

@@ -6,14 +6,17 @@ from types import MappingProxyType
 from typing import Final
 
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace import ReadableSpan, SpanLimits
-from opentelemetry.sdk.trace import Span as SdkSpan
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import Link, Span, Tracer
 from opentelemetry.trace.status import Status, StatusCode
 
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.mappers.base import AttributeMapper, AttrValue, SpanData
-from litellm.integrations.otel.mappers.langfuse import LANGFUSE_REQUEST_METADATA_ATTRIBUTES, LangfuseMapper
+from litellm.integrations.otel.mappers.langfuse import (
+    LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
+    LangfuseMapper,
+    masked_observations,
+)
 from litellm.integrations.otel.mappers.openinference import fit_indexed_messages
 from litellm.integrations.otel.model.config import ExporterOwner, OpenTelemetryV2Config
 from litellm.integrations.otel.model.payloads import (
@@ -34,9 +37,9 @@ from litellm.integrations.otel.model.spans import (
     mcp_tool_call_span_name,
     service_span_name,
 )
-from litellm.integrations.otel.plumbing.context import destination_backends
+from litellm.integrations.otel.plumbing.context import destination_backends, ending_with_masked_observations
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
-from litellm.integrations.otel.plumbing.providers import to_otel_span_kind
+from litellm.integrations.otel.plumbing.providers import span_limits, to_otel_span_kind
 
 # Roles emit() knows how to name and emit. PROXY_REQUEST and the management
 # routes are SERVER spans owned by the mounted FastAPI instrumentor, so they
@@ -88,9 +91,7 @@ def error_attributes(error: SpanError) -> Mapping[str, AttrValue]:
 
 def span_attribute_limit(span: Span) -> int | None:
     """The attribute count limit ``span`` was built with, ``None`` when unbounded."""
-    if not isinstance(span, SdkSpan):
-        return SpanLimits().max_span_attributes
-    return span._limits.max_span_attributes  # pyright: ignore[reportPrivateUsage]  # SDK has no public getter
+    return span_limits(span).max_span_attributes
 
 
 def _carried_keys(
@@ -238,6 +239,7 @@ class SpanEmitter:
         end_time_ns: int | None = None,
         tracer: Tracer | None = None,
         links: Sequence[Link] | None = None,
+        attempt_key: str | None = None,
     ) -> Span | None:
         """Emit one complete span: dedup, start, map attributes, status, end.
 
@@ -254,7 +256,7 @@ class SpanEmitter:
             if isinstance(data, (LLMCallSpanData, MCPToolCallSpanData, MCPListToolsSpanData))
             else None
         )
-        if self._seen(dedup_key, role):
+        if self._seen(attempt_key or dedup_key, role):
             return None
         span: Final = self.start_span(
             role,
@@ -339,4 +341,5 @@ class SpanEmitter:
         # forcing OK — that matches the FastAPI server span and avoids implying a
         # span-level health signal litellm doesn't actually evaluate. Only a
         # genuine error sets a status.
-        span.end(end_time=end_time_ns)
+        with ending_with_masked_observations(masked_observations(mapped)):
+            span.end(end_time=end_time_ns)

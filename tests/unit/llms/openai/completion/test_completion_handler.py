@@ -131,6 +131,29 @@ def test_streaming_completion_surfaces_the_status_and_headers_of_a_rejected_requ
     _assert_carries_the_upstream_rejection(rejected.value)
 
 
+@pytest.mark.parametrize("stream", (False, True))
+@respx.mock
+def test_completion_rejection_names_the_param_and_plain_message_the_provider_sent(stream: bool) -> None:
+    respx.post("https://api.openai.com/v1/completions").mock(
+        return_value=Response(
+            400,
+            json={
+                "error": {
+                    "message": "max_tokens must be at least 1",
+                    "type": "invalid_request_error",
+                    "param": "max_tokens",
+                }
+            },
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        list(text_completion(model="gpt-3.5-turbo-instruct", prompt="hello", stream=stream))
+
+    assert rejected.value.param == "max_tokens"
+    assert rejected.value.message == "litellm.BadRequestError: Text-completion-openaiException - max_tokens must be at least 1"
+
+
 @respx.mock
 async def test_acompletion_surfaces_the_status_and_headers_of_a_rejected_request(
     rejected_completions_endpoint, monkeypatch
@@ -383,3 +406,95 @@ def test_text_completion_stream_forwards_stream_options_and_usage(monkeypatch):
     assert json.loads(route.calls[0].request.content)["stream_options"] == {
         "include_usage": True
     }
+
+
+_TOOLS: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+_COMPLETION: Final = {
+    "id": "cmpl-1",
+    "object": "text_completion",
+    "created": 1,
+    "model": "served",
+    "choices": [{"index": 0, "text": "Paris", "finish_reason": "stop", "logprobs": None}],
+    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+}
+
+
+@pytest.mark.parametrize("model", ("hosted_vllm/served", "together_ai/served", "text-completion-openai/served"))
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("response_format", {"type": "json_object"}),
+        ("tools", _TOOLS),
+        ("tool_choice", "auto"),
+        ("functions", [{"name": "lookup", "parameters": {"type": "object"}}]),
+        ("function_call", "auto"),
+        ("top_logprobs", 2),
+    ),
+)
+@respx.mock
+def test_text_completion_sends_a_field_the_sdk_has_no_keyword_for_in_the_body(
+    model: str, field: str, value: object
+) -> None:
+    route: Final = respx.post("http://provider.test/v1/completions").mock(return_value=Response(200, json=_COMPLETION))
+
+    response: Final = text_completion(
+        model=model,
+        api_base="http://provider.test/v1",
+        api_key="sk-test",
+        prompt="The capital of France is",
+        max_tokens=4,
+        **{field: value},
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body[field] == value
+    assert (body["prompt"], body["max_tokens"]) == ("The capital of France is", 4)
+    assert response.choices[0].text == "Paris"
+
+
+@respx.mock
+async def test_async_text_completion_keeps_the_callers_extra_body_next_to_a_body_only_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx.post("http://provider.test/v1/completions").mock(return_value=Response(200, json=_COMPLETION))
+
+    await atext_completion(
+        model="hosted_vllm/served",
+        api_base="http://provider.test/v1",
+        api_key="sk-test",
+        prompt="The capital of France is",
+        response_format={"type": "json_object"},
+        extra_body={"min_tokens": 1},
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert (body["response_format"], body["min_tokens"]) == ({"type": "json_object"}, 1)
+
+
+@respx.mock
+def test_text_completion_stream_sends_a_body_only_field_and_still_streams() -> None:
+    route: Final = respx.post("http://provider.test/v1/completions").mock(
+        return_value=Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                'data: {"id":"cmpl-1","object":"text_completion","created":1,"model":"served",'
+                '"choices":[{"index":0,"text":"Paris","finish_reason":"stop","logprobs":null}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+    )
+
+    stream: Final = text_completion(
+        model="hosted_vllm/served",
+        api_base="http://provider.test/v1",
+        api_key="sk-test",
+        prompt="The capital of France is",
+        response_format={"type": "json_object"},
+        stream=True,
+    )
+
+    assert "".join(chunk.choices[0].text or "" for chunk in stream) == "Paris"
+    body: Final = json.loads(route.calls.last.request.content)
+    assert (body["response_format"], body["stream"]) == ({"type": "json_object"}, True)

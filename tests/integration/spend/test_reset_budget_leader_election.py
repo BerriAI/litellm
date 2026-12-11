@@ -121,6 +121,17 @@ def _blocked_reset_updates(table: str) -> int:
     return int(str(rows[0]["blocked"]))
 
 
+def _reset_committed(table: str, column: str, identity: str) -> bool:
+    with psycopg.connect(os.environ["DATABASE_URL"]) as observer:
+        row: Final = observer.execute(
+            sql.SQL("SELECT budget_reset_at > now() FROM {} WHERE {} = %s").format(
+                sql.Identifier(table), sql.Identifier(column)
+            ),
+            (identity,),
+        ).fetchone()
+    return row is not None and row[0] is True
+
+
 @pytest.mark.parametrize("entity", ("key", "user", "team"))
 @pytest.mark.parametrize(
     ("workers", "spend", "increment", "rollover", "reset_timezone"),
@@ -213,6 +224,9 @@ def test_scheduled_reset_preserves_new_spend_and_never_leaves_roundoff(
                     )
                     gate.commit()
                     eventually(lambda: _blocked_reset_updates(table), lambda count: count == 0, seconds=30)
+                    eventually(
+                        lambda: _reset_committed(table, column, identity), lambda committed: committed, seconds=30
+                    )
                     with psycopg.connect(os.environ["DATABASE_URL"]) as observer:
                         result: Final = observer.execute(
                             sql.SQL(
@@ -266,7 +280,15 @@ def test_stale_zero_reset_cannot_erase_another_workers_rollover(gateway: Gateway
                 for spend_after_reset in (carry, 0.0):
                     async with spend_reset_unit_of_work(client.batch_) as writes:
                         writer: Final = {"key": writes.keys, "user": writes.users, "team": writes.teams}[entity]
-                        writer.queue_spend_reset(identity, next_reset, 40.0, previous_reset, spend_after_reset)
+                        writer.queue_spend_reset(
+                            identity,
+                            next_reset,
+                            40.0,
+                            previous_reset,
+                            spend_after_reset,
+                            expected_max_budget=40.0,
+                            expected_budget_duration="1d",
+                        )
                     assert read_rows(
                         sql.SQL("SELECT spend FROM {} WHERE {} = %s")
                         .format(sql.Identifier(table), sql.Identifier(column))
@@ -283,6 +305,75 @@ def test_stale_zero_reset_cannot_erase_another_workers_rollover(gateway: Gateway
         response: Final = gateway.request("GET", f"/{entity}/info?{parameter}={identity}")
         assert response.status_code == 200, response.text
         assert response.json()[info]["spend"] == pytest.approx(carry, rel=1e-14, abs=0.0)
+
+
+@pytest.mark.parametrize("entity", ("key", "user", "team"))
+@pytest.mark.parametrize(
+    ("edited_column", "edited_value", "stored_max_budget", "read_max_budget", "expected_spend"),
+    (
+        ("max_budget", 30.0, 50.0, 50.0, 40.0),
+        ("budget_duration", "7d", 50.0, 50.0, 40.0),
+        (None, None, 0.1 + 0.2, 0.3, 0.0),
+    ),
+)
+def test_reset_read_before_a_budget_edit_leaves_spend_for_the_next_sweep(
+    gateway: Gateway,
+    entity: str,
+    edited_column: str | None,
+    edited_value: float | str | None,
+    stored_max_budget: float,
+    read_max_budget: float,
+    expected_spend: float,
+) -> None:
+    previous_reset: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    next_reset: Final = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+    with gateway.scenario() as scenario:
+        identity: Final = (
+            sha256(scenario.key(max_budget=50.0, budget_duration="1d").encode()).hexdigest()
+            if entity == "key"
+            else scenario.user(max_budget=50.0, budget_duration="1d")
+            if entity == "user"
+            else scenario.team(max_budget=50.0, budget_duration="1d")
+        )
+        table, column = {
+            "key": ("LiteLLM_VerificationToken", "token"),
+            "user": ("LiteLLM_UserTable", "user_id"),
+            "team": ("LiteLLM_TeamTable", "team_id"),
+        }[entity]
+        with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
+            connection.execute(
+                sql.SQL("UPDATE {} SET spend = 40, max_budget = %s, budget_reset_at = %s WHERE {} = %s").format(
+                    sql.Identifier(table), sql.Identifier(column)
+                ),
+                (stored_max_budget, previous_reset, identity),
+            )
+            if edited_column is not None:
+                connection.execute(
+                    sql.SQL("UPDATE {} SET {} = %s WHERE {} = %s").format(
+                        sql.Identifier(table), sql.Identifier(edited_column), sql.Identifier(column)
+                    ),
+                    (edited_value, identity),
+                )
+
+        async def reset_with_the_budget_read_before_the_edit() -> None:
+            async with Prisma() as client:
+                async with spend_reset_unit_of_work(client.batch_) as writes:
+                    {"key": writes.keys, "user": writes.users, "team": writes.teams}[entity].queue_spend_reset(
+                        identity,
+                        next_reset,
+                        40.0,
+                        previous_reset,
+                        expected_max_budget=read_max_budget,
+                        expected_budget_duration="1d",
+                    )
+
+        asyncio.run(reset_with_the_budget_read_before_the_edit())
+        assert read_rows(
+            sql.SQL("SELECT spend, budget_reset_at < now() AS still_due FROM {} WHERE {} = %s")
+            .format(sql.Identifier(table), sql.Identifier(column))
+            .as_string(),
+            (identity,),
+        ) == [{"spend": expected_spend, "still_due": expected_spend > 0}]
 
 
 @pytest.mark.parametrize("entity", ("user", "team"))
@@ -310,7 +401,7 @@ def test_reset_starts_the_window_of_a_row_that_never_had_a_reset_time(gateway: G
             async with Prisma() as client:
                 async with spend_reset_unit_of_work(client.batch_) as writes:
                     (writes.users if entity == "user" else writes.teams).queue_spend_reset(
-                        identity, next_reset, 40.0, None
+                        identity, next_reset, 40.0, None, expected_max_budget=100.0, expected_budget_duration="1d"
                     )
 
         asyncio.run(reset())
@@ -352,7 +443,13 @@ def test_reset_after_a_manual_spend_reset_never_goes_negative(
             async with Prisma() as client:
                 async with spend_reset_unit_of_work(client.batch_) as writes:
                     {"key": writes.keys, "user": writes.users, "team": writes.teams}[entity].queue_spend_reset(
-                        identity, next_reset, spend_decrement, previous_reset, spend_after_reset
+                        identity,
+                        next_reset,
+                        spend_decrement,
+                        previous_reset,
+                        spend_after_reset,
+                        expected_max_budget=100.0,
+                        expected_budget_duration="1d",
                     )
 
         asyncio.run(reset_with_the_spend_read_before_the_manual_reset())

@@ -2,7 +2,7 @@ import math
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -45,19 +45,29 @@ _ALLOWED_ASPECT_RATIOS: Final[frozenset[str]] = frozenset({"auto", "16:9", "9:16
 class _ModelProfile:
     resolutions: frozenset[str]
     resolution_tiers: tuple[tuple[int, str], ...]
-    default_resolution: str
+    default_resolution: str | None
     integer_duration: bool
     reference_key: str
     reference_as_list: bool
+    default_duration: str | None = None
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"480p", "720p", "1080p", "4k"}),
     resolution_tiers=((480, "480p"), (720, "720p"), (1080, "1080p"), (sys.maxsize, "4k")),
+    default_resolution=None,
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+)
+_PIXVERSE_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"360p", "540p", "720p", "1080p"}),
+    resolution_tiers=((360, "360p"), (540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
     default_resolution="720p",
     integer_duration=False,
     reference_key="image_url",
     reference_as_list=False,
+    default_duration="5",  # https://fal.ai/models/pixverse/v6/text-to-video/api (2026-11-13)
 )
 _H3_PROFILE: Final[_ModelProfile] = _ModelProfile(
     resolutions=frozenset({"480P", "768P", "2K", "4K"}),
@@ -67,6 +77,33 @@ _H3_PROFILE: Final[_ModelProfile] = _ModelProfile(
     reference_key="reference_image_urls",
     reference_as_list=True,
 )
+_H3_MAX_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"480P", "768P", "1080P"}),
+    resolution_tiers=((480, "480P"), (768, "768P"), (sys.maxsize, "1080P")),
+    default_resolution=None,
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+)
+_H3_MAX_TURBO_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
+    _H3_MAX_PROFILE,
+    reference_key="reference_image_urls",
+    reference_as_list=True,
+)
+_LUMA_RAY_PROFILE: Final[_ModelProfile] = _ModelProfile(
+    resolutions=frozenset({"540p", "720p", "1080p"}),
+    resolution_tiers=((540, "540p"), (720, "720p"), (sys.maxsize, "1080p")),
+    default_resolution="540p",
+    integer_duration=False,
+    reference_key="image_url",
+    reference_as_list=False,
+)
+_SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
+    _SEEDANCE_PROFILE,
+    reference_key="image_urls",
+    reference_as_list=True,
+)
+_COST_MAP_RESOLUTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({"1440p": "2k", "2160p": "4k"})
 _QUEUE_NAMESPACES: Final[frozenset[str]] = frozenset(("workflows", "comfy"))
 _STATUS_MAP: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -101,7 +138,26 @@ def _duration_value(value: object) -> str | None:
 
 
 def _profile_for_model(model: str) -> _ModelProfile:
-    return _H3_PROFILE if model.startswith("minimax/h3/") else _SEEDANCE_PROFILE
+    if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
+        return _PIXVERSE_PROFILE
+    if model.startswith("minimax/h3/"):
+        return _H3_PROFILE
+    if model == "minimax/h3-max-turbo/reference-to-video":
+        return _H3_MAX_TURBO_REFERENCE_PROFILE
+    if model.startswith("minimax/h3-max"):
+        return _H3_MAX_PROFILE
+    if model.startswith("luma/agent/ray/"):
+        return _LUMA_RAY_PROFILE
+    takes_reference_list: Final = model.startswith(("bytedance/seedance-", "blackforestlabs/flux-3.1/")) and (
+        model.endswith("/reference-to-video")
+    )
+    return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
+def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
+    if not isinstance(resolution, str):
+        return profile.default_resolution
+    return _COST_MAP_RESOLUTION_LABELS.get(resolution.lower(), resolution)
 
 
 def _resolution_for_short_side(short_side: int, profile: _ModelProfile) -> str:
@@ -328,8 +384,8 @@ class FalAIVideoConfig(BaseVideoConfig):
         )
         duration_params: Final[Mapping[str, object]] = (
             MappingProxyType({})
-            if "seconds" not in video_create_optional_params
-            else self._duration_params(video_create_optional_params["seconds"], profile)
+            if "seconds" not in video_create_optional_params and profile.default_duration is None
+            else self._duration_params(video_create_optional_params.get("seconds", profile.default_duration), profile)
         )
         size_params: Final[Mapping[str, str]] = (
             _size_params(video_create_optional_params["size"], profile)
@@ -428,10 +484,7 @@ class FalAIVideoConfig(BaseVideoConfig):
             key: value
             for key, value in (
                 ("duration_seconds", duration),
-                (
-                    "video_resolution",
-                    resolution if isinstance(resolution, str) else profile.default_resolution,
-                ),
+                ("video_resolution", _billed_resolution(resolution, profile)),
             )
             if value is not None
         }
