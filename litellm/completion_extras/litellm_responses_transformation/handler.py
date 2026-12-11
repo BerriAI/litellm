@@ -5,7 +5,6 @@ Handler for transforming /chat/completions api requests to litellm.responses req
 from collections.abc import AsyncIterable, Coroutine, Iterable, Mapping
 from typing import (
     TYPE_CHECKING,
-    Any,
     Final,
     Union,
     cast,  # noqa: TID251  # optional_params reaches the bridge as an untyped dict
@@ -55,10 +54,12 @@ class ResponsesToCompletionBridgeHandler:
         return bool(stream)
 
     @staticmethod
-    def _is_preformatted_cached_chat_stream(result: object) -> bool:
+    def _preformatted_cached_chat_stream(result: object) -> "CustomStreamWrapper | None":
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
-        return isinstance(result, CustomStreamWrapper) and result.custom_llm_provider == "cached_response"
+        if isinstance(result, CustomStreamWrapper) and result.custom_llm_provider == "cached_response":
+            return result
+        return None
 
     @staticmethod
     def _coerce_response_object(
@@ -265,8 +266,9 @@ class ResponsesToCompletionBridgeHandler:
                 json_mode=json_mode,
             )
         else:
-            if self._is_preformatted_cached_chat_stream(result):
-                return self._apply_post_stream_processing(result, model, custom_llm_provider)
+            cached_stream: Final = self._preformatted_cached_chat_stream(result)
+            if cached_stream is not None:
+                return cached_stream
             from .transformation import is_structured_output_request, replays_responses_history
 
             completion_stream: Final = self.transformation_handler.get_model_response_iterator(
@@ -285,7 +287,7 @@ class ResponsesToCompletionBridgeHandler:
                 custom_llm_provider=custom_llm_provider,
                 logging_obj=logging_obj,
             )
-            return self._apply_post_stream_processing(streamwrapper, model, custom_llm_provider)
+            return streamwrapper
 
     async def acompletion(self, *args: object, **kwargs: object) -> Union["ModelResponse", "CustomStreamWrapper"]:
         from litellm import aresponses
@@ -386,8 +388,9 @@ class ResponsesToCompletionBridgeHandler:
                 json_mode=json_mode,
             )
         else:
-            if self._is_preformatted_cached_chat_stream(result):
-                return self._apply_post_stream_processing(result, model, custom_llm_provider)
+            cached_stream: Final = self._preformatted_cached_chat_stream(result)
+            if cached_stream is not None:
+                return cached_stream
             from .transformation import is_structured_output_request, replays_responses_history
 
             completion_stream: Final = self.transformation_handler.get_model_response_iterator(
@@ -406,7 +409,7 @@ class ResponsesToCompletionBridgeHandler:
                 custom_llm_provider=custom_llm_provider,
                 logging_obj=logging_obj,
             )
-            return self._apply_post_stream_processing(streamwrapper, model, custom_llm_provider)
+            return streamwrapper
 
     def _completed_response_as_stream(
         self,
@@ -431,28 +434,7 @@ class ResponsesToCompletionBridgeHandler:
                 else None
             ),
         )
-        return self._apply_post_stream_processing(streamwrapper, model, custom_llm_provider)
-
-    @staticmethod
-    def _apply_post_stream_processing(
-        stream: "CustomStreamWrapper",
-        model: str,
-        custom_llm_provider: str,
-    ) -> Any:
-        """Apply provider-specific post-stream processing if available."""
-        from litellm.types.utils import LlmProviders
-        from litellm.utils import ProviderConfigManager
-
-        try:
-            provider_config: Final = ProviderConfigManager.get_provider_chat_config(
-                model=model, provider=LlmProviders(custom_llm_provider)
-            )
-        except (ValueError, KeyError):
-            return stream
-
-        if provider_config is not None:
-            return provider_config.post_stream_processing(stream)
-        return stream
+        return streamwrapper
 
 
 responses_api_bridge: Final = ResponsesToCompletionBridgeHandler()

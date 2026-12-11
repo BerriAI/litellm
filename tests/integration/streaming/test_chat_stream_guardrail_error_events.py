@@ -4,6 +4,7 @@ import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
@@ -11,6 +12,7 @@ import httpx
 import openai
 import pytest
 import yaml
+from integration._support import codex_vendor as cv
 from integration._support.client import JSON_OBJECT, Gateway, eventually, list_value, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import OwnedProxy, WorkerHealthcheck, graceful_stop_seconds, owned_proxy_process
@@ -27,15 +29,20 @@ pytestmark: Final = [
 ]
 
 _MODEL: Final = "stream-error-events"
+_CHATGPT_MODEL: Final = "stream-error-events-chatgpt"
+_INPUT_COST: Final = 0.001
+_OUTPUT_COST: Final = 0.002
 _FILTER: Final = "keeper-filter"
 _SPAN_POST: Final = "span-post-call"
 _SPAN_PRE: Final = "span-pre-call"
 _BUFFERED: Final = "buffered-post-call"
 _RAISING: Final = "raising-post-call"
+_FINISH_FRAME: Final = "finish-frame-post-call"
 _REPLACE: Final = "replace-client-error"
 _REPLACEMENT_MESSAGE: Final = "Request blocked by policy"
 _CRASH_MESSAGE: Final = "Guardrail service crashed while scanning"
 _RAISED_BLOCK: Final = "Raised block: policy"
+_FINISH_BLOCK: Final = "Finish frame block: policy"
 _SPAN: Final = "spanword"
 _LEAD: Final = "The lighthouse on the northern cliff has guided ships for two hundred years, and "
 _TEXTS: Final[Mapping[str, tuple[str, ...]]] = {
@@ -95,6 +102,14 @@ class RaisingGuardrail(CustomGuardrail):
                 raise HTTPException(status_code=400, detail={{"error": "{_RAISED_BLOCK}"}})
             yield chunk
             sent += 1
+
+
+class FinishFrameGuardrail(CustomGuardrail):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for chunk in response:
+            if any(choice.finish_reason is not None for choice in chunk.choices):
+                raise HTTPException(status_code=400, detail={{"error": "{_FINISH_BLOCK}"}})
+            yield chunk
 
 
 class ReplacesClientErrors(CustomLogger):
@@ -160,6 +175,7 @@ def _config(upstream_url: str) -> dict[str, JsonValue]:
         (_SPAN_PRE, f"{_MODULE}.SpanGuardrail", "pre_call"),
         (_BUFFERED, f"{_MODULE}.BufferingGuardrail", "post_call"),
         (_RAISING, f"{_MODULE}.RaisingGuardrail", "post_call"),
+        (_FINISH_FRAME, f"{_MODULE}.FinishFrameGuardrail", "post_call"),
     )
     return {
         **base,
@@ -188,7 +204,15 @@ def _config(upstream_url: str) -> dict[str, JsonValue]:
                     "api_key": "synthetic-stream-key",
                     "allow_client_keepalive_override": True,
                 },
-            }
+            },
+            {
+                "model_name": _CHATGPT_MODEL,
+                "litellm_params": {
+                    "model": "chatgpt/gpt-6-luna",
+                    "input_cost_per_token": _INPUT_COST,
+                    "output_cost_per_token": _OUTPUT_COST,
+                },
+            },
         ],
     }
 
@@ -209,7 +233,7 @@ def rig(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> I
         with owned_proxy_process(
             session_gateway,
             directory,
-            {},
+            {"CHATGPT_TOKEN_DIR": str(cv.login(directory)), "CHATGPT_API_BASE": upstream.url},
             config=config_path,
             workers=2,
             healthcheck=WorkerHealthcheck.LENIENT,
@@ -422,6 +446,38 @@ def test_mid_stream_block_releases_the_parallel_request_slot_and_logs_one_failur
         seconds=70,
     )
     assert [row["status"] for row in rows] == ["failure"], rows
+
+
+def _spend(row: Mapping[str, object]) -> float:
+    return float(str(row["spend"] or 0))
+
+
+def test_chatgpt_stream_blocked_at_its_finish_frame_charges_the_key_once(rig: Rig) -> None:
+    marker: Final = _marker()
+    with rig.proxy.gateway.scenario() as scenario:
+        key: Final = scenario.key()
+        hashed_key: Final = sha256(key.encode()).hexdigest()
+        response: Final = rig.proxy.gateway.request(
+            "POST", "/v1/chat/completions", {**_body("clean", marker, (_FINISH_FRAME,)), "model": _CHATGPT_MODEL}, key=key
+        )
+        ended: Final = _ended_in_band(response, 200)
+        assert ended.content == "".join(_TEXTS["clean"]), response.text
+        assert ended.error["message"] == _FINISH_BLOCK, ended.error
+        rows, balance = eventually(
+            lambda: (
+                read_rows('SELECT status, spend FROM "LiteLLM_SpendLogs" WHERE api_key = %s', (hashed_key,)),
+                read_rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s', (hashed_key,)),
+            ),
+            lambda found: (
+                any(row["status"] == "failure" for row in found[0])
+                and _spend(found[1][0]) == pytest.approx(sum(_spend(row) for row in found[0]))
+            ),
+            seconds=70,
+        )
+    assert [row["status"] for row in rows] == ["failure"], rows
+    assert _spend(rows[0]) == pytest.approx(11 * _INPUT_COST + 4 * _OUTPUT_COST), rows
+    assert _spend(balance[0]) == pytest.approx(_spend(rows[0])), balance
+    assert _calls_with(rig.upstream, marker) == 1
 
 
 def test_failure_hook_replacement_hides_a_non_http_failure_mid_stream(rig: Rig) -> None:

@@ -15,9 +15,11 @@ Streaming: CSW.__anext__ stores args on logging_obj at stream end.
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -413,6 +415,104 @@ async def test_deferred_anthropic_messages_bridged_to_the_responses_api_logs_the
         recorder.standard_logging_object["metadata"]["usage_object"]["prompt_tokens_details"]["cached_tokens"] == 7333
     )
     assert recorder.standard_logging_object["response_cost"] == pytest.approx(3 * 2e-7 + 7333 * 2e-8 + 23 * 1.25e-6)
+
+
+
+def _chatgpt_reply_stream(identity: str) -> str:
+    message: Final = {
+        "type": "message",
+        "id": f"msg_{identity}",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Hello there", "annotations": []}],
+    }
+    response: Final = {"id": identity, "object": "response", "created_at": 1, "model": "gpt-6-luna", "output": []}
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": f"msg_{identity}",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Hello there",
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {
+                **response,
+                "status": "completed",
+                "output": [message],
+                "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            },
+        },
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_blocks_the_finish_frame", "success_logs"),
+    ((True, 0), (False, 1)),
+    ids=("blocked_at_the_finish_frame", "finished"),
+)
+async def test_chatgpt_chat_stream_logs_success_only_after_the_post_call_guardrails_pass(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    guardrail_blocks_the_finish_frame: bool,
+    success_logs: int,
+):
+    """A post_call guardrail that blocks a chatgpt/ chat stream at its finish frame bills the call on the failure
+    row, so the stream must not log a success of its own as well or the key pays twice"""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("CHATGPT_API_BASE", "https://chatgpt-deferred.test")
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "chatgpt-deferred-token", "account_id": "acct-deferred", "expires_at": 4102444800})
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://chatgpt-deferred.test/responses").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=_chatgpt_reply_stream("resp_chatgpt_deferred")
+        )
+    )
+    recorder: Final = _RecordingLogger()
+    logging_obj: Final = Logging(
+        model="chatgpt/gpt-6-luna",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="chatgpt-deferred-stream",
+        function_id="chatgpt-deferred-stream",
+        dynamic_async_success_callbacks=[recorder],
+    )
+
+    with patch("litellm.callbacks", []):
+        stream: Final = await litellm.acompletion(
+            model="chatgpt/gpt-6-luna",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            litellm_logging_obj=logging_obj,
+        )
+        ProxyBaseLLMRequestProcessing(data={"model": "chatgpt/gpt-6-luna", "metadata": {}})._arm_deferred_stream_dispatch(
+            response=stream,
+            route_type="acompletion",
+            user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+            logging_obj=logging_obj,
+        )
+        async for chunk in stream:
+            if guardrail_blocks_the_finish_frame and chunk.choices and chunk.choices[0].finish_reason is not None:
+                break
+        if not guardrail_blocks_the_finish_frame:
+            ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+        await drain_logging_tasks()
+        await _wait_until(lambda: recorder.success_calls > success_logs)
+
+    assert recorder.success_calls == success_logs
 
 
 # ---------------------------------------------------------------------------

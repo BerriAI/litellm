@@ -636,3 +636,85 @@ async def test_requests_preserve_gateway_token_and_selected_workspace(
                 else await litellm.aresponses(**params, input=[{"role": "user", "content": "Hello"}])
             )
             assert response.output[0].content[0].text == expected_account
+
+
+def _function_call(output_index: int, call_id: str, name: str, arguments: str) -> dict[str, object]:
+    return {
+        "type": "function_call",
+        "id": f"fc_{output_index}",
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+        "status": "completed",
+    }
+
+
+def _parallel_tool_calls_stream(request: httpx.Request) -> httpx.Response:
+    reasoning: Final = {"type": "reasoning", "id": "rs_0", "summary": []}
+    weather: Final = _function_call(1, "call_weather", "get_weather", '{"city": "Paris"}')
+    clock: Final = _function_call(2, "call_clock", "get_time", '{"zone": "CET"}')
+    response: Final = {
+        "id": "resp_tools",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "completed",
+        "model": "gpt-6.1-sol",
+        "output": [reasoning, weather, clock],
+        "usage": {"input_tokens": 9, "output_tokens": 12, "total_tokens": 21},
+    }
+
+    def argument_delta(item: dict[str, object], output_index: int, delta: str) -> dict[str, object]:
+        return {
+            "type": "response.function_call_arguments.delta",
+            "item_id": item["id"],
+            "output_index": output_index,
+            "delta": delta,
+        }
+
+    events: Final = (
+        {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": reasoning},
+        {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+        {"type": "response.output_item.added", "output_index": 1, "item": {**weather, "arguments": ""}},
+        {"type": "response.output_item.added", "output_index": 2, "item": {**clock, "arguments": ""}},
+        argument_delta(weather, 1, '{"city": '),
+        argument_delta(clock, 2, '{"zone": '),
+        argument_delta(weather, 1, '"Paris"}'),
+        argument_delta(clock, 2, '"CET"}'),
+        {"type": "response.output_item.done", "output_index": 2, "item": clock},
+        {"type": "response.output_item.done", "output_index": 1, "item": weather},
+        {"type": "response.completed", "response": response},
+    )
+    return httpx.Response(
+        200,
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def test_streamed_parallel_tool_calls_keep_one_index_and_id_per_call(auth_files: tuple[Path, Path]) -> None:
+    with respx.mock as transport:
+        transport.post("https://chatgpt.com/backend-api/codex/responses").mock(side_effect=_parallel_tool_calls_stream)
+        chunks: Final = tuple(
+            litellm.completion(
+                model="chatgpt/gpt-6.1-sol",
+                messages=[{"role": "user", "content": "Weather in Paris and the time in CET?"}],
+                tools=[
+                    {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+                    for name in ("get_weather", "get_time")
+                ],
+                stream=True,
+            )
+        )
+    deltas: Final = tuple(
+        tool_call for chunk in chunks if chunk.choices for tool_call in chunk.choices[0].delta.tool_calls or ()
+    )
+    starts: Final = {tool_call.index: (tool_call.id, tool_call.function.name) for tool_call in deltas if tool_call.id}
+    arguments: Final = {
+        index: "".join(tool_call.function.arguments or "" for tool_call in deltas if tool_call.index == index)
+        for index in starts
+    }
+
+    assert sum(1 for tool_call in deltas if tool_call.id) == 2
+    assert starts == {0: ("call_weather", "get_weather"), 1: ("call_clock", "get_time")}
+    assert arguments == {0: '{"city": "Paris"}', 1: '{"zone": "CET"}'}

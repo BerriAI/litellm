@@ -20,31 +20,20 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse
 
 
-def test_is_preformatted_cached_chat_stream_true():
+def test_preformatted_cached_chat_stream_returns_the_cached_stream():
     stream = MagicMock(spec=CustomStreamWrapper)
     stream.custom_llm_provider = "cached_response"
-    assert (
-        ResponsesToCompletionBridgeHandler._is_preformatted_cached_chat_stream(stream)
-        is True
-    )
+    assert ResponsesToCompletionBridgeHandler._preformatted_cached_chat_stream(stream) is stream
 
 
-def test_is_preformatted_cached_chat_stream_false_wrong_provider():
+def test_preformatted_cached_chat_stream_skips_a_provider_stream():
     stream = MagicMock(spec=CustomStreamWrapper)
     stream.custom_llm_provider = "openai"
-    assert (
-        ResponsesToCompletionBridgeHandler._is_preformatted_cached_chat_stream(stream)
-        is False
-    )
+    assert ResponsesToCompletionBridgeHandler._preformatted_cached_chat_stream(stream) is None
 
 
-def test_is_preformatted_cached_chat_stream_false_wrong_type():
-    assert (
-        ResponsesToCompletionBridgeHandler._is_preformatted_cached_chat_stream(
-            {"object": "chat.completion.chunk"}
-        )
-        is False
-    )
+def test_preformatted_cached_chat_stream_skips_a_non_stream():
+    assert ResponsesToCompletionBridgeHandler._preformatted_cached_chat_stream({"object": "chat.completion.chunk"}) is None
 
 
 def _bridge_kwargs(stream: bool):
@@ -118,15 +107,9 @@ def test_completion_skips_rewrapping_preformatted_cached_chat_stream():
             return_value={"model": "gpt-5.4", "input": "hi"},
         ),
         patch("litellm.responses", return_value=stream),
-        patch.object(
-            bridge,
-            "_apply_post_stream_processing",
-            side_effect=lambda s, *a, **kw: s,
-        ) as post,
     ):
         result = bridge.completion(**_bridge_kwargs(stream=True))
 
-    post.assert_called_once()
     assert result is stream
 
 
@@ -145,11 +128,6 @@ def test_completion_preserves_top_level_stream_flag_in_responses_request():
             return_value={"model": "gpt-5.4", "input": "hi"},
         ) as transform_request,
         patch("litellm.responses", return_value=stream),
-        patch.object(
-            bridge,
-            "_apply_post_stream_processing",
-            side_effect=lambda s, *a, **kw: s,
-        ),
     ):
         result = bridge.completion(**kwargs)
 
@@ -170,15 +148,9 @@ async def test_acompletion_skips_rewrapping_preformatted_cached_chat_stream():
             return_value={"model": "gpt-5.4", "input": "hi"},
         ),
         patch("litellm.aresponses", new=AsyncMock(return_value=stream)),
-        patch.object(
-            bridge,
-            "_apply_post_stream_processing",
-            side_effect=lambda s, *a, **kw: s,
-        ) as post,
     ):
         result = await bridge.acompletion(**_bridge_kwargs(stream=True))
 
-    post.assert_called_once()
     assert result is stream
 
 
@@ -198,11 +170,6 @@ async def test_acompletion_preserves_top_level_stream_flag_in_responses_request(
             return_value={"model": "gpt-5.4", "input": "hi"},
         ) as transform_request,
         patch("litellm.aresponses", new=AsyncMock(return_value=stream)),
-        patch.object(
-            bridge,
-            "_apply_post_stream_processing",
-            side_effect=lambda s, *a, **kw: s,
-        ),
     ):
         result = await bridge.acompletion(**kwargs)
 
