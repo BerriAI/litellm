@@ -753,3 +753,27 @@ async def test_azure_ava_tts_prefers_deployment_entra_over_ambient_azure_api_key
     request: Final = tts_route.calls.last.request
     assert request.headers["Authorization"] == "Bearer entra-speech-token"
     assert "Ocp-Apim-Subscription-Key" not in request.headers
+
+    # Ensure failed-health/diagnostic logging never leaks auth headers inside raw_request_body
+    captured_complete_input: list[dict[str, object]] = []
+    orig_pre_call = litellm.litellm_core_utils.litellm_logging.Logging.pre_call
+
+    def _spy_pre_call(self: object, *args: object, **kwargs: object) -> object:
+        additional = kwargs.get("additional_args")
+        if isinstance(additional, dict) and isinstance(additional.get("complete_input_dict"), dict):
+            captured_complete_input.append(additional["complete_input_dict"])
+        return orig_pre_call(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging.Logging, "pre_call", _spy_pre_call)
+    await litellm.aspeech(
+        model="azure/speech/tts",
+        voice="alloy",
+        input="Hello, Entra auth",
+        api_base="https://eastus.tts.speech.microsoft.com",
+        azure_ad_token="entra-speech-token",
+        custom_llm_provider="azure",
+        response_format="mp3",
+    )
+    assert captured_complete_input
+    assert "headers" not in captured_complete_input[-1]
+    assert "entra-speech-token" not in str(captured_complete_input[-1])

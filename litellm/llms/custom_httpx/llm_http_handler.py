@@ -13457,7 +13457,7 @@ class BaseLLMHTTPHandler:
             input=input,
             api_key="",
             additional_args={
-                "complete_input_dict": request_data,
+                "complete_input_dict": {k: v for k, v in request_data.items() if k != "headers"},
                 "api_base": api_base,
                 "headers": headers,
             },
@@ -13563,7 +13563,7 @@ class BaseLLMHTTPHandler:
             input=input,
             api_key="",
             additional_args={
-                "complete_input_dict": request_data,
+                "complete_input_dict": {k: v for k, v in request_data.items() if k != "headers"},
                 "api_base": api_base,
                 "headers": headers,
             },
