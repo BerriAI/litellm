@@ -241,12 +241,12 @@ _PRICE_FIELDS: Final = (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS, "tiered_prici
 
 
 class _CostMapTier(TypedDict):
-    input_cost_per_token: NotRequired[ReadOnly[float]]
-    output_cost_per_token: NotRequired[ReadOnly[float]]
+    input_cost_per_token: NotRequired[ReadOnly[float | None]]
+    output_cost_per_token: NotRequired[ReadOnly[float | None]]
 
 
 class _CostMapTiers(TypedDict):
-    tiered_pricing: NotRequired[ReadOnly[tuple[_CostMapTier, ...]]]
+    tiered_pricing: NotRequired[ReadOnly[tuple[_CostMapTier, ...] | None]]
 
 
 _COST_MAP_ROW: Final = TypeAdapter(Mapping[str, object])
@@ -262,13 +262,13 @@ def _listed_price(model_info: "ModelInfo") -> float:
     cost_map_row: Final = _COST_MAP_ROW.validate_python(
         litellm.model_cost.get(model_info["key"]) or {}  # pyright: ignore[reportUnknownMemberType]  # untyped cost map JSON
     )
-    first_tier: Final = next(iter(_COST_MAP_TIERS.validate_python(cost_map_row).get("tiered_pricing", ())), _UNTIERED)
+    first_tier: Final = next(iter(_COST_MAP_TIERS.validate_python(cost_map_row).get("tiered_pricing") or ()), _UNTIERED)
     price: Final = (
         _token_price(model_info)
         or sum(model_info.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
         or sum(first_tier.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
     )
-    return price if price or any(field in cost_map_row for field in _PRICE_FIELDS) else math.inf
+    return price if price or any(cost_map_row.get(field) is not None for field in _PRICE_FIELDS) else math.inf
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:

@@ -236,6 +236,12 @@ def test_rank_models_ranks_a_listed_zero_price_first_tiered_rows_by_their_first_
 ) -> None:
     rows: Final = {
         "deepseek/fake-unpriced-embed": {},
+        "deepseek/fake-null-priced-embed": {
+            "input_cost_per_token": None,
+            "output_cost_per_token": None,
+            "input_cost_per_query": None,
+            "tiered_pricing": None,
+        },
         "deepseek/fake-zero-priced-embed": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
         "deepseek/fake-token-priced-embed": {"input_cost_per_token": 1e-2, "output_cost_per_token": 1e-2},
         "deepseek/fake-query-priced-embed": {"input_cost_per_query": 1e-3},
@@ -244,6 +250,11 @@ def test_rank_models_ranks_a_listed_zero_price_first_tiered_rows_by_their_first_
                 {"input_cost_per_token": 1e-4, "output_cost_per_token": 1e-4, "range": [0, 1000]},
                 {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0, "range": [1000, 2000]},
             ]
+        },
+        "deepseek/fake-null-tiered-token-priced-embed": {
+            "input_cost_per_token": 1e-1,
+            "output_cost_per_token": 1e-1,
+            "tiered_pricing": None,
         },
     }
     for name, row in rows.items():
@@ -260,7 +271,9 @@ def test_rank_models_ranks_a_listed_zero_price_first_tiered_rows_by_their_first_
         "deepseek/fake-tier-priced-embed",
         "deepseek/fake-query-priced-embed",
         "deepseek/fake-token-priced-embed",
+        "deepseek/fake-null-tiered-token-priced-embed",
         "deepseek/fake-unpriced-embed",
+        "deepseek/fake-null-priced-embed",
     ]
 
 
