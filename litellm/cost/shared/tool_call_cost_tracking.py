@@ -8,6 +8,7 @@ from typing import Final, Literal, cast
 
 from pydantic import ValidationError
 
+from litellm._lazy_exports import is_loaded_instance
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
@@ -267,7 +268,7 @@ class StandardBuiltInToolCostTracking:
         (Bedrock's tool_usage.web_search.num_requests, which excludes open_page fetches). Chat-completions
         responses only expose url_citation annotations with no count, so they floor to a single billable search.
         """
-        if not isinstance(response_object, ResponsesAPIResponse):
+        if not is_loaded_instance(response_object, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             return 1
         reported: Final = _reported_web_search_requests(response_object)
         if reported is not None:
@@ -434,7 +435,7 @@ class StandardBuiltInToolCostTracking:
 
     @staticmethod
     def _handle_image_generation_cost(response_object: object, custom_llm_provider: str | None) -> float:
-        if not isinstance(response_object, ResponsesAPIResponse):
+        if not is_loaded_instance(response_object, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             return 0.0
         output: Final[Sequence[object]] = cast(Sequence[object], response_object.output)  # cast-ok: isinstance-narrowed
         completed_items: Final = tuple(
@@ -692,7 +693,7 @@ class StandardBuiltInToolCostTracking:
                 if _usage_reports_server_side_web_search_calls(usage):
                     return True
             return False
-        elif isinstance(response_object, ResponsesAPIResponse):
+        elif is_loaded_instance(response_object, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             # response api explicitly includes web_search_call in the output
             if StandardBuiltInToolCostTracking.response_includes_output_type(
                 response_object=response_object, output_type="web_search_call"
@@ -730,7 +731,7 @@ class StandardBuiltInToolCostTracking:
             return StandardBuiltInToolCostTracking.response_includes_annotation_type(
                 response_object=response_object, annotation_type="file_citation"
             )
-        elif isinstance(response_object, ResponsesAPIResponse):
+        elif is_loaded_instance(response_object, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             # response api explicitly includes file_search_call in the output
             return StandardBuiltInToolCostTracking.response_includes_output_type(
                 response_object=response_object, output_type="file_search_call"

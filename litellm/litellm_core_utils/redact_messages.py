@@ -208,7 +208,7 @@ def _without_answer_content(
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
     redacted_response: Final = (
         streaming_response
-        if isinstance(streaming_response, litellm.ResponsesAPIResponse)
+        if is_loaded_instance(streaming_response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse")
         else copy.deepcopy(streaming_response)
     )
     return _redact_streaming_response(redacted_response)
@@ -263,7 +263,7 @@ def _redact_streaming_response(streaming_response: object) -> object:
         _redact_prompt_derived_fields(streaming_response)
         if isinstance(streaming_response, litellm.ModelResponse):
             _redact_bedrock_guardrail_trace(streaming_response)
-    elif isinstance(streaming_response, litellm.ResponsesAPIResponse):
+    elif is_loaded_instance(streaming_response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
         return perform_redaction({}, streaming_response)
     elif isinstance(streaming_response, litellm.TranscriptionResponse):
         streaming_response.text = REDACTED_BY_LITELLM
@@ -1180,7 +1180,7 @@ def perform_redaction(
             _redact_bedrock_guardrail_trace(_result)
         elif isinstance(_result, dict) and "output" in _result:
             return _redacted_responses_api_response(_result, redact_instructions=redact_streaming_responses)
-        elif isinstance(_result, litellm.ResponsesAPIResponse):
+        elif is_loaded_instance(_result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             if hasattr(_result, "output"):
                 _redact_responses_api_output(_result.output)
             # Redact reasoning field in ResponsesAPIResponse

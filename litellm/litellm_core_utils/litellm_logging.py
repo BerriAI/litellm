@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING
+from litellm._lazy_exports import is_loaded_instance
 from litellm._providers import providers as _lazy_providers
 from typing import TYPE_CHECKING
 from litellm._providers import providers as _lazy_providers
@@ -578,6 +579,14 @@ _FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
 def _attribute_defined_on(owner: object, name: str) -> object:
     return getattr(owner, "__dict__", {}).get(name)
+
+
+def _is_responses_terminal_event(value: object) -> bool:
+    module: Final = "litellm.types.llms.openai_responses"
+    return any(
+        is_loaded_instance(value, module, name)
+        for name in ("ResponseCompletedEvent", "ResponseIncompleteEvent", "ResponseFailedEvent")
+    )
 
 
 def _is_first_party_module_name(module_name: str) -> bool:
@@ -2917,7 +2926,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         priced_result: Final = (
             response_result.response
-            if isinstance(response_result, (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent))
+            if _is_responses_terminal_event(response_result)
             else response_result
         )
 
@@ -4327,7 +4336,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def _transform_usage_objects_for_payload(
         self, result: object, standard_logging_payload: StandardLoggingPayload | None
     ) -> object:
-        if isinstance(result, ResponsesAPIResponse):
+        if is_loaded_instance(result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             result = result.model_copy()
             transformed_usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(result.usage)
             setattr(result, "usage", transformed_usage)
@@ -4371,7 +4380,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self, response: _LoggedResponse
     ) -> _LoggedResponse | ModelResponse | ModelResponseStream:
         request: Final = self.bridged_chat_request
-        if request is None or not isinstance(response, ResponsesAPIResponse):
+        if request is None or not is_loaded_instance(response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             return self._with_full_tool_names(response)
         return self._bridged_chat_response(response, request)
 
@@ -4379,7 +4388,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self, response: _LoggedResponse
     ) -> _LoggedResponse | ModelResponse | ModelResponseStream | TextCompletionResponse:
         request: Final = self.bridged_chat_request
-        if request is None or not isinstance(response, ResponsesAPIResponse):
+        if request is None or not is_loaded_instance(response, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             return self._with_full_tool_names(response)
         served: Final = self._bridged_chat_response(response, request)
         if self.call_type not in (CallTypes.text_completion.value, CallTypes.atext_completion.value):  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
@@ -4598,7 +4607,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, RerankResponse)
             or isinstance(logging_result, FineTuningJob)
             or isinstance(logging_result, LiteLLMBatch)
-            or isinstance(logging_result, ResponsesAPIResponse)
+            or is_loaded_instance(logging_result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse")
             or isinstance(logging_result, OpenAIFileObject)
             or isinstance(logging_result, LiteLLMRealtimeStreamLoggingObject)
             or isinstance(logging_result, OpenAIModerationResponse)
@@ -6730,10 +6739,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         if isinstance(result, (ModelResponse, TextCompletionResponse, TranscriptionResponse, ImageResponse)):
             return result
-        elif isinstance(
-            result,
-            (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
-        ):
+        elif _is_responses_terminal_event(result):
             ## return unified Usage object
             if isinstance(result.response.usage, ResponseAPIUsage):
                 set_response_cost_in_hidden_params(
@@ -6894,12 +6900,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.stream and isinstance(result, ModelResponse) or isinstance(result, ModelResponse):
             return result
 
-        if isinstance(
-            result,
-            (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
-        ):
+        if _is_responses_terminal_event(result):
             result = result.response
-        if isinstance(result, ResponsesAPIResponse):
+        if is_loaded_instance(result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
             bridged_request: Final = self.bridged_chat_request
             if bridged_request is not None:
                 return self._bridged_chat_response(result, bridged_request)

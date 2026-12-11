@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, Optional, Protocol, TypeVar
 from pydantic import ConfigDict, SkipValidation, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
+from litellm._lazy_exports import is_loaded_instance
 import litellm
 from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
@@ -262,7 +263,7 @@ def _choices_carry_output(choices: object) -> bool:
 def is_response_without_output(result: object) -> bool:
     if isinstance(result, (ModelResponse, TextCompletionResponse)):
         return not _choices_carry_output(result.choices)
-    if isinstance(result, ResponsesAPIResponse):
+    if is_loaded_instance(result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse"):
         return not getattr(result, "output", None)
     cached: Final = as_str_mapping(result)
     if cached is None:
@@ -1514,7 +1515,7 @@ class LLMCachingHandler:
                 or isinstance(result, litellm.EmbeddingResponse)
                 or isinstance(result, TranscriptionResponse)
                 or isinstance(result, RerankResponse)
-                or isinstance(result, ResponsesAPIResponse)
+                or is_loaded_instance(result, "litellm.types.llms.openai_responses", "ResponsesAPIResponse")
             ):
                 if (
                     isinstance(result, EmbeddingResponse)

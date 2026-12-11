@@ -79,7 +79,6 @@ from litellm.types.workload_identity import (
 from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason, process_response_headers
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
-from .agents import LiteLLMSendMessageResponse
 from .guardrail_event_hooks import GuardrailEventHooks
 from .litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
@@ -107,7 +106,6 @@ from .llms.openai import (
     OpenAIChatCompletionFinishReason,
     OpenAIFileObject,
     OpenAIRealtimeStreamList,
-    ResponsesAPIResponse,
     WebSearchOptions,
     _JsonValue,
 )
@@ -5533,17 +5531,32 @@ class DataResidency(Enum):
     FEDRAMP = "fedramp"
 
 
-LLMResponseTypes = (
-    ModelResponse
-    | EmbeddingResponse
-    | ImageResponse
-    | OpenAIFileObject
-    | LiteLLMBatch
-    | LiteLLMFineTuningJob
-    | AnthropicMessagesResponse
-    | ResponsesAPIResponse
-    | LiteLLMSendMessageResponse
-)
+def __getattr__(name: str) -> object:
+    if name == "ResponsesAPIResponse":
+        from .llms.openai_responses import ResponsesAPIResponse
+
+        return ResponsesAPIResponse
+    if name == "LiteLLMSendMessageResponse":
+        from .agents import LiteLLMSendMessageResponse
+
+        return LiteLLMSendMessageResponse
+    if name == "LLMResponseTypes":
+        from .agents import LiteLLMSendMessageResponse
+        from .llms.openai_responses import ResponsesAPIResponse
+
+        return globals().setdefault(
+            name,
+            ModelResponse
+            | EmbeddingResponse
+            | ImageResponse
+            | OpenAIFileObject
+            | LiteLLMBatch
+            | LiteLLMFineTuningJob
+            | AnthropicMessagesResponse
+            | ResponsesAPIResponse
+            | LiteLLMSendMessageResponse,
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class DynamicPromptManagementParamLiteral(str, Enum):
