@@ -61,21 +61,34 @@ def _attempt_json_repair(s: str) -> object | None:
             if opener_stack and opener_stack[-1] == ch:
                 opener_stack.pop()
 
-    if not opener_stack:
+    if not opener_stack and not in_string:
         return None
 
-    # Remove trailing comma before we close brackets
-    candidate = stripped.rstrip(",")
+    closers: Final = "".join(reversed(opener_stack))
+    if in_string:
+        # A trailing backslash escapes nothing once the stream ends, and a
+        # comma inside the string is content, so neither is stripped as a
+        # separator. Close the string first, then the open containers.
+        base = stripped[:-1] if escape_next else stripped
+        candidates: Final = (f'{base}"{closers}', _without_incomplete_unicode_escape(base, closers))
+    else:
+        # Remove trailing comma before we close brackets
+        candidates = (f"{stripped.rstrip(',')}{closers}",)
 
-    # Close in reverse order of opening (respects nesting)
-    candidate += "".join(reversed(opener_stack))
-
-    try:
-        return _DECODED_JSON.validate_python(json.loads(candidate))
-    except json.JSONDecodeError:
-        pass
+    for candidate in candidates:
+        try:
+            return _DECODED_JSON.validate_python(json.loads(candidate))
+        except json.JSONDecodeError:
+            continue
 
     return None
+
+
+def _without_incomplete_unicode_escape(base: str, closers: str) -> str:
+    trimmed: Final = base.rstrip("0123456789abcdefABCDEF")
+    if trimmed.endswith("\\u") and len(base) - len(trimmed) < 4:
+        return f'{trimmed[:-2]}"{closers}'
+    return f'{base}"{closers}'
 
 
 def parse_tool_call_arguments(

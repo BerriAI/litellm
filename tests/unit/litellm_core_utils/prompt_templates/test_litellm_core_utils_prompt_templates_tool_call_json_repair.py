@@ -169,3 +169,18 @@ def test_parse_tool_call_arguments_repair_warning_redacts_arguments_when_message
     assert result == {"patient": "Jane Doe"}
     assert f"Original ({len(arguments)} chars): {REDACTED_BY_LITELLM}" in caplog.text
     assert "Jane Doe" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ('{"query": "hello wor', {"query": "hello wor"}),
+        ('{"tags": ["alpha", "bet', {"tags": ["alpha", "bet"]}),
+        ('{"query": "trailing comma,', {"query": "trailing comma,"}),
+        ('{"path": "C:\\\\temp\\', {"path": "C:\\temp"}),
+        ('{"query": "caf\\u00', {"query": "caf"}),
+        ('"hello wor', "hello wor"),
+    ],
+)
+def test_parse_tool_call_arguments_repairs_truncation_inside_a_string(arguments: str, expected: object) -> None:
+    assert parse_tool_call_arguments(arguments) == expected
