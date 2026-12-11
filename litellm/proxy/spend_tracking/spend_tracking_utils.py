@@ -14,6 +14,10 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm.litellm_core_utils.gateway_io_logging import (
+    attach_gateway_io_to_spend_log_payload,
+    build_gateway_io_metadata,
+)
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
@@ -701,13 +705,35 @@ def get_logging_payload(
     call_kwargs: Final = kwargs if kwargs is not None else {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        rust_payload = spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        if litellm.enable_gateway_io_logging:
+            try:
+                rust_payload = attach_gateway_io_to_spend_log_payload(
+                    rust_payload,
+                    kwargs=call_kwargs,
+                    response_obj=response_obj,
+                    ip_redactor=_masked_ip_text if requester_ip_address_logging_disabled() else None,
+                )
+            except Exception as gateway_io_error:
+                verbose_proxy_logger.debug("gateway_io_logging rust attach failed: %s", gateway_io_error)
+        return rust_payload
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return _without_incoherent_prefix_block_hashes(
+    legacy_payload = _without_incoherent_prefix_block_hashes(
         legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
     )
+    if litellm.enable_gateway_io_logging:
+        try:
+            legacy_payload = attach_gateway_io_to_spend_log_payload(
+                legacy_payload,
+                kwargs=call_kwargs,
+                response_obj=response_obj,
+                ip_redactor=_masked_ip_text if requester_ip_address_logging_disabled() else None,
+            )
+        except Exception as gateway_io_error:
+            verbose_proxy_logger.debug("gateway_io_logging legacy attach failed: %s", gateway_io_error)
+    return legacy_payload
 
 
 def caller_session_for_accounting(kwargs: Mapping[str, object]) -> str | None:
