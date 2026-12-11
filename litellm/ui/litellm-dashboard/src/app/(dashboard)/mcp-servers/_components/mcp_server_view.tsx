@@ -112,7 +112,8 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
 
   const getAuthBadge = (authType: string) => <Badge variant="outline">{authType}</Badge>;
 
-  const personalSignIn = canSignIn && accessToken && userID && (
+  const signedInUser = accessToken && userID;
+  const personalSignIn = canSignIn && signedInUser && (
     <div className="mt-3 space-y-2">
       <p className="text-xs text-muted-foreground">{t("mcpServers.agentSetup.personalIdentity")}</p>
       <PersonalMCPSignIn server={mcpServer} accessToken={accessToken} userId={userID} />

@@ -15158,10 +15158,9 @@
       "setCredentials": "Set credentials",
       "anyClient": "Any MCP client",
       "clientLabel": "MCP client",
-      "httpKey": "Use a key from <keys>Virtual Keys</keys> with access to these tools.",
+      "httpKey": "After <code>Bearer</code> and a space, paste a key from <keys>Virtual Keys</keys> that can access these tools.",
       "emptyPersonal": "No MCP servers are available to your account.",
       "disconnectFailed": "Could not disconnect the account",
-      "authHeader": "Authorization header",
       "clientKey": "Set <code>LITELLM_MCP_KEY</code> in your client’s environment to a <keys>LiteLLM virtual key</keys> with access to these tools.",
       "copySnippet": "Copy snippet"
     }

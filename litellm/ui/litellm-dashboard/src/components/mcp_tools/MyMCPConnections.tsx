@@ -64,12 +64,13 @@ export function PersonalMCPSignIn({ server, accessToken, userId }: ConnectionPro
     void client.invalidateQueries({ queryKey: ["mcpOauthUserCredStatus", id, userId] });
     void client.invalidateQueries({ queryKey: ["mcpTools", id] });
   }, [client, id, userId]);
-  const flow = useUserMcpOAuthFlow({
+  const oauthOptions = {
     accessToken,
     serverId: id,
     serverAlias: server.alias || server.server_name,
     onSuccess: refresh,
-  });
+  };
+  const flow = useUserMcpOAuthFlow(oauthOptions);
   const disconnect = useMutation({
     mutationFn: () => deleteMCPOAuthUserCredential(accessToken, id),
     onSuccess: () => {

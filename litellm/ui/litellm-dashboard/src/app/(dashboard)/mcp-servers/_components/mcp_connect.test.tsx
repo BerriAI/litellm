@@ -151,10 +151,14 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
 });
 
 describe("MCP client authentication", () => {
-  it("shows the gateway endpoint and virtual-key header on arrival", () => {
+  it("shows the gateway endpoint and copies the header name and bearer value separately", async () => {
+    const user = userEvent.setup();
     renderWithProviders(<MCPConnect accessToken={null} />);
     expect(within(activePanel()).getByText("https://backend.example.com/mcp")).toBeVisible();
-    expect(within(activePanel()).getByText("Authorization: Bearer <LITELLM_VIRTUAL_KEY>")).toBeVisible();
+    await user.click(within(activePanel()).getByRole("button", { name: "Copy Header Name" }));
+    expect(await navigator.clipboard.readText()).toBe("Authorization");
+    await user.click(within(activePanel()).getByRole("button", { name: "Copy Header Value" }));
+    expect(await navigator.clipboard.readText()).toBe("Bearer <LITELLM_VIRTUAL_KEY>");
     expect(within(activePanel()).getByRole("link", { name: "Virtual Keys" })).toHaveAttribute("href", "/ui/api-keys/");
   });
 

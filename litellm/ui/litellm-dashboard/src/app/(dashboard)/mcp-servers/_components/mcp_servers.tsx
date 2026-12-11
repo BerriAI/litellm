@@ -53,7 +53,7 @@ import MCPDiscovery from "./mcp_discovery";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
 import UserEnvVarsModal from "./UserEnvVarsModal";
 import { listMCPUserEnvVarStatus } from "@/components/networking";
-import { type McpServerSortKey, useMcpServersUrlState } from "./useMcpServersUrlState";
+import { type McpPageTab, type McpServerSortKey, useMcpServersUrlState } from "./useMcpServersUrlState";
 
 const SORT_OPTIONS: { value: McpServerSortKey; labelKey: ParseKeys }[] = [
   { value: "created_desc", labelKey: "mcpServers.servers.sort.options.createdDesc" },
@@ -166,11 +166,16 @@ const roleAccess = (role: string | null) => ({
   canViewLiveConnections: role !== null && isProxyAdminTierRole(role),
 });
 
-const ADMIN_SETTING_TABS = [
-  { tab: "semantic-filter", label: "mcpServers.servers.tabs.semanticFilter" },
-  { tab: "tool-search", label: "mcpServers.servers.tabs.toolSearch" },
-  { tab: "network-settings", label: "mcpServers.servers.tabs.networkSettings" },
-] as const;
+const TAB_LABELS: Record<McpPageTab, ParseKeys> = {
+  servers: "mcpServers.servers.tabs.allServers",
+  connect: "mcpServers.servers.tabs.connect",
+  toolsets: "mcpServers.servers.tabs.toolsets",
+  submitted: "mcpServers.servers.tabs.submitted",
+  connections: "mcpServers.servers.tabs.liveConnections",
+  "semantic-filter": "mcpServers.servers.tabs.semanticFilter",
+  "tool-search": "mcpServers.servers.tabs.toolSearch",
+  "network-settings": "mcpServers.servers.tabs.networkSettings",
+};
 
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
@@ -202,6 +207,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
 
   const { isAdmin, canViewLiveConnections } = roleAccess(userRole);
   const {
+    visibleTabs,
     tab,
     setTab,
     team: selectedTeam,
@@ -474,31 +480,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
         />
         <Tabs value={tab} onValueChange={setTab} className="w-full gap-6">
           <TabsList variant="line" className="h-auto w-full justify-start overflow-x-auto rounded-none border-b p-0">
-            <TabsTrigger value="servers" className="flex-none rounded-none px-3 py-2">
-              {t("mcpServers.servers.tabs.allServers")}
-            </TabsTrigger>
-            <TabsTrigger value="connect" className="flex-none rounded-none px-3 py-2">
-              {t("mcpServers.servers.tabs.connect")}
-            </TabsTrigger>
-            <TabsTrigger value="toolsets" className="flex-none rounded-none px-3 py-2">
-              {t("mcpServers.servers.tabs.toolsets")}
-            </TabsTrigger>
-            {isAdmin && (
-              <TabsTrigger value="submitted" className="flex-none rounded-none px-3 py-2">
-                {t("mcpServers.servers.tabs.submitted")}
+            {visibleTabs.map((id) => (
+              <TabsTrigger key={id} value={id} className="flex-none rounded-none px-3 py-2">
+                {t(TAB_LABELS[id])}
               </TabsTrigger>
-            )}
-            {canViewLiveConnections && (
-              <TabsTrigger value="connections" className="flex-none rounded-none px-3 py-2">
-                {t("mcpServers.servers.tabs.liveConnections")}
-              </TabsTrigger>
-            )}
-            {isAdmin &&
-              ADMIN_SETTING_TABS.map(({ tab: setting, label }) => (
-                <TabsTrigger key={setting} value={setting} className="flex-none rounded-none px-3 py-2">
-                  {t(label)}
-                </TabsTrigger>
-              ))}
+            ))}
           </TabsList>
           <TabsContent value="servers" keepMounted>
             {selectedServer ? (

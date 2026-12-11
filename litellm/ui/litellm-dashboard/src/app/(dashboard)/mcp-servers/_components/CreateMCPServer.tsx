@@ -101,6 +101,8 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
   }
 };
 
+const stringField = (value: unknown) => (typeof value === "string" ? value : undefined);
+
 const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   userID,
   userRole,
@@ -435,8 +437,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   const handleCreate = async (values: Record<string, unknown>) => {
     const duplicate = findDuplicateMcpServer(
       existingServers,
-      typeof values.server_name === "string" ? values.server_name : undefined,
-      typeof values.alias === "string" ? values.alias : undefined,
+      stringField(values.server_name),
+      stringField(values.alias),
     );
     if (duplicate) {
       form.setError(duplicate.field, { type: "duplicate", message: t(DUPLICATE_IDENTIFIER_MESSAGE_KEY) });
@@ -444,7 +446,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       revealField(duplicate.field);
       return;
     }
-    const built = buildCreateServerPayload(values, {
+    const uiState = {
       transportType,
       costConfig,
       allowedTools,
@@ -454,7 +456,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
       logoUrl,
       displayName: values.server_name === catalogDraft?.server_name ? prefillData?.title : undefined,
       dcrClient: dcrClientRef.current,
-    });
+    };
+    const built = buildCreateServerPayload(values, uiState);
     if (built.kind !== "ok") {
       toast.fromError(payloadErrorMessage(built, t));
       return;

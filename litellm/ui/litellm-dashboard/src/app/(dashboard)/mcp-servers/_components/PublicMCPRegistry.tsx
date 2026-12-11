@@ -26,33 +26,38 @@ interface RegistryPage {
 function staticHttpsUrl(value?: string) {
   if (!value || /[{}]/.test(value) || !URL.canParse(value)) return;
   const url = new URL(value);
-  if (url.protocol === "https:" && !url.search && !url.hash && !url.username && !url.password) return value;
+  const hasCredentials = url.username || url.password;
+  if (hasCredentials || url.search || url.hash) return;
+  return url.protocol === "https:" ? value : undefined;
 }
 
 export function PublicMCPRegistry({ onSelect }: { onSelect: (server: DiscoverableMCPServer) => void }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState("");
   const [search, setSearch] = useState("");
-  const query = useInfiniteQuery({
+  const registryQuery = {
     queryKey: ["public-mcp-registry", search],
     initialPageParam: "",
-    queryFn: async ({ pageParam, signal }): Promise<RegistryPage> => {
-      return registryClient.get<RegistryPage>("", {
+    queryFn: ({ pageParam, signal }: { pageParam: string; signal: AbortSignal }) => {
+      const options = {
         query: { version: "latest", limit: 50, search: search || undefined, cursor: pageParam || undefined },
         signal,
         credentials: "omit",
         referrerPolicy: "no-referrer",
-      });
+      } as const;
+      return registryClient.get<RegistryPage>("", options);
     },
-    getNextPageParam: (page) => page.metadata.nextCursor || undefined,
+    getNextPageParam: (page: RegistryPage) => page.metadata.nextCursor || undefined,
     retry: false,
     staleTime: 300_000,
-  });
+  };
+  const query = useInfiniteQuery(registryQuery);
   const entries = [
     ...new Map(
       query.data?.pages.flatMap((page) => page.servers.map(({ server }) => [server.name, server] as const)),
     ).values(),
   ];
+  const empty = !query.isLoading && !query.isError && entries.length === 0;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     setSearch(draft.trim());
@@ -80,6 +85,17 @@ export function PublicMCPRegistry({ onSelect }: { onSelect: (server: Discoverabl
           const name = server.name.split("/").at(-1) || server.name;
           const title = server.title || name;
           const icon = staticHttpsUrl(server.icons?.[0]?.src);
+          const preset: DiscoverableMCPServer | undefined = endpoint
+            ? {
+                name,
+                title,
+                description: server.description,
+                category: "",
+                transport: TRANSPORT.HTTP,
+                url: endpoint,
+                icon_url: icon,
+              }
+            : undefined;
           return (
             <div key={server.name} className="flex items-center gap-3 py-2">
               {icon ? (
@@ -98,22 +114,8 @@ export function PublicMCPRegistry({ onSelect }: { onSelect: (server: Discoverabl
                 <p className="truncate text-xs text-muted-foreground">{server.name}</p>
                 <p className="line-clamp-2 text-xs text-muted-foreground">{server.description}</p>
               </div>
-              {endpoint ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() =>
-                    onSelect({
-                      name,
-                      title,
-                      description: server.description,
-                      category: "",
-                      transport: TRANSPORT.HTTP,
-                      url: endpoint,
-                      icon_url: icon,
-                    })
-                  }
-                >
+              {preset ? (
+                <Button size="sm" variant="outline" onClick={() => onSelect(preset)}>
                   {t("mcpServers.directory.configure")}
                 </Button>
               ) : (
@@ -131,7 +133,7 @@ export function PublicMCPRegistry({ onSelect }: { onSelect: (server: Discoverabl
         })}
       </div>
       {query.isLoading && <p role="status">{t("mcpServers.servers.loading")}</p>}
-      {!query.isLoading && !query.isError && !entries.length && <p>{t("mcpServers.discovery.noServers")}</p>}
+      {empty && <p>{t("mcpServers.discovery.noServers")}</p>}
       {query.isError && (
         <div role="alert" className="flex items-center gap-2 text-sm">
           {t("mcpServers.directory.failed")}

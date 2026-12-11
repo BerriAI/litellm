@@ -35,6 +35,63 @@ interface NavbarProps {
 
 const NAV_LOGO_CLASS_NAME = "h-auto max-h-full w-auto max-w-full object-contain";
 
+function NavbarBrand({
+  accessToken,
+  compact,
+  isPublicPage,
+}: Pick<NavbarProps, "accessToken" | "compact" | "isPublicPage">) {
+  const { t } = useTranslation();
+  const baseUrl = getProxyBaseUrl();
+  const { logoUrl, logoUrlDark } = useTheme();
+  const { data: healthData } = useHealthReadinessDetails(accessToken);
+  const version = healthData?.litellm_version;
+  const disableBouncingIcon = useDisableBouncingIcon();
+  const imageUrl = logoUrl || `${baseUrl}/get_image`;
+  const darkImageUrl = logoUrlDark || logoUrl || `${baseUrl}/get_image?theme=dark`;
+
+  return (
+    <div className="flex items-center gap-2">
+      <Link href={uiHref("")} className="flex items-center">
+        <div className="relative">
+          <div
+            className={cn(
+              "flex h-10 max-w-48 items-center justify-center overflow-hidden",
+              isPublicPage && "h-8 max-w-36 sm:h-10 sm:max-w-48",
+              compact && "h-6 max-w-28",
+            )}
+          >
+            <img src={imageUrl} alt={t("shell.navbar.logoAlt")} className={cn(NAV_LOGO_CLASS_NAME, "dark:hidden")} />
+            <img src={darkImageUrl} alt="" aria-hidden className={cn(NAV_LOGO_CLASS_NAME, "hidden dark:block")} />
+          </div>
+        </div>
+      </Link>
+      {!compact && version && (
+        <div className="relative">
+          {!disableBouncingIcon && (
+            <span
+              className="absolute -left-2 -top-1 animate-bounce text-lg"
+              style={{ animationDuration: "2s" }}
+              title={t("shell.navbar.thanks")}
+            >
+              🌑
+            </span>
+          )}
+          <Badge variant="outline" className="relative z-raised cursor-pointer text-xs font-medium">
+            <a
+              href="https://docs.litellm.ai/release_notes"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="shrink-0"
+            >
+              v{version}
+            </a>
+          </Badge>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const Navbar: React.FC<NavbarProps> = ({
   accessToken,
   isPublicPage = false,
@@ -46,17 +103,9 @@ const Navbar: React.FC<NavbarProps> = ({
   publicNavigation,
 }) => {
   const { t } = useTranslation();
-  const baseUrl = getProxyBaseUrl();
-  const { logoUrl, logoUrlDark } = useTheme();
-  const { data: healthData } = useHealthReadinessDetails(accessToken);
-  const version = healthData?.litellm_version;
-  const disableBouncingIcon = useDisableBouncingIcon();
   const hideCommunityLinks = useDisableShowPrompts();
   const { isControlPlane, selectedWorker } = useWorker();
   const showWorkerSwitch = isControlPlane && selectedWorker !== null;
-
-  const imageUrl = logoUrl || `${baseUrl}/get_image`;
-  const darkImageUrl = logoUrlDark || logoUrl || `${baseUrl}/get_image?theme=dark`;
 
   const handleLogout = useLogout(accessToken);
 
@@ -87,54 +136,7 @@ const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            <div className="flex items-center gap-2">
-              <Link href={uiHref("")} className="flex items-center">
-                <div className="relative">
-                  <div
-                    className={cn(
-                      "flex h-10 max-w-48 items-center justify-center overflow-hidden",
-                      isPublicPage && "h-8 max-w-36 sm:h-10 sm:max-w-48",
-                      compact && "h-6 max-w-28",
-                    )}
-                  >
-                    <img
-                      src={imageUrl}
-                      alt={t("shell.navbar.logoAlt")}
-                      className={cn(NAV_LOGO_CLASS_NAME, "dark:hidden")}
-                    />
-                    <img
-                      src={darkImageUrl}
-                      alt=""
-                      aria-hidden
-                      className={cn(NAV_LOGO_CLASS_NAME, "hidden dark:block")}
-                    />
-                  </div>
-                </div>
-              </Link>
-              {!compact && version && (
-                <div className="relative">
-                  {!disableBouncingIcon && (
-                    <span
-                      className="absolute -left-2 -top-1 animate-bounce text-lg"
-                      style={{ animationDuration: "2s" }}
-                      title={t("shell.navbar.thanks")}
-                    >
-                      🌑
-                    </span>
-                  )}
-                  <Badge variant="outline" className="relative z-raised cursor-pointer text-xs font-medium">
-                    <a
-                      href="https://docs.litellm.ai/release_notes"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="shrink-0"
-                    >
-                      v{version}
-                    </a>
-                  </Badge>
-                </div>
-              )}
-            </div>
+            <NavbarBrand accessToken={accessToken} compact={compact} isPublicPage={isPublicPage} />
           </div>
 
           {publicNavigation}

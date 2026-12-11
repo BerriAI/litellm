@@ -138,11 +138,12 @@ class TestMCPRegistryFile:
             data = json.load(f)
         proxy_dir: Final = os.path.dirname(registry_path)
         source_logos_dir: Final = os.path.join(proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos")
-        bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
+        logo_prefix: Final = "/ui/assets/logos/"
+        bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith(logo_prefix)]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
-            file_name: Final = os.path.basename(server["icon_url"])
-            source: Final = os.path.join(source_logos_dir, file_name)
+            relative_path: Final = server["icon_url"].removeprefix(logo_prefix)
+            source: Final = os.path.join(source_logos_dir, relative_path)
             assert os.path.isfile(source), f"{server['name']}: {server['icon_url']} missing from the dashboard source"
 
     def test_env_vars_structure(self, registry_path):

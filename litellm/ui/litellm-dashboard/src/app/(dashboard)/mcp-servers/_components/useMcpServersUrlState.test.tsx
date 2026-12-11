@@ -75,20 +75,20 @@ describe("visiblePageTabs", () => {
       ADMIN,
       [
         "servers",
-        "toolsets",
         "connect",
+        "toolsets",
+        "submitted",
+        "connections",
         "semantic-filter",
         "tool-search",
         "network-settings",
-        "submitted",
-        "connections",
       ],
     ],
     [
       { isAdmin: true, canViewLiveConnections: false },
-      ["servers", "toolsets", "connect", "semantic-filter", "tool-search", "network-settings", "submitted"],
+      ["servers", "connect", "toolsets", "submitted", "semantic-filter", "tool-search", "network-settings"],
     ],
-    [ROLE_LOADING, ["servers", "toolsets", "connect"]],
+    [ROLE_LOADING, ["servers", "connect", "toolsets"]],
   ])("gives %o the tabs %o", (access, tabs) => {
     expect(visiblePageTabs(access)).toEqual(tabs);
   });

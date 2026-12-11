@@ -15113,10 +15113,9 @@
       "setCredentials": "设置凭据",
       "anyClient": "任意 MCP 客户端",
       "clientLabel": "MCP 客户端",
-      "httpKey": "使用可访问这些工具的<keys>虚拟密钥</keys>。",
+      "httpKey": "在 <code>Bearer</code> 和一个空格后，粘贴可访问这些工具的<keys>虚拟密钥</keys>。",
       "emptyPersonal": "你的账号暂无可用的 MCP 服务器。",
       "disconnectFailed": "无法断开账号连接",
-      "authHeader": "Authorization 请求头",
       "clientKey": "在客户端环境中，将 <code>LITELLM_MCP_KEY</code> 设为可访问这些工具的 <keys>LiteLLM 虚拟密钥</keys>。",
       "copySnippet": "复制代码片段"
     }

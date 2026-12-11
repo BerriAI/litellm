@@ -124,6 +124,7 @@ const FeatureCard: React.FC<FeatureCardProps> = ({
 const CodeBlock: React.FC<CodeBlockProps> = ({ code, title, className = "" }) => {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
+  const copyLabel = title ? t("labeledField.copy", { label: title }) : t("mcpServers.agentSetup.copySnippet");
 
   const copyCode = async () => {
     if (!(await utilCopyToClipboard(code))) return;
@@ -138,7 +139,7 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ code, title, className = "" }) =>
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label={t(copied ? "mcpServers.agentSetup.copied" : "mcpServers.agentSetup.copySnippet")}
+          aria-label={copied ? t("mcpServers.agentSetup.copied") : copyLabel}
           onClick={copyCode}
           className="absolute right-1.5 top-1.5 text-muted-foreground"
         >
@@ -182,6 +183,12 @@ const resolveSnippetBaseUrl = (configured: string | null | undefined, fallback: 
   return url.href.replace(/'/g, "%27").replace(/\/+$/, "");
 };
 
+function mcpEndpoint(baseUrl: string, toolset: string | null) {
+  const base = baseUrl || (typeof window === "undefined" ? "" : window.location.origin);
+  const scope = toolset ? "/toolset/" + encodeURIComponent(toolset).replaceAll("'", "%27") : "";
+  return base.replace(/\/+$/, "") + scope + "/mcp";
+}
+
 interface MCPConnectProps {
   toolsets?: readonly { toolset_name: string }[];
   accessToken: string | null;
@@ -199,12 +206,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
   const apiClient = connectClient === "litellm" || connectClient === "openai";
   const httpClient = apiClient ? "http" : connectClient;
   const [toolset, setToolset] = useQueryState("toolset", parseAsString);
-  const base =
-    (toolset ? gatewayBaseUrl : proxyBaseUrl) || (typeof window === "undefined" ? "" : window.location.origin);
-  const endpoint =
-    base.replace(/\/+$/, "") +
-    (toolset ? "/toolset/" + encodeURIComponent(toolset).replaceAll("'", "%27") : "") +
-    "/mcp";
+  const endpoint = mcpEndpoint(toolset ? gatewayBaseUrl : proxyBaseUrl, toolset);
   const promptDetails = React.useRef<HTMLDetailsElement>(null);
   const promptField = React.useRef<HTMLTextAreaElement>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -269,7 +271,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
           icon={<Code className="text-success" size={16} />}
           titleKey="mcpServers.connect.implementationExampleCard.title"
           description={t("mcpServers.connect.litellmTab.exampleDescription")}
-          serverName="Zapier_MCP"
+          serverName={codeSamples.mcpServers.exampleServerId}
           accessGroups={["dev-group"]}
         >
           {(serverHeader) => (
@@ -435,7 +437,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
                   <CodeBlock
                     code={`{
     "mcpServers": {
-      "Zapier_MCP": {
+      "${codeSamples.mcpServers.exampleServerId}": {
         "url": "${endpoint}",
         "headers": {
           "x-litellm-api-key": "Bearer \${env:LITELLM_MCP_KEY}"${serverHeader}
@@ -524,10 +526,10 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
             {httpClient === "http" ? (
               <>
                 <CodeBlock title={t("mcpServers.connect.codeBlocks.serverUrl")} code={endpoint} />
-                <CodeBlock
-                  title={t("mcpServers.agentSetup.authHeader")}
-                  code="Authorization: Bearer <LITELLM_VIRTUAL_KEY>"
-                />
+                <div className="grid gap-3 sm:grid-cols-[1fr_2fr]">
+                  <CodeBlock title={t("keyValueInput.headerName")} code={codeSamples.mcpServers.upstreamTokenHeader} />
+                  <CodeBlock title={t("keyValueInput.headerValue")} code="Bearer <LITELLM_VIRTUAL_KEY>" />
+                </div>
               </>
             ) : (
               <>
