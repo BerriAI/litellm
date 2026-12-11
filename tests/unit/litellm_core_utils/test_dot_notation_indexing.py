@@ -130,6 +130,20 @@ class TestDeleteNestedValue:
         result = delete_nested_value(data, "items[0].b")
         assert result == {"items": [{"a": 1}, {"a": 3, "b": 4}]}
 
+    def test_delete_escaped_dot_key(self):
+        data = {"a.b": 1, "c": 2}
+        assert delete_nested_value(data, "a\\.b") == {"c": 2}
+
+    def test_delete_nested_key_under_a_dotted_parent(self):
+        data = {"example.io": {"keep": 1, "drop": 2}, "example": {"io": {"drop": 3}}}
+        result = delete_nested_value(data, "example\\.io.drop")
+        assert result == {"example.io": {"keep": 1}, "example": {"io": {"drop": 3}}}
+
+    def test_delete_escaped_dot_inside_array_wildcard(self):
+        data = {"tools": [{"x.y": 1, "z": 2}, {"x.y": 3}]}
+        result = delete_nested_value(data, "tools[*].x\\.y")
+        assert result == {"tools": [{"z": 2}, {}]}
+
     def test_delete_returns_a_fresh_dict_and_leaves_a_narrowly_typed_input_untouched(self):
         payload: Final[dict[str, list[str]]] = {"tags": ["a", "b"], "secret": ["s"]}
         result = delete_nested_value(payload, "secret")
