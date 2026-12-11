@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { englishName, Locales, nativeName } from "@/i18n/languages";
+import { englishName, LOCALES, Locales, nativeName } from "@/i18n/languages";
 
 import LanguageField from "./LanguageField";
 
@@ -35,6 +35,18 @@ describe("LanguageField", () => {
     expect(japanese).toHaveTextContent(englishName("ja"));
     expect(screen.getByRole("option", { name: new RegExp(nativeName("es")) })).toHaveTextContent(englishName("es"));
     expect(screen.getByRole("option", { name: nativeName("en") })).toBeInTheDocument();
+  });
+
+  it("offers Turkish and saves the selection", async () => {
+    const { store, reload } = renderField(LOCALES);
+
+    await userEvent.click(screen.getByRole("combobox", { name: /Language/ }));
+    const turkish = await screen.findByRole("option", { name: /Türkçe/ });
+
+    expect(turkish).toHaveTextContent("Turkish");
+    await userEvent.click(turkish);
+    expect(store.write).toHaveBeenCalledWith("tr");
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("links the fallback note to where translations live", () => {
