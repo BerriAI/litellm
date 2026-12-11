@@ -92,6 +92,10 @@ class RejectedToken:
     profile_id: str
     is_outage: bool = False
 
+    @classmethod
+    def from_tag(cls, server_id: str, profile_id: str, tag: str) -> "RejectedToken":
+        return cls(server_id, profile_id, is_outage=tag == "upstream_unavailable")
+
 
 ProfileRefusal: TypeAlias = (
     MissingProfile | IncompleteProfile | UnreadableProfiles | UnsupportedProfileHost | AmbiguousProfile
@@ -326,9 +330,7 @@ async def verify_profile_token(server: MCPServer, caller: UserAPIKeyAuth | None)
         return server
     token_failure: Final = await _token_failure(server, caller)
     if token_failure is not None:
-        raise_unusable_profile(
-            RejectedToken(server.server_id, server.auth_profile_id, is_outage=token_failure == "upstream_unavailable")
-        )
+        raise_unusable_profile(RejectedToken.from_tag(server.server_id, server.auth_profile_id, token_failure))
     return server
 
 
@@ -353,7 +355,7 @@ async def resolve_effective_server(
     token_failure: Final = await _token_failure(effective, caller)
     if token_failure is None:
         return effective
-    return RejectedToken(server.server_id, selection.id, is_outage=token_failure == "upstream_unavailable")
+    return RejectedToken.from_tag(server.server_id, selection.id, token_failure)
 
 
 async def _token_failure(server: MCPServer, caller: UserAPIKeyAuth | None) -> str | None:
