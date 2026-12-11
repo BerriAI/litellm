@@ -2688,6 +2688,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Store or update the calling user's API key for a BYOK MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserCredentialResponse,
@@ -2725,6 +2726,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-credential",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Delete the calling user's stored API key for a BYOK MCP server. "
             "A proxy admin may pass user_id to revoke another user's stored key."
@@ -3103,6 +3105,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Return the calling user's per-user MCP env var status for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,
@@ -3125,6 +3128,7 @@ if MCP_AVAILABLE:
 
     @router.post(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description=(
             "Store the calling user's per-user MCP env var values for this "
             "server. Submitted values are merged over any previously stored "
@@ -3167,6 +3171,7 @@ if MCP_AVAILABLE:
 
     @router.delete(
         "/server/{server_id}/user-env-vars",
+        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
         description="Clear the calling user's per-user MCP env var values for this server.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPUserEnvVarsStatus,

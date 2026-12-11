@@ -50181,7 +50181,8 @@
           "summary": "Delete Mcp User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         },
         "post": {
           "description": "Store or update the calling user's API key for a BYOK MCP server",
@@ -50237,7 +50238,8 @@
           "summary": "Store Mcp User Credential",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         }
       },
       "/v1/mcp/server/{server_id}/user-credentials": {
@@ -50337,7 +50339,8 @@
           "summary": "Clear Mcp User Env Vars",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         },
         "get": {
           "description": "Return the calling user's per-user MCP env var status for this server.",
@@ -50383,7 +50386,8 @@
           "summary": "Get Mcp User Env Vars",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         },
         "post": {
           "description": "Store the calling user's per-user MCP env var values for this server. Submitted values are merged over any previously stored values, so you only send the fields you want to set or change; a variable omitted (or sent empty) keeps its stored value. Use DELETE to clear all stored values.",
@@ -50439,7 +50443,8 @@
           "summary": "Store Mcp User Env Vars",
           "tags": [
             "mcp_management"
-          ]
+          ],
+          "x-litellm-route-category": "user_credentials"
         }
       },
       "/v1/mcp/sessions": {
