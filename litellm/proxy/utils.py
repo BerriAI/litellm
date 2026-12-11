@@ -198,6 +198,8 @@ from litellm.integrations.custom_logger_v2.outcomes import (
     PatchOp,
 )
 from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patch
+from litellm.integrations.custom_logger_v3 import proxy as callbacks_v3
+from litellm.integrations.custom_logger_v3.authoring import CallbackV3
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_alert
@@ -2500,6 +2502,7 @@ class _CallbackCapabilities:
     hook_callbacks: tuple[object, ...] = field(default_factory=tuple)
     has_v2: bool = False
     listed_models_filters: tuple[CustomLogger, ...] = field(default_factory=tuple)
+    v3_callbacks: tuple[CallbackV3, ...] = ()
 
 
 def _overrides_hook(callback: object, hook_name: str) -> bool:
@@ -2712,6 +2715,21 @@ def v2_abort_error(abort: Abort) -> Exception:
         detail={"error": abort.message},
         headers=dict(abort.headers or {}),
     )
+
+
+async def _with_v3_failure(
+    request_data: Mapping[str, object],
+    original_exception: Exception,
+    user_api_key_dict: UserAPIKeyAuth,
+    transformed: HTTPException | None,
+) -> HTTPException | None:
+    v3_callbacks: Final = ProxyLogging.callback_capabilities().v3_callbacks
+    if not v3_callbacks:
+        return transformed
+    replaced: Final = await callbacks_v3.run_post_call_failure(
+        callbacks_v3.registry_for(v3_callbacks), request_data, transformed or original_exception, user_api_key_dict
+    )
+    return replaced or transformed
 
 
 def raise_v2_abort(result: HookResult) -> HookResult:
@@ -4136,7 +4154,7 @@ class ProxyLogging:
             independent_snapshot(data) if needs_raw_request_snapshot else None
         )
 
-        return await self._dispatch_pre_call(
+        dispatched: Final = await self._dispatch_pre_call(
             _PreCallRun(
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
@@ -4147,6 +4165,10 @@ class ProxyLogging:
                 latest=data,
             )
         )
+        v3_callbacks: Final = ProxyLogging.callback_capabilities().v3_callbacks
+        if not v3_callbacks or guardrails_only or dispatched is None:
+            return dispatched
+        return await callbacks_v3.run_pre_call(callbacks_v3.registry_for(v3_callbacks), dispatched, user_api_key_dict)
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
@@ -4542,6 +4564,7 @@ class ProxyLogging:
             listed_models_filters=tuple(
                 callback for callback in resolved_callbacks if _overrides_hook(callback, "async_filter_listed_models")
             ),
+            v3_callbacks=tuple(callback for callback in callbacks if isinstance(callback, CallbackV3)),
         )
         # Limit cache to handle test churn without leaking; production
         # callback lists are stable so this rarely grows past 1 entry.
@@ -5007,7 +5030,7 @@ class ProxyLogging:
                 await self._post_call_failure_one(
                     run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
                 )
-            return run.transformed
+            return await _with_v3_failure(request_data, original_exception, user_api_key_dict, run.transformed)
         await run_hook_subscribers(
             hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
             with_sources(
@@ -5024,7 +5047,7 @@ class ProxyLogging:
             on_abort=partial(_keep_v2_abort, run),
             call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
         )
-        return run.transformed
+        return await _with_v3_failure(request_data, original_exception, user_api_key_dict, run.transformed)
 
     async def _post_call_failure_one(
         self,
@@ -5321,9 +5344,14 @@ class ProxyLogging:
         3. /image/generation
         4. /files
         """
-        return await without_hidden_token_data(
+        legacy_response: Final = await without_hidden_token_data(
             response, self._post_call_success_response(data, response, user_api_key_dict)
         )
+        v3_callbacks: Final = ProxyLogging.callback_capabilities().v3_callbacks
+        if not v3_callbacks:
+            return legacy_response
+        return await callbacks_v3.run_post_call_success(
+            callbacks_v3.registry_for(v3_callbacks), data, legacy_response, user_api_key_dict)
 
     async def _post_call_success_response(
         self,

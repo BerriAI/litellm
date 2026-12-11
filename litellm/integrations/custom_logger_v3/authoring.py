@@ -1,4 +1,5 @@
 import inspect
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -14,6 +15,12 @@ from litellm.integrations.custom_logger_v3.outcomes import Ask
 from litellm.integrations.custom_logger_v3.view import View
 
 SelfT = TypeVar("SelfT", bound="CallbackV3")
+
+_WORD_BOUNDARY: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def snake_case(name: str) -> str:
+    return _WORD_BOUNDARY.sub("_", name).lower()
 
 
 class InvalidDeclarationError(TypeError):
@@ -84,11 +91,24 @@ async def _awaited(returned: object) -> object:
     return await returned if inspect.isawaitable(returned) else returned
 
 
-def _declared_handlers(cls: type) -> tuple[HookHandler["CallbackV3"], ...]:
-    found: Final = tuple(value for name in dir(cls) if isinstance(value := getattr(cls, name, None), HookHandler))
+def _own_handlers(cls: type) -> Mapping[Hook, HookHandler["CallbackV3"]]:
+    found: Final = tuple(value for value in vars(cls).values() if isinstance(value, HookHandler))
     by_ask: Final = {id(handler.ask): handler for handler in found if handler.on_decide is None}
     decided: Final = {id(handler.ask): handler for handler in found if handler.on_decide is not None}
-    return tuple({**by_ask, **decided}.values())
+    return _by_hook(cls, tuple({**by_ask, **decided}.values()))
+
+
+def _declared_handlers(cls: type) -> Mapping[Hook, HookHandler["CallbackV3"]]:
+    layers: Final = tuple(_own_handlers(base) for base in cls.__mro__)
+    return MappingProxyType(
+        {hook: handler for hook in Hook if (handler := _nearest(layers, hook)) is not None}
+    )
+
+
+def _nearest(
+    layers: tuple[Mapping[Hook, HookHandler["CallbackV3"]], ...], hook: Hook
+) -> HookHandler["CallbackV3"] | None:
+    return next((layer[hook] for layer in layers if hook in layer), None)
 
 
 def _declared_capabilities(cls: type) -> Mapping[str, CapabilityDecl]:
@@ -119,8 +139,8 @@ class CallbackV3:
     def __init_subclass__(cls) -> None:
         super().__init_subclass__()
         if not cls.name:
-            cls.name = cls.__name__
-        cls.handlers = _by_hook(cls, _declared_handlers(cls))
+            cls.name = snake_case(cls.__name__)
+        cls.handlers = _declared_handlers(cls)
         cls.capabilities = _declared_capabilities(cls)
 
     @classmethod

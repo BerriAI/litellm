@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
@@ -116,10 +116,7 @@ def registry_for(callbacks: tuple[CallbackV3, ...]) -> Registry | InvalidManifes
     return load_registry(callbacks, DEFAULT_HOST)
 
 
-async def _run(
-    hook: Hook, callbacks: Sequence[CallbackV3], source: ProxySource
-) -> HookOutcome | HTTPException:
-    registry: Final = registry_for(tuple(callbacks))
+async def _run(hook: Hook, registry: Registry | InvalidManifest, source: ProxySource) -> HookOutcome | HTTPException:
     if isinstance(registry, InvalidManifest):
         return HTTPException(
             status_code=INVALID_CONFIG_STATUS, detail={"error": f"invalid v3 callbacks: {registry.message}"}
@@ -128,9 +125,9 @@ async def _run(
 
 
 async def run_pre_call(
-    callbacks: Sequence[CallbackV3], data: Mapping[str, object], auth: UserAPIKeyAuth
+    registry: Registry | InvalidManifest, data: Mapping[str, object], auth: UserAPIKeyAuth
 ) -> RequestDict:
-    outcome: Final = await _run(Hook.pre_call, callbacks, ProxySource(data, auth))
+    outcome: Final = await _run(Hook.pre_call, registry, ProxySource(data, auth))
     if isinstance(outcome, HTTPException):
         raise outcome
     if outcome.terminal is not None:
@@ -141,9 +138,9 @@ async def run_pre_call(
 
 
 async def run_post_call_success(
-    callbacks: Sequence[CallbackV3], data: Mapping[str, object], response: object, auth: UserAPIKeyAuth
+    registry: Registry | InvalidManifest, data: Mapping[str, object], response: object, auth: UserAPIKeyAuth
 ) -> object:
-    outcome: Final = await _run(Hook.post_call, callbacks, ProxySource(data, auth, CallSucceeded(response)))
+    outcome: Final = await _run(Hook.post_call, registry, ProxySource(data, auth, CallSucceeded(response)))
     if isinstance(outcome, HTTPException):
         raise outcome
     if outcome.terminal is not None:
@@ -152,9 +149,9 @@ async def run_post_call_success(
 
 
 async def run_post_call_failure(
-    callbacks: Sequence[CallbackV3], data: Mapping[str, object], error: Exception, auth: UserAPIKeyAuth
+    registry: Registry | InvalidManifest, data: Mapping[str, object], error: Exception, auth: UserAPIKeyAuth
 ) -> HTTPException | None:
-    outcome: Final = await _run(Hook.post_call, callbacks, ProxySource(data, auth, CallFailed(error)))
+    outcome: Final = await _run(Hook.post_call, registry, ProxySource(data, auth, CallFailed(error)))
     if isinstance(outcome, HTTPException):
         return outcome
     if outcome.terminal is not None:

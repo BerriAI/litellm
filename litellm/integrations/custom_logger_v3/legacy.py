@@ -1,4 +1,3 @@
-import copy
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -7,6 +6,7 @@ from typing import Final, TypeAlias
 
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger_v3.authoring import snake_case
 from litellm.integrations.custom_logger_v3.capabilities import BoundCapabilities
 from litellm.integrations.custom_logger_v3.contract import HOOK_SPECS, Activation, FailPolicy, Hook, Record, Surface
 from litellm.integrations.custom_logger_v3.executor import Participant
@@ -123,12 +123,22 @@ def _abort(error: Exception) -> Abort:
     return Abort(status=status if isinstance(status, int) else 500, message=str(error), exception=error)
 
 
+def _snapshot(value: object) -> object:
+    match value:
+        case Mapping():
+            return {name: _snapshot(item) for name, item in value.items()}
+        case list() | tuple():
+            return [_snapshot(item) for item in value]
+        case _:
+            return value
+
+
 def _request_snapshot(view: View) -> Mapping[SurfaceKey, object]:
-    return MappingProxyType({key: copy.deepcopy(view[key]) for key in REQUEST_SURFACES})
+    return MappingProxyType({key: _snapshot(view[key]) for key in REQUEST_SURFACES})
 
 
 def _request_patch(before: Mapping[SurfaceKey, object], after: Mapping[str, object]) -> Patch:
-    changed: Final = tuple(key for key in REQUEST_SURFACES if request_value(after, key) != before[key])
+    changed: Final = tuple(key for key in REQUEST_SURFACES if _snapshot(request_value(after, key)) != before[key])
     return Patch(tuple(SetValue(key, request_value(after, key)) for key in changed))
 
 
@@ -238,4 +248,4 @@ class LegacyCallback:
 
 
 def adapt(logger: CustomLogger) -> LegacyCallback:
-    return LegacyCallback(logger=logger, name=f"{type(logger).__name__}_{id(logger):x}")
+    return LegacyCallback(logger=logger, name=f"legacy_{snake_case(type(logger).__name__)}_{id(logger):x}")
