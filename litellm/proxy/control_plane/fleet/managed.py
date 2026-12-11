@@ -260,7 +260,11 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
                 if target_id not in linked
             )
             await self.kind.table.release(revising.transaction.connection, fleet_id, dataplanes)
-        return tuple(target_id for target_id in linked if dataplanes and target_id not in dataplanes)
+        return tuple(
+            target_id
+            for target_id in linked
+            if dataplanes and target_id not in dataplanes and principal.dataplanes.allows(target_id)
+        )
 
     async def read(self, fleet_id: str, principal: Principal) -> tuple[Snapshot, tuple[MappedT, ...]]:
         store, _ = runtime_storage(self.runtime)

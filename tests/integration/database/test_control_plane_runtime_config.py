@@ -759,8 +759,13 @@ async def test_fleet_retired_target_stays_hidden_from_principals_bound_to_other_
         assert [target["dataplane_id"] for target in status.json()["dataplanes"]] == ["east"]
         refused: Final = await client.post(f"{_MODEL}/release", headers=east_only)
         assert refused.status_code == 403, refused.text
+        released: Final = await client.post(f"{_MODEL}/release", headers=east_only, json={"dataplanes": ["east"]})
+        assert released.status_code == 200, released.text
+        assert released.json() == {"remaining": []}
         edge.offline.clear()
-        await _wait_model(client, dropped.json()["revision"], ("applied", "deleted"))
+        pending: Final = await client.get(f"{_MODEL}/status")
+        assert pending.status_code == 200, pending.text
+        await _wait_model(client, pending.json()["revision"], ("deleted",))
         assert west not in edge.rows
 
 
