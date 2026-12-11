@@ -82,3 +82,14 @@ def test_a_cache_hit_costs_nothing_and_stores_no_breakdown():
 
     assert _cost_at_custom_rates(logging_obj, cache_hit=True) == 0.0
     assert logging_obj.cost_breakdown is None
+
+
+@pytest.mark.parametrize("stored_breakdown", ["abc", 5, []])
+def test_a_provider_stated_cost_is_not_returned_when_the_stored_breakdown_cannot_be_read(stored_breakdown: object):
+    logging_obj = _logging_obj()
+    logging_obj.cost_breakdown = stored_breakdown  # pyright: ignore[reportAttributeAccessIssue]  # malformed on purpose
+    response = _response()
+    response._hidden_params = {"additional_headers": {"llm_provider-x-litellm-response-cost": 0.5}}
+
+    with pytest.raises(AttributeError):
+        completion_cost(completion_response=response, model=MODEL, litellm_logging_obj=logging_obj)

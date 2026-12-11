@@ -62,19 +62,30 @@ def _elapsed_ms(litellm_logging_obj: LitellmLoggingObject) -> float:
 
 
 def _breakdown_total(litellm_logging_obj: LitellmLoggingObject) -> float | None:
-    breakdown: Final[object] = getattr(litellm_logging_obj, "cost_breakdown", None)
-    total: Final[object] = breakdown.get("total_cost") if isinstance(breakdown, Mapping) else None
+    breakdown: Final = litellm_logging_obj.cost_breakdown
+    total: Final[object] = None if breakdown is None else breakdown.get("total_cost")
     return float(total) if isinstance(total, (int, float)) and not isinstance(total, bool) else None
+
+
+def _readable_breakdown_total(litellm_logging_obj: LitellmLoggingObject) -> float | None:
+    try:
+        return _breakdown_total(litellm_logging_obj)
+    except AttributeError:
+        return None
 
 
 def _unreadable(litellm_logging_obj: LitellmLoggingObject) -> Mapping[str, AttributeError]:
     """The error each attribute pricing requires raises when read, kept so the read that needs it raises it."""
     errors: Final[dict[str, AttributeError]] = {}  # mutable-ok: filled once below and never changed after
-    for attribute in ("model", "litellm_params", "model_call_details", "cost_breakdown"):
+    for attribute in ("model", "litellm_params", "model_call_details"):
         try:
             getattr(litellm_logging_obj, attribute)
         except AttributeError as error:
             errors[attribute] = error
+    try:
+        _breakdown_total(litellm_logging_obj)
+    except AttributeError as error:
+        errors["cost_breakdown"] = error
     return errors
 
 
@@ -86,7 +97,7 @@ def logged_call(litellm_logging_obj: LitellmLoggingObject | None) -> LoggedCall 
         litellm_params=getattr(litellm_logging_obj, "litellm_params", None),
         model_info_api_key=getattr(litellm_logging_obj, "model_info_api_key", None),
         model_call_details=getattr(litellm_logging_obj, "model_call_details", None),
-        breakdown_total=_breakdown_total(litellm_logging_obj),
+        breakdown_total=_readable_breakdown_total(litellm_logging_obj),
         elapsed_ms=partial(_elapsed_ms, litellm_logging_obj),
         unreadable=_unreadable(litellm_logging_obj),
     )
