@@ -66,7 +66,12 @@ class LatestHealthCheckRow(LiteLLMBaseModel):
     @field_validator("details", mode="before")
     @classmethod
     def _decode_json_text(cls, value: object) -> object:
-        return json.loads(value) if isinstance(value, str) else value
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
 
     @field_validator("checked_at", "created_at", "updated_at")
     @classmethod
