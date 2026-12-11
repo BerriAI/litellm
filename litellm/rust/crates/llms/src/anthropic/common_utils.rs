@@ -3571,6 +3571,7 @@ mod tests {
             unmapped,
             MessagesModelCapabilities {
                 supports_reasoning: false,
+                known_non_reasoning: false,
                 supports_adaptive_thinking: false,
                 thinking_always_on: false,
                 supports_between_tools_thinking: false,

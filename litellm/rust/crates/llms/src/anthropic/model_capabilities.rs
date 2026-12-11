@@ -73,8 +73,11 @@ pub fn anthropic_model_capabilities(
     };
     let probe = Probe::new(catalog, model, name, provider, declared);
     let thinking_always_on = probe.supports("thinking_always_on");
+    let supports_reasoning = probe.supports("supports_reasoning");
     let capabilities = MessagesModelCapabilities {
-        supports_reasoning: probe.supports("supports_reasoning"),
+        supports_reasoning,
+        known_non_reasoning: !supports_reasoning
+            && (probe.info.is_some() || declared("supports_reasoning").is_some()),
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
         supports_between_tools_thinking: probe.supports("supports_between_tools_thinking"),
@@ -612,6 +615,37 @@ mod tests {
         assert_eq!(
             anthropic_model_capabilities(&catalog, model, None, None, &|_| None)
                 .thinking_on_by_default,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::listed_without_reasoning("deepseek/deepseek-listed", None, true)]
+    #[case::listed_with_reasoning("deepseek/deepseek-thinker", None, false)]
+    #[case::unlisted("deepseek/deepseek-unlisted", None, false)]
+    #[case::unlisted_declared_off("deepseek/deepseek-unlisted", Some(false), true)]
+    #[case::listed_declared_on("deepseek/deepseek-listed", Some(true), false)]
+    fn known_non_reasoning_needs_a_listed_or_declared_model_without_reasoning(
+        #[case] model: &str,
+        #[case] declared_reasoning: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{
+                "deepseek/deepseek-listed": {"litellm_provider": "deepseek", "mode": "chat"},
+                "deepseek/deepseek-thinker": {"litellm_provider": "deepseek", "mode": "chat", "supports_reasoning": true}
+            }"#,
+        )
+        .unwrap()
+        .value;
+        let declared = |capability: &str| {
+            (capability == "supports_reasoning")
+                .then_some(declared_reasoning)
+                .flatten()
+        };
+        assert_eq!(
+            anthropic_model_capabilities(&catalog, model, None, None, &declared)
+                .known_non_reasoning,
             expected
         );
     }

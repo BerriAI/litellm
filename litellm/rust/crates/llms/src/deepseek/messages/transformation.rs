@@ -27,7 +27,7 @@ use crate::{
     base_llm::{
         auth::{AuthScheme, Headers, ValidatedEnvironment},
         messages::{
-            context::{MessagesShapeOptions, MessagesTransformContext},
+            context::{MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext},
             tools::ToolCustomField,
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
         },
@@ -143,9 +143,10 @@ impl MessagesDialect for DeepSeekMessagesConfig {
         context: &MessagesTransformContext,
     ) -> Result<MessagesRequest, Error> {
         let request = transform_messages_request(without_billing_system_blocks(request), context)?;
-        Ok(with_open_tool_loop_thinking(without_custom_tool_type(
-            request,
-        )))
+        Ok(with_open_tool_loop_thinking(
+            without_custom_tool_type(request),
+            &context.thinking.capabilities,
+        ))
     }
 
     fn default_headers(&self) -> &'static [(&'static str, &'static str)] {
@@ -255,12 +256,18 @@ fn sanitize_tool(tool: Recognized<MessagesTool>) -> Recognized<MessagesTool> {
 /// In thinking mode DeepSeek answers 400 unless every assistant turn after the last user turn that
 /// is more than tool results carries a thinking block once a tool result follows it, so each such
 /// turn without one gets an empty block first. Earlier turns and a prefill with no tool result
-/// before it are sent as given, and nothing changes when the request disables thinking.
-fn with_open_tool_loop_thinking(request: MessagesRequest) -> MessagesRequest {
-    if matches!(
-        request.params.thinking,
-        Some(Recognized::Known(ThinkingConfig::Disabled(_)))
-    ) {
+/// before it are sent as given, and nothing changes when the request will not think, meaning
+/// thinking is disabled, or left unset on a model the model map lists without reasoning.
+fn with_open_tool_loop_thinking(
+    request: MessagesRequest,
+    capabilities: &MessagesModelCapabilities,
+) -> MessagesRequest {
+    let thinks = match request.params.thinking {
+        Some(Recognized::Known(ThinkingConfig::Disabled(_))) => false,
+        Some(_) => true,
+        None => !capabilities.known_non_reasoning,
+    };
+    if !thinks {
         return request;
     }
     let loop_start = request
@@ -807,6 +814,41 @@ mod tests {
             Some(thinking),
         );
         assert_eq!(messages[1]["content"], expected_content);
+    }
+
+    #[rstest]
+    #[case::thinking_unset(None, false)]
+    #[case::thinking_enabled(Some(json!({"type": "enabled", "budget_tokens": 1024})), true)]
+    fn a_model_listed_without_reasoning_gets_the_block_only_when_the_request_thinks(
+        #[case] thinking: Option<Value>,
+        #[case] gets_block: bool,
+    ) {
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                known_non_reasoning: true,
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        );
+        let sent = DEEPSEEK_MESSAGES_CONFIG
+            .transform_anthropic_messages_request(
+                request_from(json!({
+                    "model": "deepseek-chat",
+                    "max_tokens": 100,
+                    "thinking": thinking,
+                    "messages": [
+                        question(),
+                        assistant(json!([tool_use("toolu_1")])),
+                        tool_result("toolu_1")
+                    ]
+                })),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap()["messages"][1]["content"][0] == empty_thinking(),
+            gets_block
+        );
     }
 
     #[rstest]
