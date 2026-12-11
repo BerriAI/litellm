@@ -1,8 +1,11 @@
 import datetime
+import json
+from typing import Final
 from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 import litellm
@@ -125,3 +128,34 @@ def test_ovhcloud_embedding_usage_that_is_not_an_object_is_rejected(usage):
 def test_ovhcloud_embedding_token_count_that_is_not_an_integer_is_rejected(usage):
     with pytest.raises(ValidationError):
         _transform({"data": [EMBEDDING_ROW], "usage": usage})
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_ovhcloud_embedding_sends_dimensions_to_the_provider(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://ovhcloud.test/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "Qwen3-Embedding-8B",
+                "object": "list",
+                "data": [EMBEDDING_ROW],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    litellm.embedding(
+        model="ovhcloud/Qwen3-Embedding-8B",
+        input=["hi"],
+        dimensions=256,
+        api_key="ovhcloud-test-key",
+        api_base="https://ovhcloud.test/v1",
+        num_retries=0,
+        max_retries=0,
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "Qwen3-Embedding-8B",
+        "input": ["hi"],
+        "dimensions": 256,
+    }
