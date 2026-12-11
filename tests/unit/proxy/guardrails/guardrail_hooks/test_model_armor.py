@@ -6768,3 +6768,178 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_after_first_chunk", [False, True])
+async def test_streaming_block_triggers_failure_hook_and_refuses_success_logging(
+    monkeypatch: pytest.MonkeyPatch, close_after_first_chunk: bool
+):
+    """
+    When Model Armor blocks a streamed response via _stream_error_items,
+    ProxyLogging must still refuse deferred success logging and invoke
+    post_call_failure_hook (both when drained and when closed after the first chunk).
+    """
+    from fastapi import HTTPException
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.proxy.utils import STREAM_REFUSAL_EXCEPTION_KEY, ProxyLogging
+
+    guardrail: Final = _surface_guardrail()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=MagicMock())
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    deferred_success = MagicMock()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=0.0,
+        litellm_call_id="call-stream-block-1",
+        function_id="fn-1",
+    )
+    logging_obj._on_deferred_stream_complete = deferred_success
+    logging_obj._deferred_stream_complete_args = (
+        litellm.ModelResponse(model="gpt-4o-mini"),
+    )
+
+    async def upstream():
+        yield litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    delta=litellm.types.utils.Delta(content="4111-1111-1111-1111")
+                )
+            ]
+        )
+
+    request_data: dict[str, object] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"guardrails": ["model-armor-test"]},
+        "litellm_logging_obj": logging_obj,
+    }
+
+    failure_calls: list[Exception] = []
+
+    async def fake_post_call_failure_hook(
+        self,
+        *,
+        request_data: dict,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        **kwargs: object,
+    ) -> None:
+        failure_calls.append(original_exception)
+
+    monkeypatch.setattr(ProxyLogging, "post_call_failure_hook", fake_post_call_failure_hook)
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)):
+        stream = proxy_logging.async_post_call_streaming_iterator_hook(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            request_data=request_data,
+        )
+        delivered: list[object] = []
+        if close_after_first_chunk:
+            delivered.append(await stream.__anext__())
+            await stream.aclose()
+        else:
+            async for item in stream:
+                delivered.append(item)
+
+    assert len(delivered) == 1
+    assert isinstance(delivered[0], str)
+    error_payload = json.loads(delivered[0].removeprefix("data: "))
+    assert int(error_payload["error"]["code"]) == 400
+    assert "Streaming response blocked by Model Armor" in error_payload["error"]["message"]
+    assert STREAM_REFUSAL_EXCEPTION_KEY not in request_data
+    assert logging_obj.stream_success_refused is True
+    deferred_success.assert_not_called()
+    assert len(failure_calls) == 1
+    assert isinstance(failure_calls[0], HTTPException)
+    assert failure_calls[0].status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_streaming_block_runs_custom_logger_failure_callbacks_via_proxy_logging(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    End-to-end ProxyLogging + CustomLogger callback verification: a blocked
+    stream invokes async_post_call_failure_hook and async_log_failure_event.
+    """
+    from datetime import datetime
+
+    from fastapi import HTTPException
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.proxy.utils import ProxyLogging
+
+    class RecordingFailureLogger(CustomLogger):
+        def __init__(self) -> None:
+            self.post_call_failures: list[Exception] = []
+            self.logged_failures: list[object] = []
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict,
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            self.post_call_failures.append(original_exception)
+
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+            self.logged_failures.append(kwargs.get("exception"))
+
+    guardrail: Final = _surface_guardrail()
+    recorder: Final = RecordingFailureLogger()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=MagicMock())
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, recorder])
+
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-stream-block-2",
+        function_id="fn-2",
+        dynamic_async_failure_callbacks=[recorder],
+    )
+
+    async def upstream():
+        yield litellm.ModelResponseStream(
+            choices=[
+                litellm.types.utils.StreamingChoices(
+                    delta=litellm.types.utils.Delta(content="4111-1111-1111-1111")
+                )
+            ]
+        )
+
+    request_data: dict[str, object] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"guardrails": ["model-armor-test"]},
+        "litellm_logging_obj": logging_obj,
+    }
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_BLOCK)):
+        delivered = [
+            item
+            async for item in proxy_logging.async_post_call_streaming_iterator_hook(
+                response=upstream(),
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+                request_data=request_data,
+            )
+        ]
+
+    assert len(delivered) == 1
+    assert len(recorder.post_call_failures) == 1
+    assert isinstance(recorder.post_call_failures[0], HTTPException)
+    assert recorder.post_call_failures[0].status_code == 400
+    assert len(recorder.logged_failures) == 1
+    assert isinstance(recorder.logged_failures[0], HTTPException)
+    assert recorder.logged_failures[0].status_code == 400
