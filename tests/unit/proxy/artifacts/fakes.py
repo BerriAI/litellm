@@ -40,8 +40,8 @@ def s3_settings(**overrides: object) -> ArtifactSettings:
     )
 
 
-def _ilike(value: object, pattern: str) -> bool:
-    """Postgres ``ILIKE '%pattern%'``: ``_`` and ``%`` stand for other characters unless a backslash precedes them,
+def ilike(value: object, pattern: str) -> bool:
+    """Postgres ``value ILIKE pattern``: ``_`` and ``%`` stand for other characters unless a backslash precedes them,
     and NULL matches nothing."""
     if not isinstance(value, str):
         return False
@@ -49,7 +49,7 @@ def _ilike(value: object, pattern: str) -> bool:
         re.escape(part[1:]) if part.startswith("\\") else {"_": ".", "%": ".*"}.get(part, re.escape(part))
         for part in re.split(r"(\\.|_|%)", pattern)
     )
-    return re.search(regex, value, re.IGNORECASE | re.DOTALL) is not None
+    return re.fullmatch(regex, value, re.IGNORECASE | re.DOTALL) is not None
 
 
 def _field_matches(value: object, condition: object) -> bool:
@@ -62,7 +62,7 @@ def _field_matches(value: object, condition: object) -> bool:
     if "is" in condition:
         return matches(value, condition["is"])
     if "contains" in condition and condition.get("mode") == "insensitive":
-        return _ilike(value, condition["contains"])
+        return ilike(value, f"%{condition['contains']}%")
     if "some" in condition:
         return any(matches(item, condition["some"]) for item in value)
     raise AssertionError(f"unsupported filter {condition}")
@@ -224,7 +224,8 @@ class FakeUISettings:
 
 class FakeTransaction:
     """A transaction on the same tables. Of the raw queries the service sends, the two that lock a row let the
-    other request land first, and the third says which of these users the inviter may invite."""
+    other request land first, two say whose exact email address or user id a name is, or whose it is part of,
+    among those the inviter may invite, and the last says which of these users the inviter may invite."""
 
     def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
         self.litellm_artifacttable = artifacts
@@ -236,6 +237,22 @@ class FakeTransaction:
     async def __aexit__(self, *_: object) -> bool:
         return False
 
+    def _named(self, exactly: bool, name: str, inviter: str | None, asker: str, limit: int) -> list[dict]:
+        def is_named(user_id: str, email: str | None) -> bool:
+            if exactly:
+                return name == user_id or name.lower() == (email or "").lower()
+            return ilike(user_id, name) or ilike(email, name)
+
+        orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
+        named = [
+            {"user_id": user_id, "user_email": user.get("user_email")}
+            for user_id, user in self.users.items()
+            if user_id != asker
+            and is_named(user_id, user.get("user_email"))
+            and (inviter is None or orgs & set(user.get("orgs", ())))
+        ]
+        return sorted(named, key=lambda row: row["user_id"])[:limit]
+
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
@@ -244,6 +261,8 @@ class FakeTransaction:
             await self.litellm_artifacttable.land_the_other_request()
             row = self.litellm_artifacttable.rows.get(parameters[0])
             return [] if row is None else [{"storage_url": row.storage_url, "updated_at": row.updated_at}]
+        if "LIMIT" in query:
+            return self._named("ILIKE" not in query, *parameters)
         user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [
