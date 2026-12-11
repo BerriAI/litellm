@@ -1761,16 +1761,18 @@ class DBSpendUpdateWriter:
     ):
         try:
             if prisma_client is not None:
+                # The end user is named by the request, so it is posted after, and apart from, the
+                # key's user and the proxy budget: an id the bridge refuses then costs only itself.
                 await self._enqueue_legacy_balances(
                     response_cost,
                     _legacy_postings(
                         {
                             "user": user_id,
-                            "end_user": end_user_id,
                             "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
                         }
                     ),
                 )
+                await self._enqueue_legacy_balances(response_cost, _legacy_postings({"end_user": end_user_id}))
         except Exception as e:
             spend_log_error(
                 "Spend tracking - failed to enqueue user spend update. "

@@ -2862,6 +2862,29 @@ async def test_batch_database_updates_isolation_on_failure(caplog: pytest.LogCap
 
 
 @pytest.mark.asyncio
+async def test_an_end_user_id_the_bridge_refuses_keeps_the_user_and_proxy_budget_postings(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "max_budget", 10.0)
+    db_writer = DBSpendUpdateWriter()
+    db_writer.spend_update_queue.add_update = AsyncMock()
+
+    await db_writer._update_user_db(
+        response_cost=0.1,
+        user_id="u1",
+        prisma_client=MagicMock(),
+        litellm_proxy_budget_name="budget",
+        end_user_id="eu\ud800",
+    )
+
+    posted = {
+        (call.kwargs["update"]["entity_type"], call.kwargs["update"]["entity_id"])
+        for call in db_writer.spend_update_queue.add_update.await_args_list
+    }
+    assert posted == {(Litellm_EntityType.USER, "u1"), (Litellm_EntityType.USER, "budget")}
+
+
+@pytest.mark.asyncio
 async def test_malformed_metadata_keeps_the_daily_rollup_row_and_is_reported(caplog: pytest.LogCaptureFixture):
     """
     Regression for LIT-6027. A spend log whose metadata is not JSON used to vanish from every
