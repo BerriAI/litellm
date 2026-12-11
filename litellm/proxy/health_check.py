@@ -955,7 +955,7 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
 
 
 def _bedrock_health_check_region_params(params: Mapping[str, object]) -> Mapping[str, str]:
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+    from litellm.llms.bedrock.common_utils import split_bedrock_region_path
 
     model: Final = params.get("model")
     model_id: Final = params.get("model_id")
@@ -963,7 +963,7 @@ def _bedrock_health_check_region_params(params: Mapping[str, object]) -> Mapping
         return {}
     if contains_bedrock_arn(model) or (isinstance(model_id, str) and contains_bedrock_arn(model_id)):
         return {}
-    path_region: Final = next((part for part in model.split("/") if part in BedrockModelInfo.all_global_regions), None)
+    path_region: Final = split_bedrock_region_path(model)[0]
     return {} if path_region is None else {"aws_region_name": path_region}
 
 

@@ -1457,7 +1457,6 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
     assert children == (child,)
 
 
-
 _EU_PROFILE_ARN: Final = "arn:aws:bedrock:eu-central-1:000000000000:application-inference-profile/nova"
 
 
@@ -1510,6 +1509,46 @@ async def test_a_region_path_bedrock_deployment_is_health_checked_in_its_arn_reg
     assert served.call_count == 1
     assert [endpoint["model_id"] for endpoint in healthy] == ["nova-pro-deployment"]
     assert unhealthy == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "litellm_params",
+    [{}, {"model_id": "meta.llama3-1-8b-instruct-v1:0"}],
+)
+@pytest.mark.usefixtures("httpx_transport")
+async def test_a_bedrock_deployment_with_a_region_after_its_handler_is_health_checked_where_chat_calls(
+    litellm_params: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    deployment_params: Final = {
+        "model": "bedrock/llama/us-west-2/meta.llama3-1-8b-instruct-v1:0",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        **litellm_params,
+    }
+    with respx.mock(assert_all_called=True) as router:
+        served: Final = router.post(
+            url__regex=r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/model/.+/invoke$"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"generation": "ok", "prompt_token_count": 1, "generation_token_count": 1, "stop_reason": "stop"},
+            )
+        )
+        await litellm.acompletion(messages=[{"role": "user", "content": "hi"}], max_tokens=1, **deployment_params)
+        healthy, unhealthy, _ = await perform_health_check(
+            model_list=[
+                {"model_name": "llama", "model_info": {"id": "llama-deployment"}, "litellm_params": deployment_params}
+            ]
+        )
+
+    chat_host, health_host = (call.request.url.host for call in served.calls)
+    assert health_host == chat_host
+    assert [endpoint["model_id"] for endpoint in healthy] == ["llama-deployment"]
+    assert unhealthy == []
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
