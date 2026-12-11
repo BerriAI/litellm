@@ -1,8 +1,9 @@
 """DELETE /v1/videos/{video_id}: cancel a queued video task or delete a finished one."""
 
-from typing import Final, cast
+from typing import Final
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from pydantic import TypeAdapter
 
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -20,13 +21,15 @@ from litellm.proxy.video_endpoints.utils import (
 )
 from litellm.types.videos.utils import decode_video_id_with_provider
 
+_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+
 
 async def video_delete(
     video_id: str,
     request: Request,
     fastapi_response: Response,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency
+) -> object:
     """
     Cancel a queued video generation task or delete a finished task.
 
@@ -37,7 +40,7 @@ async def video_delete(
     delete finished tasks remove the task record. A running task cannot be cancelled by
     providers such as Volcengine, and their error status is returned to the caller. A video id
     without an ownership signature is deleted only when its spend log row names the caller's
-    key or team.
+    key.
 
     Example:
     ```bash
@@ -60,7 +63,7 @@ async def video_delete(
         version,
     )
 
-    data: Final[dict[str, object]] = {"video_id": video_id}
+    data: Final[dict[str, object]] = {"video_id": video_id}  # mutable-ok: request payload for the proxy processor
 
     decoded: Final = decode_video_id_with_provider(video_id)
     provider_from_id: Final = decoded.get("custom_llm_provider")
@@ -89,7 +92,7 @@ async def video_delete(
     signed_owned: Final = verify_video_ownership(video_id, user_api_key_dict)
     if signed_owned is False:
         raise ProxyException(
-            message="This video belongs to a different key or team",
+            message="This video belongs to a different key",
             type="invalid_request_error",
             param=None,
             code=status.HTTP_403_FORBIDDEN,
@@ -102,12 +105,14 @@ async def video_delete(
         )
         if owned is not True:
             raise ProxyException(
-                message="This video has no ownership record for this key or team",
+                message="This video has no ownership record for this key",
                 type="invalid_request_error",
                 param=None,
                 code=status.HTTP_403_FORBIDDEN,
             )
 
+    settings: Final = _SETTINGS_ADAPTER.validate_python(general_settings)
+    model_name: Final = user_model if isinstance(user_model, str) else None
     processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
     try:
         deleted: Final[object] = await processor.base_process_llm_request(
@@ -117,18 +122,18 @@ async def video_delete(
             route_type="avideo_delete",
             proxy_logging_obj=proxy_logging_obj,
             llm_router=llm_router,
-            general_settings=cast(dict[str, object], general_settings),
+            general_settings=settings,
             proxy_config=proxy_config,
             select_data_generator=select_data_generator,
             model=None,
-            user_model=cast(str | None, user_model),
+            user_model=model_name,
             user_temperature=user_temperature,
             user_request_timeout=user_request_timeout,
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             version=version,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # re-raised by the proxy handler
         raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,

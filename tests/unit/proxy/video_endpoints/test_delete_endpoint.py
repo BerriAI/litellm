@@ -185,7 +185,7 @@ async def test_delete__plain_id_uses_the_requested_provider(harness: Harness):
 
 
 @pytest.mark.asyncio
-async def test_delete__video_owned_by_another_key_or_team_is_rejected(harness: Harness):
+async def test_delete__video_owned_by_another_key_is_rejected(harness: Harness):
     harness.ownership.return_value = False
 
     with pytest.raises(ProxyException) as raised:

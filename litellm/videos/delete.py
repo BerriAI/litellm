@@ -23,8 +23,8 @@ async def avideo_delete(
     video_id: str,
     timeout: float = 600,
     custom_llm_provider: str | None = None,
-    extra_headers: dict[str, object] | None = None,
-    **kwargs: object,
+    extra_headers: Mapping[str, object] | None = None,
+    **kwargs: object,  # kwargs-ok: the @client decorator forwards SDK kwargs
 ) -> VideoObject:
     """
     Asynchronously cancel a queued video generation task or delete a finished task.
@@ -40,25 +40,24 @@ async def avideo_delete(
     - `response` (VideoObject): The task the provider cancelled or deleted
     """
     local_vars: Final = locals()
+    resolved_provider: Final = (
+        custom_llm_provider or decode_video_id_with_provider(video_id).get("custom_llm_provider") or "openai"
+    )
     try:
         litellm_logging_obj: Final = kwargs.get("litellm_logging_obj")
         litellm_call_id: Final = kwargs.get("litellm_call_id", None)
-
-        if custom_llm_provider is None:
-            decoded: Final = decode_video_id_with_provider(video_id)
-            custom_llm_provider = decoded.get("custom_llm_provider") or "openai"
 
         litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
         video_delete_provider_config: Final[BaseVideoConfig | None] = ProviderConfigManager.get_provider_video_config(
             model=None,
-            provider=custom_llm_provider,
+            provider=resolved_provider,
         )
         if video_delete_provider_config is None:
             raise litellm.BadRequestError(
-                message=f"video delete is not supported for {custom_llm_provider}",
+                message=f"video delete is not supported for {resolved_provider}",
                 model="",
-                llm_provider=custom_llm_provider,
+                llm_provider=resolved_provider,
             )
 
         delete_request_params: Final[Mapping[str, object]] = {"video_id": video_id}
@@ -72,7 +71,7 @@ async def avideo_delete(
                 "litellm_call_id": litellm_call_id,
                 **delete_request_params,
             },
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=resolved_provider,
         )
 
         logging_obj_of(litellm_logging_obj).call_type = CallTypes.video_delete.value
@@ -80,18 +79,18 @@ async def avideo_delete(
         return await base_llm_http_handler.async_video_delete_handler(
             video_id=video_id,
             video_delete_provider_config=video_delete_provider_config,
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=resolved_provider,
             litellm_params=litellm_params,
             logging_obj=logging_obj_of(litellm_logging_obj),
-            extra_headers=extra_headers,
+            extra_headers=dict(extra_headers) if extra_headers else None,
             timeout=timeout or DEFAULT_REQUEST_TIMEOUT,
             client=http_client_of(kwargs.get("client")),
         )
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # re-raised as a LiteLLM exception
         raise litellm.exception_type(
             model="",
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=resolved_provider,
             original_exception=e,
             completion_kwargs=local_vars,
             extra_kwargs=kwargs,

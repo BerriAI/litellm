@@ -56,10 +56,10 @@ async def test_the_creating_key_owns_the_video():
 
 
 @pytest.mark.asyncio
-async def test_a_teammate_owns_the_video():
+async def test_a_teammate_does_not_own_the_video():
     row: Final = _row(api_key="another-key", team_id="team-a")
 
-    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row})) is True
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row})) is False
 
 
 @pytest.mark.asyncio
@@ -126,12 +126,28 @@ def _bound_id(auth: UserAPIKeyAuth | None = None) -> str:
     return bound.id
 
 
+def _tampered_signature(bound: str) -> str:
+    payload: Final = base64.b64decode(bound.removeprefix("video_")).decode()
+    parts: Final = payload.split(";")
+    tampered: Final = [
+        f"sig:{'0' if part[4] != '0' else '1'}{part[5:]}" if part.startswith("sig:") else part for part in parts
+    ]
+    return "video_" + base64.b64encode(";".join(tampered).encode()).decode()
+
+
 def test_a_bound_id_verifies_for_the_creating_key():
     assert verify_video_ownership(_bound_id(), _auth(), secret=_SECRET) is True
 
 
-def test_a_bound_id_verifies_for_a_teammate():
-    assert verify_video_ownership(_bound_id(), _auth(token="another-key", team_id="team-a"), secret=_SECRET) is True
+def test_a_bound_id_does_not_expose_the_owner_token():
+    payload: Final = base64.b64decode(_bound_id().removeprefix("video_")).decode()
+
+    assert "hashed-key" not in payload
+    assert "team-a" not in payload
+
+
+def test_a_bound_id_does_not_verify_for_a_teammate():
+    assert verify_video_ownership(_bound_id(), _auth(token="another-key", team_id="team-a"), secret=_SECRET) is False
 
 
 def test_a_bound_id_rejects_another_team_and_key():
@@ -152,20 +168,14 @@ def test_a_view_only_admin_does_not_own_another_keys_video():
 
 @pytest.mark.asyncio
 async def test_a_view_only_admin_does_not_own_another_keys_spend_row():
-    row: Final = _row(api_key="another-key", team_id="team-b")
+    row: Final = _row(api_key="another-key", team_id="team-a")
     viewer: Final = _auth(role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
 
     assert await video_belongs_to_caller("video_1", viewer, _PrismaClient({"video_1": row})) is False
 
 
-def test_a_tampered_owner_breaks_the_signature():
-    bound: Final = _bound_id()
-    payload: Final = base64.b64decode(bound.removeprefix("video_")).decode()
-    tampered: Final = (
-        "video_" + base64.b64encode(payload.replace("owner:hashed-key", "owner:another-key").encode()).decode()
-    )
-
-    assert verify_video_ownership(tampered, _auth(token="another-key"), secret=_SECRET) is False
+def test_a_tampered_signature_is_rejected():
+    assert verify_video_ownership(_tampered_signature(_bound_id()), _auth(), secret=_SECRET) is False
 
 
 def test_an_unsigned_id_is_unknown():
@@ -191,14 +201,9 @@ def test_carrying_ownership_re_signs_a_re_encoded_id():
 
 
 def test_carrying_a_tampered_source_does_not_re_sign():
-    source: Final = _bound_id()
-    payload: Final = base64.b64decode(source.removeprefix("video_")).decode()
-    tampered: Final = (
-        "video_" + base64.b64encode(payload.replace("owner:hashed-key", "owner:another-key").encode()).decode()
-    )
     re_encoded: Final = _video(encode_video_id_with_provider("task_1", "volcengine", "seedance", deployment_id="dep-1"))
 
-    carried: Final = carry_video_ownership(tampered, re_encoded, secret=_SECRET)
+    carried: Final = carry_video_ownership(_tampered_signature(_bound_id()), re_encoded, secret=_SECRET)
 
     assert isinstance(carried, VideoObject)
     assert verify_video_ownership(carried.id, _auth(), secret=_SECRET) is None

@@ -5,7 +5,9 @@ import hashlib
 import hmac
 import os
 from collections.abc import Mapping
-from typing import Final, Protocol, cast
+from typing import Final, Protocol, cast  # noqa: TID251  # untyped Prisma table
+
+from pydantic import TypeAdapter
 
 from litellm.proxy._types import UserAPIKeyAuth, hash_token
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
@@ -14,9 +16,11 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import canonical_video_id
 
 _OWNER_PREFIX: Final = "owner:"
-_TEAM_PREFIX: Final = "team:"
 _SIGNATURE_PREFIX: Final = "sig:"
 _ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN})
+_OWNERSHIP_KEY_LABEL: Final = b"litellm-video-ownership"
+_OWNER_CLAIM_LABEL: Final = "litellm-video-owner:"
+_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
 class _SpendLogRow(Protocol):
@@ -28,7 +32,10 @@ class _SpendLogsTable(Protocol):
     async def find_unique(self, *, where: Mapping[str, object]) -> _SpendLogRow | None: ...
 
 
-def _signing_secret() -> str | None:
+def _base_secret() -> str | None:
+    explicit: Final = os.getenv("LITELLM_VIDEO_OWNERSHIP_SECRET")
+    if explicit:
+        return explicit
     salt: Final = os.getenv("LITELLM_SALT_KEY")
     if salt:
         return salt
@@ -37,18 +44,25 @@ def _signing_secret() -> str | None:
         master_key,
     )
 
-    settings: Final = cast(Mapping[str, object], general_settings)
+    settings: Final = _SETTINGS_ADAPTER.validate_python(general_settings)
     secret: Final = master_key or settings.get("master_key")
     return secret if isinstance(secret, str) and secret else None
+
+
+def _signing_secret() -> str | None:
+    base: Final = _base_secret()
+    if base is None:
+        return None
+    return hmac.new(base.encode(), _OWNERSHIP_KEY_LABEL, hashlib.sha256).hexdigest()
 
 
 def _payload(video_id: str) -> str | None:
     if not video_id.startswith("video_"):
         return None
     try:
-        encoded = video_id.removeprefix("video_")
-        encoded += "=" * (-len(encoded) % 4)
-        decoded = base64.b64decode(encoded.encode()).decode()
+        raw: Final = video_id.removeprefix("video_")
+        encoded: Final = raw + "=" * (-len(raw) % 4)
+        decoded: Final = base64.b64decode(encoded.encode()).decode()
     except (ValueError, UnicodeDecodeError):
         return None
     return decoded if ";" in decoded else None
@@ -58,9 +72,9 @@ def _part(parts: tuple[str, ...], prefix: str) -> str | None:
     return next((part.removeprefix(prefix) or None for part in parts if part.startswith(prefix)), None)
 
 
-def _ownership(payload: str) -> tuple[str | None, str | None, str | None]:
+def _ownership(payload: str) -> tuple[str | None, str | None]:
     parts: Final = tuple(payload.split(";"))
-    return _part(parts, _OWNER_PREFIX), _part(parts, _TEAM_PREFIX), _part(parts, _SIGNATURE_PREFIX)
+    return _part(parts, _OWNER_PREFIX), _part(parts, _SIGNATURE_PREFIX)
 
 
 def _without_signature(payload: str) -> str:
@@ -68,22 +82,23 @@ def _without_signature(payload: str) -> str:
 
 
 def _without_ownership(payload: str) -> str:
-    return ";".join(
-        part for part in payload.split(";") if not part.startswith((_OWNER_PREFIX, _TEAM_PREFIX, _SIGNATURE_PREFIX))
-    )
+    return ";".join(part for part in payload.split(";") if not part.startswith((_OWNER_PREFIX, _SIGNATURE_PREFIX)))
 
 
 def _sign(secret: str, payload: str) -> str:
     return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
-def _signed_payload(payload: str, owner: str, team: str | None) -> str:
-    team_part: Final = f";{_TEAM_PREFIX}{team}" if team else ""
-    return f"{_without_ownership(payload)};{_OWNER_PREFIX}{owner}{team_part}"
+def _owner_claim(secret: str, owner: str) -> str:
+    return hmac.new(secret.encode(), f"{_OWNER_CLAIM_LABEL}{owner}".encode(), hashlib.sha256).hexdigest()
 
 
-def _signed_video_id(payload: str, owner: str, team: str | None, secret: str) -> str:
-    signed: Final = _signed_payload(payload, owner, team)
+def _signed_payload(payload: str, claim: str) -> str:
+    return f"{_without_ownership(payload)};{_OWNER_PREFIX}{claim}"
+
+
+def _signed_video_id(payload: str, claim: str, secret: str) -> str:
+    signed: Final = _signed_payload(payload, claim)
     encoded: Final = base64.b64encode(f"{signed};{_SIGNATURE_PREFIX}{_sign(secret, signed)}".encode()).decode()
     return f"video_{encoded}"
 
@@ -99,7 +114,7 @@ def bind_video_id_to_caller(
     user_api_key_dict: UserAPIKeyAuth,
     secret: str | None = None,
 ) -> object:
-    """Sign the returned video id with the key and team that created it."""
+    """Sign the returned video id with the key that created it."""
     if not isinstance(response, VideoObject) or not response.id:
         return response
     payload: Final = _payload(response.id)
@@ -107,11 +122,8 @@ def bind_video_id_to_caller(
     signing_secret: Final = secret or _signing_secret()
     if payload is None or owner is None or signing_secret is None:
         return response
-    updated: Final = cast(
-        VideoObject,
-        response.model_copy(  # pyright: ignore[reportUnknownMemberType]  # untyped stub
-            update={"id": _signed_video_id(payload, owner, user_api_key_dict.team_id, signing_secret)}
-        ),
+    updated: Final = response.model_copy(  # pyright: ignore[reportUnknownMemberType]  # untyped stub
+        update={"id": _signed_video_id(payload, _owner_claim(signing_secret, owner), signing_secret)}
     )
     return updated
 
@@ -125,19 +137,20 @@ def verify_video_ownership(
     payload: Final = _payload(video_id)
     if payload is None:
         return None
-    owner, team, signature = _ownership(payload)
-    if owner is None and signature is None:
+    claim, signature = _ownership(payload)
+    if claim is None and signature is None:
         return None
     signing_secret: Final = secret or _signing_secret()
-    if owner is None or signature is None or signing_secret is None:
+    if claim is None or signature is None or signing_secret is None:
         return False
     if not hmac.compare_digest(signature, _sign(signing_secret, _without_signature(payload))):
         return False
     if user_api_key_dict.user_role in _ADMIN_ROLES:
         return True
-    if team is not None and team == user_api_key_dict.team_id:
-        return True
-    return owner == _caller_token(user_api_key_dict)
+    owner: Final = _caller_token(user_api_key_dict)
+    if owner is None:
+        return False
+    return hmac.compare_digest(claim, _owner_claim(signing_secret, owner))
 
 
 def carry_video_ownership(source_video_id: str | None, response: object, secret: str | None = None) -> object:
@@ -147,20 +160,17 @@ def carry_video_ownership(source_video_id: str | None, response: object, secret:
     source_payload: Final = _payload(source_video_id)
     if source_payload is None:
         return response
-    owner, team, signature = _ownership(source_payload)
+    claim, signature = _ownership(source_payload)
     signing_secret: Final = secret or _signing_secret()
-    if owner is None or signature is None or signing_secret is None:
+    if claim is None or signature is None or signing_secret is None:
         return response
     if not hmac.compare_digest(signature, _sign(signing_secret, _without_signature(source_payload))):
         return response
     response_payload: Final = _payload(response.id)
     if response_payload is None:
         return response
-    updated: Final = cast(
-        VideoObject,
-        response.model_copy(  # pyright: ignore[reportUnknownMemberType]  # untyped stub
-            update={"id": _signed_video_id(response_payload, owner, team, signing_secret)}
-        ),
+    updated: Final = response.model_copy(  # pyright: ignore[reportUnknownMemberType]  # untyped stub
+        update={"id": _signed_video_id(response_payload, claim, signing_secret)}
     )
     return updated
 
@@ -170,7 +180,7 @@ async def video_belongs_to_caller(
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: object,
 ) -> bool | None:
-    """Whether the spend log row for an unsigned video names the caller's key or team.
+    """Whether the spend log row for an unsigned video names the caller's key.
 
     Returns None when no spend log row records the video, so callers can fall back to the
     model access check that older and unlogged videos rely on.
@@ -178,16 +188,15 @@ async def video_belongs_to_caller(
     if prisma_client is None:
         return None
 
-    table: Final = cast(_SpendLogsTable, SpendLogsRepository(prisma_client).table)
-    row: _SpendLogRow | None = None
-    for candidate in dict.fromkeys((video_id, canonical_video_id(video_id))):
-        row = await table.find_unique(where={"request_id": candidate})
-        if row is not None:
-            break
+    table: Final = cast(  # cast-ok: Prisma table is untyped
+        _SpendLogsTable, SpendLogsRepository(prisma_client).table
+    )
+    candidates: Final = dict.fromkeys((video_id, canonical_video_id(video_id)))
+    rows: Final = tuple([await table.find_unique(where={"request_id": candidate}) for candidate in candidates])
+    row: Final = next((found for found in rows if found is not None), None)
     if row is None:
         return None
     if user_api_key_dict.user_role in _ADMIN_ROLES:
         return True
-    if row.team_id is not None and row.team_id == user_api_key_dict.team_id:
-        return True
-    return row.api_key == user_api_key_dict.token
+    owner: Final = _caller_token(user_api_key_dict)
+    return owner is not None and row.api_key == owner
