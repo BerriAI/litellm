@@ -44,11 +44,9 @@ class _FirstUseLock:
     def __init__(self) -> None:
         self._lock = threading.RLock()
 
-    def __enter__(self) -> None:
-        _ = self._lock.acquire()
-
-    def __exit__(self, *_: object) -> None:
-        self._lock.release()
+    @property
+    def held(self) -> threading.RLock:
+        return self._lock
 
     def drop_owner_lost_in_fork(self) -> None:
         if self._lock.acquire(blocking=False):
@@ -86,7 +84,7 @@ def import_on_first_use(module_path: str) -> ModuleType:
         return loaded
     if _is_importing():
         return importlib.import_module(module_path)
-    with _first_use_lock:
+    with _first_use_lock.held:
         return importlib.import_module(module_path)
 
 
