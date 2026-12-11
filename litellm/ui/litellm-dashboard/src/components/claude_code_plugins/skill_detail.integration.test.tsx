@@ -407,16 +407,17 @@ it("refreshes a cached skill from its stored import source via the refresh dialo
 });
 
 it("hides refresh from source for skills without a stored import source", () => {
+  const manualSkill: SkillHubSkill = {
+    ...skill,
+    security_scan_passed: false,
+    visibility: "public",
+    download_url: "/skill-hub/skills/my-skill/archive",
+    content_url: "/skill-hub/skills/my-skill/content",
+    import_source: null,
+  };
   renderWithProviders(
     <SkillDetail
-      skill={skillHubDetail({
-        ...skill,
-        security_scan_passed: false,
-        visibility: "public",
-        download_url: "/skill-hub/skills/my-skill/archive",
-        content_url: "/skill-hub/skills/my-skill/content",
-        import_source: null,
-      })}
+      skill={skillHubDetail(manualSkill)}
       onBack={vi.fn()}
       accessToken="dashboard-token"
       isAdmin

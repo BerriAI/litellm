@@ -122,9 +122,7 @@ const SkillSource: React.FC<
         <div className="mt-2 break-all text-xs text-muted-foreground">
           <span>{t("claudeCodePlugins.skillDetail.overview.importedFrom")}: </span>
           <span className="text-foreground">{skill.import_source.url}</span>
-          {skill.import_source.ref && skill.import_source.ref !== "HEAD" && (
-            <span> ({skill.import_source.ref})</span>
-          )}
+          {skill.import_source.ref && skill.import_source.ref !== "HEAD" && <span> ({skill.import_source.ref})</span>}
         </div>
       )}
       {downloadError && (
