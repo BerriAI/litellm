@@ -362,21 +362,42 @@ def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> Pr
     return exc
 
 
-_CREATE_MAY_EXIST_NOTICES: Final[Mapping[Literal["file", "batch"], str]] = MappingProxyType(
-    {
-        "file": "The provider may already have created this file, so check your newest files before you send it again",
-        "batch": "The provider may already have created this batch, so check your newest batches before you send it again",
-    }
+_CREATE_MAY_EXIST_NOTICES: Final[Mapping[tuple[Literal["file", "batch"], Literal["provider", "litellm"]], str]] = (
+    MappingProxyType(
+        {
+            ("file", "provider"): (
+                "The provider may already have created this file, so check your newest files before you send it again"
+            ),
+            ("batch", "provider"): (
+                "The provider may already have created this batch, "
+                "so check your newest batches before you send it again"
+            ),
+            ("file", "litellm"): (
+                "The provider may already have created this file, but LiteLLM has no record of it, "
+                "so it will not show in your file list. Send it again to get a file id you can use, "
+                "and ask your LiteLLM admin to delete the extra copy at the provider"
+            ),
+            ("batch", "litellm"): (
+                "The provider may already have created this batch, but LiteLLM has no record of it, "
+                "so it will not show in your batch list and you cannot cancel it here. "
+                "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+                "since a second send may run it twice"
+            ),
+        }
+    )
 )
 
 
 def with_notice_when_the_create_may_exist(
-    exc: ProxyException, error: BaseException, created: Literal["file", "batch"]
+    exc: ProxyException,
+    error: BaseException,
+    created: Literal["file", "batch"],
+    listed_by: Literal["provider", "litellm"],
 ) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
     return ProxyException(
-        message=f"{exc.message}\n\n{_CREATE_MAY_EXIST_NOTICES[created]}",
+        message=f"{exc.message}\n\n{_CREATE_MAY_EXIST_NOTICES[(created, listed_by)]}",
         type=exc.type,
         param=exc.param,
         code=exc.code,

@@ -1073,6 +1073,7 @@ async def create_file(
                 ),
                 e,
                 "file",
+                "provider" if proxy_logging_obj.get_proxy_hook("managed_files") is None else "litellm",
             )
     finally:
         for spool in spools:

@@ -613,6 +613,11 @@ def _raised_from(error: Exception, cause: Exception) -> Exception:
         return raised
 
 
+_BATCH_INPUT_LINE: Final = (
+    b'{"custom_id": "r-0", "method": "POST", "url": "/v1/chat/completions",'
+    b' "body": {"model": "gpt-batch", "messages": [{"role": "user", "content": "hi"}]}}\n'
+)
+
 _FILE_MAY_EXIST_NOTICE: Final = (
     "\n\nThe provider may already have created this file, so check your newest files before you send it again"
 )
@@ -711,14 +716,7 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
 
     response: Final = client.post(
         "/v1/files",
-        files={
-            "file": (
-                "batch.jsonl",
-                b'{"custom_id": "r-0", "method": "POST", "url": "/v1/chat/completions",'
-                b' "body": {"model": "gpt-batch", "messages": [{"role": "user", "content": "hi"}]}}\n',
-                "application/jsonl",
-            )
-        },
+        files={"file": ("batch.jsonl", _BATCH_INPUT_LINE, "application/jsonl")},
         data={"purpose": "batch"},
         headers={"Authorization": "Bearer test-key"},
     )
@@ -727,6 +725,53 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     assert response.status_code == status_code
     assert response.headers.get("x-should-retry") == should_retry
     assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + notice
+
+
+def test_create_file_tells_a_caller_whose_file_list_comes_from_litellm_that_the_upload_will_not_show_there(
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router
+):
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.openai_files_endpoints import files_endpoints as fe
+    from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setitem(
+        proxy_logging.proxy_hook_mapping,
+        "managed_files",
+        PROXY_LiteLLMManagedFiles(internal_usage_cache=DualCache(), prisma_client=MagicMock()),
+    )
+    error: Final = _raised_from(
+        openai.APITimeoutError(request=_UPSTREAM_FILE_UPLOAD), httpx.ReadTimeout("no answer in time")
+    )
+
+    async def failing_route_create_file(**_: object) -> OpenAIFileObject:
+        raise error
+
+    monkeypatch.setattr(fe, "route_create_file", failing_route_create_file)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+
+    response: Final = client.post(
+        "/v1/files",
+        files={"file": ("batch.jsonl", _BATCH_INPUT_LINE, "application/jsonl")},
+        data={"purpose": "batch"},
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 500
+    assert response.headers.get("x-should-retry") == "false"
+    assert response.json()["error"]["message"] == (
+        getattr(error, "message", str(error))
+        + "\n\nThe provider may already have created this file, but LiteLLM has no record of it, "
+        "so it will not show in your file list. Send it again to get a file id you can use, "
+        "and ask your LiteLLM admin to delete the extra copy at the provider"
+    )
 
 
 @pytest.mark.parametrize(
