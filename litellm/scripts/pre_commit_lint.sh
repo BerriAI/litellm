@@ -33,15 +33,7 @@
 
 set -eu
 
-# Queue for one of the machine-wide heavy-work slots (see litellm/scripts/gate_slot_lock.py)
-# before anything else, so N parallel `make check` runs across worktrees execute two
-# at a time instead of thrashing the machine. The wrapper exports
-# LITELLM_GATE_SLOT_HELD, so this re-exec happens exactly once and everything this
-# script spawns (make lint, the lint gates) skips its own acquisition.
 script_dir=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$0")
-if [ -z "${LITELLM_GATE_SLOT_HELD:-}" ]; then
-    exec python3 "$script_dir/gate_slot_lock.py" "$0" "$@"
-fi
 
 if [ -z "${PRE_COMMIT_LINT_INNER:-}" ]; then
     log_file=$(git rev-parse --path-format=absolute --git-path pre_commit_lint.log)
@@ -87,8 +79,6 @@ else
         echo "check: PASS"
         exit 0
     fi
-    echo "check: nothing staged; scoping to the working tree's diff against the merge base with $base_ref:"
-    printf '%s\n' "$scope" | sed 's/^/    /'
 fi
 
 scope_match() { printf '%s\n' "$scope" | grep -E "$1" || true; }
@@ -108,12 +98,6 @@ ui_prettier_pattern='^litellm/ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs|js
 ui_eslint_pattern='^litellm/ui/litellm-dashboard/.*\.(js|jsx|ts|tsx|mjs|cjs)$'
 
 litellm_py_files=$(scope_match "$litellm_py_pattern" | grep -Ev '^litellm/(enterprise|ui|vscode-extension|rust|proxy-extras|packaging|cli|scripts|runtime)/' || true)
-if [ -n "$(scope_match '^(litellm/proxy/mcp_server/|litellm/scripts/check_mcp_operation_boundary\.py)')" ]; then
-    uv run --no-sync python litellm/scripts/check_mcp_operation_boundary.py || exit 1
-fi
-if [ -n "$(scope_match '^(litellm/(router|__init__)\.py|tests/code_coverage_tests/check_router_constructor_stub\.py|uv\.lock)$')" ]; then
-    uv run --no-sync python tests/code_coverage_tests/check_router_constructor_stub.py || exit 1
-fi
 e2e_py_files=$(scope_match "$e2e_py_pattern")
 e2e_types_files=$(scope_match "$e2e_types_pattern")
 test_tree_files=$(scope_match "$test_tree_pattern")
@@ -129,6 +113,28 @@ ui_prettier_changed=$(scope_match "$ui_prettier_pattern")
 ui_eslint_changed=$(scope_match "$ui_eslint_pattern")
 ui_prettier_files=$(printf '%s\n' "$ui_prettier_changed" | existing_files)
 ui_eslint_files=$(printf '%s\n' "$ui_eslint_changed" | existing_files)
+gated_files="$litellm_py_files$e2e_types_files$test_tree_files$ui_prettier_changed$ui_eslint_changed$spec_files"
+
+# Queue for one of the machine-wide heavy-work slots (see litellm/scripts/gate_slot_lock.py)
+# only once the scope has files a gate checks, so N parallel `make check` runs across
+# worktrees execute two at a time and a check with nothing to gate never waits behind
+# them. The wrapper exports LITELLM_GATE_SLOT_HELD, so this re-exec happens exactly once
+# and everything this script spawns (make lint, the lint gates) skips its own acquisition.
+if [ -n "$gated_files" ] && [ -z "${LITELLM_GATE_SLOT_HELD:-}" ]; then
+    exec python3 "$script_dir/gate_slot_lock.py" "$0" "$@"
+fi
+
+if [ -z "$staged" ]; then
+    echo "check: nothing staged; scoping to the working tree's diff against the merge base with $base_ref:"
+    printf '%s\n' "$scope" | sed 's/^/    /'
+fi
+
+if [ -n "$(scope_match '^(litellm/proxy/mcp_server/|litellm/scripts/check_mcp_operation_boundary\.py)')" ]; then
+    uv run --no-sync python litellm/scripts/check_mcp_operation_boundary.py || exit 1
+fi
+if [ -n "$(scope_match '^(litellm/(router|__init__)\.py|tests/code_coverage_tests/check_router_constructor_stub\.py|uv\.lock)$')" ]; then
+    uv run --no-sync python tests/code_coverage_tests/check_router_constructor_stub.py || exit 1
+fi
 
 # CI lints the committed tree, so with staged files this script predicts CI for
 # what you have STAGED (every trigger above reads `git diff --cached`). The tools
@@ -351,7 +357,7 @@ summary_item "test-tree lint (.github/linters/ruff-tests.toml + test-quality gat
 summary_item "dashboard lint (prettier + eslint + lint budgets)" "$ui_prettier_changed$ui_eslint_changed" "no dashboard files in scope"
 summary_item "dashboard API-type sync (npm run gen:api)" "$spec_files" "no litellm/, enterprise/, dependency, or generator files in scope"
 
-if [ -z "$litellm_py_files$e2e_types_files$test_tree_files$ui_prettier_changed$ui_eslint_changed$spec_files" ]; then
+if [ -z "$gated_files" ]; then
     echo "check: NOTE - no gating lint check matches the files in scope, so nothing ran:" >&2
     printf '%s\n' "$scope" | sed 's/^/    /' >&2
     echo "  A pass here is a no-op, not a lint verdict." >&2
