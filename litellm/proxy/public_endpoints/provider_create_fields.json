@@ -3845,7 +3845,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "modapi/gpt-5.4-mini"
+    "default_model_placeholder": "modapi/claude-sonnet-5-5"
   },
   {
     "provider": "HUAWEI_MAAS",
