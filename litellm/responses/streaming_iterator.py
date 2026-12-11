@@ -41,6 +41,7 @@ from litellm.constants import (
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
 )
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.exceptions import (
     MidStreamFallbackError,
     MissingResponsesMessageRoleError,
@@ -74,6 +75,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import (
     forget_turn_give_backs,
     give_back_turn_reservations,
@@ -835,13 +837,14 @@ class BaseResponsesAPIStreamingIterator:
         if usage_obj is None:
             return
         try:
-            failed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
+            chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)
         except (TypeError, ValueError) as usage_error:
             verbose_logger.debug(
                 "could not record usage for failed responses stream: %s",
                 usage_error,
             )
             return
+        failed_usage: Final = usage_with_service_tier(chat_usage, served_service_tier(response_obj, None))
         failed_cost: Final = self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
         if self._earlier_rounds_spend is None:
             self.logging_obj.model_call_details["combined_usage_object"] = failed_usage
@@ -1136,7 +1139,9 @@ class BaseResponsesAPIStreamingIterator:
             self.logging_obj.record_assembled_response_for_failure(assembled)
             return
         self.logging_obj.record_failure_after_earlier_rounds(
-            self._earlier_rounds_spend, usage, self.logging_obj.response_cost_calculator(result=assembled) or 0.0
+            self._earlier_rounds_spend,
+            usage_with_service_tier(usage, served_service_tier(assembled, None)),
+            self.logging_obj.response_cost_calculator(result=assembled) or 0.0,
         )
 
     def _handle_failure(self, exception: Exception):
@@ -2937,7 +2942,9 @@ def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Seque
 
     logging_result: Final = ResponsesWebSocketTokenUsageProcessor.create_logging_object(events)
     response_cost: Final = turn_logging_obj.response_cost_calculator(result=logging_result) or 0.0
-    turn_logging_obj.record_partial_usage_for_failure(logging_result.usage, response_cost)
+    turn_logging_obj.record_partial_usage_for_failure(
+        usage_with_service_tier(logging_result.usage, logging_result.service_tier), response_cost
+    )
 
 
 @dataclass(frozen=True, slots=True)

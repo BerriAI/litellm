@@ -2,8 +2,9 @@
 Unit tests for prometheus metric labels configuration
 """
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import pytest
 from pydantic import JsonValue
@@ -13,6 +14,9 @@ from litellm.types.integrations.prometheus import (
     PrometheusMetricLabels,
     UserAPIKeyLabelNames,
 )
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
 
 def _clear_prometheus_registry() -> None:
@@ -1169,6 +1173,121 @@ async def test_billed_earlier_attempt_spend_is_not_labelled_with_the_final_attem
             user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
         )
         assert _spend_by_service_tier() == [("dep-a", "auto", 0.25), ("dep-claude", "priority", 0.4)]
+    finally:
+        _clear_prometheus_registry()
+
+
+def _openai_logging_obj(call_id: str, *, stream: bool, call_type: str) -> "Logging":
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user="",
+        optional_params={"service_tier": "auto"},
+        litellm_params=get_litellm_params(custom_llm_provider="openai"),
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+def _lifted_failure(logging_obj: "Logging") -> dict[str, object]:
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    return {"model": "gpt-group", "metadata": {}, **_failure_fields_to_lift({"litellm_logging_obj": logging_obj})}
+
+
+async def _responses_stream_that_ended_in_response_failed() -> tuple[dict[str, object], Exception]:
+    import json
+
+    import httpx
+
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
+    from litellm.utils import ProviderConfigManager
+
+    logging_obj: Final = _openai_logging_obj("responses-failed-after-billing", stream=True, call_type="aresponses")
+    failed_event: Final = {
+        "type": "response.failed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_failed_after_billing",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "failed",
+            "model": "gpt-5.6",
+            "output": [],
+            "service_tier": "priority",
+            "error": {"code": "server_error", "message": "boom"},
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(failed_event)}\n\n".encode()
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    with pytest.raises(MidStreamFallbackError) as failed:
+        await anext(aiter(iterator))
+    await drain_logging_tasks()
+    return _lifted_failure(logging_obj), failed.value
+
+
+async def _chat_answer_a_guardrail_blocked() -> tuple[dict[str, object], Exception]:
+    logging_obj: Final = _openai_logging_obj("chat-blocked-after-billing", stream=False, call_type="acompletion")
+    logging_obj.prepare_response_cost(
+        litellm.ModelResponse(
+            model="gpt-5.6",
+            service_tier="priority",
+            usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        ),
+        datetime(2026, 1, 1),
+    )
+    blocked: Final = Exception("post_call guardrail blocked the response")
+    await logging_obj.async_failure_handler(exception=blocked, traceback_exception="")
+    return _lifted_failure(logging_obj), blocked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "charged_failure",
+    (
+        pytest.param(_responses_stream_that_ended_in_response_failed, id="responses_stream_ended_in_response_failed"),
+        pytest.param(_chat_answer_a_guardrail_blocked, id="chat_answer_reporting_its_tier_only_at_the_top_level"),
+    ),
+)
+async def test_a_charged_failure_is_counted_under_the_tier_the_provider_served_over_the_requested_one(
+    charged_failure: Callable[[], Awaitable[tuple[dict[str, object], Exception]]],
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    request_data, error = await charged_failure()
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=error,
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        spend: Final = [(service_tier, value) for _, service_tier, value in _spend_by_service_tier()]
+        assert spend == [("priority", pytest.approx(request_data["response_cost"]))]
+        assert spend[0][1] > 0
     finally:
         _clear_prometheus_registry()
 

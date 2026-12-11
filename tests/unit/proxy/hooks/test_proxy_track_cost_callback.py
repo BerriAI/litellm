@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.batch_utils import POLLED_BATCH_COST_IS_FINAL_KWARG, POLLED_BATCH_ID_KWARG
 from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.redact_messages import perform_redaction
 from litellm.llms.gemini.empty_image_response import UnservedImageError
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, SpendLogsPayload, UserAPIKeyAuth
@@ -5039,6 +5040,187 @@ async def test_charged_failure_rows_report_the_surcharged_cost_and_tokens_the_fa
     assert [(row.cost, row.prompt_tokens, row.completion_tokens, row.total_tokens) for row in charged] == [
         (pytest.approx(written_cost), 30, 40, 70)
     ]
+
+
+def _openai_logging_obj(call_id: str, *, stream: bool, call_type: str) -> Logging:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user="",
+        optional_params={"service_tier": "auto"},
+        litellm_params=get_litellm_params(custom_llm_provider="openai"),
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+def _lifted_failure(logging_obj: Logging) -> dict[str, object]:
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    return {"model": "gpt-group", "metadata": {}, **_failure_fields_to_lift({"litellm_logging_obj": logging_obj})}
+
+
+async def _responses_stream_that_ended_in_response_failed() -> tuple[dict[str, object], Exception]:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
+    from litellm.utils import ProviderConfigManager
+
+    logging_obj: Final = _openai_logging_obj("responses-failed-after-billing", stream=True, call_type="aresponses")
+    failed_event: Final = {
+        "type": "response.failed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_failed_after_billing",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "failed",
+            "model": "gpt-5.6",
+            "output": [],
+            "service_tier": "priority",
+            "error": {"code": "server_error", "message": "boom"},
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(failed_event)}\n\n".encode()
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    with pytest.raises(MidStreamFallbackError) as failed:
+        await anext(aiter(iterator))
+    await drain_logging_tasks()
+    return _lifted_failure(logging_obj), failed.value
+
+
+async def _chat_answer_a_guardrail_blocked() -> tuple[dict[str, object], Exception]:
+    logging_obj: Final = _openai_logging_obj("chat-blocked-after-billing", stream=False, call_type="acompletion")
+    logging_obj.prepare_response_cost(
+        ModelResponse(
+            model="gpt-5.6",
+            service_tier="priority",
+            usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        ),
+        datetime(2026, 1, 1),
+    )
+    blocked: Final = Exception("post_call guardrail blocked the response")
+    await logging_obj.async_failure_handler(exception=blocked, traceback_exception="")
+    return _lifted_failure(logging_obj), blocked
+
+
+async def _finished_chat_stream_a_guardrail_refused() -> tuple[dict[str, object], Exception]:
+    logging_obj: Final = _openai_logging_obj("chat-stream-refused-after-billing", stream=True, call_type="acompletion")
+    logging_obj.record_assembled_response_for_failure(
+        ModelResponse(
+            model="gpt-5.6",
+            service_tier="priority",
+            usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+    )
+    refused: Final = Exception("post_call guardrail blocked the streamed response")
+    await logging_obj.async_failure_handler(exception=refused, traceback_exception="")
+    return _lifted_failure(logging_obj), refused
+
+
+async def _retry_that_failed_after_an_earlier_attempt_was_cut_mid_stream() -> tuple[dict[str, object], Exception]:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    logging_obj: Final = _openai_logging_obj("retry-after-cut-stream", stream=True, call_type="acompletion")
+    cut_stream: Final = CustomStreamWrapper(
+        completion_stream=None, model="gpt-5.6", logging_obj=logging_obj, custom_llm_provider="openai"
+    )
+    cut_stream.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-cut",
+            created=1742056047,
+            model="gpt-5.6",
+            object="chat.completion.chunk",
+            service_tier="priority",
+            choices=[StreamingChoices(finish_reason=None, index=0, delta=Delta(content="The", role="assistant"))],
+            usage=Usage(prompt_tokens=30, completion_tokens=1, total_tokens=31),
+        )
+    ]
+    cut_stream._record_partial_usage_for_failure()
+    logging_obj.carry_failed_attempt_usage()
+    retry_failed: Final = Exception("the retry failed before the provider reported usage")
+    await logging_obj.async_failure_handler(exception=retry_failed, traceback_exception="")
+    return _lifted_failure(logging_obj), retry_failed
+
+
+def _billed_answer(service_tier: str | None, total_tokens: int) -> ModelResponse:
+    return ModelResponse(
+        model="gpt-5.6",
+        service_tier=service_tier,
+        usage=Usage(prompt_tokens=total_tokens - 5, completion_tokens=5, total_tokens=total_tokens),
+    )
+
+
+async def _answer_the_provider_marked_failed_after_billing() -> tuple[dict[str, object], Exception]:
+    logging_obj: Final = _openai_logging_obj("served-round-failed-after-billing", stream=False, call_type="acompletion")
+    served: Final = logging_obj.served_round(_billed_answer("priority", 15))
+    logging_obj.record_served_rounds_for_failure(() if served is None else (served,))
+    failed: Final = Exception("the provider returned an error body for an answer it billed")
+    await logging_obj.async_failure_handler(exception=failed, traceback_exception="")
+    return _lifted_failure(logging_obj), failed
+
+
+async def _follow_up_round_failed_after_two_billed_rounds() -> tuple[dict[str, object], Exception]:
+    logging_obj: Final = _openai_logging_obj("agentic-rounds-failed", stream=False, call_type="acompletion")
+    rounds: Final = tuple(
+        served
+        for served in (
+            logging_obj.served_round(_billed_answer("flex", 15)),
+            logging_obj.served_round(_billed_answer("priority", 25)),
+        )
+        if served is not None
+    )
+    logging_obj.record_served_rounds_for_failure(rounds)
+    failed: Final = Exception("the third round of the agentic loop failed")
+    await logging_obj.async_failure_handler(exception=failed, traceback_exception="")
+    return _lifted_failure(logging_obj), failed
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "charged_failure",
+    (
+        pytest.param(_responses_stream_that_ended_in_response_failed, id="responses_stream_ended_in_response_failed"),
+        pytest.param(_chat_answer_a_guardrail_blocked, id="chat_answer_reporting_its_tier_only_at_the_top_level"),
+        pytest.param(_finished_chat_stream_a_guardrail_refused, id="finished_chat_stream_a_guardrail_refused"),
+        pytest.param(
+            _retry_that_failed_after_an_earlier_attempt_was_cut_mid_stream,
+            id="retry_failed_after_an_earlier_attempt_was_cut_mid_stream",
+        ),
+        pytest.param(_answer_the_provider_marked_failed_after_billing, id="answer_the_provider_marked_failed"),
+        pytest.param(_follow_up_round_failed_after_two_billed_rounds, id="last_of_several_billed_rounds"),
+    ),
+)
+async def test_a_charged_failure_row_carries_the_tier_the_provider_served_over_the_requested_one(
+    charged_failure: Callable[[], Awaitable[tuple[dict[str, object], Exception]]],
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
+    request_data, error = await charged_failure()
+
+    rows: Final = charged_failure_rows(request_data, error, UserAPIKeyAuth(token="hashed-key"))
+
+    assert [(row.service_tier, row.cost) for row in rows] == [("priority", request_data["response_cost"])]
+    assert rows[0].cost > 0
 
 
 def test_a_billed_failure_is_surcharged_from_the_binding_the_proxy_stamped_beside_litellm_params() -> None:

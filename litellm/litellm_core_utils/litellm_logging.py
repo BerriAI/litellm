@@ -92,7 +92,7 @@ from litellm.cost.shared.model_resolution import (
     select_model_name_for_cost_calc,
 )
 from litellm.cost.shared.response_costs import billed_flat_cost
-from litellm.cost.shared.response_usage import get_usage_object
+from litellm.cost.shared.response_usage import get_usage_object, served_service_tier
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
@@ -215,6 +215,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
 )
+from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.tool_fields import (
@@ -3475,6 +3476,7 @@ class Logging(LiteLLMLoggingBaseClass):
             },
             usage,
             price_known=self._response_price_is_known(prepared[2], raw_cost, payload),
+            served_service_tier=get_served_service_tier(payload),
         )
         self.record_partial_usage_for_failure(
             usage, raw_cost, observation=self.model_call_details["_accounting_usage_observed"]
@@ -3512,9 +3514,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = failed_cost - repeated_fixed_margin
         self.cost_breakdown = breakdown_less_repeated_fixed_margin(failed_breakdown, repeated_fixed_margin)
 
-    def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
+    def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend, served_tier: str | None = None) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
-        self.record_partial_usage_for_failure(spend.usage, spend.cost)
+        self.record_partial_usage_for_failure(usage_with_service_tier(spend.usage, served_tier), spend.cost)
         self.cost_breakdown = spend.cost_breakdown
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
@@ -3824,7 +3826,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if usage is None:
             return None
         price: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False)
-        return usage, price.cost or 0.0
+        return usage_with_service_tier(usage, served_service_tier(response, None)), price.cost or 0.0
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
         return own_cost + sum(cost for _, cost in self._failed_attempts_owed_on_success)
@@ -3840,7 +3842,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self.record_partial_usage_for_failure(
             served_rounds[0][0]
             if len(served_rounds) == 1
-            else BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in served_rounds]),
+            else usage_with_service_tier(
+                BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in served_rounds]),
+                served_service_tier(None, served_rounds[-1][0]),
+            ),
             sum(cost for _, cost in served_rounds),
         )
 
@@ -3848,7 +3853,10 @@ class Logging(LiteLLMLoggingBaseClass):
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage_with_service_tier(usage, served_service_tier(assembled, None)),
+                self.response_cost_calculator(result=assembled) or 0.0,
+            )
 
     async def dispatch_failure_handlers(
         self,
@@ -5877,6 +5885,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
         self._copy_logged_provider_to_litellm_params()
+        self._label_prepared_failure_usage_with_served_tier()
 
         previous_exception: Final[object] = (
             self._failure_exception_ref()
@@ -5946,6 +5955,14 @@ class Logging(LiteLLMLoggingBaseClass):
             else failure_payload
         )
         return start_time, end_time
+
+    def _label_prepared_failure_usage_with_served_tier(self) -> None:
+        prepared: Final = self.prepared_cost
+        if prepared is None or self.model_call_details.get("combined_usage_object") is not prepared.usage:
+            return
+        self.model_call_details["combined_usage_object"] = usage_with_service_tier(
+            prepared.usage, prepared.served_service_tier
+        )
 
     def _should_estimate_failed_prompt(self) -> bool:
         return (

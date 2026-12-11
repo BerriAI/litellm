@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
 from litellm.litellm_core_utils.bug_report import (
@@ -240,6 +241,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -1477,7 +1479,10 @@ def _billed_across_attempts(
     )
     attempts: Final = (*failed_attempts, *this_attempt)
     return (
-        BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in attempts]),
+        usage_with_service_tier(
+            BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in attempts]),
+            served_service_tier(None, attempts[-1][0]) if attempts else None,
+        ),
         sum(response_cost for _, response_cost in attempts),
     )
 
@@ -6320,8 +6325,8 @@ class ProxyLogging:
         if not isinstance(error, _STREAM_REFUSAL_ERRORS):
             return False
         match _args:
-            case (ModelResponse(), *_) if (held := held_round_spend(logging_obj)) is not None:
-                logging_obj.record_billed_rounds_for_failure(held)
+            case (ModelResponse() as assembled, *_) if (held := held_round_spend(logging_obj)) is not None:
+                logging_obj.record_billed_rounds_for_failure(held, served_service_tier(assembled, None))
             case (ModelResponse() as assembled, *_):
                 logging_obj.record_assembled_response_for_failure(assembled)
             case (BilledRoundsDispatch() as billed,):
