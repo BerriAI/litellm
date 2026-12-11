@@ -30,7 +30,9 @@ impl Candidates {
                 ),
             };
         let bedrock_arn = match provider {
-            "bedrock" | "bedrock_converse" => Some(split_model).filter(|split| split.starts_with("arn:")),
+            "bedrock" | "bedrock_converse" => {
+                Some(split_model).filter(|split| split.starts_with("arn:"))
+            }
             _ => None,
         };
         let split_model = match provider {

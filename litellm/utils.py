@@ -4821,6 +4821,10 @@ def model_cost_registration_key(key: str) -> str:
     return registration_base(key, {}, custom_llm_provider=None).key
 
 
+def _is_prefixed_bedrock_arn_of(key: str, landed_key: str) -> bool:
+    return landed_key.startswith("arn:") and key != landed_key
+
+
 def registration_base(key: str, value: Mapping[str, object], custom_llm_provider: str | None) -> Landing:
     provider: Final = str(value.get("litellm_provider") or "")
     if _skips_builtin_registration_lookup(key, provider):
@@ -4828,7 +4832,9 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     builtin_model_info: Final = _get_builtin_model_info_for_registration(
         model=key, custom_llm_provider=custom_llm_provider
     )
-    if not isinstance(builtin_model_info, ModelInfoLookupMiss):
+    if not isinstance(builtin_model_info, ModelInfoLookupMiss) and not _is_prefixed_bedrock_arn_of(
+        key, builtin_model_info["key"]
+    ):
         return Landing(
             key=builtin_model_info["key"],
             base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),

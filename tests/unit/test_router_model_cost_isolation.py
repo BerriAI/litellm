@@ -2589,6 +2589,53 @@ def test_bedrock_base_model_naming_a_partly_priced_profile_bills_like_any_other_
     assert _mock_completion(router, "by-base-model", model, cached_tokens=50) == pytest.approx(plain_bill)
 
 
+@pytest.mark.parametrize("limited_first", (True, False))
+def test_a_token_limit_on_a_bedrock_profile_arn_deployment_stays_off_its_converse_sibling(
+    monkeypatch: pytest.MonkeyPatch, limited_first: bool
+) -> None:
+    model: Final = "anthropic.arn-limit-spread-test"
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/limit-spread-test"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **_bedrock_served_model_cost(model),
+            profile: {
+                "litellm_provider": "bedrock",
+                "mode": "chat",
+                "input_cost_per_token": 0.01,
+                "output_cost_per_token": 0.02,
+            },
+        },
+    )
+    limited: Final = {
+        "model_name": "limited",
+        "litellm_params": {"model": f"bedrock/{profile}"},
+        "model_info": {"id": "limit-spread-limited", "max_input_tokens": 10},
+    }
+    siblings: Final = [
+        {
+            "model_name": "open",
+            "litellm_params": {"model": f"bedrock/converse/{profile}"},
+            "model_info": {"id": "limit-spread-open"},
+        },
+        {
+            "model_name": "by-base-model",
+            "litellm_params": {"model": f"bedrock/converse/{model}"},
+            "model_info": {"id": "limit-spread-base-model", "base_model": f"bedrock/{profile}"},
+        },
+    ]
+    router: Final = Router(
+        model_list=[limited, *siblings] if limited_first else [*siblings, limited], enable_pre_call_checks=True
+    )
+    long_prompt: Final = [{"role": "user", "content": " ".join(["word"] * 200)}]
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router.completion(model="limited", messages=long_prompt, mock_response="ok")
+    assert isinstance(router.completion(model="open", messages=long_prompt, mock_response="ok"), litellm.ModelResponse)
+    assert _mock_completion(router, "by-base-model", model) == pytest.approx(100 * 0.01 + 3 * 0.02)
+
+
 def _bedrock_served_model_cost(model: str) -> dict[str, object]:
     return {
         **litellm.model_cost,
