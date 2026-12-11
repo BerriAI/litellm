@@ -451,12 +451,14 @@ mod tests {
             run(&format!("ALTER TABLE {table} ADD COLUMN extra int"))
                 .execute(&mut admin)
                 .await?;
+            let mut transaction = pools.writer().begin().await?;
             let stale = Error::from(
                 run(&select)
-                    .fetch_all(pools.writer())
+                    .fetch_all(&mut *transaction)
                     .await
                     .expect_err("the cached plan must be stale"),
             );
+            drop(transaction);
             let recycled = pools.recycle_after(&stale);
             run(&select).fetch_all(pools.writer()).await?;
             Ok::<_, Box<dyn StdError>>((stale.kind(), recycled))
