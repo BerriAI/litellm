@@ -6882,6 +6882,7 @@ def completion(
             custom_llm_provider=custom_llm_provider,
             model_id=optional_params.get("model_id"),
         )
+        logging.request_tools_sent_to_provider = "tools" in optional_params or "functions" in optional_params
         if mock_response is not None or mock_tool_calls or mock_timeout:
             kwargs.pop("mock_timeout", None)  # remove for any fallbacks triggered
             reasoning_drop_warnings.log_unless_dropped_effort_sent(optional_params)

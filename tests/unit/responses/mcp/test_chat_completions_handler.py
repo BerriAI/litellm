@@ -3449,6 +3449,98 @@ async def test_stream_auto_execute_whose_follow_up_breaks_and_is_refused_bills_e
     assert reports == (raised,)
 
 
+class _PassesTheStreamOn(_ReportsFailures):
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: object,
+        response: AsyncIterator[ModelResponseStream],
+        request_data: Mapping[str, object],
+    ) -> AsyncIterator[ModelResponseStream]:
+        async for chunk in response:
+            yield chunk
+
+
+def _context_window_exceeded() -> Response:
+    return Response(400, content=json.dumps(_CONTEXT_WINDOW_ERROR, default=dict))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failed_follow_up, provider_answered",
+    ((_context_window_exceeded, False), (_cut_once_the_answer_starts, True)),
+    ids=("fails-to-open", "breaks-mid-answer"),
+)
+async def test_stream_auto_execute_whose_follow_up_fails_bills_round_one_on_its_success_row_alone(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_follow_up: Callable[[], Response],
+    provider_answered: bool,
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import PrismaClient, ProxyLogging
+
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), failed_follow_up()))
+    router: Final = _chat_rounds_router()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    for name, value in (
+        ("llm_router", router),
+        ("proxy_logging_obj", proxy_logging),
+        ("prisma_client", database),
+        ("general_settings", {}),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+    hook: Final = _PassesTheStreamOn(asyncio.Event())
+    spend_logger: Final = ProxyDBLogger()
+    monkeypatch.setattr(litellm, "callbacks", [hook, spend_logger])
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(
+        recorder, "mcp-chat-stream-follow-up-fails", stream=True, success_loggers=(spend_logger,)
+    )
+    messages: Final = [{"role": "user", "content": "Call echo with PING"}]
+
+    with _echo_tool_served():
+        stream: Final = await router.acompletion(
+            model="mcp-chat-rounds",
+            messages=messages,
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            stream=True,
+            stream_options={"include_usage": True},
+            metadata={"user_api_key": "hashed-key"},
+            litellm_logging_obj=logging_obj,
+        )
+        frames: Final = [
+            frame
+            async for frame in proxy_server.async_data_generator(
+                response=stream,
+                user_api_key_dict=UserAPIKeyAuth(
+                    api_key="sk-follow-up-fails", token="hashed-key", request_route="/chat/completions"
+                ),
+                request_data={
+                    "litellm_logging_obj": logging_obj,
+                    "model": "mcp-chat-rounds",
+                    "messages": messages,
+                    "metadata": {},
+                },
+            )
+        ]
+        await recorder.settled(logged=1, failed=1)
+        reports: Final = await hook.reported()
+
+    assert len(reports) == 1 and any(str(reports[0]) in str(frame) for frame in frames)
+    rows: Final = tuple(database.spend_log_transactions)
+    (success_row,) = tuple(row for row in rows if row["status"] == "success")
+    (failure_row,) = tuple(row for row in rows if row["status"] == "failure")
+    assert (success_row["prompt_tokens"], success_row["completion_tokens"]) == (71, 19)
+    assert success_row["spend"] == pytest.approx(_chat_round_cost(_CHAT_ROUND_ONE))
+    partial_answer: Final = (_prompt_tokens_the_follow_up_sent(respx_mock), failure_row["completion_tokens"])
+    assert failure_row["spend"] == pytest.approx(_priced_on_gpt_5_6(*partial_answer) if provider_answered else 0.0)
+
+
 async def _stop_reading_once_the_proxy_sent(served: AsyncIterator[object], content: str) -> None:
     async for frame in served:
         if _streams_content(frame, content):

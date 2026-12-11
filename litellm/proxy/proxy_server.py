@@ -11187,14 +11187,14 @@ async def async_data_generator(
         # exactly once. This is the outermost generator Starlette closes on
         # disconnect, so it fires reliably regardless of needs_iterator_wrap
         # (a nested iterator hook would only see GeneratorExit on GC).
+        for guarded_layer in (stream_source, stream_iterator):
+            if guarded_layer is not response:
+                await close_guarded_stream(guarded_layer)
         if not stream_completed:
             client_disconnected = True
             proxy_logging_obj.report_stream_failure_the_client_left(
                 request_data, user_api_key_dict, stream_logging_obj, dispatched_call_type
             )
-        for guarded_layer in (stream_source, stream_iterator):
-            if guarded_layer is not response:
-                await close_guarded_stream(guarded_layer)
         raise
     except Exception as e:  # noqa: BLE001  # stream boundary: any failure must end the SSE body as an error event
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)

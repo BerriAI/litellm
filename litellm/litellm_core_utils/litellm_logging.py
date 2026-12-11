@@ -1420,6 +1420,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # enqueue closure here instead of firing it immediately.
         self.defer_async_logging: bool = False
         self.drops_stream_token_ids: bool = False
+        self.request_tools_sent_to_provider: bool = True
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False

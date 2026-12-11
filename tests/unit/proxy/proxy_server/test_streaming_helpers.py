@@ -19,6 +19,7 @@ import gc
 import hashlib
 import json
 import logging
+import threading
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -3028,6 +3029,72 @@ async def test_a_chunk_hook_error_after_the_stream_ended_bills_one_failure_witho
     assert logged.failures[0]["completion_tokens"] > 0
     assert [(row["status"], row["completion_tokens"], row["spend"]) for row in rows] == [
         ("failure", logged.failures[0]["completion_tokens"], pytest.approx(logged.failures[0]["response_cost"]))
+    ]
+    assert rows[0]["spend"] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_provider_failure_counted_in_a_worker_thread_is_billed_when_a_keepalive_stream_closes_mid_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: Final = _LoggedEvents()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(), logged])
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    monkeypatch.setattr(ps, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(ps, "prisma_client", database)
+    monkeypatch.setattr(ps, "llm_router", None)
+    opened: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "name four trees"}],
+        stream=True,
+        mock_response=_FULL_REPLY,
+    )
+    assert isinstance(opened, CustomStreamWrapper)
+    counting: Final = threading.Event()
+    counted: Final = threading.Event()
+
+    def count_prompt_tokens() -> int:
+        counting.set()
+        counted.wait(timeout=10)
+        return 7
+
+    async def provider() -> AsyncIterator[ModelResponseStream]:
+        yield _simple_chunk(model="gpt-6-luna", content="amber ")
+        yield _simple_chunk(model="gpt-6-luna", content="birch ")
+        raise litellm.InternalServerError(message="provider dropped", llm_provider="openai", model="gpt-6-luna")
+
+    stream: Final = CustomStreamWrapper(
+        completion_stream=provider(),
+        model="gpt-6-luna",
+        custom_llm_provider="openai",
+        logging_obj=opened.logging_obj,
+        count_prompt_tokens=count_prompt_tokens,
+    )
+    client: Final = async_data_generator(
+        response=stream,
+        user_api_key_dict=UserAPIKeyAuth(api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/chat/completions"),
+        request_data={"litellm_logging_obj": stream.logging_obj, "model": "openai/gpt-6-luna"},
+    )
+    frames: Final[list[str]] = []
+    try:
+        async for frame in client:
+            frames.append(frame)
+            if frame == ": ping\n\n" and counting.is_set():
+                break
+    finally:
+        counted.set()
+        await client.aclose()
+    await GLOBAL_LOGGING_WORKER.flush()
+    await drain_logging_tasks()
+
+    rows: Final = tuple(database.spend_log_transactions)
+    assert frames[-1] == ": ping\n\n"
+    assert len(logged.failures) == 1
+    assert [(row["status"], row["spend"]) for row in rows] == [
+        ("failure", pytest.approx(logged.failures[0]["response_cost"]))
     ]
     assert rows[0]["spend"] > 0
 
