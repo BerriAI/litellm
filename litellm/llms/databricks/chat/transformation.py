@@ -11,11 +11,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-import litellm
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     handle_invalid_parallel_tool_calls,
@@ -83,9 +82,16 @@ _TOOLS_ADAPTER: Final = TypeAdapter(list[object])
 
 
 def _serves_logprobs(model: str) -> bool:
-    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
-    row: Final = as_str_mapping(catalog.get(f"databricks/{model.removeprefix('databricks/')}"))
-    return row is not None and row.get("supports_logprobs") is True
+    from litellm.utils import supports_factory
+
+    return supports_factory(model=model, custom_llm_provider="databricks", key="supports_logprobs")
+
+
+def _text_completion_logprobs_in_chat_shape(params: Mapping[str, object]) -> Mapping[str, object]:
+    count: Final = params.get("logprobs")
+    if not isinstance(count, int) or isinstance(count, bool):
+        return {}
+    return {"logprobs": True, **({"top_logprobs": count} if count > 0 and "top_logprobs" not in params else {})}
 
 
 def _is_bare_assistant_message(message_dict: Mapping[str, object]) -> bool:
@@ -612,7 +618,12 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             drop_params=drop_params,
             handling=self.hosted_mcp_tool_handling(model),
         )
-        mapped_params: Final = super().map_openai_params(request_params, optional_params, model, drop_params)
+        mapped_params: Final = super().map_openai_params(
+            {**request_params, **_text_completion_logprobs_in_chat_shape(request_params)},
+            optional_params,
+            model,
+            drop_params,
+        )
         if "claude" in model:
             AnthropicConfig.map_disabled_thinking(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks"

@@ -3392,7 +3392,19 @@ def test_models_that_do_not_report_log_probabilities_still_reject_logprobs(
     assert upstream.call_count == 0
 
 
-def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(
+    "registration",
+    [
+        pytest.param({"databricks/my-fine-tuned-endpoint": {"supports_logprobs": True}}, id="provider-prefixed-name"),
+        pytest.param(
+            {"my-fine-tuned-endpoint": {"litellm_provider": "databricks", "mode": "chat", "supports_logprobs": True}},
+            id="bare-name",
+        ),
+    ],
+)
+def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(
+    respx_mock: respx.MockRouter, registration: dict[str, dict[str, object]]
+) -> None:
     upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
         return_value=httpx.Response(
             status_code=200,
@@ -3407,7 +3419,7 @@ def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(res
         )
     )
 
-    litellm.register_model({"databricks/my-fine-tuned-endpoint": {"supports_logprobs": True}})
+    litellm.register_model(registration)
 
     litellm.completion(
         model="databricks/my-fine-tuned-endpoint",
@@ -3417,6 +3429,37 @@ def test_serving_endpoint_registered_with_logprobs_support_forwards_logprobs(res
         num_retries=0,
         logprobs=True,
         top_logprobs=2,
+    )
+
+    request_body: Final = json.loads(upstream.calls[0].request.read())
+    assert {key: request_body.get(key) for key in ("logprobs", "top_logprobs")} == {
+        "logprobs": True,
+        "top_logprobs": 2,
+    }
+
+
+def test_text_completion_integer_logprobs_reaches_databricks_in_the_chat_shape(respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        prompt="Say hi",
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=2,
     )
 
     request_body: Final = json.loads(upstream.calls[0].request.read())
