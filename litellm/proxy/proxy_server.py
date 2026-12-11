@@ -7271,6 +7271,13 @@ class ProxyConfig:
 
                     parse_budget_reset_time(value)
                     setattr(litellm, key, value)
+                elif key == "budget_weekly_reset_day":
+                    from litellm.proxy.common_utils.timezone_utils import (
+                        parse_budget_weekly_reset_day,
+                    )
+
+                    parse_budget_weekly_reset_day(value)
+                    setattr(litellm, key, value)
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
                 elif key == "suppress_startup_output":
