@@ -27,6 +27,7 @@ from litellm.llms.anthropic.messages.native.utils import AnthropicMessagesReques
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
 from litellm.responses.bridge_check import responses_api_bridge_check, serves_only_responses
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicThinkingParam
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.token_count import TokenCountThinkingSwitch
@@ -325,7 +326,10 @@ def _native_responses_sent(request: Mapping[str, object], deployment: CountedDep
         drop_params=deployment.drop_params,
         remap_logger=_DiscardedLogs(),
     ).value
-    sent: Final = (("reasoning", reasoning), ("extra_body", switches.get("extra_body")))
+    kept: Final = ResponsesAPIRequestUtils.get_requested_response_api_optional_param(
+        {"reasoning": reasoning, "additional_drop_params": deployment.additional_drop_params}
+    )
+    sent: Final = (("reasoning", kept.get("reasoning")), ("extra_body", switches.get("extra_body")))
     return {name: value for name, value in sent if value is not None}
 
 

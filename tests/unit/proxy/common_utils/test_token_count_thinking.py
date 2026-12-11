@@ -168,6 +168,38 @@ def test_a_native_responses_count_reads_only_the_fields_the_host_reads_on_its_re
     assert thinks(ResponsesCount(request=request_body, native=True), deployment) is expected
 
 
+@pytest.mark.parametrize(
+    ("additional_drop_params", "request_body", "expected"),
+    [
+        (("reasoning",), {"reasoning": {"effort": "none"}}, True),
+        (("reasoning",), {"reasoning_effort": "none"}, True),
+        (("reasoning.effort",), {"reasoning": {"effort": "none", "summary": "auto"}}, True),
+        (("reasoning.summary",), {"reasoning": {"effort": "none", "summary": "auto"}}, False),
+    ],
+)
+def test_a_native_responses_count_reads_thinking_from_the_body_left_after_the_deployment_drops_fields(
+    additional_drop_params: tuple[str, ...],
+    request_body: Mapping[str, object],
+    expected: bool,
+) -> None:
+    deployment: Final = CountedDeployment(
+        model="deepseek-v4.1-flash",
+        custom_llm_provider="openai",
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=additional_drop_params,
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+
+    assert thinks(ResponsesCount(request=request_body, native=True), deployment) is expected
+
+
 _UNMATCHED_NESTED_DROPS: Final = tuple(f"extra_body.unused_{index}" for index in range(2_000))
 
 
