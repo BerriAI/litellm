@@ -267,3 +267,56 @@ def test_adding_an_application_profile_arn_without_base_model_warns_once_per_dep
     warnings: Final = _unpriced_warnings(caplog)
     assert len(warnings) == 1
     assert "'claude-arn-added'" in warnings[0]
+
+
+def test_cached_group_limits_follow_catalog_registration() -> None:
+    model: Final = "openai/catalog-refresh-test"
+    base: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        "max_input_tokens": 4096,
+        "max_output_tokens": 1024,
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.002,
+        "cache_read_input_token_cost": 0.001,
+        "cache_creation_input_token_cost": 0.001,
+    }
+    litellm.register_model(
+        {model: {**base, "tpm": 1000, "rpm": 100}}
+    )
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "catalog-refresh-group",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "<API_KEY>",
+                },
+                "model_info": {"id": "catalog-refresh-deployment"},
+            }
+        ]
+    )
+    try:
+        registry: Final = router.registry()
+        before: Final = registry.group(
+            "catalog-refresh-group", field="cached_info"
+        )
+        assert before is not None
+        assert (before.tpm, before.rpm) == (1000, 100)
+
+        litellm.register_model(
+            {model: {**base, "tpm": 2000, "rpm": 200}}
+        )
+
+        fresh: Final = registry.group("catalog-refresh-group")
+        cached: Final = registry.group(
+            "catalog-refresh-group", field="cached_info"
+        )
+
+        assert fresh is not None
+        assert cached is not None
+        assert (fresh.tpm, fresh.rpm) == (2000, 200)
+        assert (cached.tpm, cached.rpm) == (2000, 200)
+    finally:
+        router.retire()

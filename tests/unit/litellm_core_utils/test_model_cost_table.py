@@ -1,6 +1,9 @@
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 
 import pytest
 import time_machine
@@ -8,6 +11,7 @@ import time_machine
 import litellm
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.litellm_core_utils.model_cost_table import VersionCached
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
@@ -830,3 +834,31 @@ def test_a_schedule_the_customer_registered_changes_the_prices_registered_with_i
         after: Final = _billed()
 
     assert (before, after) == (_PROMO, _REGULAR)
+
+
+def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> None:
+    captured: Final = Event()
+    release: Final = Event()
+    values: Final = iter((1000, 2000))
+
+    def load() -> int:
+        value: Final = next(values)
+        if not captured.is_set():
+            captured.set()
+            assert release.wait(timeout=30), "Lookup was not released"
+        return value
+
+    cached: Final = VersionCached(load)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending: Final = executor.submit(cached)
+        try:
+            assert captured.wait(timeout=30), "Lookup did not start"
+            cached.cache_clear()
+        finally:
+            release.set()
+
+        assert pending.result(timeout=30) == 1000
+
+    assert cached() == 2000
+    assert cached() == 2000
