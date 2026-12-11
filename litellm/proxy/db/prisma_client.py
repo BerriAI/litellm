@@ -14,6 +14,7 @@ import urllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter
@@ -1331,19 +1332,23 @@ class PrismaManager:
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._raise_if_partitioned_spend_logs()
-                    run_prisma(
-                        [
-                            "prisma",
-                            "db",
-                            "push",
-                            "--accept-data-loss",
-                            "--skip-generate",
-                        ],
-                        timeout=prisma_command_timeout(),
-                        env=os.environ.copy(),
-                        stdout=None,
-                        stderr=None,
-                    )
+                    with ProxyExtrasDBManager.db_push_arguments(  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
+                        Path(prisma_dir) / "schema.prisma"
+                    ) as schema_arguments:  # pyright: ignore[reportUnknownVariableType]  # litellm-proxy-extras is an optional install
+                        run_prisma(
+                            [
+                                "prisma",
+                                "db",
+                                "push",
+                                "--accept-data-loss",
+                                "--skip-generate",
+                                *schema_arguments,
+                            ],
+                            timeout=prisma_command_timeout(),
+                            env=os.environ.copy(),
+                            stdout=None,
+                            stderr=None,
+                        )
                     PrismaManager._apply_environment_variables_revision_trigger()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
