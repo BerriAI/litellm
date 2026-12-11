@@ -179,8 +179,17 @@ def test_parse_tool_call_arguments_repair_warning_redacts_arguments_when_message
         ('{"query": "trailing comma,', {"query": "trailing comma,"}),
         ('{"path": "C:\\\\temp\\', {"path": "C:\\temp"}),
         ('{"query": "caf\\u00', {"query": "caf"}),
+        ('{"query": "hi \\ud83d', {"query": "hi "}),
+        ('{"query": "hi \\ud83d\\ude0', {"query": "hi "}),
         ('"hello wor', "hello wor"),
     ],
 )
 def test_parse_tool_call_arguments_repairs_truncation_inside_a_string(arguments: str, expected: object) -> None:
-    assert parse_tool_call_arguments(arguments) == expected
+    result: Final = parse_tool_call_arguments(arguments)
+    assert result == expected
+    json.dumps(result, ensure_ascii=False).encode("utf-8")
+
+
+def test_parse_tool_call_arguments_does_not_repair_truncation_inside_an_object_key() -> None:
+    with pytest.raises(ValueError, match="Failed to parse tool call arguments"):
+        parse_tool_call_arguments('{"loc')

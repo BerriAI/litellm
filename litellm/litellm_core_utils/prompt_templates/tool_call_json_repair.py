@@ -70,25 +70,43 @@ def _attempt_json_repair(s: str) -> object | None:
         # comma inside the string is content, so neither is stripped as a
         # separator. Close the string first, then the open containers.
         base = stripped[:-1] if escape_next else stripped
-        candidates: Final = (f'{base}"{closers}', _without_incomplete_unicode_escape(base, closers))
+        candidates: Final = (f'{base}"{closers}', _without_dangling_unicode_escape(base, closers))
     else:
         # Remove trailing comma before we close brackets
         candidates = (f"{stripped.rstrip(',')}{closers}",)
 
     for candidate in candidates:
         try:
-            return _DECODED_JSON.validate_python(json.loads(candidate))
-        except json.JSONDecodeError:
+            decoded: Final = _DECODED_JSON.validate_python(json.loads(candidate))
+            json.dumps(decoded, ensure_ascii=False).encode("utf-8")
+        except (json.JSONDecodeError, UnicodeEncodeError):
             continue
+        return decoded
 
     return None
 
 
-def _without_incomplete_unicode_escape(base: str, closers: str) -> str:
+def _escape_starts_at(base: str, escape_start: int) -> bool:
+    preceding: Final = base[:escape_start]
+    return (len(preceding) - len(preceding.rstrip("\\"))) % 2 == 0
+
+
+def _without_dangling_unicode_escape(base: str, closers: str) -> str:
     trimmed: Final = base.rstrip("0123456789abcdefABCDEF")
-    if trimmed.endswith("\\u") and len(base) - len(trimmed) < 4:
-        return f'{trimmed[:-2]}"{closers}'
-    return f'{base}"{closers}'
+    without_incomplete: Final = (
+        trimmed[:-2]
+        if trimmed.endswith("\\u") and len(base) - len(trimmed) < 4 and _escape_starts_at(base, len(trimmed) - 2)
+        else base
+    )
+    escape: Final = without_incomplete[-6:]
+    if (
+        escape.startswith("\\u")
+        and all(ch in "0123456789abcdefABCDEF" for ch in escape[2:])
+        and 0xD800 <= int(escape[2:], 16) <= 0xDBFF
+        and _escape_starts_at(without_incomplete, len(without_incomplete) - 6)
+    ):
+        return f'{without_incomplete[:-6]}"{closers}'
+    return f'{without_incomplete}"{closers}'
 
 
 def parse_tool_call_arguments(
