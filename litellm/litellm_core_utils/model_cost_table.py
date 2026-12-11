@@ -253,13 +253,13 @@ class _Failure(Generic[R]):
 
 
 class VersionCached(Generic[P, R]):
-    """Decorates ``function`` with an ``lru_cache`` keyed on the ``litellm.model_cost`` version each call read, and
-    exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
+    """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
+    read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
-    def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
+    def __init__(self, function: Callable[P, R | FailedLookup[R]], maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE) -> None:
         clears: Final = _Writes()
 
         class Failed(Exception):
@@ -278,7 +278,7 @@ class VersionCached(Generic[P, R]):
                 raise Failed(result.value)
             return result
 
-        lasting: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(at)
+        lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged

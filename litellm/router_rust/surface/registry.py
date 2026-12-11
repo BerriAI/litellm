@@ -990,12 +990,10 @@ class HostRegistry(HostModelInfo):
         self._has_wildcard_catalog: bool = False
         # The PTU share teams and team ceilings, until the model list next changes.
         self._ptu_cache: _PTUMemo | None = None
-        group_info: Final = model_cost_table.VersionCached(self._model_group_info_or_missing)
+        self._unconfigured_group_info: Final = model_cost_table.VersionCached(self._model_group_info_or_missing)
+        self._configured_group_info: model_cost_table.VersionCached[[str], ModelGroupInfo | None] | None = None
         deployment_info: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._core_get_deployment_model_info)
         tracks_usage: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._deployment_tracks_usage)
-        self._cached_get_model_group_info: Callable[[str], ModelGroupInfo | None] = (  # pyright: ignore[reportIncompatibleMethodOverride]  # the per-router cache shadows the uncached method, as the core keeps it
-            model_cost_table.ScheduleCheckedCache(group_info, group_info.cache_clear, group_info.cache_info)
-        )
         self._core_cached_deployment_model_info: Callable[[str, str], ModelMapInfo | None] = (
             model_cost_table.ScheduleCheckedCache(
                 deployment_info, deployment_info.cache_clear, deployment_info.cache_info
@@ -1103,15 +1101,27 @@ class HostRegistry(HostModelInfo):
         model_id: Final = deployment.model_info.id
         if model_id is None or self._core_get_model_info(model_id) is not raw_deployment:
             return False
-        previous: Final = self._last_discovered_model_info(model_id)
-        latest: Final = discovered if discovered is not None else previous
+        seen: Final = self._live_discovered_model_info(model_id)
+        latest: Final = discovered if discovered is not None else self._last_discovered_model_info(model_id)
         kept: Final = latest if latest is not None and (latest.limits or latest.limits_by_model) else None
         self._discovered_model_info_cache.max_size_in_memory = max(len(self._core_model_list), 1)
         self._discovered_model_info_cache.delete_cache(model_id)
         if kept is not None:
             self._discovered_model_info_cache.set_cache(model_id, kept)
             self._has_wildcard_catalog = self._has_wildcard_catalog or bool(kept.limits_by_model)
-        return kept != previous
+        return self._live_discovered_model_info(model_id) != seen
+
+    def _cached_get_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
+        configured: Final = model_group in self._core_model_names or model_group in (self._core_model_group_alias or {})
+        return (self._configured_group_info_cache() if configured else self._unconfigured_group_info)(model_group)
+
+    def _configured_group_info_cache(self) -> model_cost_table.VersionCached[[str], ModelGroupInfo | None]:
+        if self._configured_group_info is None:
+            self._configured_group_info = model_cost_table.VersionCached(
+                self._model_group_info_or_missing,
+                maxsize=max(len(self._core_model_names) + len(self._core_model_group_alias or {}), 1),
+            )
+        return self._configured_group_info
 
     def _model_group_info_or_missing(
         self, model_group: str
@@ -1227,7 +1237,11 @@ class HostRegistry(HostModelInfo):
 
     def _invalidate_model_group_info_cache(self) -> None:
         self._ptu_cache = None
-        self._cached_get_model_group_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
+        configured: Final = self._configured_group_info
+        self._configured_group_info = None
+        if configured is not None:
+            configured.cache_clear()
+        self._unconfigured_group_info.cache_clear()
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()

@@ -360,6 +360,26 @@ async def test_a_model_info_refresh_rebuilds_cached_group_info_only_when_discove
         router.retire()
 
 
+async def test_a_model_re_added_under_the_same_id_gets_its_discovered_limits_after_the_next_refresh() -> None:
+    router: Final = Router(model_list=[_local_deployment("local-group")])
+    try:
+        registry: Final = router.registry()
+        await _refresh_discovering(router, 4096)
+        _ = await router.aapply(ChangeSet(delete=["local-group-id"]))
+        _ = await router.aapply(ChangeSet(upsert=[Deployment(**_local_deployment("local-group"))]))  # pyright: ignore[reportArgumentType]  # the dict carries Deployment's fields
+        re_added: Final = registry.group("local-group", field="cached_info")
+
+        await _refresh_discovering(router, 4096)
+        refreshed: Final = registry.group("local-group", field="cached_info")
+
+        assert re_added is not None
+        assert re_added.max_input_tokens != 4096
+        assert refreshed is not None
+        assert refreshed.max_input_tokens == 4096
+    finally:
+        router.retire()
+
+
 def test_lookups_of_unknown_model_names_keep_known_groups_cached() -> None:
     router: Final = Router(model_list=[_local_deployment("known-group")])
     try:
@@ -375,5 +395,37 @@ def test_lookups_of_unknown_model_names_keep_known_groups_cached() -> None:
 
         router.add_deployment(Deployment(**_local_deployment("missing-0")))  # pyright: ignore[reportArgumentType]  # the dict carries Deployment's fields
         assert registry.group("missing-0", field="cached_info") is not None
+    finally:
+        router.retire()
+
+
+def test_every_configured_group_stays_cached_when_there_are_more_than_the_default_cache_size() -> None:
+    names: Final = tuple(f"group-{index}" for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 1))
+    router: Final = Router(model_list=[_local_deployment(name) for name in names])
+    try:
+        registry: Final = router.registry()
+        first: Final = tuple(registry.group(name, field="cached_info") for name in names)
+        again: Final = tuple(registry.group(name, field="cached_info") for name in names)
+
+        assert None not in first
+        assert all(cached is kept for cached, kept in zip(first, again, strict=True))
+    finally:
+        router.retire()
+
+
+def test_lookups_of_wildcard_matched_model_names_keep_configured_groups_cached() -> None:
+    wildcard: Final = {**_local_deployment("hosted_vllm/*"), "model_info": {"id": "wildcard-id"}}
+    router: Final = Router(model_list=[_local_deployment("known-group"), wildcard])
+    try:
+        registry: Final = router.registry()
+        known: Final = registry.group("known-group", field="cached_info")
+        matched: Final = tuple(
+            registry.group(f"hosted_vllm/model-{index}", field="cached_info")
+            for index in range(DEFAULT_MAX_LRU_CACHE_SIZE + 1)
+        )
+
+        assert known is not None
+        assert None not in matched
+        assert registry.group("known-group", field="cached_info") is known
     finally:
         router.retire()
