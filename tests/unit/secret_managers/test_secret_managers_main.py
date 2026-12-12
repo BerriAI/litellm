@@ -788,8 +788,10 @@ async def test_get_secret_str_with_env_fallback_custom_env_isolated_when_local_m
 
 
 @pytest.mark.asyncio
-async def test_async_get_secret_str_with_env_fallback_dispatches_azure_secret_client_when_kms_none(
+@pytest.mark.parametrize("manager", [None, KeyManagementSystem.AWS_SECRET_MANAGER, KeyManagementSystem.CUSTOM])
+async def test_env_fallback_resolves_azure_client_with_sync_and_async_dispatch(
     monkeypatch: pytest.MonkeyPatch,
+    manager: KeyManagementSystem | None,
 ) -> None:
     from types import SimpleNamespace
 
@@ -802,10 +804,11 @@ async def test_async_get_secret_str_with_env_fallback_dispatches_azure_secret_cl
         },
     )
     monkeypatch.setattr(litellm, "secret_manager_client", azure_client_cls())
-    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_system", manager)
     monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
     monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
 
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "azure-MICROSOFT_CLIENT_SECRET"
     assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "azure-MICROSOFT_CLIENT_SECRET"
 
 
@@ -884,3 +887,36 @@ async def test_env_fallback_skips_aws_kms_decrypt_for_plaintext_unless_hosted_ke
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "kms-decrypted-secret"
     assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "kms-decrypted-secret"
     assert len(decrypt_calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manager", [None, KeyManagementSystem.LOCAL, KeyManagementSystem.CUSTOM])
+async def test_env_fallback_skips_class_dispatched_google_kms_unless_opted_in(
+    monkeypatch: pytest.MonkeyPatch, manager: KeyManagementSystem | None
+) -> None:
+    import base64
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class DecryptedValue:
+        plaintext: bytes
+
+    class KeyManagementServiceClient:
+        def decrypt(self, request: object) -> DecryptedValue:
+            return DecryptedValue(b"decrypted value")
+
+    name: Final = "MICROSOFT_CLIENT_SECRET"
+    plaintext: Final = base64.b64encode(b"environment value").decode("ascii")
+    monkeypatch.setenv(name, plaintext)
+    monkeypatch.setattr(litellm, "secret_manager_client", KeyManagementServiceClient())
+    monkeypatch.setattr(litellm, "_key_management_system", manager)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    assert get_secret_str_with_env_fallback(name) == plaintext
+    assert await async_get_secret_str_with_env_fallback(name) == plaintext
+
+    monkeypatch.setattr(
+        litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only", hosted_keys=[name])
+    )
+    assert get_secret_str_with_env_fallback(name) == "decrypted value"
+    assert await async_get_secret_str_with_env_fallback(name) == "decrypted value"

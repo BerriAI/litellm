@@ -22,7 +22,7 @@ from litellm.secret_managers.get_azure_ad_token_provider import (
 from litellm.secret_managers.secret_manager_handler import (
     async_get_secret_from_manager,
     get_secret_from_manager,
-    is_class_dispatched_secret_client,
+    resolve_secret_manager_type,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -172,12 +172,6 @@ def get_secret_str(
     return value
 
 
-def _is_env_decrypt_kms_manager(client: object, key_management_system: KeyManagementSystem | None) -> bool:
-    if key_management_system in (KeyManagementSystem.AWS_KMS, KeyManagementSystem.GOOGLE_KMS):
-        return True
-    return key_management_system is None and client.__class__.__name__ == "KeyManagementServiceClient"
-
-
 def _resolve_secret_manager_request(
     secret_name: str,
     *,
@@ -186,13 +180,18 @@ def _resolve_secret_manager_request(
     key_management_system: Final = litellm._key_management_system
     key_management_settings: Final = litellm._key_management_settings
     client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
-    base_manager: Final = key_management_system.value if key_management_system is not None else "local"
+    configured_manager: Final = (key_management_system or KeyManagementSystem.LOCAL).value
+    key_manager: Final = resolve_secret_manager_type(client, configured_manager)
     if key_management_settings is not None and key_management_settings.hosted_keys is not None:
         if secret_name not in key_management_settings.hosted_keys:
-            return client, "local", key_management_settings
-    elif skip_unlisted_kms and _is_env_decrypt_kms_manager(client, key_management_system):
+            local_manager: Final = resolve_secret_manager_type(client, KeyManagementSystem.LOCAL.value)
+            return client, local_manager, key_management_settings
+    elif skip_unlisted_kms and key_manager in (
+        KeyManagementSystem.AWS_KMS.value,
+        KeyManagementSystem.GOOGLE_KMS.value,
+    ):
         return None
-    return client, base_manager, key_management_settings
+    return client, key_manager, key_management_settings
 
 
 def _read_secret_from_manager(
@@ -206,7 +205,7 @@ def _read_secret_from_manager(
         if resolved is None:
             return fallback_env.get(secret_name)
         client, key_manager, key_management_settings = resolved
-        if key_manager == "local" and not is_class_dispatched_secret_client(client):
+        if key_manager == KeyManagementSystem.LOCAL.value:
             return fallback_env.get(secret_name)
         return get_secret_from_manager(
             client=client,
@@ -258,7 +257,7 @@ async def _async_read_secret_from_manager(
         if resolved is None:
             return fallback_env.get(secret_name)
         client, key_manager, key_management_settings = resolved
-        if key_manager == "local" and not is_class_dispatched_secret_client(client):
+        if key_manager == KeyManagementSystem.LOCAL.value:
             return fallback_env.get(secret_name)
         return await async_get_secret_from_manager(
             client=client,

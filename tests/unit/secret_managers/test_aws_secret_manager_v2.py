@@ -20,6 +20,35 @@ _STATIC_CREDENTIALS = {"aws_access_key_id": "test-key", "aws_secret_access_key":
 _CMK_ARN = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "value"),
+    (
+        ("AWS_ACCESS_KEY_ID", _STATIC_CREDENTIALS["aws_access_key_id"]),
+        ("AWS_SECRET_ACCESS_KEY", _STATIC_CREDENTIALS["aws_secret_access_key"]),
+        ("AWS_REGION_NAME", "us-east-1"),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_BEDROCK_RUNTIME_ENDPOINT", "https://secretsmanager.us-east-1.amazonaws.com"),
+    ),
+)
+async def test_async_read_uses_local_bootstrap_values_even_with_a_primary_secret(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, name: str, value: str
+) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _STATIC_CREDENTIALS["aws_access_key_id"])
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", _STATIC_CREDENTIALS["aws_secret_access_key"])
+    monkeypatch.setenv(name, value)
+    manager = AWSSecretsManagerV2(aws_region_name="us-east-1")
+    respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").respond(
+        json={"SecretString": json.dumps({name: "remote value"})}
+    )
+
+    assert await manager.async_read_secret(name, primary_secret_name="example") == value
+    assert not respx_mock.calls
+
+
 async def _create_secret_body_for_settings(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, settings: KeyManagementSettings
 ) -> dict[str, object]:
