@@ -699,6 +699,8 @@ class CustomStreamWrapper:
         self.stream_options = stream_options or getattr(logging_obj, "stream_options", None)
         self.messages = getattr(logging_obj, "messages", None)
         self.sent_stream_usage = False
+        self._sync_end_lock = threading.Lock()
+        self._sync_end_started = False
         self.send_stream_usage = True if self.check_send_stream_usage(self.stream_options) else False
         self.caller_requested_stream_usage: Final = (
             self.check_send_stream_usage(getattr(logging_obj, "stream_options", None))
@@ -2810,6 +2812,11 @@ class CustomStreamWrapper:
                 self.close()
                 self._handle_stream_fallback_error(error)
             if self.sent_last_chunk is True:
+                # Claim EOF before building or calling out to caches, which can reenter the iterator.
+                with self._sync_end_lock:
+                    if self._sync_end_started:
+                        raise
+                    self._sync_end_started = True
                 complete_streaming_response: Final = self._build_complete_streaming_response()
                 response = self._new_usage_chunk()
                 if complete_streaming_response is not None:

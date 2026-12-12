@@ -856,6 +856,44 @@ async def test_usage_chunk_has_empty_choices_only_for_callers_that_asked(
     assert chunks[-1].usage.total_tokens == 6
 
 
+def test_concurrent_eof_only_emits_one_usage_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    stream = completion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hi",
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    assert next(stream).choices[0].delta.content == "hi"
+    assert next(stream).choices[0].finish_reason == "stop"
+    entered, release, logged = threading.Event(), threading.Event(), threading.Event()
+
+    def pause_first_write(**kwargs: object) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=5)
+
+    cache = Mock(side_effect=pause_first_write)
+    success = Mock(side_effect=lambda *_: logged.set())
+    monkeypatch.setattr(stream, "cache_streaming_response", cache)
+    monkeypatch.setattr(stream.logging_obj, "stream_end_success_handler", success)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(next, stream)
+        try:
+            assert entered.wait(timeout=5)
+            assert next(stream, None) is None
+        finally:
+            release.set()
+        assert first.result().choices == []
+    assert next(stream, None) is None
+    assert logged.wait(timeout=5)
+    cache.assert_called_once()
+    success.assert_called_once()
+
+
 def test_draining_a_sync_stream_after_usage_keeps_the_original_cached_response(monkeypatch: pytest.MonkeyPatch) -> None:
     cache: Final = litellm.Cache(type="local")
     monkeypatch.setattr(litellm, "cache", cache)
