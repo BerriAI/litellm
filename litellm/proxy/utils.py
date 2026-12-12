@@ -247,6 +247,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -6273,6 +6274,7 @@ class ProxyLogging:
                 request_data, e
             ):
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+                ProxyLogging._drop_unfinished_chat_stream_dispatch(request_data, upstream)
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
             await ProxyLogging._bill_refused_stream(
@@ -6294,6 +6296,7 @@ class ProxyLogging:
         # we reach this point the metadata is fully populated.
         # Rebuilding the served output only feeds logging, so it runs after the stream closes,
         # unless enough rebuilds are already pending that this stream should wait like it used to.
+        ProxyLogging._drop_unfinished_chat_stream_dispatch(request_data, upstream)
         if len(_ROOTED_STREAM_LOGGING_TASKS) >= _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             ProxyLogging.fire_deferred_stream_logging(request_data)
@@ -6613,6 +6616,20 @@ class ProxyLogging:
             spawn_logging_task(asyncio.get_running_loop(), deferred_logging, task_name="Deferred stream success log")
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
+
+    @staticmethod
+    def _drop_unfinished_chat_stream_dispatch(request_data: Mapping[str, object], provider_stream: object) -> None:
+        """A chat stream bridged to the Responses API parks its inner Responses stream's success log before its chat
+        wrapper finishes, where a plain chat stream parks nothing, so a stream an error or a guardrail block ends
+        there ends as a plain one would."""
+        if not isinstance(provider_stream, CustomStreamWrapper):
+            return
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:
+                billed.dispatch.close()
+                logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+            case _:
+                return
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

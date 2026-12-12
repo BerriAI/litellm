@@ -456,7 +456,7 @@ class ChunkProcessor:
         if model_response is not None and hasattr(model_response, "_hidden_params"):
             chunk_hidden_params: Final = chunk.get("_hidden_params", {})
             if isinstance(chunk_hidden_params, dict):
-                set_hidden_params(model_response, chunk_hidden_params)
+                set_hidden_params(model_response, {**chunk_hidden_params})
             else:
                 setattr(model_response, HIDDEN_PARAMS_ATTR, chunk_hidden_params)
         return model_response

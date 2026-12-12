@@ -23,7 +23,7 @@ import asyncio
 import json
 from datetime import datetime
 from importlib import import_module
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, cast
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -737,6 +737,86 @@ async def test_failed_stream_bills_only_its_own_usage_over_an_earlier_attempts_s
     )
     assert (row["prompt_tokens"], row["completion_tokens"]) == (10, 5)
     assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_tokens", "total_tokens", "billed_output"),
+    [
+        (None, None, lambda estimated_output: estimated_output),
+        (None, 20, lambda estimated_output: 5),
+        (None, 5, lambda estimated_output: estimated_output),
+        (0, None, lambda estimated_output: 0),
+    ],
+    ids=["null_output", "null_output_with_total", "null_output_with_total_below_the_input", "zero_output"],
+)
+async def test_failed_stream_with_missing_output_tokens_bills_its_input_tokens_the_streamed_text_and_its_cost(
+    output_tokens: int | None, total_tokens: int | None, billed_output: Callable[[int], int]
+) -> None:
+    streamed_text: Final = "The answer was cut off before"
+    recorder: Final = _FailureRecorder()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.6",
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="responses-failed-null-output",
+        function_id="responses-failed-null-output",
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6", optional_params={}, litellm_params=get_litellm_params(custom_llm_provider="openai")
+    )
+    delta: Final = {
+        "type": "response.output_text.delta",
+        "sequence_number": 1,
+        "item_id": "msg_failed_null_output",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": streamed_text,
+    }
+    failed: Final = {
+        "type": "response.failed",
+        "sequence_number": 2,
+        "response": {
+            "id": "resp_failed_null_output",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "failed",
+            "model": "gpt-5.6",
+            "output": [],
+            "error": {"code": "server_error", "message": "boom"},
+            "usage": {"input_tokens": 15, "output_tokens": output_tokens, "total_tokens": total_tokens, "cost": 0.0042},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(f"data: {json.dumps(event)}\n\n" for event in (delta, failed)).encode(),
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        async for _event in iterator:
+            pass
+
+    row: Final = await _first_failure_row(recorder)
+    estimated_output: Final = litellm.token_counter(model="gpt-5.6", text=streamed_text, count_response_tokens=True)
+    assert estimated_output > 0
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
+        15,
+        billed_output(estimated_output),
+        15 + billed_output(estimated_output),
+    )
+    assert row["response_cost"] == pytest.approx(0.0042)
 
 
 def test_handle_logging_failed_response_without_usage_skips_recording():

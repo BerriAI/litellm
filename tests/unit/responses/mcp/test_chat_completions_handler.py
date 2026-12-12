@@ -1923,6 +1923,93 @@ async def test_stream_auto_execute_deferred_for_a_post_call_guardrail_logs_both_
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, chunks)
 
 
+_BRIDGED_INPUT_TOKENS: Final = 1138
+_BRIDGED_CACHED_TOKENS: Final = 1107
+
+
+def _bridged_answer_without_an_output_count() -> Response:
+    usage: Final = {
+        "input_tokens": _BRIDGED_INPUT_TOKENS,
+        "input_tokens_details": {"cached_tokens": _BRIDGED_CACHED_TOKENS},
+        "output_tokens": None,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": None,
+    }
+    head: Final = {"id": "resp_bridged", "object": "response", "created_at": 1, "model": "gpt-5.6", "output": []}
+    answer: Final = {"type": "output_text", "text": "periwinkle", "annotations": []}
+    item: Final = {"type": "message", "id": "msg_bridged", "status": "completed", "role": "assistant"}
+    events: Final = (
+        {"type": "response.created", "response": {**head, "status": "in_progress"}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
+        {"type": "response.output_text.delta", "item_id": "msg_bridged", "output_index": 0, "content_index": 0,
+         "delta": "periwinkle"},
+        {"type": "response.output_item.done", "output_index": 0, "item": {**item, "content": [answer]}},
+        {"type": "response.completed",
+         "response": {**head, "status": "completed", "output": [{**item, "content": [answer]}], "usage": usage}},
+    )
+    return Response(
+        200,
+        content=_sse([{**event, "sequence_number": index} for index, event in enumerate(events)]),
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_bridged_to_the_responses_api_with_mcp_tools_bills_the_counts_it_logs_when_output_is_unreported(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://mcp-chat-rounds.example.com/v1/responses").mock(
+        return_value=_bridged_answer_without_an_output_count()
+    )
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-bridged-unreported-output", stream=True)
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, stream_options={"include_usage": True}
+    )
+
+    with _echo_tool_served():
+        stream: Final = await litellm.acompletion(
+            model="openai/responses/gpt-5.6",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            api_key="sk-mcp-chat-rounds",
+            api_base="https://mcp-chat-rounds.example.com/v1",
+            stream=True,
+            stream_options={"include_usage": True},
+            litellm_logging_obj=logging_obj,
+        )
+        assert isinstance(stream, CustomStreamWrapper)
+        ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+            response=stream, route_type="acompletion", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+        )
+        await _read_all(stream)
+    await _settled()
+    ProxyLogging.fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+    await recorder.settled(logged=1)
+
+    row: Final = recorder.logged[0]
+    logged_counts: Final = Usage(
+        prompt_tokens=row["prompt_tokens"],
+        completion_tokens=row["completion_tokens"],
+        total_tokens=row["prompt_tokens"] + row["completion_tokens"],
+        prompt_tokens_details={"cached_tokens": _BRIDGED_CACHED_TOKENS},
+    )
+    assert row["prompt_tokens"] == _BRIDGED_INPUT_TOKENS
+    assert row["completion_tokens"] > 0
+    assert row["response_cost"] == pytest.approx(
+        litellm.completion_cost(
+            completion_response=ModelResponse(model="gpt-5.6", usage=logged_counts),
+            model="gpt-5.6",
+            custom_llm_provider="openai",
+        )
+    )
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_bills_both_rounds_on_the_failure_row(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
