@@ -5,6 +5,10 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
+from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.call_kwargs import optional_str
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -28,14 +32,22 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
 
 
-def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
+def _adapter_stream_options(
+    requested: object, model: str, litellm_params: GenericLiteLLMParams | None
+) -> ChatCompletionStreamOptionsParam | None:
     match requested:
         case {"include_usage": True}:
             return {"include_usage": True}
         case Mapping():
             return None
         case _:
-            return {"include_usage": True}
+            custom_provider: Final = optional_str(attribute_or_none(litellm_params, "custom_llm_provider"))
+            try:
+                _, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_provider)
+            except BadRequestError:
+                return {"include_usage": True}
+            # These completion adapters reject the option before opening the stream.
+            return None if provider in ("bytez", "oci") else {"include_usage": True}
 
 
 class GenerateContentToCompletionHandler:
@@ -86,7 +98,9 @@ class GenerateContentToCompletionHandler:
 
         if stream:
             completion_kwargs["stream"] = stream
-            stream_options: Final = _adapter_stream_options((extra_kwargs or {}).get("stream_options"))
+            stream_options: Final = _adapter_stream_options(
+                (extra_kwargs or {}).get("stream_options"), model, litellm_params
+            )
             if stream_options is not None:
                 completion_kwargs["stream_options"] = stream_options
 

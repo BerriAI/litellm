@@ -363,9 +363,10 @@ function KeyEditSession({
   const handleTeamChange = (setField: (value: string | null) => void, teamId: string | null) => {
     setField(teamId);
     clearMcpGrants(form.setValue);
-    const organizationId = teams?.find((t) => t.team_id === teamId)?.organization_id;
-    if (!organizationId) return;
-    form.setValue("organization_id", organizationId, { shouldDirty: true });
+    const selectedTeam = teams?.find((candidate) => candidate.team_id === teamId);
+    if (selectedTeam) {
+      form.setValue("organization_id", selectedTeam.organization_id ?? null, { shouldDirty: true });
+    }
   };
 
   const handleDisabledCallbacksChange = (internalValues: string[]) => {

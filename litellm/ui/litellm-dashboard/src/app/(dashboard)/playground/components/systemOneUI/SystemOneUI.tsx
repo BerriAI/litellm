@@ -169,7 +169,7 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-auto p-4 xl:overflow-hidden">
+    <div className="flex h-full min-h-0 flex-col overflow-auto p-4 xl:overflow-hidden xl:pb-16">
       <div className="mx-auto grid w-full max-w-[1400px] gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-[minmax(0,11fr)_minmax(0,9fr)]">
         <section
           className="flex min-h-96 flex-col gap-4 xl:min-h-0"
