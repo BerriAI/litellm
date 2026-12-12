@@ -2160,25 +2160,28 @@ async def test_replayed_commentary_masked_without_changing_answer_or_other_field
 
 @pytest.mark.asyncio
 async def test_replayed_commentary_masked_when_history_holds_litellm_messages() -> None:
-    data: Final = {
-        "messages": [
-            {"role": "user", "content": "Hi world"},
-            Message(role="assistant", content="Hello world"),
-            Message(role="assistant", content='{"ok":true}', provider_specific_fields={"commentary": "Checking world"}),
-            {"role": "user", "content": "Next?"},
-        ]
-    }
+    history: Final = [
+        {"role": "user", "content": "Hi world"},
+        Message(role="assistant", content="Hello world"),
+        Message(role="assistant", content='{"ok":true}', provider_specific_fields={"commentary": "Checking world"}),
+        {"role": "assistant", "content": "2", "provider_specific_fields": {"commentary": "Noting world"}},
+        {"role": "user", "content": "Next?"},
+    ]
+    data: Final = {"messages": history}
 
     await OpenAIChatCompletionsHandler().process_input_messages(
         data, TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
     )
 
-    assert [(message["content"], message_commentary(message)) for message in data["messages"]] == [
+    masked: Final = [
         ("Hi [MASKED]", None),
         ("Hello [MASKED]", None),
         ('{"ok":true}', "Checking [MASKED]"),
+        ("2", "Noting [MASKED]"),
         ("Next?", None),
     ]
+    assert [(message["content"], message_commentary(message)) for message in data["messages"]] == masked
+    assert [(message["content"], message_commentary(message)) for message in history] == masked
 
 
 class _StructuredHistoryRewriter(CustomGuardrail):

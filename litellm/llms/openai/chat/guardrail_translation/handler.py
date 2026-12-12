@@ -327,7 +327,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         guardrail: "CustomGuardrail",
         logging_obj: "LiteLLMLoggingObj | None",
     ) -> dict[str, object]:
-        rows: Final = tuple(chain.from_iterable(_guardrail_rows(_as_plain_message(m)) for m in messages))
+        rows: Final = tuple(chain.from_iterable(_guardrail_rows(message) for message in messages))
         original_notes: Final = tuple(row.get("content") if is_note else None for row, is_note in rows)
         projected: Final = {**data, "messages": [row for row, _ in rows]}
         guarded: Final = await self.process_input_messages(projected, guardrail, logging_obj)
@@ -335,14 +335,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         if returned is None or len(returned) != len(rows):
             raise unappliable_request_rewrite(guardrail.guardrail_name)
 
-        def restore(index: int) -> Mapping[str, object]:
-            row: Final = as_str_mapping(returned[index])
-            if row is None:
-                raise unappliable_request_rewrite(guardrail.guardrail_name)
+        def restore(index: int) -> object:
             if not index or not rows[index - 1][1]:
-                return row
-            note: Final = as_str_mapping(returned[index - 1])
-            if note is None or note.get("role") != "assistant" or row.get("role") != "assistant":
+                return returned[index]
+            row: Final = _assistant_turn(returned[index])
+            note: Final = _assistant_turn(returned[index - 1])
+            if row is None or note is None:
                 raise unappliable_request_rewrite(guardrail.guardrail_name)
             commentary: Final = note.get("content")
             if not isinstance(commentary, str):
@@ -355,7 +353,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             }
             return {**row, "provider_specific_fields": {**retained, "commentary": commentary}}
 
-        data.update({**guarded, "messages": [restore(i) for i, (_, is_note) in enumerate(rows) if not is_note]})
+        restored: Final = tuple(restore(i) for i, (_, is_note) in enumerate(rows) if not is_note)
+        for original, message in zip(messages, restored, strict=True):
+            if _replayed_note(original) is not None:
+                _mirror_onto(original, message)
+        data.update({**guarded, "messages": list(restored)})
         return data
 
     def _not_run_reason(
@@ -1624,14 +1626,31 @@ def _as_plain_message(message: Mapping[str, object]) -> Mapping[str, object]:
     return message.model_dump(exclude_unset=True) if isinstance(message, BaseModel) else message
 
 
+def _replayed_note(message: Mapping[str, object]) -> str | None:
+    return message_commentary(message) if message.get("role") == "assistant" else None
+
+
 def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str, object], bool]]:
-    commentary: Final = message_commentary(message) if message.get("role") == "assistant" else None
+    commentary: Final = _replayed_note(message)
     if commentary is None:
         yield message, False
         return
-    fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
+    plain: Final = _as_plain_message(message)
+    fields: Final = as_str_mapping(plain.get("provider_specific_fields")) or {}
     yield {"role": "assistant", "content": commentary}, True
-    yield {**message, "provider_specific_fields": {k: v for k, v in fields.items() if k != "commentary"}}, False
+    yield {**plain, "provider_specific_fields": {k: v for k, v in fields.items() if k != "commentary"}}, False
+
+
+def _assistant_turn(message: object) -> Mapping[str, object] | None:
+    mapping: Final = as_str_mapping(message)
+    return mapping if mapping is not None and mapping.get("role") == "assistant" else None
+
+
+def _mirror_onto(original: Mapping[str, object], restored: object) -> None:
+    target: Final = assignable(original)
+    for key, value in (as_str_mapping(restored) or {}).items():
+        if original.get(key) != value:
+            target[key] = value
 
 
 def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
