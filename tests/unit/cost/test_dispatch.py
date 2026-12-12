@@ -30,7 +30,7 @@ from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.cost.entry import response_cost_calculator
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -3828,7 +3828,7 @@ def test_gemini_25_explicit_caching_cost_direct_usage():
     This test reproduces the issue from #11156 where cached tokens should receive
     a 75% discount.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,
         PromptTokensDetailsWrapper,
@@ -3894,7 +3894,7 @@ def test_azure_ai_cache_cost_calculation(_local_model_cost_map):
     will have their cache_creation_input_token_cost and cache_read_input_token_cost
     applied correctly.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
     # Register a custom azure_ai model with cache pricing

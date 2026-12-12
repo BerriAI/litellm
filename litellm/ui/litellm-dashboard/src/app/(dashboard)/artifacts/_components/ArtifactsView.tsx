@@ -2,7 +2,8 @@
 
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { FileCode2 } from "lucide-react";
+import { ArrowLeft, Search } from "lucide-react";
+import { parseAsString, parseAsStringLiteral, useQueryState } from "nuqs";
 import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -10,39 +11,145 @@ import DeleteResourceModal from "@/components/common_components/DeleteResourceMo
 import {
   Artifact,
   ArtifactListResponse,
+  ArtifactSection,
   ArtifactVisibility,
   deleteArtifact,
+  enableArtifacts,
   fetchArtifactList,
   updateArtifactSharing,
 } from "../api";
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/http/client";
 import { PageContent } from "@/components/shared/Page";
-import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
+import { uiHref } from "@/utils/uiHref";
+import { ExploreGallery } from "./ExploreGallery";
+import styles from "./explore.module.css";
 import { toast } from "@/lib/toast";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
 import { ArtifactShareDialog } from "./ArtifactShareDialog";
+import { ARTIFACT_PREVIEW_KEY } from "./ArtifactCover";
+import { ArtifactLibrary, LibraryGallery, libraryViews } from "./ArtifactLibrary";
 import { ArtifactsTable } from "./ArtifactsTable";
 
 interface ArtifactsViewProps {
   scope: string;
+  section: ArtifactSection;
+  isAdmin: boolean;
   enabled: boolean;
 }
 
 const ARTIFACT_LIST_KEY = "artifactList" as const;
 
-export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
-  const { t } = useTranslation();
-  const [search, setSearch] = useState("");
-  const [titleSearch] = useDebouncedValue(search.trim(), { wait: DEBOUNCE_WAIT_MS });
-  const [sharing, setSharing] = useState<Artifact | null>(null);
-  const [artifactToDelete, setArtifactToDelete] = useState<Artifact | null>(null);
+const sectionTitles = {
+  explore: "artifacts.browse.explore",
+  manage: "artifacts.browse.manage",
+} as const;
 
-  const queryClient = useQueryClient();
+const sectionStyles = { library: "mx-auto w-full max-w-[84rem]", explore: styles.explore, manage: undefined };
+
+const libraryFilter = parseAsStringLiteral(libraryViews).withDefault("all");
+
+function ArtifactHeader({
+  section,
+  search,
+  onSearch,
+}: {
+  section: Exclude<ArtifactSection, "library">;
+  search: string;
+  onSearch: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <a href={uiHref("artifacts")} className={styles.back}>
+        <ArrowLeft size={14} />
+        {t("artifacts.view.title")}
+      </a>
+      <div className={section === "explore" ? styles.galleryHeading : styles.heading}>
+        <div>
+          <h1>{t(sectionTitles[section])}</h1>
+          {section === "explore" && <p>{t("artifacts.browse.audience")}</p>}
+        </div>
+        {section === "explore" && (
+          <label className={styles.search}>
+            <Search size={16} aria-hidden="true" />
+            <input
+              value={search}
+              onChange={(e) => onSearch(e.target.value)}
+              placeholder={t("artifacts.browse.search")}
+              aria-label={t("artifacts.browse.search")}
+              type="search"
+            />
+          </label>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ArtifactLoadError({ error, isAdmin, onEnabled }: { error: Error; isAdmin: boolean; onEnabled: () => void }) {
+  const { t } = useTranslation();
+  const enable = useMutation({ mutationFn: enableArtifacts, onSuccess: onEnabled });
+  const reason = error instanceof ApiError && error.status === 404 ? error.message : undefined;
+  const disabled = reason === "artifacts_disabled" || reason === "artifacts_disabled_by_config";
+  const canEnable = reason === "artifacts_disabled" && isAdmin;
+  const description = isAdmin ? t("artifacts.view.off.description") : t("artifacts.view.off.askAdmin");
+  const disabledMessage = reason === "artifacts_disabled_by_config" ? t("artifacts.view.off.config") : description;
+  return (
+    <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
+      <div className="font-medium text-foreground">
+        {disabled ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
+      </div>
+      <div className="text-muted-foreground">{disabled ? disabledMessage : error.message}</div>
+      {canEnable && (
+        <Button className="mt-4" disabled={enable.isPending} onClick={() => enable.mutate()}>
+          {t("artifacts.view.off.enable")}
+        </Button>
+      )}
+      {enable.error && <p role="alert">{enable.error.message}</p>}
+    </div>
+  );
+}
+
+function ConfirmArtifactDeletion({
+  artifact,
+  deleting,
+  onClose,
+  onConfirm,
+}: {
+  artifact: Artifact;
+  deleting: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <DeleteResourceModal
+      isOpen
+      title={t("artifacts.view.deleteModal.title")}
+      message={t("artifacts.view.deleteModal.message")}
+      resourceInformationTitle={t("artifacts.view.deleteModal.infoTitle")}
+      resourceInformation={[
+        { label: t("artifacts.view.deleteModal.fields.title"), value: artifact.title },
+        { label: t("artifacts.view.deleteModal.fields.artifactId"), value: artifact.artifact_id, code: true },
+        {
+          label: t("artifacts.view.deleteModal.fields.owner"),
+          value: artifact.owner_user_email ?? artifact.owner_user_id,
+          code: !artifact.owner_user_email,
+        },
+      ]}
+      onCancel={onClose}
+      onOk={onConfirm}
+      confirmLoading={deleting}
+    />
+  );
+}
+
+function useArtifactList(scope: string, collection: ArtifactSection | "shared", titleSearch: string, enabled: boolean) {
   const listQuery = {
-    queryKey: [ARTIFACT_LIST_KEY, scope, titleSearch],
-    queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam, titleSearch),
+    queryKey: [ARTIFACT_LIST_KEY, scope, collection, titleSearch],
+    queryFn: ({ pageParam }: { pageParam: number }) => fetchArtifactList(pageParam, titleSearch, collection),
     initialPageParam: 0,
     getNextPageParam: (last: ArtifactListResponse, pages: ArtifactListResponse[]) => {
       if (!last.has_more) return undefined;
@@ -51,9 +158,32 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
     enabled,
     retry: false,
   };
-  const { data, error, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
-    useInfiniteQuery(listQuery);
-  const turnedOff = error instanceof ApiError && error.status === 404;
+  return useInfiniteQuery(listQuery);
+}
+
+function shouldRecommendObjectStorage(page: ArtifactListResponse | undefined, enabled: boolean, error: Error | null) {
+  return enabled && !error && page?.recommend_object_storage === true;
+}
+
+export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsViewProps) {
+  const { t } = useTranslation();
+  const [search, setSearch] = useQueryState("q", parseAsString.withDefault(""));
+  const [filter, setFilter] = useQueryState("view", libraryFilter);
+  const collection = section === "library" && filter === "shared" ? "shared" : section;
+  const exploreHref =
+    uiHref("artifacts/explore") + (search.trim() ? "?" + new URLSearchParams({ q: search.trim() }) : "");
+  const [titleSearch] = useDebouncedValue(search.trim(), { wait: DEBOUNCE_WAIT_MS });
+  const [sharing, setSharing] = useState<Artifact | null>(null);
+  const [artifactToDelete, setArtifactToDelete] = useState<Artifact | null>(null);
+
+  const queryClient = useQueryClient();
+  const permitted = section !== "manage" || isAdmin;
+  const { data, error, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } = useArtifactList(
+    scope,
+    collection,
+    titleSearch,
+    enabled && permitted,
+  );
   const invalidateList = useCallback(
     () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY, scope] }),
     [queryClient, scope],
@@ -92,41 +222,80 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
       toast.error(t("artifacts.view.toasts.deleteFailed", { error: error.message }));
     },
   });
-  const deleting = deleteMutation.isPending;
+  const firstPage = data?.pages[0];
 
   const rows = useMemo(() => (enabled ? data?.pages.flatMap((page) => page.artifacts) ?? [] : []), [data, enabled]);
 
+  function renderContent() {
+    if (!permitted) return <p role="status">{t("artifacts.browse.adminOnly")}</p>;
+    if (error) return <ArtifactLoadError error={error} isAdmin={isAdmin} onEnabled={invalidateList} />;
+    if (section === "explore")
+      return (
+        <ExploreGallery
+          artifacts={rows}
+          scope={scope}
+          loading={isLoading}
+          hasMore={!!hasNextPage}
+          searching={Boolean(search)}
+        />
+      );
+    if (section === "library")
+      return (
+        <LibraryGallery
+          artifacts={rows}
+          scope={scope}
+          loading={isLoading}
+          searching={Boolean(titleSearch)}
+          hasMore={!!hasNextPage}
+          onShareClick={setSharing}
+          onDeleteClick={setArtifactToDelete}
+        />
+      );
+    return (
+      <ArtifactsTable
+        data={rows}
+        isLoading={isLoading}
+        isRefreshing={isFetching && !isLoading}
+        onRefresh={invalidateList}
+        searchValue={search}
+        onSearchChange={setSearch}
+        onShareClick={setSharing}
+        onDeleteClick={setArtifactToDelete}
+      />
+    );
+  }
+  const finished = !isFetching && !error && !hasNextPage;
+  const emptySearch = titleSearch && rows.length === 0 && finished;
+
   return (
     <>
-      <PageContent>
-        <PageHeader>
-          <PageHeaderTitle>
-            <FileCode2 />
-            {t("artifacts.view.title")}
-          </PageHeaderTitle>
-          <PageHeaderDescription>{t("artifacts.view.intro")}</PageHeaderDescription>
-        </PageHeader>
-
-        {error ? (
-          <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
-            <div className="font-medium text-foreground">
-              {turnedOff ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
-            </div>
-            <div className="text-muted-foreground">
-              {turnedOff ? t("artifacts.view.off.description") : error.message}
-            </div>
-          </div>
+      <PageContent className={sectionStyles[section]}>
+        {section === "library" ? (
+          <ArtifactLibrary
+            filter={filter}
+            onFilter={(value) => void setFilter(value === "all" ? null : value)}
+            search={search}
+            onSearch={(value) => void setSearch(value || null)}
+            isAdmin={isAdmin}
+            recommendObjectStorage={shouldRecommendObjectStorage(firstPage, enabled, error)}
+            onRefresh={() => {
+              void invalidateList();
+              void queryClient.invalidateQueries({ queryKey: [ARTIFACT_PREVIEW_KEY, scope] });
+            }}
+            refreshing={isFetching}
+          >
+            {renderContent()}
+          </ArtifactLibrary>
         ) : (
-          <ArtifactsTable
-            data={rows}
-            isLoading={isLoading}
-            isRefreshing={isFetching && !isLoading}
-            onRefresh={invalidateList}
-            searchValue={search}
-            onSearchChange={setSearch}
-            onShareClick={setSharing}
-            onDeleteClick={setArtifactToDelete}
-          />
+          <>
+            <ArtifactHeader section={section} search={search} onSearch={(value) => void setSearch(value || null)} />
+            {renderContent()}
+          </>
+        )}
+        {section === "library" && emptySearch && (
+          <a className={styles.crossSearch} href={exploreHref}>
+            {t("artifacts.browse.searchExplore")}
+          </a>
         )}
         {hasNextPage && (
           <div className="flex justify-center">
@@ -139,10 +308,10 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
 
       <ArtifactShareDialog
         scope={scope}
-        key={sharing?.artifact_id ?? "closed"}
+        key={sharing?.artifact_id}
         artifact={sharing}
-        allowPublicLinks={data?.pages[0]?.allow_public_links ?? false}
-        allowSharingWithEveryone={data?.pages[0]?.allow_sharing_with_everyone ?? false}
+        allowPublicLinks={Boolean(firstPage?.allow_public_links)}
+        allowSharingWithEveryone={Boolean(firstPage?.allow_sharing_with_everyone)}
         isSaving={shareMutation.isPending}
         onClose={() => setSharing(null)}
         onSave={(nextVisibility, shareWith) => {
@@ -152,34 +321,14 @@ export function ArtifactsView({ scope, enabled }: ArtifactsViewProps) {
         }}
       />
 
-      <DeleteResourceModal
-        isOpen={!!artifactToDelete}
-        title={t("artifacts.view.deleteModal.title")}
-        message={t("artifacts.view.deleteModal.message")}
-        resourceInformationTitle={t("artifacts.view.deleteModal.infoTitle")}
-        resourceInformation={
-          artifactToDelete
-            ? [
-                { label: t("artifacts.view.deleteModal.fields.title"), value: artifactToDelete.title },
-                {
-                  label: t("artifacts.view.deleteModal.fields.artifactId"),
-                  value: artifactToDelete.artifact_id,
-                  code: true,
-                },
-                {
-                  label: t("artifacts.view.deleteModal.fields.owner"),
-                  value: artifactToDelete.owner_user_email ?? artifactToDelete.owner_user_id,
-                  code: !artifactToDelete.owner_user_email,
-                },
-              ]
-            : []
-        }
-        onCancel={() => setArtifactToDelete(null)}
-        onOk={() => {
-          if (artifactToDelete) deleteMutation.mutate(artifactToDelete);
-        }}
-        confirmLoading={deleting}
-      />
+      {artifactToDelete && (
+        <ConfirmArtifactDeletion
+          artifact={artifactToDelete}
+          deleting={deleteMutation.isPending}
+          onClose={() => setArtifactToDelete(null)}
+          onConfirm={() => deleteMutation.mutate(artifactToDelete)}
+        />
+      )}
     </>
   );
 }

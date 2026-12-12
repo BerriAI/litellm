@@ -41,15 +41,19 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
     _raise_if_model_update_adds_missing_rate_limits,
     _raise_if_rate_limits_required_but_missing,
     clear_cache,
+    compare_fleet_model,
     delete_team_models,
     get_kubernetes_pods,
     patch_model,
+    update_db_model,
     update_model,
 )
 from litellm.proxy.management_helpers.model_quota_policy import REQUIRE_BOTH_LIMITS, ModelQuotaPolicy
 from litellm.proxy.utils import PrismaClient
 from litellm.router import Router
 from litellm.router_api import ApplyResult, ChangeSet
+from litellm.types.proxy.control_plane.fleet_models import ModelComparison, ModelComparisonRequest
+from litellm.types.proxy.management_endpoints.model_management_endpoints import PatchModelRequest
 from litellm.types.router import (
     SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
@@ -4333,6 +4337,79 @@ def test_model_param_removal_rejects_required_and_conflicting_fields(payload: Ma
 
     with pytest.raises(ValidationError):
         PatchModelRequest.model_validate(payload)
+
+
+@pytest.mark.asyncio
+async def test_fleet_comparison_converges_after_clearing_stored_model_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    deployment: Final = Deployment(
+        model_name="example",
+        litellm_params=LiteLLM_Params(model="openai/example", use_in_pass_through=True, rpm=10, tags=["old"], tpm=10),
+        model_info=ModelInfo.model_validate({"id": "fleet-example", "fleet_ownership_marker": "fleet-fixture-marker"}),
+    )
+    patch_request: Final = PatchModelRequest(
+        litellm_params=updateLiteLLMParams(tags=[], tpm=0),
+        litellm_params_to_remove=("use_in_pass_through", "rpm"),
+    )
+    saved: Final = update_db_model(deployment, patch_request)
+    assert json.loads(saved["litellm_params"]) == {"model": "openai/example", "tags": [], "tpm": 0}
+    before: Final = LiteLLM_ProxyModelTable(
+        model_id="fleet-example",
+        model_name=deployment.model_name,
+        litellm_params=deployment.litellm_params.model_dump(exclude_unset=True),
+        model_info={"id": "fleet-example"},
+    )
+    after: Final = LiteLLM_ProxyModelTable.model_validate({**saved, "model_id": "fleet-example"})
+    find_unique: Final = AsyncMock(side_effect=(before, after))
+    database: Final = SimpleNamespace(litellm_proxymodeltable=SimpleNamespace(find_unique=find_unique))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=database))
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    request: Final = ModelComparisonRequest.model_validate(
+        {
+            "desired": {
+                "model_name": "example",
+                "litellm_params": {"model": "openai/example", "use_in_pass_through": None, "tags": []},
+                "rpm": None,
+                "tpm": 0,
+            }
+        }
+    )
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    assert await compare_fleet_model("fleet-example", request, admin) == ModelComparison(
+        exists=True, differing_params=("use_in_pass_through", "tags", "tpm", "rpm")
+    )
+    assert await compare_fleet_model("fleet-example", request, admin) == ModelComparison(exists=True)
+    find_unique.side_effect = None
+    find_unique.return_value = after
+    same_owner: Final = request.model_copy(update={"ownership_marker": "fleet-fixture-marker"})
+    assert await compare_fleet_model("fleet-example", same_owner, admin) == ModelComparison(
+        exists=True, ownership_matches=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("desired_name", "name_differs"), [("shared-chat", False), ("renamed-chat", True)])
+async def test_fleet_comparison_uses_team_public_name(
+    monkeypatch: pytest.MonkeyPatch, desired_name: str, name_differs: bool
+) -> None:
+    row: Final = LiteLLM_ProxyModelTable(
+        model_id="team-deployment",
+        model_name="model_name_team-a_deployment",
+        litellm_params={"model": "openai/example"},
+        model_info={"id": "team-deployment", "team_id": "team-a", "team_public_model_name": "shared-chat"},
+    )
+    database: Final = SimpleNamespace(litellm_proxymodeltable=SimpleNamespace(find_unique=AsyncMock(return_value=row)))
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=database))
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    request: Final = ModelComparisonRequest.model_validate(
+        {"desired": {"model_name": desired_name, "litellm_params": {"model": "openai/example"}}}
+    )
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    result: Final = await compare_fleet_model("team-deployment", request, admin)
+    assert (result.name_differs, result.team_id, result.differing_params) == (
+        name_differs, "team-a", ()
+    )
 
 
 def _build_db_model_with_pricing():

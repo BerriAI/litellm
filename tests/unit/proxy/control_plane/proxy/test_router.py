@@ -50,6 +50,102 @@ def test_get_with_a_trailing_slash_reaches_the_dataplane_without_it() -> None:
     assert transport.calls[0][0] == f"{EU}/key/list"
 
 
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/get/default_team_settings",
+        "/project/list",
+        "/project/info",
+        "/v1/agents",
+        "/v1/agents/example",
+        "/v1/agents/example/identity",
+        "/v1/agents/identity/providers",
+        "/v1/agents/identity/providers/okta",
+        "/public/agents/fields",
+        "/v1/mcp/toolset",
+        "/v1/mcp/access_groups",
+        "/v1/access_group",
+        "/v1/access_group/example",
+    ),
+)
+def test_dashboard_management_reads_require_read_scope_and_forward(path: str) -> None:
+    client, transport, minter = rig({f"{EU}{path}": [response(200, [])]})
+    url: Final = f"/api/v1/dataplanes/eu/proxy{path}"
+    assert client.get(url, headers=minter.headers("eu", role=USAGE_VIEWER_ROLE)).status_code == 403
+    result: Final = client.get(url, headers=minter.headers("eu", role=VIEWER_ROLE))
+    assert (result.status_code, result.json()) == (200, [])
+    assert result.headers["X-LiteLLM-Dataplane"] == "eu"
+    assert [call[0] for call in transport.calls] == [f"{EU}{path}"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (
+        ("POST", "/project/new"),
+        ("POST", "/project/update"),
+        ("POST", "/auto_router/availability"),
+        ("POST", "/auto_router/validate_complexity_router_config"),
+        ("POST", "/v1/agents"),
+        ("PATCH", "/v1/agents/example"),
+        ("DELETE", "/v1/agents/example"),
+        ("POST", "/v1/agents/example/kill_switch"),
+        ("POST", "/v1/access_group"),
+        ("PUT", "/v1/access_group/example"),
+        ("DELETE", "/v1/access_group/example"),
+    ),
+)
+def test_dashboard_management_writes_require_write_scope_and_forward(method: str, path: str) -> None:
+    client, transport, minter = rig({f"{EU}{path}": [response(200, {})]})
+    url: Final = f"/api/v1/dataplanes/eu/proxy{path}"
+    assert client.request(method, url, headers=minter.headers("eu", role=VIEWER_ROLE)).status_code == 403
+    result: Final = client.request(method, url, headers=minter.headers("eu", role=EDITOR_ROLE))
+    assert (result.status_code, result.json()) == (200, {})
+    assert result.headers["X-LiteLLM-Dataplane"] == "eu"
+    assert [call[0] for call in transport.calls] == [f"{EU}{path}"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (
+        ("POST", "/get/default_team_settings"),
+        ("POST", "/v1/mcp/toolset"),
+        ("DELETE", "/v1/mcp/toolset/example"),
+        ("POST", "/v1/mcp/access_groups"),
+        ("GET", "/v1/unified_access_group"),
+        ("GET", "/v1/agents/example/unrelated"),
+        ("POST", "/v1/agents/make_public"),
+        ("GET", "/mcp-rest/tools/list"),
+    ),
+)
+def test_dashboard_management_does_not_enable_other_operations(method: str, path: str) -> None:
+    client, transport, minter = rig({})
+    result: Final = client.request(method, f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu"))
+    assert result.status_code == 403
+    assert not transport.calls
+
+
+@pytest.mark.parametrize(
+    ("path", "catalog"),
+    [
+        ("/public/providers/fields", [{"provider": "openai", "provider_display_name": "OpenAI"}]),
+        ("/public/litellm_model_cost_map?catalog_only=true", {"gpt-4o": {"litellm_provider": "openai"}}),
+    ],
+)
+def test_model_catalog_can_be_read_but_cannot_be_written_through_the_dataplane(path: str, catalog: object) -> None:
+    route, _, query = path.partition("?")
+    client, transport, minter = rig({f"{EU}{route}": [response(200, catalog)]})
+    proxy_path: Final = f"/api/v1/dataplanes/eu/proxy{path}"
+
+    read: Final = client.get(proxy_path, headers=minter.headers("eu", role=VIEWER_ROLE))
+    write: Final = client.post(proxy_path, headers=minter.headers("eu", role=EDITOR_ROLE))
+
+    assert (read.status_code, read.json()) == (200, catalog)
+    assert read.headers["X-LiteLLM-Dataplane"] == "eu"
+    assert write.status_code == 403
+    expected_query: Final = (("catalog_only", "true"),) if query else ()
+    assert [(url, params) for url, params, _ in transport.calls] == [(f"{EU}{route}", expected_query)]
+
+
 def test_oversized_dataplane_response_is_a_control_plane_bad_gateway() -> None:
     client, transport, minter = rig({f"{EU}/key/list": [response(200, {"oversized": "body"})]})
     client.app.dependency_overrides[get_dataplane_client] = lambda: DataplaneClient(

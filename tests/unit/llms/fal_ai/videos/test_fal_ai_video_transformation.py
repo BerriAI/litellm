@@ -247,6 +247,20 @@ class TestFalAIVideoTransformation:
         assert "reference_image_urls" not in mapped
         assert mapped["duration"] == "5"
 
+    def test_map_openai_params_sends_h3_max_turbo_reference_as_image_list(self) -> None:
+        url: Final = "https://example.com/image.png"
+
+        mapped: Final = self.config.map_openai_params(
+            {"seconds": 2, "input_reference": url, "size": "832x480"},
+            "minimax/h3-max-turbo/reference-to-video",
+            False,
+        )
+
+        # https://fal.ai/models/minimax/h3-max-turbo/reference-to-video/api (2026-12-10)
+        assert mapped["reference_image_urls"] == [url]
+        assert "image_url" not in mapped
+        assert mapped["resolution"] == "480P"
+
     @pytest.mark.parametrize(
         ("model", "expected"),
         [
