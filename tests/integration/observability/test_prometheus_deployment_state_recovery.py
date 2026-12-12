@@ -116,7 +116,7 @@ def _config(directory: Path, upstream: Wire) -> Path:
                 "model_name": cell.group,
                 "litellm_params": {
                     "model": f"openai/{cell.model}",
-                    "api_key": "sk-deployment-own-key",
+                    "api_key": "<API_KEY>",
                     "api_base": f"{upstream.url}/v1",
                 },
                 "model_info": {"id": cell.model_id},
