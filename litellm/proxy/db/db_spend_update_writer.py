@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from functools import reduce
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import LiteralString, ReadOnly, TypedDict
@@ -40,6 +40,7 @@ from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost, require_attributes, single_log_line
 from litellm.litellm_core_utils.litellm_logging import coerce_model_access_groups
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.proxy._types import (
     DB_RETRY_SAFE_ERROR_TYPES,
@@ -94,6 +95,8 @@ from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_c
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
+    extract_cache_creation_tokens,
+    extract_cache_read_tokens,
     marks_gateway_injection,
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
@@ -105,7 +108,6 @@ from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
-from litellm.rust_bridge._rust import RustSpendLogWriter
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyIds,
     customer_budget_scopes_from_request,
@@ -185,6 +187,10 @@ def _turn_chains_through_the_db(payload: Mapping[str, object], llm_router: "Rout
             "api_base": litellm_params.api_base,
         },
     )
+
+
+def _org_member_transaction_key(org_id: str, user_id: str) -> str:
+    return f"organization_id::{quote(org_id, safe='')}::user_id::{quote(user_id, safe='')}"
 
 
 ACCOUNTING_LEDGER_KWARG: Final = "accounting_ledger"
@@ -600,14 +606,17 @@ def _is_billed_retry_attempt(metadata: SpendLogsMetadata) -> bool:
     return BILLED_RETRY_ATTEMPT_METADATA_KEY in metadata and metadata[BILLED_RETRY_ATTEMPT_METADATA_KEY] is True
 
 
-def _isoformat_text(value: object) -> str | None:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return value if isinstance(value, str) else None
-
-
-def _whole_number(value: object) -> int | None:
-    return value if isinstance(value, int) else None
+def _timed_request_duration_ms(
+    payload: Mapping[str, object],
+    request_status: Literal["success", "failure"],
+    is_internal_call: bool,
+) -> int | None:
+    if is_internal_call or request_status != "success":
+        return None
+    duration_ms: Final = payload.get("request_duration_ms")
+    if not isinstance(duration_ms, int) or duration_ms < 0:
+        return None
+    return duration_ms
 
 
 _ENTITY_SPEND_MODELS: Final[Mapping[_EntitySpendTable, str]] = MappingProxyType(
@@ -863,23 +872,6 @@ def _charged_under_its_delivery_id(payload: SpendLogsPayload) -> SpendLogsPayloa
 
 def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
-
-
-_LegacyDailyTable: TypeAlias = Literal["user", "team", "org", "end_user", "agent", "tag"]
-
-
-def _legacy_postings(targets: Mapping[str, str | Sequence[str] | None]) -> Sequence[tuple[str, str]]:
-    return RustSpendLogWriter.legacy_entries(targets=targets)["balances"]
-
-
-def _daily_attribution(
-    entity: _LegacyDailyTable, identity: str | None, payload: SpendLogsPayload
-) -> Mapping[str, str | None]:
-    match entity:
-        case "tag":
-            return {"table": entity, "id": identity, "request_id": payload.get("request_id")}
-        case "user" | "team" | "org" | "end_user" | "agent":
-            return {"table": entity, "id": identity}
 
 
 class DBSpendUpdateWriter:
@@ -1725,14 +1717,6 @@ class DBSpendUpdateWriter:
         except Exception as e:  # noqa: BLE001  # one helper failing must not skip the sibling spend writes
             _report_spend_update_step_failure(step_name, payload=payload, exc=e)
 
-    async def _enqueue_legacy_balances(self, cost: float | None, postings: Sequence[tuple[str, str]]) -> None:
-        for kind, identity in postings:
-            await self.spend_update_queue.add_update(
-                update=SpendUpdateQueueItem(
-                    entity_type=Litellm_EntityType(kind), entity_id=identity, response_cost=cost
-                )
-            )
-
     async def _update_key_db(
         self,
         response_cost: float | None,
@@ -1740,8 +1724,16 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
     ):
         try:
-            if prisma_client is not None:
-                await self._enqueue_legacy_balances(response_cost, _legacy_postings({"api_key": hashed_token}))
+            if hashed_token is None or prisma_client is None:
+                return
+
+            await self.spend_update_queue.add_update(
+                update=SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.KEY,
+                    entity_id=hashed_token,
+                    response_cost=response_cost,
+                )
+            )
         except Exception as e:
             spend_log_error("Update Key DB Call failed to execute - %s", str(e), exc=e)
             raise e
@@ -1754,24 +1746,38 @@ class DBSpendUpdateWriter:
         litellm_proxy_budget_name: str | None,
         end_user_id: str | None = None,
     ):
+        """
+        - Update that user's row
+        - Update litellm-proxy-budget row (global proxy spend)
+        """
         try:
-            if prisma_client is not None:
-                # The end user is named by the request, so it is posted after, and apart from, the
-                # key's user and the proxy budget: an id the bridge refuses then costs only itself.
-                await self._enqueue_legacy_balances(
-                    response_cost,
-                    _legacy_postings(
-                        {
-                            "user": user_id,
-                            "proxy_budget_name": litellm_proxy_budget_name if litellm.max_budget > 0 else None,
-                        }
-                    ),
-                )
-                await self._enqueue_legacy_balances(response_cost, _legacy_postings({"end_user": end_user_id}))
+            if prisma_client is not None:  # update
+                user_ids: Final = [user_id]
+                if litellm.max_budget > 0:  # track global proxy budget, if user set max budget
+                    user_ids.append(litellm_proxy_budget_name)
+
+                for _id in user_ids:
+                    if _id is not None:
+                        await self.spend_update_queue.add_update(
+                            update=SpendUpdateQueueItem(
+                                entity_type=Litellm_EntityType.USER,
+                                entity_id=_id,
+                                response_cost=response_cost,
+                            )
+                        )
+
+                if end_user_id is not None:
+                    await self.spend_update_queue.add_update(
+                        update=SpendUpdateQueueItem(
+                            entity_type=Litellm_EntityType.END_USER,
+                            entity_id=end_user_id,
+                            response_cost=response_cost,
+                        )
+                    )
         except Exception as e:
             spend_log_error(
                 "Spend tracking - failed to enqueue user spend update. "
-                "user_id=%s, end_user_id=%r, response_cost=%s - %s",
+                "user_id=%s, end_user_id=%s, response_cost=%s - %s",
                 user_id,
                 end_user_id,
                 response_cost,
@@ -1786,13 +1792,33 @@ class DBSpendUpdateWriter:
         user_id: str | None,
         prisma_client: PrismaClient | None,
     ):
-        if team_id is None or prisma_client is None:
-            return
         try:
-            team, *members = _legacy_postings({"team_id": team_id, "member_user": user_id})
-            await self._enqueue_legacy_balances(response_cost, (team,))
+            if team_id is None or prisma_client is None:
+                verbose_proxy_logger.debug(
+                    "track_cost_callback: team_id is None or prisma_client is None. Not tracking spend for team"
+                )
+                return
+
+            await self.spend_update_queue.add_update(
+                update=SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.TEAM,
+                    entity_id=team_id,
+                    response_cost=response_cost,
+                )
+            )
+
             try:
-                await self._enqueue_legacy_balances(response_cost, members)
+                # Track spend of the team member within this team
+                if user_id is not None:
+                    # key is "team_id::<value>::user_id::<value>"
+                    team_member_key: Final = f"team_id::{team_id}::user_id::{user_id}"
+                    await self.spend_update_queue.add_update(
+                        update=SpendUpdateQueueItem(
+                            entity_type=Litellm_EntityType.TEAM_MEMBER,
+                            entity_id=team_member_key,
+                            response_cost=response_cost,
+                        )
+                    )
             except Exception as e:
                 spend_log_error(
                     "Spend tracking - failed to enqueue team member spend update. "
@@ -1834,10 +1860,27 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
     ):
         try:
-            if prisma_client is not None:
-                await self._enqueue_legacy_balances(
-                    response_cost,
-                    _legacy_postings({"organization_id": org_id, "member_user": user_id}),
+            if org_id is None or prisma_client is None:
+                verbose_proxy_logger.debug(
+                    "track_cost_callback: org_id is None or prisma_client is None. Not tracking spend for org"
+                )
+                return
+
+            await self.spend_update_queue.add_update(
+                update=SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.ORGANIZATION,
+                    entity_id=org_id,
+                    response_cost=response_cost,
+                )
+            )
+
+            if user_id is not None:
+                await self.spend_update_queue.add_update(
+                    update=SpendUpdateQueueItem(
+                        entity_type=Litellm_EntityType.ORGANIZATION_MEMBER,
+                        entity_id=_org_member_transaction_key(org_id, user_id),
+                        response_cost=response_cost,
+                    )
                 )
         except Exception as e:
             spend_log_error(
@@ -1855,10 +1898,16 @@ class DBSpendUpdateWriter:
         project_id: str | None,
         prisma_client: PrismaClient | None,
     ) -> None:
+        if project_id is None or prisma_client is None:
+            return
         try:
-            if project_id is None or prisma_client is None:
-                return
-            await self._enqueue_legacy_balances(response_cost, _legacy_postings({"project_id": project_id}))
+            await self.spend_update_queue.add_update(
+                update=SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.PROJECT,
+                    entity_id=project_id,
+                    response_cost=response_cost,
+                )
+            )
         except Exception as e:
             spend_log_error(
                 "Spend tracking - failed to enqueue project spend update. project_id=%s, response_cost=%s - %s",
@@ -1876,8 +1925,16 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
     ):
         try:
-            if prisma_client is not None:
-                await self._enqueue_legacy_balances(response_cost, _legacy_postings({"agent_id": agent_id}))
+            if agent_id is None or prisma_client is None:
+                return
+
+            await self.spend_update_queue.add_update(
+                update=SpendUpdateQueueItem(
+                    entity_type=Litellm_EntityType.AGENT,
+                    entity_id=agent_id,
+                    response_cost=response_cost,
+                )
+            )
         except Exception as e:
             spend_log_error(
                 "Spend tracking - failed to enqueue agent spend update. agent_id=%s, response_cost=%s - %s",
@@ -1913,10 +1970,16 @@ class DBSpendUpdateWriter:
             if isinstance(tags, TypeError):
                 raise tags
 
-            await self._enqueue_legacy_balances(
-                response_cost,
-                _legacy_postings({"tags": tuple(tag for tag in tags if isinstance(tag, str))}),
-            )
+            # Update spend for each tag
+            for tag_name in tags:
+                if tag_name and isinstance(tag_name, str):
+                    await self.spend_update_queue.add_update(
+                        update=SpendUpdateQueueItem(
+                            entity_type=Litellm_EntityType.TAG,
+                            entity_id=tag_name,
+                            response_cost=response_cost,
+                        )
+                    )
         except Exception as e:
             spend_log_error(
                 "Spend tracking - failed to enqueue tag spend update. request_tags=%s, response_cost=%s - %s",
@@ -1949,10 +2012,18 @@ class DBSpendUpdateWriter:
             if prisma_client is None:
                 return
 
-            groups: Final = debitable_model_access_groups(
-                attributed=request_model_access_groups, served_model_id=served_model_id, router=router
-            )
-            await self._enqueue_legacy_balances(response_cost, _legacy_postings({"model_access_groups": groups}))
+            for model_access_group in debitable_model_access_groups(
+                attributed=request_model_access_groups,
+                served_model_id=served_model_id,
+                router=router,
+            ):
+                await self.spend_update_queue.add_update(
+                    update=SpendUpdateQueueItem(
+                        entity_type=Litellm_EntityType.MODEL_ACCESS_GROUP,
+                        entity_id=model_access_group,
+                        response_cost=response_cost,
+                    )
+                )
         except Exception as e:  # noqa: BLE001  # isolation: a helper failure must not stop the batch
             spend_log_error(
                 "Spend tracking - failed to enqueue model access group spend update. "
@@ -3533,8 +3604,12 @@ class DBSpendUpdateWriter:
         verbose_proxy_logger.debug("Logged request status: %s", request_status)
         _metadata: Final = _parse_spend_log_metadata(payload)
         usage_obj: Final = _metadata.get("usage_object", {}) or {}
-        start_time: Final = _isoformat_text(payload["startTime"])
-        if start_time is None:
+        if isinstance(payload["startTime"], datetime):
+            start_time: Final = payload["startTime"].isoformat()
+            date = start_time.split("T")[0]
+        elif isinstance(payload["startTime"], str):
+            date = payload["startTime"].split("T")[0]
+        else:
             verbose_proxy_logger.debug(
                 "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
             )
@@ -3543,18 +3618,9 @@ class DBSpendUpdateWriter:
             call_type: Final = payload.get("call_type", None)
             endpoint: Final = spend_endpoint(call_type, _metadata) if call_type else None
 
-            # Internal sub-calls (auto-router classifier, shadow eval's shadow and
-            # judge) bill real spend and tokens to the key, but they are not
-            # requests the caller made: counting them inflates request-volume
-            # readers, and an auto-router savings figure computed on a shadow
-            # duplicate credits savings for traffic no user sent.
-            origin: Final = (
-                "internal"
-                if _metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY)
-                else "billed_retry"
-                if _is_billed_retry_attempt(_metadata)
-                else "caller"
-            )
+            is_internal_call: Final = bool(_metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))
+            caller_request: Final = not is_internal_call and not _is_billed_retry_attempt(_metadata)
+            cache_read_input_tokens: Final = extract_cache_read_tokens(usage_obj)
             compression_saved_tokens: Final = extract_compression_saved_tokens(_metadata)
             cost_breakdown: Final = _metadata.get("cost_breakdown")
             savings_spend: Final = compute_savings_spend(
@@ -3571,36 +3637,44 @@ class DBSpendUpdateWriter:
                 recorded_autorouter_savings_estimate=_metadata.get("autorouter_savings_estimate"),
                 billed_at=payload.get("endTime"),
             )
+            timed_duration_ms: Final = _timed_request_duration_ms(payload, request_status, is_internal_call)
 
-            daily_transaction: Final = RustSpendLogWriter.legacy_daily_row(
-                request={
-                    "start_time": start_time,
-                    "api_key": payload["api_key"],
-                    "model": payload.get("model", None),
-                    "model_group": payload.get("model_group", None),
-                    "mcp_namespaced_tool_name": payload.get("mcp_namespaced_tool_name", None),
-                    "custom_llm_provider": payload.get("custom_llm_provider", None),
-                    "prompt_tokens": payload["prompt_tokens"],
-                    "completion_tokens": payload["completion_tokens"],
-                    "spend": payload["spend"],
-                    "usage": usage_obj,
-                    "origin": origin,
-                    "status": request_status,
-                    "request_duration_ms": _whole_number(payload.get("request_duration_ms")),
-                },
-                pricing={
-                    "endpoint": endpoint,
-                    "compression_saved_tokens": compression_saved_tokens,
-                    "savings": savings_spend._asdict(),
-                    "guardrail_spend": guardrail_share_of_spend(
-                        _metadata,
-                        payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
-                    ),
-                    "customer_margin_spend": customer_margin_share_of_spend(
-                        _metadata,
-                        payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
-                    ),
-                },
+            daily_transaction: Final = BaseDailySpendTransaction(
+                date=date,
+                api_key=payload["api_key"],
+                model=payload.get("model", None),
+                model_group=payload.get("model_group", None),
+                mcp_namespaced_tool_name=payload.get("mcp_namespaced_tool_name", None),
+                custom_llm_provider=payload.get("custom_llm_provider", None),
+                endpoint=endpoint,
+                prompt_tokens=payload["prompt_tokens"],
+                completion_tokens=payload["completion_tokens"],
+                spend=payload["spend"],
+                # Internal sub-calls (auto-router classifier, shadow eval's shadow and
+                # judge) bill real spend and tokens to the key, but they are not
+                # requests the caller made: counting them inflates request-volume
+                # readers, and an auto-router savings figure computed on a shadow
+                # duplicate credits savings for traffic no user sent.
+                api_requests=1 if caller_request else 0,
+                successful_requests=1 if caller_request and request_status == "success" else 0,
+                failed_requests=1 if caller_request and request_status != "success" else 0,
+                cache_read_input_tokens=cache_read_input_tokens,
+                cache_creation_input_tokens=extract_cache_creation_tokens(usage_obj),
+                compression_saved_tokens=compression_saved_tokens,
+                compression_savings_spend=savings_spend.compression,
+                prompt_caching_savings_spend=savings_spend.prompt_caching,
+                gateway_injected_caching_savings_spend=savings_spend.gateway_injected_caching,
+                autorouter_savings_spend=0.0 if is_internal_call else savings_spend.autorouter,
+                guardrail_spend=guardrail_share_of_spend(
+                    _metadata,
+                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
+                ),
+                customer_margin_spend=customer_margin_share_of_spend(
+                    _metadata,
+                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
+                ),
+                total_response_time_ms=timed_duration_ms or 0,
+                timed_requests=0 if timed_duration_ms is None else 1,
             )
             if type != "customer_member":
                 return daily_transaction
@@ -3613,43 +3687,65 @@ class DBSpendUpdateWriter:
         except Exception as e:
             raise e
 
-    async def _enqueue_legacy_daily(
-        self,
-        entity: _LegacyDailyTable,
-        payload: SpendLogsPayload,
-        prisma_client: PrismaClient | None,
-        queue: DailySpendUpdateQueue,
-    ) -> None:
-        if prisma_client is None:
-            return
-        ids: Final = daily_spend_entity_ids(payload, entity)
-        if not ids:
-            return
-        normalized: Final = {**payload, "end_user_id": payload.get("end_user")} if entity == "end_user" else payload  # pyright: ignore[reportUnknownVariableType]  # the daily row helper takes an untyped dict
-        base: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
-            normalized, prisma_client, "request_tags" if entity == "tag" else entity
-        )
-        if base is None:
-            return
-        entries: Final = RustSpendLogWriter.legacy_entries(
-            daily={"row": base, "attributions": [_daily_attribution(entity, identity, payload) for identity in ids]}
-        )
-        for _, update in entries["daily"]:
-            await queue.add_update(update=update)
-
     async def add_spend_log_transaction_to_daily_user_transaction(
         self,
-        payload: SpendLogsPayload,
+        payload: dict | SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
-    ) -> None:
-        await self._enqueue_legacy_daily("user", payload, prisma_client, self.daily_spend_update_queue)
+    ):
+        """
+        Add a spend log transaction to the `daily_spend_update_queue`
+
+        Key = @@unique([user_id, date, api_key, model, custom_llm_provider])    )
+
+        If key exists, update the transaction with the new spend and usage
+        """
+        if prisma_client is None:
+            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            return
+
+        base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
+            payload, prisma_client, "user"
+        )
+        if base_daily_transaction is None:
+            return
+
+        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
+        daily_transaction_key = f"{payload['user']}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
+        daily_transaction: Final = DailyUserSpendTransaction(user_id=payload["user"], **base_daily_transaction)
+        await self.daily_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_team_transaction(
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
     ) -> None:
-        await self._enqueue_legacy_daily("team", payload, prisma_client, self.daily_team_spend_update_queue)
+        if prisma_client is None:
+            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            return
+
+        base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
+            payload, prisma_client, "team"
+        )
+        if base_daily_transaction is None:
+            return
+        if payload["team_id"] is None:
+            verbose_proxy_logger.debug("team_id is None for request. Skipping incrementing team spend.")
+            return
+
+        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
+        daily_transaction_key: Final = safe_dumps(
+            (
+                payload["team_id"],
+                base_daily_transaction["date"],
+                payload["api_key"],
+                payload["model"],
+                payload["custom_llm_provider"],
+                base_daily_transaction.get("mcp_namespaced_tool_name"),
+                endpoint_str,
+            )
+        )
+        daily_transaction: Final = DailyTeamSpendTransaction(team_id=payload["team_id"], **base_daily_transaction)
+        await self.daily_team_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_org_transaction(
         self,
@@ -3657,17 +3753,65 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None = None,
         org_id: str | None = None,
     ) -> None:
-        if org_id is None:
+        if prisma_client is None:
+            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
-        normalized: Final[SpendLogsPayload] = {**payload, "organization_id": org_id}
-        await self._enqueue_legacy_daily("org", normalized, prisma_client, self.daily_org_spend_update_queue)
+
+        if org_id is None:
+            verbose_proxy_logger.debug("organization_id is None for request. Skipping incrementing organization spend.")
+            return
+
+        payload_with_org: Final = cast(
+            SpendLogsPayload,
+            {
+                **payload,
+                "organization_id": org_id,
+            },
+        )
+
+        base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
+            payload_with_org, prisma_client, "org"
+        )
+        if base_daily_transaction is None:
+            return
+
+        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
+        daily_transaction_key = f"{org_id}_{base_daily_transaction['date']}_{payload_with_org['api_key']}_{payload_with_org['model']}_{payload_with_org['custom_llm_provider']}_{endpoint_str}"
+        daily_transaction: Final = DailyOrganizationSpendTransaction(organization_id=org_id, **base_daily_transaction)
+        await self.daily_org_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_end_user_transaction(
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
     ) -> None:
-        await self._enqueue_legacy_daily("end_user", payload, prisma_client, self.daily_end_user_spend_update_queue)
+        if prisma_client is None:
+            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            return
+
+        end_user_id: Final = payload.get("end_user")
+        if end_user_id is None or end_user_id == "":
+            verbose_proxy_logger.debug("end_user is None or empty for request. Skipping incrementing end user spend.")
+            return
+
+        payload_with_end_user_id: Final = cast(
+            SpendLogsPayload,
+            {
+                **payload,
+                "end_user_id": end_user_id,
+            },
+        )
+
+        base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
+            payload_with_end_user_id, prisma_client, "end_user"
+        )
+        if base_daily_transaction is None:
+            return
+
+        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
+        daily_transaction_key = f"{end_user_id}_{base_daily_transaction['date']}_{payload_with_end_user_id['api_key']}_{payload_with_end_user_id['model']}_{payload_with_end_user_id['custom_llm_provider']}_{endpoint_str}"
+        daily_transaction: Final = DailyEndUserSpendTransaction(end_user_id=end_user_id, **base_daily_transaction)
+        await self.daily_end_user_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_customer_member_transaction(
         self,
@@ -3710,11 +3854,54 @@ class DBSpendUpdateWriter:
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
     ) -> None:
-        await self._enqueue_legacy_daily("agent", payload, prisma_client, self.daily_agent_spend_update_queue)
+        if prisma_client is None:
+            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            return
+        if payload["agent_id"] is None:
+            return
+        payload_with_agent_id: Final = cast(
+            SpendLogsPayload,
+            {
+                **payload,
+                "agent_id": payload["agent_id"],
+            },
+        )
+        base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
+            payload_with_agent_id, prisma_client, "agent"
+        )
+        if base_daily_transaction is None:
+            return
+        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
+        daily_transaction_key = f"{payload['agent_id']}_{base_daily_transaction['date']}_{payload_with_agent_id['api_key']}_{payload_with_agent_id['model']}_{payload_with_agent_id['custom_llm_provider']}_{endpoint_str}"
+        daily_transaction: Final = DailyAgentSpendTransaction(agent_id=payload["agent_id"], **base_daily_transaction)
+        await self.daily_agent_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_tag_transaction(
         self,
         payload: SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
     ) -> None:
-        await self._enqueue_legacy_daily("tag", payload, prisma_client, self.daily_tag_spend_update_queue)
+        if prisma_client is None:
+            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            return
+
+        base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
+            payload, prisma_client, "request_tags"
+        )
+        if base_daily_transaction is None:
+            return
+        if payload["request_tags"] is None:
+            verbose_proxy_logger.debug("request_tags is None for request. Skipping incrementing tag spend.")
+            return
+
+        request_tags: Final = daily_spend_entity_ids(payload, "tag")
+        for tag in request_tags:
+            if tag is None:
+                continue
+            endpoint_str = base_daily_transaction.get("endpoint") or ""
+            daily_transaction_key = f"{tag}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
+            daily_transaction = DailyTagSpendTransaction(
+                tag=tag, **base_daily_transaction, request_id=payload["request_id"]
+            )
+
+            await self.daily_tag_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})

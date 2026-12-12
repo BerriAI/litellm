@@ -18,7 +18,6 @@
 //! | [`text`] | prompt-leak, IP address and raw model scrubbing in error text |
 //! | [`stamps`] | end user, caller session, oauth, pod routing, spillover and classifier fields |
 //! | [`accounting`] | the ledger's spend, delivery id and accounting payload ([`LedgerColumns`]) |
-//! | [`legacy`] | the legacy writer's balance postings and keyed daily rows ([`legacy::LegacyCharge`]) |
 //! | [`consts`] | the field and key tables copied from Python, pinned by `tests/goldens/constants.json` |
 //!
 //! Equality with Python is pinned by `tests/goldens.rs`, which replays rows and ledger columns
@@ -31,7 +30,6 @@ mod accounting;
 mod compaction;
 mod consts;
 mod input;
-pub mod legacy;
 mod privacy;
 mod py;
 mod redaction;

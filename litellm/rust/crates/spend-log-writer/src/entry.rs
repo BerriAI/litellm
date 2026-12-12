@@ -5,7 +5,7 @@ use litellm_python_compat::{
     json,
     safe_json::{SafeJsonOptions, safe_json_structure},
 };
-use litellm_spend_log_row::{LedgerColumns, SpendLogRow, legacy::LegacyCharge};
+use litellm_spend_log_row::{LedgerColumns, SpendLogRow};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -25,17 +25,6 @@ pub struct Charge {
     pub delivery_id: Option<String>,
     #[serde(rename = "accounting_payload")]
     pub payload: Map<String, Value>,
-}
-
-/// How one request's spend reaches the balances and daily tables: through the ledger charge
-/// queued with its row, or as the [`LegacyCharge`] the legacy writer's queues hold.
-/// [`AccountingKind`] names the two without a charge, for a producer told which one to queue.
-#[derive(Clone, Debug, Default, PartialEq, strum::EnumDiscriminants)]
-#[strum_discriminants(name(AccountingKind))]
-pub enum Accounting {
-    #[default]
-    Ledger,
-    Legacy(Box<LegacyCharge>),
 }
 
 /// Why a row cannot be queued whole.
@@ -61,8 +50,7 @@ pub struct RejectedRow {
 }
 
 /// One queued request. `row` is `None` when only the charge is kept (`accounting_log_disabled`),
-/// and `charge` is `None` off the ledger. `accounting` says how the producer settles the request:
-/// a producer that delivers to the legacy writer's queues carries the request as they hold it.
+/// and `charge` is `None` off the ledger.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedSpendLog {
     pub(crate) failed_pass: Option<u64>,
@@ -70,7 +58,6 @@ pub struct QueuedSpendLog {
     call_type: String,
     row: Option<SpendLogRow>,
     charge: Option<Charge>,
-    accounting: Accounting,
     bytes: usize,
 }
 
@@ -152,7 +139,6 @@ impl QueuedSpendLog {
             call_type: row.call_type.clone(),
             row: logged.then_some(row),
             charge,
-            accounting: Accounting::Ledger,
             bytes: 0,
         }
         .with_measured_size())
@@ -192,7 +178,6 @@ impl QueuedSpendLog {
             call_type,
             row: None,
             charge,
-            accounting: Accounting::Ledger,
             bytes: text.len(),
         };
         if log_disabled {
@@ -250,15 +235,6 @@ impl QueuedSpendLog {
         self.charge.as_ref()
     }
 
-    #[must_use]
-    pub fn settled_by(self, accounting: Accounting) -> Self {
-        Self { accounting, ..self }
-    }
-
-    pub fn accounting(&self) -> &Accounting {
-        &self.accounting
-    }
-
     /// The bytes `json.dumps` writes for the row, which the queue and statement budgets count.
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -274,7 +250,6 @@ impl QueuedSpendLog {
                 call_type: self.call_type.clone(),
                 row: None,
                 charge: Some(charge),
-                accounting: self.accounting.clone(),
                 bytes: 0,
             }
             .with_measured_size(),

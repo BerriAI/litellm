@@ -31,4 +31,5 @@
 
 - `GeneralSettings::spend` reads `use_spend_logs_ledger`, `use_redis_transaction_buffer`, and `disable_spend_logs` into `SpendSettings`, each on its own axis. `AccountingMode` is the first of them: what the config asks for, ledger or legacy
 - This crate says what was written, never what is served. Whether a host can carry the settings out, and which Redis it buffers in, belong to the host (`gateway`'s `Delivery` and `admit`)
-- No charge, row, or queue type lives here, and this crate never depends on `spend-log-row` or `spend-log-writer`. The per-request type is `Accounting` in `spend-log-writer`
+- No charge, row, or queue type lives here, and this crate never depends on `spend-log-row` or `spend-log-writer`
+- `AccountingMode::Legacy` is only something a config can ask for. No Rust crate carries it out, so a host that reads it sends the request to Python

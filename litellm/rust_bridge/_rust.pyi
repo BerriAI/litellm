@@ -17,20 +17,14 @@ from typing import (
 
 import httpx
 from pydantic import JsonValue
-from typing_extensions import ReadOnly, disjoint_base
+from typing_extensions import disjoint_base
 
 from litellm.integrations.custom_logger_v2.rust import RustHandle
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import (
-    BaseDailySpendTransaction,
-    DBSpendUpdateTransactions,
-    LiteLLM_JWTAuth,
-    LiteLLM_OrganizationTable,
-    LiteLLM_ProjectTableCachedObj,
-)
+from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_OrganizationTable, LiteLLM_ProjectTableCachedObj
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
 from litellm.redis.stores.auth_cache.handle import TeamRoster
@@ -2333,59 +2327,8 @@ class RustDatabase:
     def health_check(self) -> Future[None]: ...
     def close(self) -> Future[None]: ...
 
-class _LegacyCacheUsage(TypedDict, total=False):
-    cache_read_input_tokens: ReadOnly[int | None]
-    cache_creation_input_tokens: ReadOnly[int | None]
-    prompt_tokens_details: ReadOnly[Mapping[str, object] | None]
-
-class _LegacyDailyRequest(TypedDict):
-    start_time: ReadOnly[str]
-    api_key: ReadOnly[str]
-    model: ReadOnly[str | None]
-    model_group: ReadOnly[str | None]
-    mcp_namespaced_tool_name: ReadOnly[str | None]
-    custom_llm_provider: ReadOnly[str | None]
-    prompt_tokens: ReadOnly[int]
-    completion_tokens: ReadOnly[int]
-    spend: ReadOnly[float]
-    usage: ReadOnly[_LegacyCacheUsage | Mapping[str, object]]
-    origin: ReadOnly[Literal["caller", "billed_retry", "internal"]]
-    status: ReadOnly[Literal["success", "failure"]]
-    request_duration_ms: ReadOnly[int | None]
-
-class _LegacySavings(TypedDict):
-    compression: ReadOnly[float]
-    prompt_caching: ReadOnly[float]
-    autorouter: ReadOnly[float]
-    gateway_injected_caching: ReadOnly[float]
-
-class _LegacyDailyPricing(TypedDict):
-    endpoint: ReadOnly[str | None]
-    compression_saved_tokens: ReadOnly[int]
-    savings: ReadOnly[_LegacySavings]
-    guardrail_spend: ReadOnly[float]
-    customer_margin_spend: ReadOnly[float]
-
-class _LegacyDailyCharge(TypedDict):
-    row: ReadOnly[BaseDailySpendTransaction]
-    attributions: ReadOnly[Sequence[Mapping[str, str | None]]]
-
-class _LegacyEntries(TypedDict):
-    balances: ReadOnly[list[tuple[str, str]]]
-    daily: ReadOnly[list[tuple[str, dict[str, BaseDailySpendTransaction]]]]
-
 @final
 class RustSpendLogWriter:
-    @staticmethod
-    def legacy_daily_row(
-        *, request: _LegacyDailyRequest, pricing: _LegacyDailyPricing
-    ) -> BaseDailySpendTransaction: ...
-    @staticmethod
-    def legacy_balances(updates: Sequence[tuple[str, str, float]]) -> DBSpendUpdateTransactions: ...
-    @staticmethod
-    def legacy_entries(
-        *, targets: Mapping[str, str | Sequence[str] | None] | None = None, daily: _LegacyDailyCharge | None = None
-    ) -> _LegacyEntries: ...
     def __new__(
         cls,
         database: RustDatabase,

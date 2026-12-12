@@ -4,20 +4,15 @@
 //! once, as `json.dumps` text, and its spend log monitor calls `flush` for each pass, so rows are
 //! written straight from the Rust queue. Rows come back to Python only to be parked in Redis.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
-use litellm_host_python::{from_py_argument, release_gil, to_py};
+use litellm_host_python::release_gil;
 use litellm_repositories::SpendLogRepository;
-use litellm_spend_log_row::legacy::{self, LegacyCharge};
 use litellm_spend_log_writer::{
     FlushError, PgLedgerStore, QueuedSpendLog, Retention, SpendLogFlusher, SpendLogWriter,
     WriterSettings,
 };
-use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
-    prelude::*,
-    types::PyDict,
-};
+use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -92,77 +87,6 @@ impl RustSpendLogWriter {
 
 #[pymethods]
 impl RustSpendLogWriter {
-    /// One request's daily row, built from the request as its spend log records it and the
-    /// columns Python priced. Every daily table holds these columns.
-    #[staticmethod]
-    #[pyo3(signature = (*, request, pricing))]
-    fn legacy_daily_row(
-        py: Python<'_>,
-        request: &Bound<'_, PyAny>,
-        pricing: &Bound<'_, PyAny>,
-    ) -> PyResult<Py<PyAny>> {
-        to_py(
-            py,
-            &legacy::DailyRow::new(from_py_argument(request)?, from_py_argument(pricing)?),
-        )
-    }
-
-    /// The queued balance updates summed per entity. An update naming the proxy posts nothing, and
-    /// an entity type that is not known is refused, so a new one cannot lose its spend here.
-    #[staticmethod]
-    fn legacy_balances(updates: Vec<(String, String, f64)>) -> PyResult<legacy::Balances> {
-        let updates = updates
-            .into_iter()
-            .map(
-                |(kind, id, amount)| match kind.parse::<legacy::SpendEntity>() {
-                    Ok(entity) => Ok(entity.balance().map(|entity| (entity, id, amount))),
-                    Err(_) => Err(PyValueError::new_err(format!(
-                        "no balance is kept for entity type {kind:?}"
-                    ))),
-                },
-            )
-            .collect::<PyResult<Vec<_>>>()?;
-        Ok(legacy::balances(updates.into_iter().flatten()))
-    }
-
-    /// The balance postings and keyed daily rows of one request's legacy charge, as the proxy's
-    /// spend queues take them: `balances` as `(entity, id)` and `daily` as `(table, {key: row})`.
-    #[staticmethod]
-    #[pyo3(signature = (*, targets=None, daily=None))]
-    fn legacy_entries<'py>(
-        py: Python<'py>,
-        targets: Option<&Bound<'py, PyAny>>,
-        daily: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let charge = LegacyCharge {
-            targets: targets
-                .map(from_py_argument)
-                .transpose()?
-                .unwrap_or_default(),
-            daily: daily.map(from_py_argument).transpose()?,
-        };
-        let entries = charge
-            .entries()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let balances: Vec<(&'static str, String)> = entries
-            .balances
-            .into_iter()
-            .map(|(entity, id)| (entity.into(), id))
-            .collect();
-        let daily = entries
-            .daily
-            .into_iter()
-            .map(|entry| {
-                let table: &'static str = (&entry.attribution).into();
-                Ok((table, to_py(py, &BTreeMap::from([(entry.key, entry.row)]))?))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let result = PyDict::new(py);
-        result.set_item("balances", balances)?;
-        result.set_item("daily", daily)?;
-        Ok(result)
-    }
-
     /// `on_flush_request` is called, with the GIL, whenever a row asks to be written at once; the
     /// proxy passes a callable that wakes its spend log monitor from any thread.
     #[new]
