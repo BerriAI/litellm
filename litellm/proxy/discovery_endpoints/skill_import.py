@@ -367,6 +367,8 @@ def resolve_refresh_source(
         return resolved
     sources, updated_stored = resolved
     return sources[0], updated_stored
+
+
 def _download_headers(token: str | None, *, gitlab: bool) -> Mapping[str, str]:
     accept: Final = "application/zip" if gitlab or token is None else "application/vnd.github+json"
     auth: Final[Mapping[str, str]] = (
