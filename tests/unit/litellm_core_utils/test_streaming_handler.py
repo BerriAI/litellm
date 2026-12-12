@@ -894,6 +894,32 @@ def test_concurrent_eof_only_emits_one_usage_chunk(monkeypatch: pytest.MonkeyPat
     success.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_draining_an_async_stream_after_usage_keeps_the_original_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = await litellm.acompletion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hi",
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    assert isinstance(stream, CustomStreamWrapper)
+    cache, success = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(stream, "async_cache_streaming_response", cache)
+    monkeypatch.setattr(stream.logging_obj, "dispatch_success_handlers", success)
+    content = await anext(stream)
+    assert content.choices[0].delta.content == "hi"
+    assert (await anext(stream)).choices[0].finish_reason == "stop"
+    assert (await anext(stream)).choices == []
+    content.choices[0].delta.content = "caller edit"
+    assert await anext(stream, None) is None
+    await asyncio.sleep(0)
+    cache.assert_awaited_once()
+    success.assert_awaited_once()
+    assert cache.call_args.kwargs["processed_chunk"].choices[0].message.content == "hi"
+    assert success.call_args.args[0].choices[0].message.content == "hi"
+
+
 def test_draining_a_sync_stream_after_usage_keeps_the_original_cached_response(monkeypatch: pytest.MonkeyPatch) -> None:
     cache: Final = litellm.Cache(type="local")
     monkeypatch.setattr(litellm, "cache", cache)

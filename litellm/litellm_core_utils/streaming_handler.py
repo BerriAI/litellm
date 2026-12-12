@@ -701,6 +701,7 @@ class CustomStreamWrapper:
         self.sent_stream_usage = False
         self._sync_end_lock = threading.Lock()
         self._sync_end_started = False
+        self._pending_async_success: tuple[_CompleteStreamingResponse, bool] | None = None
         self.send_stream_usage = True if self.check_send_stream_usage(self.stream_options) else False
         self.caller_requested_stream_usage: Final = (
             self.check_send_stream_usage(getattr(logging_obj, "stream_options", None))
@@ -2935,6 +2936,10 @@ class CustomStreamWrapper:
     async def __anext__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopAsyncIteration
+        if self._pending_async_success is not None:
+            pending = self._pending_async_success
+            self._pending_async_success = None
+            await self._finish_async_stream(*pending)
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
@@ -3047,11 +3052,10 @@ class CustomStreamWrapper:
             self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
-        from litellm.responses.streaming_iterator import spawn_logging_task
-
         if self.sent_last_chunk is True:
             complete_streaming_response: Final = await self._async_build_complete_streaming_response()
             response: Final = self._new_usage_chunk()
+            snapshot: _CompleteStreamingResponse = None
             if complete_streaming_response is not None:
                 self._propagate_usage_cost_to_hidden_params(
                     complete_streaming_response, self.custom_llm_provider, self.chunks
@@ -3066,8 +3070,12 @@ class CustomStreamWrapper:
                 _stamp_usage_cost(response, complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
+                    if self.send_stream_usage:
+                        snapshot = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
                     _copy = complete_streaming_response.model_copy()
+                    if self.send_stream_usage:
+                        snapshot = complete_streaming_response.model_copy()
                 asyncio.create_task(
                     self.async_cache_streaming_response(
                         processed_chunk=_copy,
@@ -3085,45 +3093,13 @@ class CustomStreamWrapper:
                 if final_usage is not None:
                     self._last_returned_hidden_params["usage"] = final_usage
 
-            if self.sent_stream_usage is False and self.send_stream_usage is True:
+            if self.send_stream_usage:
+                # Keep success dispatch after usage without rebuilding from caller-owned chunks.
+                self._pending_async_success = (snapshot, cache_hit)
                 self.sent_stream_usage = True
                 return response
 
-            _deferred_cb: Final = getattr(
-                self.logging_obj,
-                "_on_deferred_stream_complete",
-                None,
-            )
-            if _deferred_cb is not None:
-                # Proxy has post-call guardrails. Store the assembled
-                # response so the outer streaming consumer
-                # (ProxyLogging.async_post_call_streaming_iterator_hook)
-                # can fire the deferred callback AFTER all guardrail
-                # end-of-stream blocks complete.  Scheduling here via
-                # create_task would race with unified_guardrail's
-                # end-of-stream block for short-stream providers.
-                self.logging_obj._deferred_stream_complete_args = (
-                    complete_streaming_response,
-                    cache_hit,
-                )
-            else:
-                # prefer_async_handlers routes CustomLogger to async_success_handler
-                # when consumers use ``async for`` on sync-SDK streams. Legacy string
-                # callbacks still run via executor.submit inside dispatch_success_handlers.
-                spawn_logging_task(
-                    asyncio.get_running_loop(),
-                    self.logging_obj.dispatch_success_handlers(
-                        complete_streaming_response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
-                    ),
-                    task_name="Chat completions stream success log",
-                )
-
-            await self.aclose()
-            raise StopAsyncIteration  # Re-raise StopIteration
+            await self._finish_async_stream(complete_streaming_response, cache_hit)
         else:
             self.sent_last_chunk = True
             processed_chunk: Final = self.finish_reason_handler()
@@ -3138,6 +3114,47 @@ class CustomStreamWrapper:
             # cleaned up on the next __anext__() call; one that stops here
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
+
+    async def _finish_async_stream(
+        self, complete_streaming_response: _CompleteStreamingResponse, cache_hit: bool
+    ) -> NoReturn:
+        from litellm.responses.streaming_iterator import spawn_logging_task
+
+        _deferred_cb: Final = getattr(
+            self.logging_obj,
+            "_on_deferred_stream_complete",
+            None,
+        )
+        if _deferred_cb is not None:
+            # Proxy has post-call guardrails. Store the assembled
+            # response so the outer streaming consumer
+            # (ProxyLogging.async_post_call_streaming_iterator_hook)
+            # can fire the deferred callback AFTER all guardrail
+            # end-of-stream blocks complete.  Scheduling here via
+            # create_task would race with unified_guardrail's
+            # end-of-stream block for short-stream providers.
+            self.logging_obj._deferred_stream_complete_args = (
+                complete_streaming_response,
+                cache_hit,
+            )
+        else:
+            # prefer_async_handlers routes CustomLogger to async_success_handler
+            # when consumers use ``async for`` on sync-SDK streams. Legacy string
+            # callbacks still run via executor.submit inside dispatch_success_handlers.
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.logging_obj.dispatch_success_handlers(
+                    complete_streaming_response,
+                    cache_hit=cache_hit,
+                    start_time=None,
+                    end_time=None,
+                    prefer_async_handlers=True,
+                ),
+                task_name="Chat completions stream success log",
+            )
+
+        await self.aclose()
+        raise StopAsyncIteration
 
     def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         surfaced_error: Final = self._surfaced_error(e)
