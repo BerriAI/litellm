@@ -75,6 +75,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER,
     ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -177,11 +178,11 @@ _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 _CLAUDE_CODE_USER_AGENT_PREFIXES: Final = ("claude-cli/", "claude-code/")
 
-NATIVE_COMPACTION_PROVIDERS: Final = frozenset({"anthropic", "azure_ai", "vertex_ai"})
+NATIVE_COMPACTION_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
 
 def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
-    if custom_llm_provider == "anthropic":
+    if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         return True
     model_lower: Final = model.lower()
     if custom_llm_provider == "bedrock":
@@ -430,7 +431,7 @@ def supports_anthropic_cache_control(
     except Exception:  # noqa: BLE001  # Optional caching must not block an unroutable request
         return False
     return (
-        provider in ("anthropic", "bedrock", "vertex_ai", "azure_ai")
+        provider in ("anthropic", "anthropic_google_cloud", "bedrock", "vertex_ai", "azure_ai")
         and "claude" in model.lower()
         and _deployment_supports_prompt_caching(model, provider, model_info)
     )
@@ -1227,10 +1228,19 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return value if isinstance(value, bool) else None
 
     @staticmethod
+    def _host_model_map_key(model: str, custom_llm_provider: str | None) -> str:
+        if custom_llm_provider in (None, "anthropic") or model.startswith(f"{custom_llm_provider}/"):
+            return model
+        return f"{custom_llm_provider}/{model}"
+
+    @staticmethod
     def supports_fast_mode(model: str, custom_llm_provider: str) -> bool:
         return (
-            custom_llm_provider == "anthropic"
-            and AnthropicModelInfo._get_exact_model_capability(model, "supports_fast_mode") is True
+            custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS
+            and AnthropicModelInfo._get_exact_model_capability(
+                AnthropicModelInfo._host_model_map_key(model, custom_llm_provider), "supports_fast_mode"
+            )
+            is True
         )
 
     @staticmethod

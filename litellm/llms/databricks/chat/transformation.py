@@ -1027,6 +1027,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> "DatabricksChatResponseIterator":
         return self.get_model_response_iterator(
             streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode

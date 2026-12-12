@@ -46,6 +46,7 @@ from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.types.vector_stores import VectorStoreSearchResponse
@@ -319,8 +320,14 @@ def _override_row_cost(
     )
     if per_second is not None:
         return per_second
-    if custom_llm_provider == "anthropic":
-        return anthropic_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier, model_info=row)
+    if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
+        return anthropic_pricing.cost_per_token(
+            model=model,
+            usage=usage,
+            service_tier=service_tier,
+            model_info=row,
+            custom_llm_provider=custom_llm_provider,
+        )
     return generic_cost_per_token(
         model=model,
         usage=usage,
@@ -471,8 +478,10 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     match call.custom_llm_provider:
         case "vertex_ai":
             return _vertex_ai_cost(call)
-        case "anthropic":
-            return anthropic_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
+        case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
+            return anthropic_pricing.cost_per_token(
+                model=model, usage=usage, service_tier=service_tier, custom_llm_provider=provider
+            )
         case "bedrock":
             return _bedrock_cost(call)
         case "openai":

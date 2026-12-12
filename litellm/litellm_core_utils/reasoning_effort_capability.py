@@ -503,6 +503,7 @@ def gpt_5_row_refuses_reasoning_effort(
 _ANTHROPIC_THINKING_PROVIDERS: Final = frozenset(
     (
         "anthropic",
+        "anthropic_google_cloud",
         "azure_ai",
         "bedrock",
         "bedrock_converse",

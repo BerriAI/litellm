@@ -81,6 +81,12 @@ GOOGLE_IMPORT_ERROR_MESSAGE: Final = (
     "Google Cloud SDK not found. Install it with: pip install 'litellm[google]' or pip install google-cloud-aiplatform"
 )
 
+
+class GoogleProjectNotResolvedError(ValueError):
+    def __init__(self, message: str = "Could not resolve project_id") -> None:
+        super().__init__(message)
+
+
 if TYPE_CHECKING:
     from google.auth.credentials import Credentials as GoogleCredentialsObject
     from google.auth.credentials import TokenState
@@ -230,7 +236,7 @@ class VertexBase:
         self.refresh_auth(creds)
 
         if not project_id:
-            raise ValueError("Could not resolve project_id")
+            raise GoogleProjectNotResolvedError()
 
         if not isinstance(project_id, str):
             raise TypeError(f"Expected project_id to be a str but got {type(project_id)}")
@@ -1056,7 +1062,7 @@ class VertexBase:
                     f"Could not resolve credentials token. Got None or non-string token (type={type(_credentials.token).__name__})"
                 )
             if project_id is None:
-                raise ValueError("Could not resolve project_id")
+                raise GoogleProjectNotResolvedError()
 
             return _credentials.token, project_id
         except Exception as retry_error:
@@ -1176,7 +1182,7 @@ class VertexBase:
             )
 
         if project_id is None:
-            raise ValueError("Could not resolve project_id")
+            raise GoogleProjectNotResolvedError()
 
         return _credentials.token, project_id
 
@@ -1247,7 +1253,7 @@ class VertexBase:
 
                 if token_state == TokenState.STALE:
                     if project_id is None:
-                        raise ValueError("Could not resolve project_id")
+                        raise GoogleProjectNotResolvedError()
                     current_token: Final = _credentials.token
                     if current_token is None or not isinstance(current_token, str):
                         # Token is malformed despite STALE state — block on a full
@@ -1292,7 +1298,7 @@ class VertexBase:
                         f"Could not resolve credentials token. Got None or non-string token (type={type(_credentials.token).__name__})"
                     )
                 if project_id is None:
-                    raise ValueError("Could not resolve project_id")
+                    raise GoogleProjectNotResolvedError()
 
                 return _credentials.token, project_id
         finally:
