@@ -100,7 +100,23 @@ class TestMCPRegistryFile:
             assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
             assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
 
-    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "atlassian",
+            "linear",
+            "sentry",
+            "slack",
+            "notion",
+            "granola",
+            "attio",
+            "pylon",
+            "tavily",
+            "cloudflare",
+            "stripe",
+            "supabase",
+        ],
+    )
     def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
@@ -134,9 +150,15 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = {s["name"] for s in data["servers"]}
-        expected = {"github", "slack", "postgresql", "snowflake", "atlassian", "microsoft_365"}
+        expected = {"github", "slack", "sentry", "supabase", "cloudflare", "snowflake", "atlassian", "microsoft_365"}
         missing = expected - names
         assert not missing, f"Missing well-known servers: {missing}"
+
+    def test_registry_has_no_sse_transport(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        sse_servers: Final = [s["name"] for s in data["servers"] if s["transport"] == "sse"]
+        assert sse_servers == [], f"Registry should use streamable HTTP instead of SSE: {sse_servers}"
 
     def test_microsoft_365_is_a_self_hosted_streamable_http_server(self, registry_path):
         """The Graph server runs next to the proxy in org mode, so the entry must be streamable HTTP at /mcp."""
@@ -255,3 +277,46 @@ class TestDiscoverEndpointFiltering:
     def test_categories_extraction(self, sample_servers):
         categories = sorted(set(s.get("category", "Other") for s in sample_servers))
         assert categories == ["Communication", "Databases", "Developer Tools"]
+
+
+class TestDiscoverEndpointStdioGate:
+    @pytest.mark.asyncio
+    async def test_hides_stdio_servers_and_stdio_only_categories_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            discover_mcp_servers,
+        )
+
+        monkeypatch.delenv("LITELLM_ENABLE_MCP_STDIO", raising=False)
+        admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+        result: Final = await discover_mcp_servers(query=None, category=None, user_api_key_dict=admin)
+        servers: Final = result["servers"]
+        categories: Final = result["categories"]
+
+        assert len(servers) > 0
+        assert all(s["transport"] != "stdio" for s in servers), (
+            f"stdio servers leaked when LITELLM_ENABLE_MCP_STDIO is unset: "
+            f"{[s['name'] for s in servers if s['transport'] == 'stdio']}"
+        )
+        server_categories: Final = {s["category"] for s in servers}
+        assert set(categories) == server_categories
+
+    @pytest.mark.asyncio
+    async def test_includes_stdio_servers_when_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            discover_mcp_servers,
+        )
+
+        monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+        admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+
+        result: Final = await discover_mcp_servers(query=None, category=None, user_api_key_dict=admin)
+        servers: Final = result["servers"]
+
+        stdio_servers: Final = [s["name"] for s in servers if s["transport"] == "stdio"]
+        assert len(stdio_servers) > 0, "Expected stdio presets to appear when LITELLM_ENABLE_MCP_STDIO=true"
+        assert set(result["categories"]) == {s["category"] for s in servers}

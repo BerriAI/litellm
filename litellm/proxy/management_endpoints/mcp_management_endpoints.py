@@ -3516,8 +3516,16 @@ if MCP_AVAILABLE:
                 },
             )
 
+        from litellm.proxy.mcp_server.stdio_gate import is_mcp_stdio_enabled
+
         registry: Final = _load_mcp_registry()
-        servers = registry.get("servers", [])
+        all_servers: Final = registry.get("servers", [])
+        visible_servers: Final = (
+            all_servers
+            if is_mcp_stdio_enabled()
+            else [s for s in all_servers if s.get("transport") != MCPTransport.stdio]
+        )
+        servers = visible_servers
 
         # Apply query filter
         if query:
@@ -3534,9 +3542,8 @@ if MCP_AVAILABLE:
         if category:
             servers = [s for s in servers if s.get("category", "") == category]
 
-        # Extract unique categories from the full list (before filtering)
-        all_servers: Final = registry.get("servers", [])
-        categories: Final = sorted(set(s.get("category", "Other") for s in all_servers))
+        # Extract unique categories from the visible list (before query/category filtering)
+        categories: Final = sorted(set(s.get("category", "Other") for s in visible_servers))
 
         return {
             "servers": servers,
