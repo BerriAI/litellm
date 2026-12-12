@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from litellm.constants import MAX_STRING_LENGTH_STDOUT_LOG
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
@@ -39,12 +40,21 @@ def response_time_ms_for_cost(
     return litellm_logging_obj.get_response_ms()
 
 
-def model_is_none_error(completion_response_text: str, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
+def _bounded_response_text(completion_response: object) -> str:
+    if isinstance(completion_response, (bytes, bytearray)):
+        return f"<{len(completion_response)} bytes>"
+    text: Final = str(completion_response)
+    if len(text) <= MAX_STRING_LENGTH_STDOUT_LOG:
+        return text
+    return f"{text[:MAX_STRING_LENGTH_STDOUT_LOG]}... ({len(text) - MAX_STRING_LENGTH_STDOUT_LOG} more characters)"
+
+
+def model_is_none_error(completion_response: object, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
     message: Final = "Model is None and does not exist in passed completion_response."
     model_call_details: Final = {} if litellm_logging_obj is None else litellm_logging_obj.model_call_details
     if should_redact_message_logging(model_call_details) or model_call_details.get("query_image") is not None:
         return ValueError(message)
-    return ValueError(f"{message} Passed completion_response={completion_response_text}, model=None")
+    return ValueError(f"{message} Passed completion_response={_bounded_response_text(completion_response)}, model=None")
 
 
 def breakdown_total(litellm_logging_obj: LitellmLoggingObject | None) -> float | None:
