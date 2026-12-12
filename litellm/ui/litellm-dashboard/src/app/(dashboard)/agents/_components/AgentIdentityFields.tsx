@@ -9,8 +9,10 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AgentFormField, type AgentFormValues } from "./AgentFormKit";
 import {
+  type AgentIdentityState,
   entraTenantFromIssuer,
   IDENTITY_UUID_PATTERN,
+  isAllowedOktaIssuerForMode,
   isBoundIdentityProvider,
   OKTA_ISSUER_PATTERN,
 } from "./agent_identity";
@@ -28,7 +30,13 @@ const EXECUTION_OPTIONS: { value: string; labelKey: ParseKeys }[] = [
 
 type IssuerList = { issuers?: string[]; error?: string };
 
-export const AgentIdentityFields = ({ accessToken }: { accessToken: string | null }) => {
+export const AgentIdentityFields = ({
+  accessToken,
+  existing,
+}: {
+  accessToken: string | null;
+  existing?: Partial<AgentIdentityState> | null;
+}) => {
   const { t } = useTranslation();
   const providerOptions = [
     { value: "none", label: t("agents.identityFields.providers.none") },
@@ -223,6 +231,7 @@ export const AgentIdentityFields = ({ accessToken }: { accessToken: string | nul
             issuers={issuers.filter((issuer) => OKTA_ISSUER_PATTERN.test(issuer))}
             loaded={current?.issuers !== undefined}
             error={error}
+            existing={existing}
           />
         )}
       </section>
@@ -286,10 +295,12 @@ const OktaIdentityFields = ({
   issuers,
   loaded,
   error,
+  existing,
 }: {
   issuers: string[];
   loaded: boolean;
   error: string | null;
+  existing?: Partial<AgentIdentityState> | null;
 }) => {
   const { t } = useTranslation();
   const noneAvailable = !error && loaded && issuers.length === 0;
@@ -300,11 +311,9 @@ const OktaIdentityFields = ({
         label={t("agents.identityFields.okta.issuer.label")}
         rules={{
           required: t("agents.identityFields.okta.issuer.required"),
-          validate: (issuer, values) => {
-            if ((values.execution_mode ?? "autonomous") === "delegated") return true;
-            if (typeof issuer === "string" && issuer.includes("/oauth2/")) return true;
-            return t("agents.identityFields.okta.issuer.autonomousRequiresCustom");
-          },
+          validate: (issuer, values) =>
+            isAllowedOktaIssuerForMode(issuer, values, existing) ||
+            t("agents.identityFields.okta.issuer.autonomousRequiresCustom"),
         }}
         description={t("agents.identityFields.okta.issuer.description")}
       >

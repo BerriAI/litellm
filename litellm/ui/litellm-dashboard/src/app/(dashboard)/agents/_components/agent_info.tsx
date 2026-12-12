@@ -552,7 +552,7 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
                           <AgentFormFields showAgentName={true} panels={panels} />
                         )}
 
-                        <AgentIdentityFields accessToken={accessToken} />
+                        <AgentIdentityFields accessToken={accessToken} existing={agent} />
 
                         {discoveryRequest && (
                           <div className="mt-4">

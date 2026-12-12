@@ -210,6 +210,32 @@ describe("AgentInfoView update payload", () => {
     expect(patchedPayload().identity).toBeNull();
   });
 
+  it.each(["autonomous", "both"] as const)(
+    "allows saving an existing org-issuer Okta agent in %s mode when renamed",
+    async (mode) => {
+      const user = setup();
+      const issuer = "https://example.okta.com";
+      const identity = { provider: "okta", issuer, client_id: "0oa1AgentClient", required_scopes: [] };
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        identity: { ...identity, agent_id: "agent-1", tenant_id: "org-1", revision: "rev", active: true },
+        identity_managed: true,
+        execution_mode: mode,
+        enabled: true,
+      } as never);
+      vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+        path.includes("/identity/providers") ? [issuer] : { last_authenticated_at: null },
+      );
+      renderView();
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "Renamed org agent" } });
+      await save(user);
+      expect(patchedPayload().agent_name).toBe("Renamed org agent");
+      expect(patchedPayload().identity).toEqual(identity);
+      expect(patchedPayload().execution_mode).toBe(mode);
+    },
+  );
+
   it("blocks an edit that switches an org issuer to autonomous-only execution", async () => {
     const user = setup();
     const issuer = "https://example.okta.com";
