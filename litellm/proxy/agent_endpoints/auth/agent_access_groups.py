@@ -45,6 +45,36 @@ async def _registry_access_group_ids(agent_id: str) -> AccessGroupIds:
     return tuple(agent.access_group_ids or ()) if agent is not None else ()
 
 
+@dataclass(frozen=True, slots=True)
+class AgentGrantLinks:
+    """Permission and group links from one agent row. Only a missing row uses registry groups."""
+
+    object_permission_id: str | None
+    access_group_ids: AccessGroupIds | None
+
+    async def resolve_ceiling(self, agent_id: str) -> AgentAccessGroupCeiling | None:
+        async def group_ids(agent_id: str) -> AccessGroupIds:
+            if self.access_group_ids is None:
+                return await _registry_access_group_ids(agent_id)
+            return self.access_group_ids
+
+        return await resolve_agent_access_group_ceiling(agent_id, group_ids, check_db_only=True)
+
+
+async def read_agent_grant_links(agent_id: str) -> AgentGrantLinks:
+    from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
+    from litellm.proxy.proxy_server import prisma_client
+    from litellm.repositories.table_repositories import AgentsRepository
+
+    agent: Final = await bounded_db_lookup(
+        AgentsRepository(prisma_client, use_writer=True).table.find_unique(where={"agent_id": agent_id}),
+        name="agent_grant_links",
+    )
+    if agent is None:
+        return AgentGrantLinks(None, None)
+    return AgentGrantLinks(agent.object_permission_id, tuple(agent.access_group_ids or ()))
+
+
 async def _load_access_group(access_group_id: str, *, check_db_only: bool = False) -> LoadedAccessGroup:
     from litellm.proxy.auth.auth_checks import AccessGroupNotFoundError, get_access_object
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
