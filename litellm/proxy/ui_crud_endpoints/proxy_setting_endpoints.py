@@ -2026,10 +2026,7 @@ def apply_runtime_general_settings_flags(ui_settings: Mapping[str, JsonValue]) -
 
 
 async def sync_ui_settings_to_general_settings(
-    prisma_client: object,
-    *,
-    require_fresh: bool = False,
-    unavailable_detail: str = "Unable to verify model creation policy. Please retry.",
+    prisma_client: object, *, require_fresh: bool = False
 ) -> Mapping[str, JsonValue]:
     """Re-read the persisted UI settings and apply the runtime flags to ``general_settings``.
 
@@ -2051,7 +2048,7 @@ async def sync_ui_settings_to_general_settings(
     except Exception as e:
         verbose_proxy_logger.warning("Could not refresh UI settings from the database: %s", e)
         if require_fresh:
-            raise HTTPException(status_code=503, detail=unavailable_detail) from e
+            raise HTTPException(status_code=503, detail="Unable to verify model creation policy. Please retry.") from e
         return MappingProxyType({})
     return apply_runtime_general_settings_flags(parsed)
 

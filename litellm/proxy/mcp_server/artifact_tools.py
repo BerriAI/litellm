@@ -288,9 +288,9 @@ class BuiltinArtifactsServer(MCPServer):
 
 
 def artifact_database_connected() -> bool:
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy import proxy_server
 
-    return prisma_client is not None
+    return proxy_server.prisma_client is not None
 
 
 def configured_artifacts_server() -> BuiltinArtifactsServer | None:
@@ -581,32 +581,6 @@ async def _caller_may_use_artifact_tool(
     return tool_name in allowed_tools
 
 
-async def _settings_for_artifact_call(
-    prisma_client: "PrismaClient", config: Mapping[str, object]
-) -> ArtifactSettings | Refused:
-    from litellm.proxy.config_resolvers import SettingsStore
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
-
-    configured: Final = (
-        config.owned_by_config("artifacts_enabled")
-        if isinstance(config, SettingsStore)
-        else "artifacts_enabled" in config
-    )
-    try:
-        enabled: Final = (
-            config.get("artifacts_enabled")
-            if configured
-            else await ui_setting_from_primary(prisma_client, "artifacts_enabled")
-        )
-    except Exception:  # noqa: BLE001  # the database error can contain private connection details
-        return Refused("Unable to verify gateway settings. Please retry.")
-    if enabled is not True:
-        return Refused("Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on.")
-    return service.load_artifact_settings({**config, "artifacts_enabled": True}) or Refused(
-        "Ask your gateway admin to check the Artifacts configuration."
-    )
-
-
 async def dispatch_artifact_tool(
     name: str,
     arguments: Mapping[str, object] | None,
@@ -628,11 +602,16 @@ async def dispatch_artifact_tool(
         return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
     from litellm.proxy import proxy_server
 
-    config: Final = proxy_server.current_general_settings()
-    if not targeted and service.load_artifact_settings(config) is None:
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
+        return _result("Artifacts need a connected database", is_error=True) if targeted else None
+    settings: Final = await service.resolve_artifact_settings(prisma_client, proxy_server.current_general_settings())
+    if not targeted and isinstance(settings, service.ArtifactSettingsError):
         return None
     if not await _caller_may_use_artifact_tool(user_api_key_auth, bare_name, builtin):
         return _result("Gateway artifact tools are unavailable for this request", is_error=True)
+    if isinstance(settings, service.ArtifactSettingsError):
+        return _result(settings.message, is_error=True)
     if not targeted:
         return _result(
             f"Use tools/list for the current {bare_name} arguments. Expected {_TARGET}={ARTIFACT_SERVER_NAME}",
@@ -640,12 +619,6 @@ async def dispatch_artifact_tool(
         )
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun, call_gateway_native_tool
 
-    prisma_client: Final = proxy_server.prisma_client
-    if prisma_client is None:
-        return _result("Artifacts need a connected database", is_error=True)
-    settings: Final = await _settings_for_artifact_call(prisma_client, config)
-    if isinstance(settings, Refused):
-        return _result(settings.reason, is_error=True)
     payload: Final = {key: value for key, value in given.items() if key != _TARGET}
     try:
         requested: Final = _parsed(bare_name, payload)

@@ -256,6 +256,38 @@ async def test_every_route_answers_404_while_artifacts_are_off_or_misconfigured(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_artifact_routes_follow_the_saved_switch_before_a_worker_reloads(gateway, monkeypatch, enabled):
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    artifact = await _publish(gateway.prisma)
+    settings = SettingsStore("general_settings")
+    settings.load_yaml({"artifact_settings": {"allow_public_links": True}})
+    settings.apply_db_row("ui_settings", {"artifacts_enabled": not enabled})
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    saved = gateway.prisma.writer_db.litellm_uisettings.ui_settings
+    saved["artifacts_enabled"] = True
+    gateway.sign_in("root")
+    path = f"/artifact/{artifact.artifact_id}"
+    gateway.patch(path, json={"visibility": "public"}).raise_for_status()
+
+    saved["artifacts_enabled"] = enabled
+    responses = [
+        gateway.get(path),
+        gateway.get("/public/artifact", params={"artifact_id": artifact.artifact_id}),
+        gateway.get("/artifact/sharing_limit/list"),
+        gateway.get("/artifact/list"),
+        gateway.patch(path, json={"visibility": "private"}),
+        gateway.delete(path),
+    ]
+
+    assert [r.status_code for r in responses] == [200 if enabled else 404] * len(responses)
+    if not enabled:
+        assert responses[3].json() == {"detail": "artifacts_disabled"}
+        assert artifact.artifact_id in gateway.prisma.db.litellm_artifacttable.rows
+
+
+@pytest.mark.asyncio
 async def test_a_page_that_cannot_be_read_from_storage_answers_502_without_the_storage_error(gateway, monkeypatch):
     published = await _publish(gateway.prisma)
     row = gateway.prisma.db.litellm_artifacttable.rows[published.artifact_id]
