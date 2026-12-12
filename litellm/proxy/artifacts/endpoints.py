@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
@@ -37,15 +38,24 @@ class ArtifactListResponse(BaseModel):
     next_offset: int | None = None
     allow_public_links: bool
     allow_sharing_with_everyone: bool
+    recommend_object_storage: bool = False
 
 
-def _enabled() -> "tuple[PrismaClient, ArtifactSettings]":
+async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
     from litellm.proxy import proxy_server
 
-    settings: Final = service.load_artifact_settings(proxy_server.general_settings_view())
-    if settings is None or proxy_server.prisma_client is None:
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
         raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
-    return proxy_server.prisma_client, settings
+    settings: Final = await service.resolve_artifact_settings(prisma_client, proxy_server.current_general_settings())
+    if isinstance(settings, service.ArtifactSettingsError):
+        if settings is service.ArtifactSettingsError.UNAVAILABLE:
+            raise HTTPException(status_code=503, detail=settings.message)
+        detail: Final = (
+            settings.value if library and settings is not service.ArtifactSettingsError.INVALID else ARTIFACT_NOT_FOUND
+        )
+        raise HTTPException(status_code=404, detail=detail)
+    return prisma_client, settings
 
 
 async def _viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
@@ -96,7 +106,7 @@ async def list_artifacts(
 ) -> ArtifactListResponse:
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
     ``next_offset`` is the ``offset`` to ask for it with."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled(library=True)
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)
     page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
@@ -108,6 +118,7 @@ async def list_artifacts(
         next_offset=page.next_offset,
         allow_public_links=sharing.public_links,
         allow_sharing_with_everyone=sharing.everyone,
+        recommend_object_storage=viewer.is_admin and settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME,
     )
 
 
@@ -115,7 +126,7 @@ async def list_artifacts(
 async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
     artifact, and for all of them unless the admin set ``allow_public_links``."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     if not settings.allow_public_links:
         raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
     return await _opened(prisma_client, settings, None, artifact_id)
@@ -130,7 +141,7 @@ async def open_artifact(
     ],
 ) -> OpenedArtifact:
     """An artifact with its page. One that does not exist and one the caller may not open answer the same 404."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     return await _opened(prisma_client, settings, await _viewer(prisma_client, user_api_key_dict), artifact_id)
 
 
@@ -144,7 +155,7 @@ async def share_artifact(
     ],
 ) -> Artifact:
     """Change who can open an artifact. Only its owner or a proxy admin may."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     updated: Final = await service.update_sharing(prisma_client, settings, viewer, artifact_id, data)
     if isinstance(updated, Refused):
@@ -161,7 +172,7 @@ async def delete_artifact(
     ],
 ) -> Mapping[str, str]:
     """Delete an artifact and its page. Only its owner or a proxy admin may."""
-    prisma_client, settings = _enabled()
+    prisma_client, settings = await _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     refused: Final = await service.delete(prisma_client, settings, viewer, artifact_id)
     if refused is not None:
@@ -193,8 +204,8 @@ _Caller: TypeAlias = Annotated[
 ]
 
 
-def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
-    prisma_client, _ = _enabled()
+async def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
+    prisma_client, _ = await _enabled()
     if key.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(status_code=403, detail=_ONLY_ADMINS)
     return prisma_client
@@ -203,7 +214,7 @@ def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
 async def _set(
     level: limits.LimitLevel, target_id: str | None, data: SharingLimitUpdate, key: UserAPIKeyAuth
 ) -> StoredLimit:
-    stored: Final = await limits.set_limit(_for_admin(key), level, target_id, data.max_audience, key.user_id)
+    stored: Final = await limits.set_limit(await _for_admin(key), level, target_id, data.max_audience, key.user_id)
     if isinstance(stored, limits.NoSuchTarget):
         raise HTTPException(status_code=404, detail=f"No {stored.level} with the id {stored.target_id!r}")
     if isinstance(stored, limits.Unsaved):
@@ -212,7 +223,7 @@ async def _set(
 
 
 async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPIKeyAuth) -> Mapping[str, str]:
-    unsaved: Final = await limits.clear_limit(_for_admin(key), level, target_id)
+    unsaved: Final = await limits.clear_limit(await _for_admin(key), level, target_id)
     if unsaved is not None:
         raise HTTPException(status_code=_UNSAVED_STATUS[unsaved], detail=unsaved.reason)
     return {"level": level, "target_id": target_id or limits.GATEWAY_LIMIT_ID}
@@ -221,7 +232,7 @@ async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPI
 @router.get("/artifact/sharing_limit/list", tags=["artifacts"], dependencies=_UNCACHED)
 async def list_sharing_limits(user_api_key_dict: _Caller, offset: Annotated[int, Query(ge=0)] = 0) -> SharingLimitList:
     """A page of the sharing limits admins set, the most recently changed first. Proxy admins only."""
-    page, has_more = await limits.list_limits(_for_admin(user_api_key_dict), offset=offset)
+    page, has_more = await limits.list_limits(await _for_admin(user_api_key_dict), offset=offset)
     return SharingLimitList(limits=page, has_more=has_more)
 
 
@@ -235,7 +246,7 @@ async def effective_sharing_limit(
     """The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
     and the level it comes from. Proxy admins only."""
     effective: Final = await service.effective_limit(
-        _for_admin(user_api_key_dict), artifact_id=artifact_id, user_id=user_id, team_id=team_id
+        await _for_admin(user_api_key_dict), artifact_id=artifact_id, user_id=user_id, team_id=team_id
     )
     if isinstance(effective, Refused):
         _raise_public(effective)

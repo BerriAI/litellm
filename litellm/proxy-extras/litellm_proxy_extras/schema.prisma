@@ -347,6 +347,7 @@ model LiteLLM_VerifiedSubject {
 
 
 model LiteLLM_OrganizationTable {
+    threshold_emails LiteLLM_OrganizationBudgetEmail[]
 		organization_id String @id @default(uuid())
     organization_alias  String
     budget_id String
@@ -783,6 +784,7 @@ model LiteLLM_VerificationToken {
 
     // SELECT ... FROM "public"."LiteLLM_VerificationToken" WHERE (("public"."LiteLLM_VerificationToken"."expires" IS NULL OR "public"."LiteLLM_VerificationToken"."expires" > $1) AND "public"."LiteLLM_VerificationToken"."budget_reset_at" < $2) OFFSET $3
     @@index([budget_reset_at, expires])
+    @@index([key_alias])
 }
 
 model LiteLLM_JWTKeyMapping {
@@ -2549,6 +2551,22 @@ model LiteLLM_SpendLogDelivery {
   @@index([state, next_attempt_at])
   @@index([state, applied_at])
   @@index([request_id])
+}
+
+model LiteLLM_OrganizationBudgetEmail {
+  organization_id String
+  period          String
+  percentage      String
+  budget_reset_at DateTime?
+  spend           Float
+  max_budget      Float
+  pending         String[]
+  next_attempt_at DateTime? @default(now())
+  attempt         Int       @default(0)
+  organization    LiteLLM_OrganizationTable @relation(fields: [organization_id], references: [organization_id], onDelete: Cascade)
+
+  @@id([organization_id, period, percentage])
+  @@index([next_attempt_at, budget_reset_at], map: "organization_budget_email_due_idx")
 }
 
 model LiteLLM_SubscriptionAccountTable {

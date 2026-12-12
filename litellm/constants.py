@@ -32,6 +32,7 @@ RESPONSE_CACHE_EXCLUDED_PROVIDERS: Final = frozenset({"microsoft_365_copilot", "
 GATEWAY_CLIENT_HEADER: Final = "x-gateway-client"
 CONTROL_PLANE_FLEET_RECONCILE_SECONDS: Final = 5
 CONTROL_PLANE_FLEET_CONCURRENCY: Final = 4
+FLEET_MODEL_OWNERSHIP_FIELD: Final = "fleet_ownership_marker"
 CLAUDE_CODE_CLIENT: Final = "claude-code"
 MICROSOFT_365_COPILOT_DEFAULT_TIME_ZONE: Final = "UTC"
 GITHUB_COPILOT_PER_USER_AUTH_TYPE: Final = "per_user_oauth"
@@ -61,6 +62,8 @@ KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS: Final = get_env_float(
     "KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS", 300.0
 )
 KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS: Final = 2.0
+KUBERNETES_POD_SESSION_TTL_SECONDS: Final = 3600
+KUBERNETES_POD_ATTEMPT_TTL_SECONDS: Final = 3600
 KUBERNETES_POD_ROUTING_KEY: Final = "kubernetes_pod_routing"
 PROXY_STAMPED_AGENT_METADATA_KEYS: Final = (
     "actor_agent_id",
@@ -803,6 +806,8 @@ VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
 STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
+CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
+CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -2018,6 +2023,12 @@ LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS: Final = get_env_int(
     "LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS", 600
 )  # 10 minutes default — caps the deadlock window if a pod crashes mid-rotation
 UI_SESSION_TOKEN_TEAM_ID: Final = "litellm-dashboard"
+UI_THEME_ASSET_REFERENCE_SCHEME: Final = "litellm-ui-asset"
+UI_THEME_ASSET_S3_PREFIX: Final = "ui_theme_assets"
+UI_THEME_ASSET_MAX_SIZE_BYTES: Final = 1024 * 1024
+UI_THEME_ASSET_CACHE_MAX_ITEMS: Final = 8
+UI_THEME_ASSET_CACHE_TTL_SECONDS: Final = 3600
+UI_THEME_ASSET_MISS_CACHE_TTL_SECONDS: Final = 60
 EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
 # Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
 EXACT_CACHE_NO_PARTITION: Final = ""

@@ -14,13 +14,20 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
 from litellm.cost.entry import completion_cost
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.types.utils import CompletionTokensDetailsWrapper, PromptTokensDetailsWrapper, SearchFreeRequests, Usage
+from litellm.types.utils import (
+    CacheCreationTokenDetails,
+    CompletionTokensDetailsWrapper,
+    PromptTokensDetailsWrapper,
+    SearchFreeRequests,
+    Usage,
+)
 from litellm.utils import ProviderConfigManager
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -1040,6 +1047,10 @@ DEEPSEEK_OFF_PEAK_WINDOWS: Final = (
     {"hours_utc": "00:00-00:00", "weekdays": [6, 7]},
 )
 DEEPSEEK_HALVED_RATES: Final = ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost")
+OPENCODE_GO_DEEPSEEK_PRICED_ROWS: Final = (
+    "opencode_go/deepseek-v4.1-flash",
+    "opencode_go/deepseek-v4-pro",
+)
 TENCENT_TOKENHUB_DEEPSEEK_PRICED_ROWS: Final = (
     "tencent/deepseek-v4-pro-0813",
     "tencent/deepseek-v4.1-flash",
@@ -1089,6 +1100,49 @@ def test_deepseek_rows_bill_half_rate_outside_weekday_peak_hours(path: Path):
     }
     assert drifted == {}
     assert all(name in rows for name in DEEPSEEK_PRICED_ROWS)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_opencode_go_deepseek_rows_bill_half_rate_outside_weekday_peak_hours(path: Path):
+    """OpenCode Go lists the peak rate and halves it outside 01:00-04:00 and 06:00-10:00 UTC
+    Monday to Friday (opencode.ai/console/go#pricing, read 2026-12-10)."""
+    rows: Mapping[str, object] = json.loads(path.read_text())
+    drifted: Final = {
+        name: deepseek_off_peak_drift(entry)
+        for name in OPENCODE_GO_DEEPSEEK_PRICED_ROWS
+        if isinstance(entry := rows.get(name), dict) and deepseek_off_peak_drift(entry) is not None
+    }
+    assert drifted == {}
+    assert all(name in rows for name in OPENCODE_GO_DEEPSEEK_PRICED_ROWS)
+
+
+@pytest.mark.parametrize(("prompt_tokens", "write_tokens"), ((0, 1_000_000), (300_000, 300_000)))
+@pytest.mark.parametrize("model", ("opencode_go/gpt-6-luna", "opencode_go/gpt-5.6-luna"))
+def test_opencode_go_gpt_luna_bills_12h_cache_writes_above_30m(
+    local_model_cost_map: None, model: str, prompt_tokens: int, write_tokens: int
+) -> None:
+    """OpenCode Go prices a 12h cache write at twice the 30m write in both token bands
+    (opencode.ai/console/go#pricing, read 2026-12-10)."""
+
+    def write_cost(details: CacheCreationTokenDetails) -> float:
+        usage: Final = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                cache_write_tokens=write_tokens,
+                cache_creation_token_details=details,
+            ),
+        )
+        return generic_cost_per_token(
+            model=model.removeprefix("opencode_go/"),
+            usage=usage,
+            custom_llm_provider="opencode_go",
+        )[0]
+
+    assert write_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=write_tokens)) == pytest.approx(
+        2 * write_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=write_tokens))
+    )
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))

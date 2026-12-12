@@ -587,9 +587,7 @@ def test_cache_hit_without_pre_call_emits_zero_cost_span():
         saved_cache_cost=0.002,
         cost_breakdown={"input_cost": 0.0, "output_cost": 0.0, "total_cost": 0.0, "tool_usage_cost": 0.0},
     )
-    asyncio.run(
-        logger.async_log_success_event(_kwargs(payload=payload), None, None, None)
-    )
+    asyncio.run(logger.async_log_success_event(_kwargs(payload=payload), None, None, None))
     (span,) = exporter.get_finished_spans()
     assert span.attributes[LiteLLM.CACHE_HIT] is True
     assert span.attributes[LiteLLM.SAVED_CACHE_COST] == 0.002
@@ -612,9 +610,7 @@ def test_cache_miss_without_pre_call_still_emits_no_span():
     with no ``pre_call`` carrier and no cache hit still emits nothing."""
     logger, exporter = _logger()
     payload: Final = _payload(cache_hit=False, response_cost=0.002)
-    asyncio.run(
-        logger.async_log_success_event(_kwargs(payload=payload), None, None, None)
-    )
+    asyncio.run(logger.async_log_success_event(_kwargs(payload=payload), None, None, None))
     assert exporter.get_finished_spans() == ()
 
 
@@ -2634,14 +2630,17 @@ async def test_background_response_sweep_groups_the_prune_and_lookup(
     async def unused(*_args: object) -> NoReturn:
         pytest.fail("An empty sweep must not start polling")
 
-    assert await sweep_background_response_polls(
-        SimpleNamespace(prune=prune, unleased=unleased),
-        BackgroundResponsePoller(now=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)),
-        unused,
-        "https://api.example.com",
-        unused,
-        lambda creator: True,
-    ) == ()
+    assert (
+        await sweep_background_response_polls(
+            SimpleNamespace(prune=prune, unleased=unleased),
+            BackgroundResponsePoller(now=lambda: datetime(2025, 1, 1, tzinfo=timezone.utc)),
+            unused,
+            "https://api.example.com",
+            unused,
+            lambda creator: True,
+        )
+        == ()
+    )
     await asyncio.sleep(0)
 
     spans = {span.name: span for span in exporter.get_finished_spans()}
@@ -2691,6 +2690,35 @@ def test_disabled_background_service_spans_drop_parentless_successes_and_failure
     assert exporter.get_finished_spans() == ()
 
 
+@pytest.mark.asyncio
+async def test_operator_filter_preserves_request_postgres_with_background_spans_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", "false")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "operator")
+    exporter: Final = InMemorySpanExporter()
+    monkeypatch.setitem(providers._EXPORTER_FACTORIES, "in_memory", lambda _spec: exporter)
+    logger: Final = OpenTelemetryV2(config=OpenTelemetryV2Config(exporter="in_memory"))
+    tracer: Final = logger.tracer_provider.get_tracer(__name__)
+    postgres: Final = _ServicePayload("postgres", "query")
+    try:
+        await logger.async_service_success_hook(payload=postgres, start_time=1.0, end_time=2.0)
+        with tracer.start_as_current_span("request"):
+            await logger.async_service_success_hook(payload=_ServicePayload(), start_time=1.0, end_time=2.0)
+            await logger.async_service_failure_hook(payload=postgres, error="failed", start_time=1.0, end_time=2.0)
+        assert logger.tracer_provider.force_flush()
+        failure, request = exporter.get_finished_spans()
+        assert (failure.name, failure.parent, failure.status.status_code, request.name) == (
+            "postgres query",
+            request.context,
+            StatusCode.ERROR,
+            "request",
+        )
+    finally:
+        logger.tracer_provider.shutdown()
+
+
 def _logger_without_background_service_spans() -> tuple[OpenTelemetryV2, InMemorySpanExporter]:
     return _logger(config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=False))
 
@@ -2707,7 +2735,9 @@ def test_disabled_background_service_spans_drop_service_calls_detached_from_thei
     ambient: Final = server if parent_source == "ambient" else None
     if detached_by == "post_response_phase":
         try:
-            _service_hook_from_post_response_task(logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END)
+            _service_hook_from_post_response_task(
+                logger, payload, parent=parent, ambient=ambient, end_time=_REQUEST_END
+            )
         finally:
             server.end(end_time=to_ns(_REQUEST_END + 1))
     else:
