@@ -62,7 +62,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 from litellm.types.llms.xai import RealtimeMeteredUsage
-from litellm.types.rerank import RerankResponse
+from litellm.types.rerank import RerankBilledUnits, RerankResponse
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CallTypes,
@@ -3203,6 +3203,7 @@ _TOKEN_PRICED_RERANKER: Final = "hosted_vllm/test-token-priced-reranker"
 _PER_TOKEN_PRICE: Final = 0.00005
 _SEARCH_UNITS: Final = 2
 _MAP_PRICED_RERANK_COST: Final = _SEARCH_UNITS * _PER_QUERY_PRICE
+_CUSTOM_OUTPUT_TOKEN_PRICE: Final = 0.01
 
 
 @pytest.fixture
@@ -3393,6 +3394,34 @@ def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
     model: str, pricing: dict[str, object], expected: float, _priced_test_reranker: None
 ) -> None:
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("billed_units", "expected"),
+    [
+        pytest.param(RerankBilledUnits(search_units=0), 0.0, id="explicit-zero"),
+        pytest.param(RerankBilledUnits(search_units=4), 4 * _CUSTOM_OUTPUT_TOKEN_PRICE, id="reported-count"),
+        pytest.param(RerankBilledUnits(), _CUSTOM_OUTPUT_TOKEN_PRICE, id="omitted-count"),
+        pytest.param(RerankBilledUnits(search_units=None), _CUSTOM_OUTPUT_TOKEN_PRICE, id="null-count"),
+    ],
+)
+def test_rerank_custom_output_price_bills_the_reported_search_count_and_one_query_when_it_is_missing(
+    billed_units: RerankBilledUnits,
+    expected: float,
+    _priced_test_reranker: None,
+) -> None:
+    response: Final = RerankResponse(id="rerank-custom-output", results=[], meta={"billed_units": billed_units})
+    prices: Final = CostPerToken(input_cost_per_token=0.0, output_cost_per_token=_CUSTOM_OUTPUT_TOKEN_PRICE)
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=_PRICED_RERANKER,
+        custom_llm_provider="cohere",
+        call_type="rerank",
+        custom_cost_per_token=prices,
+    )
+
+    assert cost == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("usage", [None, {"search_units": _SEARCH_UNITS}, {"cost": "n/a"}])

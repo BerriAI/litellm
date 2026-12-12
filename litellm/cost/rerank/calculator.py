@@ -29,7 +29,9 @@ def response_billed_units(completion_response: object) -> RerankBilledUnits | No
 
 
 def billed_search_units(billed_units: RerankBilledUnits) -> int:
-    return billed_units.get("search_units") or 1
+    # A missing count is one Cohere request. An explicit zero stays zero.
+    search_units: Final[int | None] = billed_units.get("search_units")
+    return 1 if search_units is None else search_units
 
 
 def rerank_cost(
