@@ -1,5 +1,7 @@
+import asyncio
 import os
 import time
+from datetime import timedelta
 from functools import partial
 from typing import (
     TYPE_CHECKING,
@@ -13,16 +15,18 @@ from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
-from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
+from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS, SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
     DeliveryProjection,
+    DrainLock,
     LedgerDatabase,
     LedgerTransaction,
 )
+from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import AlertType
 
 if TYPE_CHECKING:
@@ -52,8 +56,48 @@ def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
     return charged_team_ids(entity_transactions(project_deliveries((delivery,))))
 
 
+def _applies_deliveries() -> bool:
+    return str_to_bool(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ENABLED")) is not False
+
+
+def _drain_seconds() -> float:
+    """The longest one flush applies deliveries for, kept under the drain lock's expiry so the flush ends first."""
+    return min(
+        float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")),
+        DEFAULT_CRON_JOB_LOCK_TTL_SECONDS / 2,
+    )
+
+
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
+) -> None:
+    if not _applies_deliveries():
+        return
+    repository: Final = AccountingDeliveryRepository(
+        cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
+            LedgerDatabase, prisma_client
+        ),
+        drain_lock=DrainLock(writer.pod_lock_manager.pod_id, timedelta(seconds=DEFAULT_CRON_JOB_LOCK_TTL_SECONDS)),
+        transaction_timeout=timedelta(
+            seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
+        ),
+    )
+    started: Final = time.monotonic()
+    try:
+        await _apply_pending_deliveries(
+            writer, prisma_client, proxy_logging_obj, repository, started + _drain_seconds()
+        )
+    finally:
+        await repository.release_drain_lock()
+    await _clean_up_and_report(writer, repository, proxy_logging_obj, started)
+
+
+async def _apply_pending_deliveries(
+    writer: "DBSpendUpdateWriter",
+    prisma_client: "PrismaClient",
+    proxy_logging_obj: "ProxyLogging",
+    repository: AccountingDeliveryRepository,
+    deadline: float,
 ) -> None:
     async def apply(
         transaction: LedgerTransaction,
@@ -71,11 +115,6 @@ async def flush_accounting_deliveries(
 
     apply_without_waiting: Final = partial(apply, lock_timeout_ms=_NO_WAIT_LOCK_TIMEOUT_MS)
 
-    database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
-        LedgerDatabase, prisma_client
-    )
-    repository: Final = AccountingDeliveryRepository(database)
-    started: Final = time.monotonic()
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
     async def run_batch(*, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]:
@@ -110,14 +149,29 @@ async def flush_accounting_deliveries(
             )
         return result
 
-    fresh_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
-            break
-    retry_deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
-            break
+    async def drain() -> None:
+        while _filled(await run_batch(retry_only=False), batch_size):
+            pass
+        retry_deadline: Final = time.monotonic() + 5
+        for _ in range(batch_size):
+            if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+                break
+
+    try:
+        await asyncio.wait_for(drain(), timeout=max(deadline - time.monotonic(), 0))
+    except asyncio.TimeoutError:
+        verbose_proxy_logger.info(
+            "Accounting delivery stopped a drain that reached its time limit, and the rest stays pending"
+        )
+
+
+async def _clean_up_and_report(
+    writer: "DBSpendUpdateWriter",
+    repository: AccountingDeliveryRepository,
+    proxy_logging_obj: "ProxyLogging",
+    started: float,
+) -> None:
+    batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
     acquired: Final = await writer.pod_lock_manager.acquire_lock(cronjob_id=_JOB, allow_reentrant=False)
     if acquired is False:
         return
