@@ -81,12 +81,11 @@ from litellm.cost.shared.guardrail_cost import (
     object_items,
     object_mapping,
 )
-from litellm.exceptions import GuardrailRaisedException
 from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
 )
-from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
@@ -6363,7 +6362,7 @@ class ProxyBaseLLMRequestProcessing:
             stream_completed = True
             error_frame: Final = (
                 serialize_guardrail_error(proxy_exception)
-                if serialize_guardrail_error is not None and isinstance(failure, GuardrailRaisedException)
+                if serialize_guardrail_error is not None and isinstance(failure, GUARDRAIL_REFUSAL_ERRORS)
                 else serialize_error(proxy_exception)
             )
             seal: Final = "" if seal_open_frame is None else seal_open_frame(recent_tail)

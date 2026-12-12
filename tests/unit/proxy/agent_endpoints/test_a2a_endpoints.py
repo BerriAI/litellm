@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
-from litellm.exceptions import GuardrailRaisedException
+from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import request_is_streaming
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
@@ -1753,25 +1753,39 @@ async def test_a_guardrail_rewrite_the_agent_cannot_take_is_refused_and_logged_w
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["message/send", "message/stream"])
 @pytest.mark.parametrize(
-    ("guardrail_status", "message"),
-    [(400, "Blocked by policy"), (503, "Guardrail backend unreachable")],
-    ids=["block", "outage"],
+    ("refusal", "guardrail_status"),
+    [
+        (
+            lambda: GuardrailRaisedException(
+                guardrail_name="guard",
+                message="Blocked by policy",
+                should_wrap_with_default_message=False,
+                status_code=400,
+            ),
+            400,
+        ),
+        (
+            lambda: GuardrailRaisedException(
+                guardrail_name="guard",
+                message="Guardrail backend unreachable",
+                should_wrap_with_default_message=False,
+                status_code=503,
+            ),
+            503,
+        ),
+        (lambda: BlockedPiiEntityError(entity_type="US_SSN", guardrail_name="presidio"), 400),
+    ],
+    ids=["block", "outage", "pii-block"],
 )
 async def test_a_guardrail_refusal_keeps_its_status_instead_of_an_internal_error(
-    method: str, guardrail_status: int, message: str
+    method: str, refusal: Callable[[], GuardrailRaisedException | BlockedPiiEntityError], guardrail_status: int
 ):
+    raised: Final = refusal()
     mock_handler = MagicMock()
     mock_handler.post = AsyncMock()
     mock_handler.client.send = AsyncMock()
     mock_proxy_logging = MagicMock()
-    mock_proxy_logging.pre_call_hook = AsyncMock(
-        side_effect=GuardrailRaisedException(
-            guardrail_name="guard",
-            message=message,
-            should_wrap_with_default_message=False,
-            status_code=guardrail_status,
-        )
-    )
+    mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=raised)
     mock_proxy_logging.post_call_failure_hook = AsyncMock(return_value=None)
 
     with ExitStack() as stack:
@@ -1799,7 +1813,7 @@ async def test_a_guardrail_refusal_keeps_its_status_instead_of_an_internal_error
 
     body = json.loads(response.body.decode())
     assert (response.status_code, body["id"], body["error"]["code"]) == (guardrail_status, "req-1", -32000)
-    assert body["error"]["message"] == message
+    assert body["error"]["message"] == raised.message
     mock_handler.post.assert_not_awaited()
     mock_handler.client.send.assert_not_awaited()
 
@@ -2574,22 +2588,45 @@ async def test_handle_stream_message_proxy_hook_path_frames_errors_as_sse():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status_code", "jsonrpc_code"), [(400, -32000), (503, -32603)])
+@pytest.mark.parametrize(
+    ("refusal", "status_code", "jsonrpc_code"),
+    [
+        (
+            lambda: GuardrailRaisedException(
+                guardrail_name="mid-stream",
+                message="Blocked mid stream",
+                should_wrap_with_default_message=False,
+                status_code=400,
+            ),
+            400,
+            -32000,
+        ),
+        (
+            lambda: GuardrailRaisedException(
+                guardrail_name="mid-stream",
+                message="Blocked mid stream",
+                should_wrap_with_default_message=False,
+                status_code=503,
+            ),
+            503,
+            -32603,
+        ),
+        (lambda: BlockedPiiEntityError(entity_type="US_SSN", guardrail_name="presidio"), 400, -32000),
+    ],
+    ids=["block", "outage", "pii-block"],
+)
 async def test_handle_stream_message_frames_a_mid_stream_guardrail_error_with_its_status(
-    status_code: int, jsonrpc_code: int
+    refusal: Callable[[], GuardrailRaisedException | BlockedPiiEntityError], status_code: int, jsonrpc_code: int
 ):
     from litellm.caching.caching import DualCache
     from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
     from litellm.proxy.utils import ProxyLogging
 
+    raised: Final = refusal()
+
     async def fake_stream(**kwargs: object) -> AsyncIterator[dict[str, object]]:
         yield {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "task", "id": "t-1"}}
-        raise GuardrailRaisedException(
-            guardrail_name="mid-stream",
-            message="Blocked mid stream",
-            should_wrap_with_default_message=False,
-            status_code=status_code,
-        )
+        raise raised
 
     with ExitStack() as stack:
         stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True))
@@ -2610,7 +2647,7 @@ async def test_handle_stream_message_frames_a_mid_stream_guardrail_error_with_it
     error: Final = json.loads(chunks[-1].removeprefix("data: ").strip())["error"]
     assert (error["code"], error["message"], error["data"]["code"]) == (
         jsonrpc_code,
-        "Blocked mid stream",
+        raised.message,
         str(status_code),
     )
 

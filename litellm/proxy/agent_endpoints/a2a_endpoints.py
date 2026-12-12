@@ -27,8 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
-from litellm.exceptions import GuardrailRaisedException
-from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
@@ -1286,7 +1285,7 @@ async def invoke_agent_a2a(
             pass
         if isinstance(e, UnappliableRequestRewrite):
             return _jsonrpc_error(body.get("id"), -32000, str(e), 400)
-        if isinstance(e, GuardrailRaisedException):
+        if isinstance(e, GUARDRAIL_REFUSAL_ERRORS):
             return _jsonrpc_refusal_with_id(request, body.get("id"), proxy_exception_for(e, 500))
         if isinstance(e, litellm.BadRequestError):
             return _jsonrpc_error(body.get("id"), -32602, e.message, 400)
