@@ -99,15 +99,16 @@ class DeliveryStorage(BaseModel):
 _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
+_LOCKS_TAKEN: Final = TypeAdapter(tuple[dict[str, str], ...])
 _TAKE_DRAIN_LOCK: Final = """INSERT INTO "LiteLLM_CronJob" AS lease (cronjob_id, pod_id, status, last_updated, ttl)
 VALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),
     (NOW() AT TIME ZONE 'UTC') + make_interval(secs => $2::double precision))
 ON CONFLICT (cronjob_id) DO UPDATE
 SET pod_id = EXCLUDED.pod_id, status = EXCLUDED.status, last_updated = EXCLUDED.last_updated, ttl = EXCLUDED.ttl
 WHERE lease.ttl <= (NOW() AT TIME ZONE 'UTC')
-RETURNING lease.pod_id"""
+RETURNING lease.last_updated::text AS taken_at"""
 _RELEASE_DRAIN_LOCK: Final = """UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC')
-WHERE cronjob_id = 'accounting_delivery' AND pod_id = $1"""
+WHERE cronjob_id = 'accounting_delivery' AND pod_id = $1 AND last_updated::text = $2"""
 _CLAIM_RETRY: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND attempts > 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -310,6 +311,7 @@ class AccountingDeliveryRepository:
         self._clock = clock
         self._drain_lock = drain_lock
         self._holds_drain_lock: bool | None = None
+        self._lock_taken_at: str | None = None
         self._transaction_timeout = transaction_timeout
         self._drain_deadline = drain_deadline
         self._lock_ends: float | None = None
@@ -337,11 +339,13 @@ class AccountingDeliveryRepository:
         if self._holds_drain_lock is None:
             self._lock_ends = self._clock() + self._drain_lock.expiry.total_seconds()
             async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-                self._holds_drain_lock = bool(
+                taken: Final = _LOCKS_TAKEN.validate_python(
                     await transaction.query_raw(
                         _TAKE_DRAIN_LOCK, self._drain_lock.holder, self._drain_lock.expiry.total_seconds()
                     )
                 )
+                self._lock_taken_at = taken[0]["taken_at"] if taken else None
+                self._holds_drain_lock = bool(taken)
         return self._holds_drain_lock
 
     async def release_drain_lock(self) -> None:
@@ -350,7 +354,7 @@ class AccountingDeliveryRepository:
             return
         self._holds_drain_lock = None
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            await transaction.execute_raw(_RELEASE_DRAIN_LOCK, self._drain_lock.holder)
+            await transaction.execute_raw(_RELEASE_DRAIN_LOCK, self._drain_lock.holder, self._lock_taken_at)
 
     async def backlog(self) -> DeliveryBacklog:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
