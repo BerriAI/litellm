@@ -8,6 +8,7 @@ from typing import Final
 from uuid import uuid4
 
 import httpx
+import litellm
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually, list_value, object_value, string_value
@@ -21,6 +22,86 @@ _BRIDGED_MODEL: Final = "deepseek/deepseek-v4-pro"
 _ANSWER: Final = "streamed answer"
 _USAGE: Final[dict[str, JsonValue]] = {"input_tokens": 30, "output_tokens": 5, "total_tokens": 35}
 _JSON_LIST: Final = TypeAdapter(list[dict[str, JsonValue]])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("custom", [True, False], ids=["custom", "list-price"])
+def test_responses_svg_author_spend_uses_its_deployment_rate_before_list_price(
+    gateway: Gateway, stream: bool, custom: bool
+) -> None:
+    author: Final = "gpt-6-luna"
+    svg_input, svg_output = 5, 7
+    parent_input_rate, parent_output_rate = 0.001, 0.002
+    custom_output_rate: Final = 0.003
+    upstream_id: Final = f"resp_{uuid4().hex}"
+    with gateway.scenario() as scenario:
+        author_group: Final = scenario.model(
+            model=f"openai/{author}",
+            **({"input_cost_per_token": 0.0, "output_cost_per_token": custom_output_rate} if custom else {}),
+        )
+        tools: Final[list[JsonValue]] = [
+            {"type": "image_generation", "output_format": "svg", "svg": {"model": author_group}}
+        ]
+
+        def respond(request: Request) -> Reply:
+            assert (request.method, request.target) == ("POST", "/v1/responses"), request
+            body: Final = JSON_OBJECT.validate_json(request.body)
+            assert body["tools"] == tools, body
+            response: Final = response_object(
+                upstream_id,
+                "completed",
+                model="gpt-5.6",
+                usage=_USAGE,
+                tools=tools,
+                output=[
+                    {
+                        "type": "image_generation_call",
+                        "id": "ig_scripted",
+                        "status": "completed",
+                        "svg_usage": {
+                            "model": author,
+                            "input_tokens": svg_input,
+                            "output_tokens": svg_output,
+                            "reasoning_tokens": 3,
+                        },
+                    }
+                ],
+            )
+            if stream:
+                return Reply(
+                    content_type="text/event-stream",
+                    chunks=(frame({"type": "response.completed", "response": response}),),
+                )
+            return Reply(body=json.dumps(response).encode())
+
+        with wire_server(respond) as wire:
+            model: Final = scenario.model(
+                model=_NATIVE_MODEL,
+                api_base=f"{wire.url}/v1",
+                input_cost_per_token=parent_input_rate,
+                output_cost_per_token=parent_output_rate,
+            )
+            key: Final = scenario.key(models=[model])
+            response_id: Final = _created_response_id(
+                gateway, key, {"model": model, "input": "Draw a circle", "tools": tools, "stream": stream}
+            )
+            assert len(wire.drain()) == 1
+
+        rows: Final = eventually(
+            lambda: gateway.rows('SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (response_id,)),
+            lambda found: len(found) >= 1,
+            seconds=70,
+        )
+        list_rates: Final = litellm.get_model_info(author, custom_llm_provider="openai")
+        author_spend: Final = (
+            svg_output * custom_output_rate
+            if custom
+            else svg_input * (list_rates.get("input_cost_per_token") or 0)
+            + svg_output * (list_rates.get("output_cost_per_token") or 0)
+        )
+        assert author_spend > 0
+        parent_spend: Final = 30 * parent_input_rate + 5 * parent_output_rate
+        assert [float(str(row["spend"])) for row in rows] == [pytest.approx(parent_spend + author_spend)], rows
 
 
 def _sse(payload: dict[str, JsonValue]) -> bytes:
