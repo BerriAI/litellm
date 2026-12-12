@@ -36,6 +36,7 @@ SIDEBAND_CLAIM_JOINING_WAIT_SECONDS: Final = 30.0
 _SIDEBAND_CLAIM_KEY_PREFIX: Final = "realtime_call_sideband:"
 _SIDEBAND_CLAIMS_TARGET: Final = "realtime_call_claims"
 _MODEL_QUESTION_EVENT_ID: Final = "litellm_sideband_model_question"
+_UNNAMED_ERROR_GRACE_SECONDS: Final = 3.0
 
 _SIDEBAND_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
 _SIDEBAND_SUPERVISORS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
@@ -96,6 +97,7 @@ class SidebandClientWebSocket:
         self._asked: Final = asyncio.Event()
         self._answered: Final = asyncio.Event()
         self._question_refused: Final = asyncio.Event()
+        self._unnamed_error: Final = asyncio.Event()
         self._models: Final[list[str]] = []  # mutable-ok: written once, when the call first names its model
         self._closed: Final = asyncio.Event()
         self._settled: Final = asyncio.Event()
@@ -157,9 +159,19 @@ class SidebandClientWebSocket:
         """Whether the call answered the question with an error, as a call of another session type does."""
         return self._question_refused.is_set()
 
-    async def model_answered(self) -> None:
-        """Wait until the call named its model or refused the question."""
-        _ = await self._answered.wait()
+    async def model_answered(self, refusal_grace: float) -> None:
+        """Wait until the call named its model or refused the question, taking an error that names no event as its
+        refusal once the call names no model within `refusal_grace` of it, as a transcription call's refusal does."""
+        answered: Final = asyncio.create_task(self._answered.wait())
+        unnamed_error: Final = asyncio.create_task(self._unnamed_error.wait())
+        try:
+            _ = await asyncio.wait({answered, unnamed_error}, return_when=asyncio.FIRST_COMPLETED)
+            _ = await asyncio.wait({answered}, timeout=refusal_grace)
+            if not self._answered.is_set():
+                self._question_refused.set()
+        finally:
+            _ = answered.cancel()
+            _ = unnamed_error.cancel()
 
     def settle(self, joined: bool) -> None:
         if not self._settled.is_set():
@@ -204,6 +216,10 @@ class SidebandClientWebSocket:
             case {"type": "error", "error": {"event_id": str() as event_id}} if event_id == _MODEL_QUESTION_EVENT_ID:
                 self._question_refused.set()
                 self._answered.set()
+            case {"type": "error", "error": {"event_id": str()}}:
+                pass
+            case {"type": "error"} if self._asked.is_set():
+                self._unnamed_error.set()
             case _:
                 pass
 
@@ -658,8 +674,8 @@ async def _unheld(supervisor: Coroutine[object, object, None], _stop: Callable[[
     await supervisor
 
 
-async def _call_model(joined: _JoinedSession, timeout: float) -> str | None:
-    answered: Final = asyncio.create_task(joined.client.model_answered())
+async def _call_model(joined: _JoinedSession, timeout: float, refusal_grace: float) -> str | None:
+    answered: Final = asyncio.create_task(joined.client.model_answered(refusal_grace))
     try:
         _ = await asyncio.wait({answered, joined.task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -694,6 +710,7 @@ async def join_sideband(
     hold: SidebandHold = _unheld,
     headers: RawHeaders = (),
     expected_model: ExpectedCallModel | None = None,
+    refusal_grace: float = _UNNAMED_ERROR_GRACE_SECONDS,
 ) -> SidebandJoin:
     """Meter a call from a session `start` opens on a sideband client, and say whether it joined the call.
 
@@ -706,7 +723,8 @@ async def join_sideband(
     gets a function that makes the sideband leave the call.
 
     Each session sees `headers` as the headers of its request. With an `expected_model`, the sideband asks the
-    call which model it runs once it joined, and leaves a call that runs another one or never says.
+    call which model it runs once it joined, and leaves a call that runs another one or never says. An error that
+    names no event counts as the call refusing the question once `refusal_grace` passes without its model.
     """
     target: Final = _SidebandTarget(path=path, headers=headers)
     question: Final = None if expected_model is None else expected_model.question
@@ -715,7 +733,7 @@ async def join_sideband(
         return _not_joined(joined)
     if expected_model is not None:
         try:
-            model: Final = await _call_model(joined, timeout)
+            model: Final = await _call_model(joined, timeout, refusal_grace)
         except asyncio.CancelledError:
             await _stopped(joined.task, wind_down)
             raise

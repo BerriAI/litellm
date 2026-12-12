@@ -194,7 +194,7 @@ def _call_answering(
 async def _sideband_tasks_finished() -> AsyncIterator[None]:
     tasks_before: Final = asyncio.all_tasks()
     yield
-    _ = await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - tasks_before)), 1)
+    _ = await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - tasks_before), return_exceptions=True), 1)
 
 
 _GPT_REALTIME: Final = ExpectedCallModel(name="gpt-realtime", is_translation=False)
@@ -217,6 +217,81 @@ async def test_errors_of_the_calls_own_events_while_its_model_is_asked_do_not_re
 
     assert joined == SidebandJoined()
     assert [client.unmetered_reason for client in clients] == [None]
+
+
+_TRANSCRIPTION_CALLS_REFUSAL: Final = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "code": "invalid_parameter",
+        "message": "Passing a realtime session update to a transcription session is not allowed.",
+        "param": "",
+        "event_id": None,
+    },
+}
+
+
+def _open_call_answering(clients: list[SidebandClientWebSocket], *answers: Mapping[str, object]) -> SidebandSession:
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        clients.append(client)
+        _ = await client.receive_text()
+        for answer in answers:
+            await client.send_text(json.dumps(answer))
+        with contextlib.suppress(WebSocketDisconnect):
+            _ = await client.receive_text()
+
+    return _session
+
+
+def _call_naming_its_model_after(
+    clients: list[SidebandClientWebSocket], app_error: Mapping[str, object], delay: float
+) -> SidebandSession:
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        clients.append(client)
+        _ = await client.receive_text()
+        await client.send_text(json.dumps(app_error))
+        await asyncio.sleep(delay)
+        await client.send_text(json.dumps(_UPDATED_TO_GPT_REALTIME))
+        await client.send_text(json.dumps({"type": "session.closed"}))
+
+    return _session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_error", "refusal_grace"),
+    [(_ERROR_OF_THE_CALLS_OWN_EVENT, 1.0), (_ERROR_OF_AN_EVENT_THE_APP_NAMED, 0.01)],
+    ids=["model-within-the-grace-after-an-error-naming-no-event", "model-after-the-grace-after-an-event-the-app-named"],
+)
+async def test_a_call_that_names_its_model_after_an_error_of_its_own_events_is_metered(
+    app_error: Mapping[str, object], refusal_grace: float
+) -> None:
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _call_naming_its_model_after(clients, app_error, delay=0.1)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband(
+            "/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=refusal_grace
+        )
+
+    assert joined == SidebandJoined()
+    assert [client.unmetered_reason for client in clients] == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_answers_the_model_question_with_an_error_naming_no_event_and_no_model_runs_another_session_type() -> (
+    None
+):
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _open_call_answering(clients, _TRANSCRIPTION_CALLS_REFUSAL)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband(
+            "/v1/realtime", session, timeout=1, wind_down=1, expected_model=_GPT_REALTIME, refusal_grace=0.05
+        )
+
+    assert joined == SidebandRunsOtherKind()
+    assert [type(client.unmetered_reason) for client in clients] == [BadRequestError]
 
 
 @pytest.mark.asyncio
