@@ -26,7 +26,10 @@ use litellm_spend_log_writer::{
 use rand::Rng;
 use tokio::sync::Notify;
 
-use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL};
+use super::{
+    Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL,
+    request_errors::RequestErrors,
+};
 use crate::{
     RedisClients,
     host::{FreeModels, Rows, RustSpendLogHost},
@@ -135,6 +138,9 @@ pub struct SpendLog {
     budgets: Arc<Budgets>,
     /// The rows a cold spend counter is seeded from.
     rows: Arc<Rows>,
+    /// The failed calls a buffered delivery counts for the Python writer. Only that delivery
+    /// logs a failed call's row.
+    request_errors: Option<Arc<RequestErrors>>,
 }
 
 impl SpendLog {
@@ -172,6 +178,10 @@ impl SpendLog {
                 )
             }),
         );
+        let request_errors = delivery
+            .park
+            .as_ref()
+            .map(|_| Arc::new(RequestErrors::default()));
         let logs = SpendLogs::flushed(store, settings, batch_write_at, delivery);
         let counters = SpendCounters::new(redis.coordination.clone().map(|client| Remote {
             client,
@@ -190,12 +200,17 @@ impl SpendLog {
             budgets: budgets.clone(),
             tokens: Arc::new(TokenRedactor::new(0, Vec::new())),
         });
+        let callback = match request_errors {
+            Some(_) => callback,
+            None => callback.skipping_failed_calls(),
+        };
         Self {
             logs,
             callback: Arc::new(callback),
             host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
             budgets,
             rows,
+            request_errors,
         }
     }
 
@@ -204,9 +219,14 @@ impl SpendLog {
         self.logs.delivery.settings()
     }
 
-    /// The Redis lists a buffered delivery appends to, which the request counters share.
-    pub(crate) fn buffered(&self) -> Option<TransactionBuffer> {
-        self.logs.delivery.park.clone()
+    /// The Redis lists a buffered delivery appends to, which the request counters share, and
+    /// the failed calls it counts for them.
+    pub(crate) fn buffered(&self) -> Option<(TransactionBuffer, Arc<RequestErrors>)> {
+        self.logs
+            .delivery
+            .park
+            .clone()
+            .zip(self.request_errors.clone())
     }
 
     /// The spend counters the callback charges, which a spend reset another pod announces is
@@ -224,9 +244,19 @@ impl SpendLog {
         )
     }
 
-    /// The callback as one config's callback stage runs it.
-    pub(crate) fn to_registered(&self) -> Registered {
-        Registered::with_host(self.callback.clone(), self.host.clone())
+    /// The callbacks as one config's callback stage runs them: the spend log, then the count of
+    /// failed calls when they are counted.
+    pub(crate) fn to_registered(&self) -> impl Iterator<Item = Registered> + use<> {
+        let counted = self
+            .request_errors
+            .clone()
+            .map(|errors| Registered::from(errors as Arc<dyn ErasedCallback>));
+        [Registered::with_host(
+            self.callback.clone(),
+            self.host.clone(),
+        )]
+        .into_iter()
+        .chain(counted)
     }
 
     /// Writes what is still queued, for up to [`DRAIN_DEADLINE`], once the gateway stops serving.

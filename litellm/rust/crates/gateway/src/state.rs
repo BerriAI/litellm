@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 use crate::{
     Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, Metrics, RedisClients,
     Resources, SpendLog,
-    callbacks::parallel_request_limiter,
+    callbacks::{parallel_request_limiter, request_errors::RequestErrors},
     db,
     gateway_requests::GatewayRequests,
     host::{
@@ -271,10 +271,11 @@ impl AppState {
 }
 
 /// `update_gateway_requests_job`: flushes `requests` every batch write interval and once more on
-/// shutdown, through `repository` or to the Redis lists of `buffered`.
+/// shutdown, through `repository` or to the Redis lists of `buffered`, which take its failed call
+/// counts with them as `update_request_errors_job` flushes them.
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
-    buffered: Option<TransactionBuffer>,
+    buffered: Option<(TransactionBuffer, Arc<RequestErrors>)>,
     repository: GatewayRequestRepository,
     batch_write_at: Duration,
 ) -> PeriodicJob {
@@ -284,7 +285,10 @@ fn gateway_requests_flush(
         let buffered = buffered.clone();
         async move {
             match buffered {
-                Some(buffer) => requests.flush_buffer(&buffer).await,
+                Some((buffer, errors)) => {
+                    requests.flush_buffer(&buffer).await;
+                    errors.flush(&buffer).await;
+                }
                 None => requests.flush(&repository).await,
             }
         }

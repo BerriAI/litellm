@@ -208,7 +208,7 @@ pub(crate) async fn inference_over(
             .map(|check| check.to_registered().as_python_auth_check())
             .chain(configured)
             .chain([key_limiter.to_registered()])
-            .chain(spend_log.map(SpendLog::to_registered))
+            .chain(spend_log.into_iter().flat_map(SpendLog::to_registered))
             .collect(),
     )?
     .logging_over(router.clone())
