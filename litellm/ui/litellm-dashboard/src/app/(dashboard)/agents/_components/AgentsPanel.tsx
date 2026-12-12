@@ -6,7 +6,7 @@ import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
 import AgentChangeQueue from "./AgentChangeQueue";
@@ -29,6 +29,8 @@ import { Button } from "@/components/ui/button";
 interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  userId?: string | null;
+  isViewOnly?: boolean;
   teams?: Team[] | null;
 }
 
@@ -36,7 +38,7 @@ interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, userId, isViewOnly, teams }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[] | null>(null);
@@ -51,7 +53,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
   const isAdminTier = isProxyAdminTierRole(userRole ?? "");
-  const { proposals: queuedProposals } = useChangeRequests(accessToken, isAdminTier, "proposed");
+  const { proposals: queuedProposals, reload: reloadQueue } = useChangeRequests(accessToken, isAdminTier, "proposed");
 
   useEffect(() => {
     let cancelled = false;
@@ -173,7 +175,19 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         </div>
       )}
 
-      {queuedProposals && !selectedAgentId && <AgentChangeQueue proposals={queuedProposals} agents={agentsList} />}
+      {queuedProposals && !selectedAgentId && (
+        <AgentChangeQueue
+          proposals={queuedProposals}
+          agents={agentsList}
+          accessToken={accessToken}
+          userId={userId}
+          canDecide={isProxyAdminRole(userRole ?? "") && !isViewOnly}
+          onDecided={() => {
+            reloadQueue();
+            refetchAgents(healthCheckEnabled);
+          }}
+        />
+      )}
 
       {selectedAgentId ? (
         <AgentInfoView

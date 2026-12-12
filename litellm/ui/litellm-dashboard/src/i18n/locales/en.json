@@ -601,14 +601,35 @@
         "agent": "Agent",
         "change": "Change",
         "proposedBy": "Proposed by",
-        "proposedAt": "Proposed"
+        "proposedAt": "Proposed",
+        "actions": "Actions"
       },
       "kind": {
         "create": "New agent",
         "update": "Update",
         "delete": "Delete"
       },
-      "outOfDate": "Out of date"
+      "decide": {
+        "deploy": "Deploy",
+        "reject": "Reject",
+        "confirmReject": "Confirm rejection",
+        "noteLabel": "Note for {{name}}",
+        "deployed": "Deployed {{name}}",
+        "rejected": "Rejected the change to {{name}}",
+        "failed": "Could not decide the change to {{name}}"
+      },
+      "outOfDate": "Out of date",
+      "review": "Review {{name}}",
+      "reviewShort": "Review",
+      "hide": "Hide",
+      "diff": {
+        "live": "Live",
+        "proposed": "Proposed",
+        "none": "(none)",
+        "noChanges": "This proposal matches the live agent.",
+        "deleteNotice": "This proposal deletes the agent.",
+        "hidden": "The proxy hides secret values, so they cannot be compared with the live agent."
+      }
     },
     "killSwitchConfig": {
       "authTypes": {
