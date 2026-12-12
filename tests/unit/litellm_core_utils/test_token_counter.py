@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -4027,6 +4028,65 @@ def test_image_estimate_uses_model_resolution_and_detail(
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
 
 
+# Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, and Bedrock
+# InvokeModel's x-amzn-bedrock-input-token-count header, for one image per request
+@pytest.mark.parametrize(
+    ("model", "width", "height", "billed"),
+    [
+        ("cohere/embed-v4.0", 20, 20, 6),
+        ("cohere/embed-v4.0", 15, 30, 8),
+        ("cohere/embed-v4.0", 12, 70, 7),
+        ("cohere/embed-v4.0", 100, 100, 18),
+        ("cohere/embed-v4.0", 640, 640, 531),
+        ("cohere/embed-v4.0", 1000, 750, 974),
+        ("cohere/embed-v4.0", 30, 500, 20),
+        ("cohere/embed-v4.0", 3000, 200, 751),
+        ("cohere/embed-v4.0", 1700, 1400, 3052),
+        ("cohere/embed-v4.0", 1569, 1566, 3082),
+        ("cohere/embed-v4.0", 4000, 3000, 3074),
+        ("embed-v4.0", 1024, 1024, 1371),
+        ("cohere/embed-v5.0-pro", 40, 40, 6),
+        ("cohere/embed-v5.0-pro", 25, 45, 8),
+        ("cohere/embed-v5.0-fast", 50, 30, 10),
+        ("cohere/embed-v5.0-pro", 100, 100, 11),
+        ("cohere/embed-v5.0-pro", 30, 500, 18),
+        ("cohere/embed-v5.0-pro", 1700, 1400, 2334),
+        ("cohere/embed-v5.0-pro", 4000, 3000, 2354),
+        ("cohere/embed-v5.0-fast", 3000, 200, 568),
+        ("cohere/embed-v5.0-fast", 1569, 1566, 2356),
+        ("bedrock/cohere.embed-v4:0", 40, 40, 24),
+        ("bedrock/cohere.embed-v4:0", 1000, 750, 3819),
+        ("bedrock/cohere.embed-v4:0", 1568, 1568, 12301),
+        ("bedrock/cohere.embed-v4:0", 2000, 1500, 12051),
+        ("bedrock/us.cohere.embed-v4:0", 640, 640, 2082),
+        ("bedrock/us.cohere.embed-v4:0", 3000, 200, 2944),
+    ],
+)
+def test_cohere_embed_image_estimate_matches_the_billed_tokens(model: str, width: int, height: int, billed: int) -> None:
+    assert estimate_image_tokens(model, _png_data_url(width, height)) == billed
+
+
+@pytest.mark.parametrize("model", ["cohere/embed-v4.0", "cohere/embed-v5.0-fast", "bedrock/cohere.embed-v4:0"])
+@pytest.mark.parametrize(("width", "height"), [(100_000, 10), (10, 100_000), (65_535, 65_535), (2, 2)])
+def test_cohere_embed_image_estimate_stays_between_the_smallest_image_and_the_unknown_size_ceiling(
+    model: str, width: int, height: int
+) -> None:
+    estimate: Final = estimate_image_tokens(model, _png_data_url(width, height))
+    assert estimate_image_tokens(model, _png_data_url(1, 1)) <= estimate
+    assert estimate <= estimate_image_tokens(model, "https://image.invalid/photo.png")
+
+
+# Measured 2026-12-11 with one request holding a 640x640 and a 1000x750 image. Bedrock rounds the batch total once,
+# so the per-image estimate may run one token over per image
+@pytest.mark.parametrize(
+    ("backend", "billed"), [("cohere/embed-v4.0", 1505), ("bedrock/us.cohere.embed-v4:0", 5900)], ids=["cohere", "bedrock"]
+)
+def test_cohere_image_embedding_batch_reserves_its_billed_image_tokens(backend: str, billed: int) -> None:
+    images: Final = [_png_data_url(640, 640), _png_data_url(1000, 750)]
+    _, media_tokens = split_embedding_input_tokens(images, lambda: (backend,))
+    assert billed <= media_tokens <= billed + len(images)
+
+
 @pytest.mark.parametrize(
     ("models", "fallback", "expected_model"),
     [
@@ -4047,6 +4107,11 @@ def test_image_estimate_uses_model_resolution_and_detail(
         (("azure_ai/claude-haiku-5-5",), None, "claude-haiku-5-5"),
         (("anthropic/claude-haiku-5-5", "openai/gpt-4o"), "gpt-4o-mini", "claude-haiku-5-5"),
         (("other/claude-haiku-5-5",), None, "unregistered-model"),
+        (("bedrock/global.cohere.embed-v4:0",), None, "bedrock/cohere.embed-v4:0"),
+        (("eu.cohere.embed-v4:0",), "cohere/embed-v4.0", "bedrock/cohere.embed-v4:0"),
+        (("cohere/embed-v4.0", "bedrock/cohere.embed-v4:0"), None, "bedrock/cohere.embed-v4:0"),
+        (("unknown",), "cohere/embed-v5.0-fast", "cohere/embed-v5.0-fast"),
+        (("other/embed-v4.0",), None, "unregistered-model"),
     ],
 )
 def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
@@ -4066,6 +4131,8 @@ def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
         ("gpt-4o", "original"),
         ("gpt-5.2", "original"),
         ("gpt-6-astra", "invalid"),
+        ("cohere/embed-english-v3.0", "auto"),
+        ("bedrock/cohere.embed-multilingual-v3", "auto"),
     ],
 )
 def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str, detail: str) -> None:
@@ -4086,7 +4153,7 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
     ],
 )
 # Accepted patch limits verified 2026-10-28: https://developers.openai.com/api/docs/guides/images-vision
-# and https://platform.claude.com/docs/en/build-with-claude/vision
+# and https://platform.claude.com/docs/en/build-with-claude/vision. Cohere's largest bills measured 2026-12-11
 @pytest.mark.parametrize(
     ("model", "detail", "bound"),
     [
@@ -4095,6 +4162,8 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
         ("gpt-6-astra", "auto", 36000),
         ("claude-haiku-5-5", "auto", 4784),
         ("claude-haiku-4-5", "auto", 1568),
+        ("cohere/embed-v4.0", "auto", 3138),
+        ("bedrock/cohere.embed-v4:0", "auto", 12301),
     ],
 )
 def test_image_estimate_uses_bounded_fallback_without_fetching_media(
