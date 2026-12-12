@@ -118,8 +118,6 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
     """A transaction on a database where ``leader`` holds the drain lease, or nobody does yet."""
 
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        if "pg_try_advisory_xact_lock" in statement:
-            return ({"acquired": 1},)
         if '"LiteLLM_CronJob"' in statement:
             return ({"pod_id": args[0]},) if leader in (None, args[0]) else ()
         return await ledger.query(statement, *args)

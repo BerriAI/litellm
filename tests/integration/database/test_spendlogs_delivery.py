@@ -794,11 +794,12 @@ async def test_a_retry_batch_that_hits_locked_key_rows_goes_one_at_a_time_and_st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attempts", [0, 1], ids=["new", "retried"])
-async def test_a_drain_taken_after_rollback_defers_all_known_rows_without_more_transactions(
+async def test_a_lease_lost_after_rollback_defers_all_known_rows_without_more_transactions(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
     attempts: int,
 ) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
     _team_totals(delivery_database, ("a", "b", "c"))
     _insert(delivery_database, tuple(_row(name) for name in ("a-1", "a-2", "b-1", "c-1")))
     delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET attempts = %s', (attempts,))
@@ -807,13 +808,11 @@ async def test_a_drain_taken_after_rollback_defers_all_known_rows_without_more_t
     class CompetingDatabase:
         def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[Prisma]:
             if next(transactions) == 2:
-                assert delivery_database.execute(
-                    """SELECT pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1)"""
-                ).fetchone() == (True,)
+                delivery_database.execute("""UPDATE "LiteLLM_CronJob" SET pod_id = 'successor'""")
             return delivery_client.tx(timeout=timeout)
 
-    with _teams_locked_elsewhere(delivery_database, ("a",)), delivery_database.transaction():
-        repository: Final = AccountingDeliveryRepository(CompetingDatabase())
+    with _teams_locked_elsewhere(delivery_database, ("a",)):
+        repository: Final = _leading(CompetingDatabase(), "replaced")
         first: Final = await asyncio.wait_for(
             repository.apply_pending(
                 _charge_teams, lock_group=_team, retry_batch_size=4, apply_without_waiting=_charge_teams
@@ -822,7 +821,7 @@ async def test_a_drain_taken_after_rollback_defers_all_known_rows_without_more_t
         )
 
     assert (first.applied, first.failed, first.deferred, first.error) == (0, 0, 4, "LockTimeout")
-    assert next(transactions) == 4, "the batch, the timed-out team's backoff, and one drain probe after rollback"
+    assert next(transactions) == 5, "the lease, the batch, the timed-out team's backoff, and one refused renewal"
     assert delivery_database.execute(
         """SELECT delivery_id, state::text, attempts, last_error, next_attempt_at > (NOW() AT TIME ZONE 'UTC')
         FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id"""
@@ -831,7 +830,7 @@ async def test_a_drain_taken_after_rollback_defers_all_known_rows_without_more_t
         ("a-2", "pending", attempts, "LockTimeout", True),
         ("b-1", "pending", attempts, None, False),
         ("c-1", "pending", attempts, None, False),
-    ], "the timed-out team backs off and the teams the busy drain stopped stay due and untouched"
+    ], "the timed-out team backs off and the teams the lost lease stopped stay due and untouched"
     delivery_database.execute(
         """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') - interval '1 minute'"""
     )
@@ -1003,7 +1002,7 @@ def _partial_retry_indexes(connection: psycopg.Connection[tuple[object, ...]]) -
 
 @pytest.mark.parametrize("attempts", [0, 1], ids=["fresh", "retry"])
 @pytest.mark.asyncio
-async def test_one_worker_applies_at_a_time_and_a_second_leaves_its_batch_pending(
+async def test_two_drains_at_once_claim_different_rows_and_charge_each_once(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
     attempts: int,
@@ -1026,13 +1025,13 @@ async def test_one_worker_applies_at_a_time_and_a_second_leaves_its_batch_pendin
     first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
     try:
         await asyncio.wait_for(entered.get(), timeout=10)
-        skipped: Final = await asyncio.wait_for(repository.apply_pending(charge, batch_size=1), timeout=10)
-        assert skipped == DeliveryBatchResult()
+        other: Final = await asyncio.wait_for(repository.apply_pending(charge, batch_size=1), timeout=10)
+        assert other.applied == 1
     finally:
         release.set()
         result: Final = await first
     assert result.applied == 1
-    assert (await repository.apply_pending(charge, batch_size=1)).applied == 1
+    assert (await repository.apply_pending(charge, batch_size=1)).applied == 0
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
     assert delivery_database.execute(
         "SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE state = 'applied'"
@@ -1088,8 +1087,26 @@ async def test_only_the_leader_applies_until_its_lease_runs_out_and_then_another
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
 
 
+@pytest.mark.parametrize("after_drain", ["cleanup_applied", "backlog", "storage"])
 @pytest.mark.asyncio
-async def test_a_leader_still_applying_when_its_lease_runs_out_is_not_joined_and_its_rows_are_charged_once(
+async def test_the_leader_extends_its_lease_before_the_work_that_follows_a_drain(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma, after_drain: str
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    leader: Final = _leading(delivery_client, "leader")
+    await leader.apply_pending(_charge_total)
+    delivery_database.execute("""UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC') + interval '1 second'""")
+
+    await getattr(leader, after_drain)()
+
+    assert delivery_database.execute(
+        """SELECT pod_id, ttl > (NOW() AT TIME ZONE 'UTC') + interval '60 seconds' FROM "LiteLLM_CronJob"
+        WHERE cronjob_id = 'accounting_delivery'"""
+    ).fetchone() == ("leader", True)
+
+
+@pytest.mark.asyncio
+async def test_a_leader_stuck_in_a_drain_does_not_stop_its_successor_and_its_rows_are_charged_once(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
     delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
@@ -1107,14 +1124,15 @@ async def test_a_leader_still_applying_when_its_lease_runs_out_is_not_joined_and
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         _expire_lease(delivery_database)
-        assert await asyncio.wait_for(successor.apply_pending(_charge_total), timeout=10) == DeliveryBatchResult()
+        _insert(delivery_database, (_row("third"),))
+        assert (await asyncio.wait_for(successor.apply_pending(_charge_total), timeout=10)).applied == 1
         assert _lease(delivery_database) == ("successor", 75)
     finally:
         release.set()
         outlived: Final = await slow
     assert outlived.applied == 2
     assert (await successor.apply_pending(_charge_total)).applied == 0
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.5,)
 
 
 @pytest.mark.asyncio

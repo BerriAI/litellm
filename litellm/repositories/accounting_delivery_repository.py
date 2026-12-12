@@ -99,9 +99,6 @@ class DeliveryStorage(BaseModel):
 _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
-_TRY_DRAIN_SLOT: Final = (
-    """SELECT 1 AS acquired WHERE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1)"""
-)
 _HOLD_LEADERSHIP: Final = """INSERT INTO "LiteLLM_CronJob" AS lease (cronjob_id, pod_id, status, last_updated, ttl)
 VALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),
     (NOW() AT TIME ZONE 'UTC') + make_interval(secs => $2::double precision))
@@ -300,9 +297,10 @@ class AccountingDeliveryRepository:
         self._transaction_timeout = transaction_timeout
 
     async def _leads(self) -> bool:
-        """Takes the drain lease when no other holder has an unexpired one and extends this holder's own. The lease
-        outlasts the longest a live leader can go between two renewals, one transaction plus the wait for its next
-        drain. It is taken in its own transaction so the lease row is never locked for as long as a drain runs."""
+        """Takes the drain lease when no other holder has an unexpired one and extends this holder's own. Every
+        transaction of a flush is preceded by this, so the lease outlasts the longest a live leader can go between two
+        renewals, one transaction plus the wait for its next drain. It is taken in its own transaction so the lease row
+        is never locked for as long as a drain runs."""
         if self._leader is None:
             return True
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
@@ -310,16 +308,19 @@ class AccountingDeliveryRepository:
             return bool(await transaction.query_raw(_HOLD_LEADERSHIP, self._leader.holder, lease.total_seconds()))
 
     async def backlog(self) -> DeliveryBacklog:
+        await self._leads()
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
     async def storage(self) -> DeliveryStorage:
+        await self._leads()
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
 
     async def cleanup_applied(self, *, retention_days: int = 1, batch_size: int = 1000) -> int:
         if retention_days < 1 or batch_size < 1:
             raise ValueError("Delivery retention and cleanup batch size must be positive")
+        await self._leads()
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
@@ -379,8 +380,6 @@ class AccountingDeliveryRepository:
             return None
         try:
             async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-                if not await transaction.query_raw(_TRY_DRAIN_SLOT):
-                    return None
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
@@ -487,8 +486,6 @@ class AccountingDeliveryRepository:
             if not await self._leads():
                 return DeliveryBatchResult(deferred=len(claims), error=_DRAIN_SLOTS_BUSY)
             async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-                if not await transaction.query_raw(_TRY_DRAIN_SLOT):
-                    return DeliveryBatchResult(deferred=len(claims), error=_DRAIN_SLOTS_BUSY)
                 rows: Final = _DELIVERIES.validate_python(
                     await transaction.query_raw(_RECLAIM, _snapshot(row for row, _ in claims))
                 )
