@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import weakref
 from collections.abc import Awaitable, Generator
 from contextvars import ContextVar
 from typing import Final
@@ -21,6 +22,7 @@ from litellm.integrations.custom_logger_v2 import (
 from litellm.integrations.custom_logger_v2.host import reset_host_for_tests
 from litellm.integrations.custom_logger_v2.legacy import (
     PROXY_REQUEST_KEYS,
+    SUBSCRIBERS_CACHE_SIZE,
     Admit,
     KwargsFields,
     adapter_for,
@@ -177,6 +179,56 @@ def test_a_cached_subscribers_is_dropped_when_a_legacy_logger_in_it_dies() -> No
         replacement = PreCallOnly()
 
         assert hook_subscribers(Hook.pre_call, [replacement]).legacy == (replacement,)
+
+
+def test_a_long_lived_logger_gains_no_finalizer_when_a_logger_cached_beside_it_dies() -> None:
+    long_lived: Final = PreCallOnly()
+    _ = hook_subscribers(Hook.pre_call, [long_lived])
+    held_before: Final = weakref.getweakrefcount(long_lived)
+
+    for _ in range(50):
+        _ = hook_subscribers(Hook.pre_call, [long_lived, PreCallOnly()])
+        gc.collect()
+
+    assert weakref.getweakrefcount(long_lived) == held_before
+
+
+def test_a_long_lived_logger_keeps_no_finalizer_for_entries_the_full_cache_dropped() -> None:
+    long_lived: Final = PreCallOnly()
+    _ = hook_subscribers(Hook.pre_call, [long_lived])
+    held_before: Final = weakref.getweakrefcount(long_lived)
+
+    for _ in range(3 * SUBSCRIBERS_CACHE_SIZE):
+        _ = hook_subscribers(Hook.pre_call, [long_lived, object()])
+
+    assert weakref.getweakrefcount(long_lived) <= held_before + SUBSCRIBERS_CACHE_SIZE
+
+
+def test_a_long_lived_logger_keeps_no_finalizer_when_two_misses_cache_the_same_list() -> None:
+    callbacks: Final[list[object]] = []
+    second_miss: Final = [callbacks]
+
+    class MissesAgainWhileBeingAdapted(CustomGuardrail):
+        @property
+        def run_in_parallel(self) -> bool:
+            if second_miss:
+                _ = hook_subscribers(Hook.pre_call, second_miss.pop())
+            return False
+
+        @run_in_parallel.setter
+        def run_in_parallel(self, value: bool) -> None:
+            return None
+
+    long_lived: Final = PreCallOnly()
+    _ = hook_subscribers(Hook.pre_call, [long_lived])
+    held_before: Final = weakref.getweakrefcount(long_lived)
+
+    callbacks.extend([long_lived, MissesAgainWhileBeingAdapted(guardrail_name="g")])
+    _ = hook_subscribers(Hook.pre_call, callbacks)
+    callbacks.clear()
+    gc.collect()
+
+    assert weakref.getweakrefcount(long_lived) == held_before
 
 
 def test_legacy_kwargs_conflict_with_every_field_so_list_order_is_kept() -> None:

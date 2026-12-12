@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import anyio.lowlevel
 import httpx
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
@@ -635,7 +635,7 @@ async def test_audio_speech_chunk_generator_forwards_an_unread_upstream_stream()
 
 
 def _speech_request(payload: Mapping[str, str | bool]) -> Request:
-    body: Final = orjson.dumps(payload)
+    body: Final = meteorjson.dumps(payload)
 
     async def _receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
