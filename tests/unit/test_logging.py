@@ -1195,8 +1195,8 @@ def test_stamped_record_is_not_scanned_again(monkeypatch):
 
 
 def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
-    """The stamp is a private sentinel, so a caller passing extra={"litellm_redacted": True}
-    still gets the full scrub, and only the filter's own stamp lets a later pass skip it."""
+    """The filter tracks scrubbed records itself, so a caller passing extra={"litellm_redacted": True}
+    still gets the full scrub, and only the filter's own pass lets a later one skip it."""
     counting = _CountingPattern(secret_redaction._SECRET_RE)
     monkeypatch.setenv("LITELLM_RUST", "0")
     monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
@@ -1210,6 +1210,40 @@ def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
 
     assert SecretRedactionFilter().filter(record) is True
     assert counting.calls == 1
+
+
+def test_scrubbed_record_gains_no_attribute_for_other_handlers_to_export(monkeypatch):
+    """Handlers outside litellm, such as OpenTelemetry's LoggingHandler, export every extra record
+    attribute as log data, so scrubbing must not add one, and the later pass still skips the rescan."""
+    counting = _CountingPattern(secret_redaction._SECRET_RE)
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _make_record(logging.INFO, "Application startup complete.")
+    attributes_before = set(vars(record))
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert set(vars(record)) == attributes_before
+    assert counting.calls == 1
+
+
+def test_record_class_without_a_hash_is_still_scrubbed(monkeypatch):
+    """A record factory may return a LogRecord subclass that defines __eq__ and so has no hash."""
+
+    class RecordWithEquality(logging.LogRecord):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    secret = "sk-" + "9876567890" + "abcdefghij"
+    record = RecordWithEquality("uvicorn.error", logging.INFO, __file__, 1, "api_key=%s", (secret,), None)
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert secret not in record.getMessage()
 
 
 def test_stack_info_is_scrubbed_before_the_plain_formatter(monkeypatch):

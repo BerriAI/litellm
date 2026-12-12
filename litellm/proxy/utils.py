@@ -3677,7 +3677,7 @@ class ProxyLogging:
                 guardrail_name or getattr(callback, "guardrail_name", callback.__class__.__name__) or "unknown"
             )
 
-            self._emit_guardrail_metrics(
+            self.emit_guardrail_metrics(
                 guardrail_name=metrics_guardrail_name,
                 latency_seconds=latency_seconds,
                 status=status,
@@ -4431,7 +4431,7 @@ class ProxyLogging:
         return data
 
     @staticmethod
-    def _emit_guardrail_metrics(
+    def emit_guardrail_metrics(
         guardrail_name: str,
         latency_seconds: float,
         status: str,
@@ -4726,7 +4726,7 @@ class ProxyLogging:
             completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
             return result
         finally:
-            ProxyLogging._emit_guardrail_metrics(
+            ProxyLogging.emit_guardrail_metrics(
                 guardrail_name=guardrail_name,
                 latency_seconds=time.perf_counter() - start_time,
                 status=status,

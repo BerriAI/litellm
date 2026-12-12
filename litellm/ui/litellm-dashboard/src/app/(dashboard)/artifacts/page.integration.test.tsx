@@ -301,7 +301,9 @@ describe("Artifacts page", () => {
     await screen.findByRole("link", { name: "Roadmap" });
     await user.click(screen.getByRole("tab", { name: "Shared with me" }));
     await waitFor(() => expect(requests("GET").at(-1)?.path).toBe("/artifact/list?scope=shared"));
-    expect(screen.getByRole("link", { name: "Explore" })).toHaveAttribute("href", "/ui/artifacts/explore");
+    const explore = screen.getByRole("link", { name: "Explore Open gallery" });
+    expect(explore).toHaveAccessibleDescription("Browse artifacts shared across your gateway.");
+    expect(explore).toHaveAttribute("href", "/ui/artifacts/explore");
     await user.click(screen.getByRole("button", { name: "Library options" }));
     expect(await screen.findByRole("menuitem", { name: "Refresh" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Manage all artifacts" })).not.toBeInTheDocument();
