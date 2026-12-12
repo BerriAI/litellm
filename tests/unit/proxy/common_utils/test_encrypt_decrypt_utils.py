@@ -484,6 +484,6 @@ def test_bearer_tokens_open_only_under_the_fips_mode_setting_that_minted_them(
     monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
     fips: Final = encrypt_bearer_token("session", prefix="kind_a_")
     assert decrypt_bearer_token(standard, prefix="kind_a_") is None
-    enforce_fips_mode({})
+    enforce_fips_mode({}, master_key=None)
     assert decrypt_bearer_token(fips, prefix="kind_a_") is None
     assert decrypt_bearer_token(standard, prefix="kind_a_") == "session"

@@ -2101,7 +2101,7 @@ async def test_ProxyConfig_get_config_reads_secrets_without_rsa_key_exchange_in_
     try:
         cfg = await ProxyConfig().get_config(config_file_path=config_file_path)
     finally:
-        enforce_fips_mode({})
+        enforce_fips_mode({}, master_key=None)
 
     assert {
         "reads": set(rsa_offer_log.read_text().splitlines()),
@@ -6870,6 +6870,6 @@ async def test_ProxyConfig_get_config_reads_secrets_with_the_provider_sigv4_hmac
         await ProxyConfig().get_config(config_file_path=config_file_path)
     finally:
         monkeypatch.delenv("LITELLM_FIPS_MODE", raising=False)
-        enforce_fips_mode({})
+        enforce_fips_mode({}, master_key=None)
 
     assert set(sign_log.read_text().splitlines()) == {f"MY_PROVIDER_KEY {sign_module}"}

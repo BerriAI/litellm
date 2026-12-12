@@ -2062,10 +2062,22 @@ def _boot_in_fips_mode(
         (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"but LITELLM_SALT_KEY is too short"),
         ("sk-a-safe-master-key", {}, r"but LITELLM_SALT_KEY is not set"),
         (_HEX_KEY, {}, r"but LITELLM_SALT_KEY is not set"),
+        ("sk-short-key!", {"LITELLM_SALT_KEY": _HEX_KEY}, r"but the master key is too short"),
+        (
+            "os.environ/LITELLM_TEST_MASTER_KEY",
+            {"LITELLM_SALT_KEY": _HEX_KEY, "LITELLM_TEST_MASTER_KEY": "sk-short-key!"},
+            r"but the master key is too short",
+        ),
     ],
-    ids=["13-byte-salt-key-and-hex-master-key", "20-byte-master-key-and-no-salt-key", "hex-master-key-and-no-salt-key"],
+    ids=[
+        "13-byte-salt-key-and-hex-master-key",
+        "20-byte-master-key-and-no-salt-key",
+        "hex-master-key-and-no-salt-key",
+        "hex-salt-key-and-13-byte-master-key",
+        "hex-salt-key-and-13-byte-master-key-from-an-environment-reference",
+    ],
 )
-async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_112_bits(
+async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_and_master_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str], refusal: str
 ) -> None:
     from litellm.proxy.common_utils.fips import FipsModeError, fips_mode_active
@@ -2083,12 +2095,12 @@ async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_11
 @pytest.mark.parametrize(
     "master_key, environment",
     [
-        ("sk-short-key!", {"LITELLM_SALT_KEY": _HEX_KEY}),
+        ("sk-14-byte-key", {"LITELLM_SALT_KEY": _HEX_KEY}),
         ("sk-a-safe-master-key", {"LITELLM_SALT_KEY": "fourteen-bytes"}),
     ],
-    ids=["hex-salt-key-and-13-byte-master-key", "14-byte-salt-key-and-20-byte-master-key"],
+    ids=["hex-salt-key-and-14-byte-master-key", "14-byte-salt-key-and-20-byte-master-key"],
 )
-async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bits(
+async def test_proxy_startup_starts_fips_mode_with_a_salt_key_and_master_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
     from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_active
@@ -2100,7 +2112,7 @@ async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bi
         async with proxy_startup_event(FastAPI()):
             started_in_fips_mode: Final = fips_mode_active()
     finally:
-        enforce_fips_mode({})
+        enforce_fips_mode({}, master_key=None)
     assert started_in_fips_mode is True
 
 

@@ -9,7 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
-from litellm.proxy.common_utils.fips import KEY_DERIVATION_KEY_RULE, fips_mode_active, key_derivation_key
+from litellm.proxy.common_utils.fips import HMAC_KEY_RULE, fips_mode_active, key_derivation_key
 
 # Versioned ciphertext marker for AES-256-GCM values.
 # Format: "v2:gcm:" + base64url(nonce(12) || ciphertext || tag(16)).
@@ -140,7 +140,7 @@ def derive_key_from_salt_key(label: bytes, context: bytes) -> str:
     key: Final = key_derivation_key(os.getenv(SALT_KEY_ENV_VAR) or "")
     if key is None:
         raise ValueError(
-            f"With general_settings.fips_mode on, {SALT_KEY_ENV_VAR} must be set and {KEY_DERIVATION_KEY_RULE}, "
+            f"With general_settings.fips_mode on, {SALT_KEY_ENV_VAR} must be set and {HMAC_KEY_RULE}, "
             "such as sk-$(openssl rand -hex 32)"
         )
     return _kbkdf_hmac_sha256(key, label, context).hex()
@@ -157,7 +157,7 @@ def _fips_key(signing_key: str, label: bytes, context: bytes) -> bytes:
     key: Final = key_derivation_key(signing_key)
     if key is None:
         raise ValueError(
-            f"With general_settings.fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as "
+            f"With general_settings.fips_mode on, the salt key must be {HMAC_KEY_RULE}, such as "
             "sk-$(openssl rand -hex 32)"
         )
     return _kbkdf_hmac_sha256(key, label, context)
