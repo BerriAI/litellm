@@ -42,7 +42,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import accumulate, chain, pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias
@@ -174,9 +174,7 @@ _CONSTRAINT_COLUMNS: Final = re.compile(
     r"\b(?:FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY)\s*\((?P<columns>[^)]*)\)", re.IGNORECASE
 )
 _CHECK_BODY: Final = re.compile(r"\bCHECK\s*\((?P<body>.*)\)", re.IGNORECASE | re.DOTALL)
-_INDEX_COLUMNS: Final = re.compile(
-    r'\bON\s+(?:ONLY\s+)?"?\w+"?\s*(?:USING\s+\w+\s*)?\((?P<columns>[^)]*)\)', re.IGNORECASE
-)
+_INDEX_OPEN: Final = re.compile(r'\bON\s+(?:ONLY\s+)?"?\w+"?\s*(?:USING\s+\w+\s*)?\(', re.IGNORECASE)
 _DROP_TABLE_LIST: Final = re.compile(
     r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<tables>.*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
@@ -498,7 +496,7 @@ def unique_indexes_at(repo: Path, ref: str) -> Mapping[str, tuple[str, tuple[str
         {
             name: (statement_table(statement), _index_columns(statement))
             for name, statement in definitions.items()
-            if name.lower() not in ambiguous
+            if name.lower() not in ambiguous and not _index_expression_names(statement)
         }
     )
 
@@ -513,13 +511,30 @@ def _constraint_columns(statement: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(listed + inside))
 
 
-def _index_columns(statement: str) -> tuple[str, ...]:
-    """The column each index element names. Sort order, NULLS placement, and operator classes follow it."""
-    match: Final = _INDEX_COLUMNS.search(statement)
-    if match is None:
+def _index_elements(statement: str) -> tuple[str, ...]:
+    """The comma-separated elements of an index's key list, with nested parentheses kept whole."""
+    opened: Final = _INDEX_OPEN.search(statement)
+    if opened is None:
         return ()
-    leading: Final = (_LEADING_NAME.match(element) for element in match.group("columns").split(","))
+    tail: Final = statement[opened.end() :]
+    depths: Final = tuple(accumulate((1 if char == "(" else -1 if char == ")" else 0 for char in tail), initial=1))
+    end: Final = next((position for position, depth in enumerate(depths[1:]) if depth == 0), len(tail))
+    cuts: Final = (-1, *(position for position in range(end) if tail[position] == "," and depths[position] == 1), end)
+    return tuple(tail[start + 1 : stop].strip() for start, stop in pairwise(cuts))
+
+
+def _index_columns(statement: str) -> tuple[str, ...]:
+    """The column each plain index element names. Sort order, NULLS placement, and operator classes follow it."""
+    leading: Final = (_LEADING_NAME.match(element) for element in _index_elements(statement) if "(" not in element)
     return tuple(dict.fromkeys(name.group("name") for name in leading if name is not None))
+
+
+def _index_expression_names(statement: str) -> tuple[str, ...]:
+    """Every name inside the elements that are expressions, such as `lower("email")`."""
+    names: Final = chain.from_iterable(
+        _identifiers(element) for element in _index_elements(statement) if "(" in element
+    )
+    return tuple(dict.fromkeys(names))
 
 
 def _alias_map(body: str) -> tuple[Mapping[str, str], tuple[str, ...]]:
@@ -738,6 +753,22 @@ def _rule_constraint(site: _Site) -> Finding | None:
         return site.rate(LOCK, "Validates the constraint against every existing row while holding the table lock.")
     if _UNIQUE_INDEX.search(site.statement) is None:
         return None
+    inside_expressions: Final = _index_expression_names(site.statement)
+    if inside_expressions:
+        if site.context.schema is None:
+            return site.rate(
+                WRITE_REJECT,
+                "Makes an expression unique, which the previous version never enforced. Duplicate rows it writes are "
+                "now rejected; whether any are depends on the data.",
+            )
+        written: Final = [name for name in inside_expressions if site.context.writes(site.table, name)]
+        if not written:
+            return None
+        return site.rate(
+            WRITE_REJECT,
+            f"Makes an expression over {', '.join(_inline_code(column) for column in written)} unique, which the previous version never "
+            "enforced. Duplicate rows it writes are now rejected; whether any are depends on the data.",
+        )
     covered: Final = _index_columns(site.statement)
     nulls_not_distinct: Final = _NULLS_NOT_DISTINCT.search(site.statement) is not None
     if not covered or (

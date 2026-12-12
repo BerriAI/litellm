@@ -962,3 +962,36 @@ def test_unique_index_reads_the_column_before_a_quoted_collation() -> None:
     )
     assert finding.severity == impact.WRITE_REJECT
     assert "`key_name`, `team_id` unique" in finding.effect
+
+
+@pytest.mark.parametrize(
+    "key",
+    ('lower("key_name")', '(lower("key_name"))', "coalesce(\"team_id\", ''), lower(key_name)"),
+)
+def test_unique_expression_index_on_a_column_the_old_client_writes_can_reject_duplicates(key: str) -> None:
+    finding = _classify(f'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"({key})', schema=_base_schema())
+    assert finding.severity == impact.WRITE_REJECT
+    assert "`key_name`" in finding.effect
+    assert "lower" not in finding.effect
+
+
+def test_report_does_not_treat_a_dropped_expression_index_as_a_replaced_key(tmp_path: Path) -> None:
+    repo = _two_version_repo(tmp_path)
+    _write_migration(
+        repo,
+        "20250301000000_expression_key",
+        'CREATE UNIQUE INDEX "old_key" ON "LiteLLM_VerificationToken"(lower("token"));',
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "expression base")
+    _git(repo, "tag", "expression-base")
+    _write_migration(
+        repo,
+        "20250302000000_new_key",
+        'DROP INDEX "old_key";\nCREATE UNIQUE INDEX "new_key" ON "LiteLLM_VerificationToken"("key_name");',
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "new key")
+    report = impact.build_report(repo, "expression-base", "HEAD")
+    finding = next(f for f in report.findings if 'CREATE UNIQUE INDEX "new_key"' in f.statement)
+    assert finding.severity == impact.WRITE_REJECT
