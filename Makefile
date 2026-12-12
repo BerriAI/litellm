@@ -143,13 +143,14 @@ format-check: install-dev
 lint-fetch-base:
 	@$(RESOLVE_BASE)
 
-# Mirror test-linting.yml's python job environment: the proxy-dev group plus a generated
-# Prisma client, so `basedpyright tests/e2e` resolves the same modules CI does. The
+# Mirror the environment of CI's typecheck and lint-runtime jobs: the proxy-dev and e2e-dev
+# groups, the proxy extra, and a generated Prisma client, so `basedpyright tests/e2e` and the
+# OpenAPI docs gate resolve the same modules CI does. The
 # basedpyright gate itself no longer measures here (litellm/scripts/type_check_gate.py provisions its
 # own .venv-typecheck). --inexact tops up the venv instead of pruning the proxy extras
 # gen:api and the running proxy need.
 lint-install:
-	$(UV) sync --inexact --frozen --group proxy-dev --group e2e-dev
+	$(UV) sync --inexact --frozen --group proxy-dev --group e2e-dev --extra proxy
 	$(UV_RUN) python litellm/scripts/prisma_generate_if_needed.py
 
 # Diff-scoped format check, mirroring test-linting.yml's "Check ruff format" step:
