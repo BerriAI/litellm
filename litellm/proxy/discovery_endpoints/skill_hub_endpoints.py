@@ -76,11 +76,11 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     MAX_IMPORT_BYTES,
     GitHubSkillSource,
     SkillImportError,
-    fetch_skill_source,
-    parse_skill_source,
+    import_skill_archive,
+    import_skill_archive_with_source,
+    parse_skill_sources,
     read_import_source,
-    resolve_refresh_source,
-    select_imported_skill,
+    resolve_refresh_sources,
 )
 from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
@@ -565,14 +565,11 @@ async def refresh_skill(
     )
     if stored_source is None:
         raise HTTPException(409, "This skill was not imported from a remote Git source and cannot be refreshed")
-    resolved: Final = resolve_refresh_source(stored_source, request_body.ref, request_body.git_host)
+    resolved: Final = resolve_refresh_sources(stored_source, request_body.ref, request_body.git_host)
     if isinstance(resolved, SkillImportError):
         raise HTTPException(resolved.status, resolved.message)
-    parsed_source, updated_source = resolved
-    content: Final = await fetch_skill_source(parsed_source, client, request_body.access_token)
-    if isinstance(content, SkillImportError):
-        raise HTTPException(content.status, content.message)
-    archive: Final = await asyncio.to_thread(select_imported_skill, content, parsed_source)
+    parsed_sources, updated_source = resolved
+    archive: Final = await import_skill_archive(parsed_sources, client, request_body.access_token)
     if isinstance(archive, SkillImportError):
         raise HTTPException(archive.status, archive.message)
     declared: Final = SkillHubAgentSkill.model_validate(existing.manifest["agent_skill"])
@@ -595,16 +592,15 @@ async def refresh_skill(
 async def _import_archive_with_source(
     body: ImportSkillRequest, client: httpx.AsyncClient
 ) -> tuple[SkillArchive, GitHubSkillSource]:
-    source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host)
-    if isinstance(source, SkillImportError):
-        raise HTTPException(source.status, source.message)
-    content: Final = await fetch_skill_source(source, client, body.access_token)
-    if isinstance(content, SkillImportError):
-        raise HTTPException(content.status, content.message)
-    archive: Final = await asyncio.to_thread(select_imported_skill, content, source)
-    if isinstance(archive, SkillImportError):
-        raise HTTPException(archive.status, archive.message)
-    return archive, source
+    sources: Final = parse_skill_sources(
+        body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host
+    )
+    if isinstance(sources, SkillImportError):
+        raise HTTPException(sources.status, sources.message)
+    result: Final = await import_skill_archive_with_source(sources, client, body.access_token)
+    if isinstance(result, SkillImportError):
+        raise HTTPException(result.status, result.message)
+    return result
 
 
 async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:

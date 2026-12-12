@@ -2252,3 +2252,75 @@ async def test_zip_replace_preserves_import_source_for_future_refresh(
     assert replaced.status_code == 200, replaced.text
     assert replaced.json()["import_source"]["url"] == "https://gitlab.local/team/skills"
     assert replaced.json()["import_source"]["skill"] == NAME
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "expected_first_url", "expected_second_url", "archive_prefix"),
+    (
+        (
+            "https://gitlab.local/team/sub/skills/-/tree/release/v2/skills/pdf-summarizer",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release%2Fv2",
+            "skills-release-v2/skills/pdf-summarizer/",
+        ),
+        (
+            "https://gitlab.local/team/sub/skills/-/blob/release/v2/skills/pdf-summarizer/SKILL.md",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release%2Fv2",
+            "skills-release-v2/skills/pdf-summarizer/",
+        ),
+        (
+            "https://gitlab.local/team/sub/skills/-/tree/release/v2",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release",
+            "https://gitlab.local/api/v4/projects/team%2Fsub%2Fskills/repository/archive.zip?sha=release%2Fv2",
+            "skills-release-v2/",
+        ),
+        (
+            "https://github.com/author/repo/tree/release/v2/skills/pdf-summarizer",
+            "https://codeload.github.com/author/repo/zip/release",
+            "https://codeload.github.com/author/repo/zip/release%2Fv2",
+            "repo-release-v2/skills/pdf-summarizer/",
+        ),
+        (
+            "https://github.com/author/repo/blob/release/v2/SKILL.md",
+            "https://codeload.github.com/author/repo/zip/release",
+            "https://codeload.github.com/author/repo/zip/release%2Fv2",
+            "repo-release-v2/",
+        ),
+    ),
+)
+async def test_import_resolves_slash_branch_refs_in_pasted_browser_urls(
+    hub: HubClient,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    expected_first_url: str,
+    expected_second_url: str,
+    archive_prefix: str,
+) -> None:
+    from litellm.litellm_core_utils import url_utils
+
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [
+            (url_utils.socket.AF_INET, url_utils.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
+        ],
+    )
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["gitlab.local"])
+    seen_urls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if str(request.url) == expected_second_url:
+            return httpx.Response(200, content=_zip(FILES, archive_prefix))
+        return httpx.Response(404, text="not found")
+
+    hub.upstream.side_effect = respond
+    imported: Final = await hub.client.post(f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": url})
+    assert imported.status_code == 200, imported.text
+    assert seen_urls == [expected_first_url, expected_second_url]
+    _stored_upload(hub)
+    downloaded: Final = await hub.client.get(f"{HUB}/{NAME}/archive", headers=_headers(PLAIN_KEY))
+    assert downloaded.status_code == 200
+    _assert_portable(downloaded)
