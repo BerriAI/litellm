@@ -13,6 +13,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs, LLMResponseTypes
@@ -263,12 +264,9 @@ class AzureContentSafetyTextModerationGuardrail(AzureGuardrailBase, CustomGuardr
             for choice in response.choices:
                 if not isinstance(choice, Choices):
                     continue
-                content = _message_content_to_text(choice.message.content)
-                if not content:
-                    continue
-                await self.async_make_request(
-                    text=content,
-                )
+                for text in (message_commentary(choice.message), _message_content_to_text(choice.message.content)):
+                    if text:
+                        await self.async_make_request(text=text)
         return response
 
     async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:

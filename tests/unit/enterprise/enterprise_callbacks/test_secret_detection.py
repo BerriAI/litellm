@@ -1510,3 +1510,25 @@ async def test_basic_secret_detection_embeddings_list():
         ],
         "model": "gpt-3.5-turbo",
     }
+
+
+@pytest.mark.asyncio
+async def test_pre_call_redacts_separated_commentary_and_clears_stale_citations() -> None:
+    guard: Final = _guardrail()
+    data: Final = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Safe answer",
+                "provider_specific_fields": {
+                    "commentary": f"key {AWS_KEY} end",
+                    "commentary_annotations": [{"start_index": 0}],
+                    "other": "keep",
+                },
+            }
+        ],
+        "metadata": {},
+    }
+    await guard.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion")
+    assert data["messages"][0]["content"] == "Safe answer"
+    assert data["messages"][0]["provider_specific_fields"] == {"commentary": "key [REDACTED] end", "other": "keep"}

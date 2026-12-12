@@ -124,7 +124,7 @@ def _opened(item: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 def _deltas(index: int, item: dict[str, JsonValue]) -> tuple[dict[str, JsonValue], ...]:
     match item["type"]:
-        case "message":
+        case "message" if item["content"]:
             text: Final = object_value(list_value(item["content"])[0])["text"]
             return (
                 {

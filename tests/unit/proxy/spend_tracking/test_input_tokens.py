@@ -7,12 +7,14 @@ import base64
 import io
 import json
 import wave
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 
 import litellm
+from litellm.completion_extras.litellm_responses_transformation.history import replay_fields
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
@@ -23,6 +25,75 @@ from litellm.proxy.spend_tracking.input_tokens import (
 from litellm.router import Router
 
 CL100K_MODEL: Final = "gpt-4"
+
+
+COMMENTARY_NOTE: Final = "Checking the request carefully. " * 100
+
+
+def commentary_request(model: str) -> Mapping[str, object]:
+    note: Final = COMMENTARY_NOTE
+    message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": note}}
+    output: Final = tuple(
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        for phase, text in (("commentary", note), ("final_answer", "Paris"))
+    )
+    return {
+        "model": model,
+        "messages": [
+            {
+                **message,
+                "provider_specific_fields": {
+                    "commentary": note,
+                    **replay_fields(output, message, completed=True, first_message_only=False),
+                },
+            },
+            {"role": "user", "content": "Continue"},
+        ],
+    }
+
+
+def commentary_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}-{mode}",
+                    "api_key": "unused",
+                    "base_model": "gpt-6.2-sol",
+                    "reasoning_effort": "none",
+                },
+                "model_info": {"mode": mode},
+            }
+            for name, mode in (("native", "chat"), ("bridge", "responses"), ("mixed", "chat"), ("mixed", "responses"))
+        ]
+    )
+
+
+def commentary_counted_once(model: str, answer: str) -> int:
+    return litellm.token_counter(
+        model=model,
+        messages=[
+            {"role": "assistant", "content": answer, "reasoning_content": COMMENTARY_NOTE},
+            {"role": "user", "content": "Continue"},
+        ],
+    )
+
+
+@pytest.mark.parametrize("answer", ["Paris", "Paris, edited by the client after the reply"])
+@pytest.mark.parametrize("group", ["native", "bridge", "mixed"])
+def test_a_saved_note_is_reserved_once_whether_or_not_its_replay_still_matches(group: str, answer: str) -> None:
+    sent: Final = commentary_request(group)
+    messages: Final = sent["messages"]
+    assert isinstance(messages, list)
+    request: Final = {**sent, "messages": [{**messages[0], "content": answer}, messages[1]]}
+    for model in models_counted_for(group, commentary_router(), None):
+        assert count_input_tokens_for_model(request, model) == commentary_counted_once(model, answer)
 
 
 @pytest.mark.asyncio
@@ -406,7 +477,9 @@ def test_gemini_function_declarations_are_counted() -> None:
 def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
 
@@ -417,11 +490,15 @@ def test_a_gemini_response_schema_is_counted(config_field: str, schema_field: st
     assert with_schema - without_schema == litellm.token_counter(model=GEMINI_MODEL, text=json.dumps(schema))
 
 
-@pytest.mark.parametrize(("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("first", "later"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_response_schema_under_a_later_config_name_is_counted(first: str, later: str) -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     question: Final = _user({"text": "Fill the form."})
     capped: Final = {"maxOutputTokens": 64}
@@ -445,7 +522,10 @@ async def test_a_large_gemini_response_schema_is_counted_without_blocking_the_ev
             for index in range(TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS // 50)
         },
     }
-    request_body: Final = {"contents": [_user({"text": "Fill the form."})], "generationConfig": {"responseSchema": schema}}
+    request_body: Final = {
+        "contents": [_user({"text": "Fill the form."})],
+        "generationConfig": {"responseSchema": schema},
+    }
 
     counting: Final = asyncio.create_task(
         count_input_tokens(request_body=request_body, raw_body=None, models=(GEMINI_MODEL,))
@@ -533,8 +613,14 @@ def test_a_gemini_body_for_an_alias_mixing_native_and_adapter_deployments_holds_
 @pytest.mark.parametrize(
     "part",
     [
-        pytest.param({"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}}, id="remote-pdf"),
-        pytest.param({"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}}, id="remote-image"),
+        pytest.param(
+            {"fileData": {"mimeType": "application/pdf", "fileUri": "https://files.example.invalid/a.pdf"}},
+            id="remote-pdf",
+        ),
+        pytest.param(
+            {"fileData": {"mimeType": "image/png", "fileUri": "https://files.example.invalid/cat.png"}},
+            id="remote-image",
+        ),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, id="remote-file-without-mime"),
         pytest.param({"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(60)}}, id="inline-audio"),
         pytest.param({"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}, id="inline-video"),
@@ -565,7 +651,9 @@ def test_a_gemini_body_an_openai_deployment_cannot_be_sent_is_left_unsized() -> 
 def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
     schema: Final = {
         "type": "OBJECT",
-        "properties": {f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)},
+        "properties": {
+            f"field_{index}": {"type": "STRING", "description": "A customer note. " * 5} for index in range(10)
+        },
     }
     contents: Final = [_user({"text": "Fill the form."})]
     capped: Final = {"maxOutputTokens": 64, "responseMimeType": "application/json"}
@@ -585,7 +673,9 @@ def test_a_gemini_response_schema_for_an_openai_deployment_is_counted() -> None:
 def test_inline_gemini_audio_counts_by_its_duration() -> None:
     question: Final = {"text": "Transcribe this."}
     text_only: Final = _gemini_tokens(_user(question))
-    two_seconds: Final = _gemini_tokens(_user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}}))
+    two_seconds: Final = _gemini_tokens(
+        _user(question, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(2)}})
+    )
     four_seconds: Final = _gemini_tokens(
         _user(question, {"inline_data": {"mime_type": "audio/wav", "data": _wav_base64(4)}})
     )
@@ -599,7 +689,10 @@ def test_inline_gemini_audio_counts_by_its_duration() -> None:
     "fields",
     [
         pytest.param(
-            {"text": "Check the weather first. " * 20, "functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+            {
+                "text": "Check the weather first. " * 20,
+                "functionCall": {"name": "get_weather", "args": {"city": "Paris"}},
+            },
             id="text-beside-a-function-call",
         ),
         pytest.param(
@@ -659,7 +752,13 @@ _PNG_PIXEL: Final = base64.b64encode(
         pytest.param({"file_data": {"mime_type": "video/mp4", "file_uri": "gs://b/clip.mp4"}}, {}, id="file-video"),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, {}, id="file-without-mime"),
         pytest.param(
-            {"functionResponse": {"name": "snap", "response": {}, "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}]}},
+            {
+                "functionResponse": {
+                    "name": "snap",
+                    "response": {},
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_PIXEL}}],
+                }
+            },
             {},
             id="image-in-function-response",
         ),

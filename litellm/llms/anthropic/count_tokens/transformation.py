@@ -25,6 +25,7 @@ from litellm._internal_context import unsent_transform
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION, DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
+from litellm.litellm_core_utils.prompt_templates.common_utils import messages_with_commentary_in_content
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_blocks,
     split_leading_system_run,
@@ -338,8 +339,10 @@ def _translated_chat_request(
     chat_tools: Final = [dict(chat_tool) for chat_tool in chain.from_iterable(map(_chat_tools_for, tools))]
     openai_params: Final = {name: value for name, value in chat_params.items() if name != "drop_params"}
     mapped_params: Final = {**openai_params, **({"tools": chat_tools} if chat_tools else {})}
-    chat_messages: Final = cast(  # cast-ok: chat-shaped request messages, read the way chat inference reads them
-        _ChatMessages, copy.deepcopy([*_system_messages(system), *messages])
+    chat_messages: Final = messages_with_commentary_in_content(
+        cast(  # cast-ok: chat-shaped request messages, read the way chat inference reads them
+            _ChatMessages, copy.deepcopy([*_system_messages(system), *messages])
+        )
     )
     return translator.transform_request(
         model=model,

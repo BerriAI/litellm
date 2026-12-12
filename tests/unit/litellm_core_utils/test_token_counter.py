@@ -2462,6 +2462,23 @@ def test_token_counter_counts_chat_compaction_blocks_like_their_summary_text():
     assert token_counter(model=model, messages=replayed) == token_counter(model=model, messages=as_text)
 
 
+@pytest.mark.parametrize("commentary", ["Checking the weather.", "", None, 42, ["not text"]])
+def test_output_token_counter_counts_separated_commentary(commentary: object) -> None:
+    replayed: Final[list[AllMessageValues]] = [
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": commentary}},
+    ]
+    as_text: Final[list[AllMessageValues]] = [
+        {
+            "role": "assistant",
+            "content": "Paris",
+            "reasoning_content": commentary if isinstance(commentary, str) else None,
+        },
+    ]
+    assert token_counter_new(model="gpt-5.6", messages=replayed, count_response_tokens=True) == token_counter_new(
+        model="gpt-5.6", messages=as_text, count_response_tokens=True
+    )
+
+
 class _BosEncoder:
     def encode_batch_fast(self, texts: list[str]) -> list[list[int]]:
         return [[0] * (len(text.split()) + 1) for text in texts]
@@ -4584,6 +4601,24 @@ def test_custom_tokenizer_counts_are_not_memoized():
 
     assert counts == (len(_MEMOIZED_TEXT), len(_MEMOIZED_TEXT))
     assert encoder.calls == 2
+
+
+@pytest.mark.parametrize("count_response_tokens", [False, True])
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "vertex_ai/claude-sonnet-5-5", "ollama/llama3"])
+def test_a_saved_note_counts_once_on_a_route_that_sends_it_inside_the_content(
+    model: str, count_response_tokens: bool
+) -> None:
+    replayed: Final[list[AllMessageValues]] = [
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking the weather."}},
+        {"role": "user", "content": "Continue."},
+    ]
+    counted_once: Final[list[AllMessageValues]] = [
+        {"role": "assistant", "content": "Paris", "reasoning_content": "Checking the weather."},
+        {"role": "user", "content": "Continue."},
+    ]
+    assert token_counter_new(
+        model=model, messages=replayed, count_response_tokens=count_response_tokens
+    ) == token_counter_new(model=model, messages=counted_once, count_response_tokens=count_response_tokens)
 
 
 def test_token_counter_with_input_audio_content_block():

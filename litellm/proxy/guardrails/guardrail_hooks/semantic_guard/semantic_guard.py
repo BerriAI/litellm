@@ -17,6 +17,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import attribute_items, attribute_or_none, require_attributes
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.route_loader import (
     SemanticGuardRouteLoader,
 )
@@ -222,6 +223,8 @@ def _extract_response_text(response: object) -> str:
     for choice in attribute_items(response, "choices"):
         message = attribute_or_none(choice, "message")
         if message:
+            if commentary := message_commentary(message):
+                text_parts.append(commentary)
             text = _content_to_text(require_attributes(message, _MessageContent, "content").content)
             if text:
                 text_parts.append(text)

@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.token_counter import (
     reads_pdf_pages,
     unresolved_tokenizer_model,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     billable_input_since_newest_compaction,
     holds_compaction_summary,
@@ -108,7 +109,9 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    counted_raw_body: Final = (
+        None if holds_compaction_summary(request_body.get("input")) or has_commentary(request_body) else raw_body
+    )
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -202,6 +205,10 @@ def models_counted_for(model: str, llm_router: Router | None, team_id: str | Non
     written."""
     deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
     return tuple(dict.fromkeys(_counted_name(model, deployment) for deployment in deployments)) or (model,)
+
+
+def has_commentary(request: Mapping[str, object]) -> bool:
+    return any(message_commentary(message) for message in _as_list(request.get("messages")))
 
 
 def models_served_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:

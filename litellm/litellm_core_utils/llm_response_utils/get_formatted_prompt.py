@@ -1,5 +1,7 @@
 from typing import Literal
 
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
+
 
 def get_formatted_prompt(
     data: dict,
@@ -21,6 +23,7 @@ def get_formatted_prompt(
     prompt = ""
     if call_type == "acompletion" or call_type == "completion":
         for message in data["messages"]:
+            prompt += message_commentary(message) or ""
             if message.get("content", None) is not None:
                 content = message.get("content")
                 if isinstance(content, str):

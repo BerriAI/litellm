@@ -760,6 +760,28 @@ async def test_reservation_counts_a_pdf_with_the_deployment_behind_a_gpt_named_g
     assert counts["gpt-4o"] > count_input_tokens_for_model(request_body=request_body, model="gpt-4o")
 
 
+@pytest.mark.asyncio
+async def test_reservation_counts_a_saved_note_once_for_every_group_sharing_a_tokenizer() -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import (
+        commentary_counted_once,
+        commentary_request,
+        commentary_router,
+    )
+
+    router: Final = commentary_router()
+    counts: Final = {
+        model: await count_request_input_tokens(
+            request_body=dict(commentary_request(model)),
+            route="/chat/completions",
+            llm_router=router,
+            team_id=None,
+        )
+        for model in ("native", "bridge", "mixed")
+    }
+    expected: Final = commentary_counted_once("openai/gpt-6.2-sol", "Paris")
+    assert counts == {model: {model: expected} for model in ("native", "bridge", "mixed")}
+
+
 _MULTILINGUAL_MESSAGES: Final = [{"role": "user", "content": "日本語のテキストとहिन्दी पाठ और русский текст. " * 20}]
 
 

@@ -15,6 +15,7 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import COMMENTARY_FIELDS
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
@@ -263,6 +264,59 @@ def with_web_search_call_arguments(item: object, arguments: str) -> object:
 def choice_payload(choice: object) -> object | None:
     delta: Final = stream_item_field(choice, "delta")
     return delta if delta is not None else stream_item_field(choice, "message")
+
+
+def message_commentary(message: object) -> str | None:
+    fields: Final = stream_item_field(message, "provider_specific_fields")
+    commentary: Final = stream_item_field(fields, "commentary")
+    return commentary if isinstance(commentary, str) and commentary else None
+
+
+def content_is_commentary(chunk: object) -> bool:
+    return stream_item_field(stream_item_field(chunk, "provider_specific_fields"), "phase") == "commentary"
+
+
+def message_text_fields(message: object) -> tuple[tuple[Literal["content", "commentary"], str], ...]:
+    fields: Final[tuple[tuple[Literal["content", "commentary"], object], ...]] = (
+        ("commentary", message_commentary(message)),
+        ("content", stream_item_field(message, "content")),
+    )
+    return tuple((field, text) for field, text in fields if isinstance(text, str) and text)
+
+
+def write_message_commentary(message: object, text: str) -> None:
+    fields: Final = stream_item_field(message, "provider_specific_fields")
+    if message_commentary(message) != text and isinstance(fields, dict):
+        fields["commentary"] = text
+        fields.pop("commentary_annotations", None)
+
+
+def message_with_commentary(message: Mapping[str, object], text: str) -> Mapping[str, object]:
+    if message_commentary(message) == text:
+        return message
+    fields: Final = _mapping_or_none(message.get("provider_specific_fields")) or {}
+    kept: Final = {key: value for key, value in fields.items() if key != "commentary_annotations"}
+    return {**message, "provider_specific_fields": {**kept, "commentary": text}}
+
+
+def _commentary_rows(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
+    note: Final = message_commentary(message)
+    if note is None:
+        return (message,)
+    fields: Final = _mapping_or_none(_row_field(message, "provider_specific_fields")) or {}
+    note_row: Final = {"role": _row_field(message, "role"), "content": note}
+    answer_row: Final = {
+        **message,
+        "provider_specific_fields": {key: value for key, value in fields.items() if key not in COMMENTARY_FIELDS},
+    }
+    return (
+        cast("AllMessageValues", note_row),  # cast-ok: the note as its own row in its message's role
+        cast("AllMessageValues", answer_row),  # cast-ok: the same row without its note
+    )
+
+
+def messages_with_commentary_rows(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(chain.from_iterable(map(_commentary_rows, messages)))
 
 
 def choice_refusal(choice: object) -> str | None:

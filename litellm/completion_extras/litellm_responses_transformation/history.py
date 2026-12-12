@@ -2,7 +2,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain, pairwise
+from itertools import accumulate, pairwise
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
@@ -21,6 +21,7 @@ class _Frozen(BaseModel):
 class _OutputText(_Frozen):
     type: Literal["output_text"]
     text: str
+    annotations: tuple[Mapping[str, object], ...] = ()
 
 
 class _OutputMessage(_Frozen):
@@ -103,6 +104,7 @@ class _Reasoning(_Frozen):
 
 
 class _ProviderFields(_Frozen):
+    commentary: str | None = None
     phase: Phase | None = None
     tool_search_items: tuple[Mapping[str, object], ...] | None = None
     openai_responses_replay: object = None
@@ -139,6 +141,7 @@ _PHASE: Final[TypeAdapter[Phase]] = TypeAdapter(Phase)
 
 
 class _RetainedFields(_PhaseFields):
+    commentary: str | None = None
     openai_responses_replay: object = None
 
 
@@ -213,10 +216,58 @@ def retained_replay_fields(provider_specific_fields: object) -> Mapping[str, obj
     return retained.model_dump(exclude_none=True) or None
 
 
+def _answers(messages: Sequence[_OutputItem | None]) -> tuple[_OutputMessage, ...]:
+    return tuple(
+        item
+        for item in messages
+        if isinstance(item, _OutputMessage) and item.phase != "commentary" and any(part.text for part in item.content)
+    )
+
+
 def output_message_text(output_items: Sequence[object], *, first_message_only: bool) -> str:
     parsed: Final = map(_parsed_output_item, output_items)
     messages: Final = tuple(item for item in parsed if isinstance(item, _OutputMessage))
-    return "".join(_texts(messages[:1] if first_message_only else messages))
+    answers: Final = _answers(messages)
+    if first_message_only and answers:
+        return "".join(_texts(answers[:1]))
+    visible: Final = tuple(item for item in messages if any(part.text for part in item.content))
+    kept: Final = tuple(item for item in visible if not answers or item.phase != "commentary")
+    return "".join(
+        ("\n\n" if index and item.phase == "commentary" else "") + "".join(part.text for part in item.content)
+        for index, item in enumerate(kept)
+    )
+
+
+def output_commentary(output_items: Sequence[object]) -> str:
+    parsed: Final = tuple(map(_parsed_output_item, output_items))
+    messages: Final = tuple(item for item in parsed if isinstance(item, _OutputMessage))
+    if not _answers(messages):
+        return ""
+    notes: Final = ("".join(part.text for part in item.content) for item in messages if item.phase == "commentary")
+    return "\n\n".join(filter(None, notes))
+
+
+def output_commentary_annotations(output_items: Sequence[object]) -> tuple[Mapping[str, object], ...]:
+    parsed: Final = map(_parsed_output_item, output_items)
+    notes: Final = tuple(
+        item
+        for item in parsed
+        if isinstance(item, _OutputMessage) and item.phase == "commentary" and any(part.text for part in item.content)
+    )
+    starts: Final = accumulate((sum(len(part.text) for part in item.content) + 2 for item in notes), initial=0)
+    return tuple(_commentary_annotations_at_offsets(notes, starts))
+
+
+def _commentary_annotations_at_offsets(
+    notes: Sequence[_OutputMessage], starts: Iterator[int]
+) -> Iterator[Mapping[str, object]]:
+    for item, start in zip(notes, starts):
+        for part, offset in zip(item.content, accumulate((len(part.text) for part in item.content), initial=start)):
+            for annotation in part.annotations:
+                yield {
+                    key: value + offset if key in ("start_index", "end_index") and isinstance(value, int) else value
+                    for key, value in annotation.items()
+                }
 
 
 def _tool_search_entries(message: _ChatMessage) -> tuple[Mapping[str, object], ...]:
@@ -236,6 +287,7 @@ def _checksum(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedE
         ],
         "tool_search_items": list((fields.tool_search_items if fields else None) or ()),
         "phase": message.phase or (fields.phase if fields else None),
+        **({"commentary": fields.commentary} if fields and fields.commentary is not None else {}),
         "items": [entry.model_dump(mode="json", exclude_none=True) for entry in entries],
     }
     encoded: Final = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -272,7 +324,9 @@ def _matches(items: Sequence[_OutputItem], message: _ChatMessage) -> bool:
     tool_calls: Final = message.tool_calls or ()
     searches: Final = sum(1 for item in items if isinstance(item, _OutputToolSearch))
     return (
-        "".join(_texts(items)) == (message.content or "")
+        output_message_text(items, first_message_only=False) == (message.content or "")
+        and output_commentary(items)
+        == ((message.provider_specific_fields.commentary or "") if message.provider_specific_fields else "")
         and reasoning_ids == tuple(item.id for item in message.reasoning_items or ())
         and len(calls) == len(tool_calls)
         and all(chat.id in (call.call_id, call.id) for call, chat in zip(calls, tool_calls))
@@ -286,7 +340,13 @@ def _content_phase(
     messages: Final = tuple(item for raw, item in zip(output_items, parsed) if _is_message(raw))
     if not messages:
         return None
-    content_message: Final = messages[0] if first_message_only else messages[-1]
+    answers: Final = _answers(messages)
+    kept: Final = (
+        tuple(item for item in messages if not isinstance(item, _OutputMessage) or item.phase != "commentary")
+        if answers
+        else messages
+    )
+    content_message: Final = answers[0] if first_message_only and answers else kept[-1]
     return content_message.phase if isinstance(content_message, _OutputMessage) else None
 
 
@@ -323,31 +383,63 @@ def _stored_replay(message: _ChatMessage) -> _Replay | None:
         return None
 
 
-def _message_texts(entries: Sequence[_MessageEntry], content: str) -> tuple[tuple[str, ...], ...]:
-    lengths: Final = tuple(chain.from_iterable(entry.parts for entry in entries))
-    bounds: Final = tuple(accumulate(lengths, initial=0))
-    parts: Final = tuple(content[start:end] for start, end in pairwise(bounds))
-    groups: Final = tuple(accumulate((len(entry.parts) for entry in entries), initial=0))
-    return tuple(parts[start:end] for start, end in pairwise(groups))
+def _message_segments(entries: Sequence[_MessageEntry], content: str) -> tuple[str, ...]:
+    lengths: Final = tuple(sum(entry.parts) for entry in entries)
+    raw_bounds: Final = tuple(accumulate(lengths, initial=0))
+    if raw_bounds[-1] == len(content):
+        return tuple(content[start:end] for start, end in pairwise(raw_bounds))
+    separators: Final = tuple(
+        2 if start and length and entry.phase == "commentary" else 0
+        for start, length, entry in zip(raw_bounds, lengths, entries)
+    )
+    widths: Final = (
+        separators
+        if raw_bounds[-1] + sum(separators) == len(content)
+        else tuple(2 if index and entry.phase == "commentary" else 0 for index, entry in enumerate(entries))
+    )
+    bounds: Final = tuple(accumulate((length + width for length, width in zip(lengths, widths)), initial=0))
+    if bounds[-1] != len(content):
+        return ()
+    return tuple(content[start:end] for start, end in pairwise(bounds))
+
+
+def _replay_message_texts(entries: Sequence[_MessageEntry], message: _ChatMessage) -> tuple[tuple[str, ...], ...]:
+    commentary: Final = message.provider_specific_fields.commentary if message.provider_specific_fields else None
+    visible: Final = tuple(entry for entry in entries if commentary is None or entry.phase != "commentary")
+    notes: Final = tuple(entry for entry in entries if entry.phase == "commentary")
+    content_segments: Final = _message_segments(visible, message.content or "")
+    note_segments: Final = _message_segments(notes, commentary) if commentary is not None else ()
+    if len(content_segments) != len(visible) or (commentary is not None and len(note_segments) != len(notes)):
+        return ()
+    content_iter: Final = iter(content_segments)
+    note_iter: Final = iter(note_segments)
+    return tuple(
+        _entry_texts(entry, next(note_iter if commentary is not None and entry.phase == "commentary" else content_iter))
+        for entry in entries
+    )
+
+
+def _entry_texts(entry: _MessageEntry, segment: str) -> tuple[str, ...]:
+    bounds: Final = accumulate(entry.parts, initial=len(segment) - sum(entry.parts))
+    return tuple(segment[start:end] for start, end in pairwise(bounds))
 
 
 class _StoredReplay(_Frozen):
+    commentary: str | None = None
     openai_responses_replay: _Replay
 
 
 def phased_message_texts(provider_specific_fields: object, content: str) -> tuple[tuple[str, Phase | None], ...]:
     try:
-        replay: Final = _StoredReplay.model_validate(provider_specific_fields).openai_responses_replay
+        stored: Final = _StoredReplay.model_validate(provider_specific_fields)
     except ValidationError:
         return ()
-    entries: Final = tuple(entry for entry in replay.items if isinstance(entry, _MessageEntry))
-    if sum(chain.from_iterable(entry.parts for entry in entries)) != len(content):
+    entries: Final = tuple(entry for entry in stored.openai_responses_replay.items if isinstance(entry, _MessageEntry))
+    visible: Final = tuple(entry for entry in entries if stored.commentary is None or entry.phase != "commentary")
+    if all(entry.phase is None for entry in visible):
         return ()
-    if all(entry.phase is None for entry in entries):
-        return ()
-    return tuple(
-        ("".join(texts), entry.phase) for texts, entry in zip(_message_texts(entries, content), entries, strict=True)
-    )
+    segments: Final = _message_segments(visible, content)
+    return tuple((segment, entry.phase) for segment, entry in zip(segments, visible))
 
 
 def _message_item(texts: Sequence[str], phase: Phase | None) -> Mapping[str, object]:
@@ -407,7 +499,7 @@ def _input_item(resolved: _Resolved, position: int, entry: _MessageEntry | _Inde
             return dict(resolved.tool_searches[entry.index])
 
 
-def _fits(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> bool:
+def _indices_fit(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry]) -> bool:
     tool_calls: Final = len(message.tool_calls or ())
     tool_searches: Final = len(_tool_search_entries(message))
     sizes: Final = MappingProxyType(
@@ -419,9 +511,8 @@ def _fits(message: _ChatMessage, entries: Sequence[_MessageEntry | _IndexedEntry
             "tool_search_output": tool_searches,
         }
     )
-    parts: Final = chain.from_iterable(entry.parts for entry in entries if isinstance(entry, _MessageEntry))
     indexed: Final = (entry for entry in entries if isinstance(entry, _IndexedEntry))
-    return sum(parts) == len(message.content or "") and all(entry.index < sizes[entry.type] for entry in indexed)
+    return all(entry.index < sizes[entry.type] for entry in indexed)
 
 
 def _resolve(
@@ -432,7 +523,9 @@ def _resolve(
         return None
     messages: Final = tuple(entry for entry in entries if isinstance(entry, _MessageEntry))
     calls: Final = tuple(entry for entry in indexed if entry.type in ("function_call", "custom_tool_call"))
-    texts: Final = _message_texts(messages, message.content or "")
+    texts: Final = _replay_message_texts(messages, message)
+    if len(texts) != len(messages):
+        return None
     positions: Final = tuple(position for position, entry in enumerate(entries) if isinstance(entry, _MessageEntry))
     resolved: Final = _Resolved(
         message=message,
@@ -451,6 +544,6 @@ def replay_items(message: object, *, replay_tool_search: bool) -> ReplayedTurn |
     stored: Final = _stored_replay(chat) if chat is not None and chat.role == "assistant" else None
     if chat is None or stored is None or stored.checksum != _checksum(chat, stored.items):
         return None
-    if not _fits(chat, stored.items):
+    if not _indices_fit(chat, stored.items):
         return None
     return _resolve(chat, stored.items, replay_tool_search)

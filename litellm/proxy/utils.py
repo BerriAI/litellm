@@ -32,7 +32,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
+from functools import cache, partial, reduce
 from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
@@ -245,6 +245,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
+    served_stream_output_commentary,
     served_stream_output_texts,
 )
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
@@ -826,6 +827,42 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
     logging_obj: Final = request_data.get("litellm_logging_obj")
     if isinstance(logging_obj, Logging):
         logging_obj.drops_stream_token_ids = True
+
+
+def _banned_keywords_type() -> tuple[type[CustomLogger], ...]:
+    try:
+        from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+    except ImportError:
+        return ()
+    return (ENTERPRISE_BannedKeywords,)
+
+
+def _llm_guard_type() -> tuple[type[CustomLogger], ...]:
+    try:
+        from litellm_enterprise.enterprise_callbacks.llm_guard import (
+            _ENTERPRISE_LLMGuard,  # pyright: ignore[reportPrivateUsage]  # the enterprise package exports only this name
+        )
+    except ImportError:
+        return ()
+    return (_ENTERPRISE_LLMGuard,)
+
+
+@cache
+def _stream_text_scanner_types() -> tuple[type[CustomLogger], ...]:
+    return (CustomGuardrail, *_banned_keywords_type(), *_llm_guard_type())
+
+
+def _scans_stream_text(callback: CustomLogger) -> bool:
+    return isinstance(callback, _stream_text_scanner_types())
+
+
+def _guardrail_stream_text(callback: CustomLogger, response: object, response_str: str) -> str:
+    from litellm.llms.base_llm.guardrail_translation.utils import choice_payload, message_commentary
+
+    if not _scans_stream_text(callback) or not isinstance(response, (ModelResponse, ModelResponseStream)):
+        return response_str
+    notes: Final = (note for choice in response.choices if (note := message_commentary(choice_payload(choice))))
+    return "\n\n".join((*notes, response_str)) if response_str else "\n\n".join(notes)
 
 
 def _drop_token_ids_ahead_of_chunk_check(
@@ -6095,12 +6132,12 @@ class ProxyLogging:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
-                        if not response_str:
+                        if not (scanned_text := _guardrail_stream_text(_callback, response, response_str)):
                             continue
                         callback_response = await self._invoke_streaming_chunk_callback(
                             callback=_callback,
                             user_api_key_dict=user_api_key_dict,
-                            response_text=(str_so_far or "") + response_str,
+                            response_text=(str_so_far or "") + scanned_text,
                             data=data,
                         )
                         if callback_response is not None:
@@ -6561,7 +6598,9 @@ class ProxyLogging:
         if not isinstance(logging_obj, Logging):
             return
         texts: Final = await offload_token_count(served_stream_output_texts)(served_chunks)
-        record_served_output_texts(logging_obj.model_call_details, texts)
+        record_served_output_texts(
+            logging_obj.model_call_details, texts, served_stream_output_commentary(served_chunks)
+        )
 
     @staticmethod
     async def _log_served_stream(

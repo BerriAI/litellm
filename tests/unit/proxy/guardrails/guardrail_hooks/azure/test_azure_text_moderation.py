@@ -864,3 +864,42 @@ async def test_guardrail_loaded_with_stored_api_version_calls_azure_at(stored_ap
     assert mock_post.call_args.kwargs["url"] == (
         f"https://example.cognitiveservices.azure.com/contentsafety/text:analyze?api-version={expected_api_version}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_azure_blocks_separated_commentary_through_native_hooks(stream: bool) -> None:
+    guardrail: Final = AzureContentSafetyTextModerationGuardrail(
+        guardrail_name="azure",
+        api_key="test",
+        api_base="https://azure-safety.example",
+        event_hook="post_call",
+        default_on=True,
+    )
+    moderation: Final = _moderation_http_response(6)
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(lambda _request: moderation))
+    guardrail.async_handler = handler
+    fields: Final = {"commentary": "note secret"}
+    try:
+        if stream:
+            with patch("litellm.callbacks", [guardrail]):
+                with pytest.raises(HTTPException):
+                    await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+                        data={},
+                        user_api_key_dict=UserAPIKeyAuth(),
+                        response=ModelResponseStream(
+                            choices=[StreamingChoices(delta=Delta(content=None, provider_specific_fields=fields))]
+                        ),
+                    )
+        else:
+            with pytest.raises(HTTPException):
+                await guardrail.async_post_call_success_hook(
+                    data={},
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response=ModelResponse(
+                        choices=[Choices(message=Message(content="Safe answer", provider_specific_fields=fields))]
+                    ),
+                )
+        assert json.loads(moderation.request.content)["text"] == "note secret"
+    finally:
+        await handler.close()

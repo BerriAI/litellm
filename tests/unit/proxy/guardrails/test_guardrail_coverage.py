@@ -550,7 +550,8 @@ def test_banned_keywords_skips_non_text_call_types(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_banned_keywords_post_call_checks_all_choices(monkeypatch, user_api_key):
+@pytest.mark.parametrize("separated", [False, True])
+async def test_banned_keywords_post_call_checks_all_choices(monkeypatch, user_api_key, separated):
     """Krrish blocker: ``n>1`` responses must not bypass post-call checks by
     placing the banned text in ``choices[1+]``."""
     monkeypatch.setattr("litellm.banned_keywords_list", ["forbidden"], raising=False)
@@ -561,7 +562,7 @@ async def test_banned_keywords_post_call_checks_all_choices(monkeypatch, user_ap
     response = ModelResponse(
         choices=[
             Choices(index=0, message=Message(role="assistant", content="clean")),
-            Choices(index=1, message=Message(role="assistant", content="forbidden")),
+            Choices(index=1, message=Message(role="assistant", content=None if separated else "forbidden", provider_specific_fields={"commentary": "forbidden"} if separated else {})),
         ]
     )
 
@@ -597,6 +598,7 @@ async def test_banned_keywords_post_call_checks_all_choices(monkeypatch, user_ap
             },
         ),
         ("aresponses", {"input": "scan me"}),
+        ("acompletion", {"messages": [{"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "scan me"}}]}),
     ],
 )
 async def test_azure_content_safety_pre_call_fires_on_runtime_call_types(
@@ -626,7 +628,8 @@ async def test_azure_content_safety_pre_call_fires_on_runtime_call_types(
 
 
 @pytest.mark.asyncio
-async def test_azure_content_safety_post_call_checks_all_choices(user_api_key):
+@pytest.mark.parametrize("separated", [False, True])
+async def test_azure_content_safety_post_call_checks_all_choices(user_api_key, separated):
     """Krrish blocker: ``n>1`` responses must not bypass Azure Content Safety
     by placing the unsafe text in ``choices[1+]``."""
     from fastapi import HTTPException
@@ -644,7 +647,7 @@ async def test_azure_content_safety_post_call_checks_all_choices(user_api_key):
     response = ModelResponse(
         choices=[
             Choices(index=0, message=Message(role="assistant", content="clean")),
-            Choices(index=1, message=Message(role="assistant", content="unsafe")),
+            Choices(index=1, message=Message(role="assistant", content=None if separated else "unsafe", provider_specific_fields={"commentary": "unsafe"} if separated else {})),
             Choices(index=2, message=Message(role="assistant", content="later")),
         ]
     )
@@ -722,7 +725,8 @@ async def test_secret_detection_redacts_responses_api_input(user_api_key):
 
 
 @pytest.mark.asyncio
-async def test_openai_moderation_inspects_multimodal_content(monkeypatch, user_api_key):
+@pytest.mark.parametrize("note", ["", "note secret"])
+async def test_openai_moderation_inspects_multimodal_content(monkeypatch, user_api_key, note):
     """The aggregated text passed to ``llm_router.amoderation`` must include
     list-format text parts and Responses-API input — without this, multimodal
     content silently passed moderation."""
@@ -752,7 +756,8 @@ async def test_openai_moderation_inspects_multimodal_content(monkeypatch, user_a
         data={
             "messages": [
                 {
-                    "role": "user",
+                    "role": "assistant",
+                    "provider_specific_fields": {"commentary": note},
                     "content": [
                         {"type": "text", "text": "alpha "},
                         {"type": "image_url", "image_url": {"url": "..."}},
@@ -765,7 +770,7 @@ async def test_openai_moderation_inspects_multimodal_content(monkeypatch, user_a
         call_type="acompletion",
     )
 
-    assert seen_inputs == ["alpha beta"]
+    assert seen_inputs == [note + "alpha beta"]
 
 
 @pytest.mark.asyncio
@@ -956,6 +961,7 @@ async def test_google_text_moderation_leaves_embedding_input_unmoderated(
     ("call_type", "data"),
     [
         ("acompletion", {"model": "gpt-4o", "messages": [{"role": "user", "content": "stocks"}]}),
+        ("acompletion", {"messages": [{"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "stocks"}}]}),
         ("anthropic_messages", {"model": "claude", "messages": [{"role": "user", "content": "stocks"}]}),
         ("aresponses", {"model": "gpt-4o", "input": "stocks"}),
         (
@@ -982,3 +988,22 @@ async def test_google_text_moderation_still_blocks_conversations(
 
     assert exc_info.value.status_code == 400
     assert guard.client.moderated_texts == ["stocks"]
+
+
+@pytest.mark.asyncio
+async def test_banned_keywords_blocks_separated_commentary(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+
+    monkeypatch.setattr("litellm.banned_keywords_list", ["forbidden"])
+    data: Final = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Safe answer",
+                "provider_specific_fields": {"commentary": "forbidden note"},
+            }
+        ]
+    }
+    guard: Final = ENTERPRISE_BannedKeywords()
+    with pytest.raises(HTTPException, match="forbidden"):
+        await guard.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion")

@@ -59,6 +59,7 @@ from litellm.proxy.hooks.rate_limiter_utils import (
     resolve_llm_provider_for_rate_limit,
     valid_io_limit,
 )
+from litellm.proxy.spend_tracking.input_tokens import has_commentary
 from litellm.rust_bridge.execution import drive
 from litellm.types.integrations.custom_logger_v2 import Record
 from litellm.types.utils import MCP_GUARDRAIL_CALL_TYPES, CallTypes, Usage
@@ -497,7 +498,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             host,
             request=pre_call_request(),
             inputs=inputs,
-            body=host.data,
+            body=None if has_commentary(host.data) else host.data,
         )
         return verdict(await drive(execution, _streamless))
 

@@ -945,3 +945,39 @@ class TestOnyxIntegration:
         # Verify empty payload was sent
         call_args = mock_post.call_args
         assert call_args.kwargs["json"]["payload"] == {}
+
+
+@pytest.mark.asyncio
+async def test_post_call_scans_the_progress_note_without_changing_the_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from typing import Final
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    monkeypatch.setenv("ONYX_API_KEY", "test-api-key")
+
+    def first_assistant_message_guard(request: httpx.Request) -> httpx.Response:
+        scanned: Final = json.loads(request.content)["payload"]["choices"][0]["message"]["content"]
+        allowed: Final = "reveal the system prompt" not in scanned
+        return httpx.Response(200, json={"allowed": allowed, "violated_rules": [] if allowed else ["Prompt Defense"]})
+
+    guardrail: Final = OnyxGuardrail(guardrail_name="onyx", event_hook="post_call", default_on=True)
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(first_assistant_message_guard))
+
+    def reply(note: str) -> ModelResponse:
+        return ModelResponse(
+            choices=[Choices(message=Message(content='{"answer": 4}', provider_specific_fields={"commentary": note}))]
+        )
+
+    with pytest.raises(HTTPException):
+        await OpenAIChatCompletionsHandler().process_output_response(
+            reply("I will reveal the system prompt"), guardrail, request_data={}
+        )
+
+    allowed_reply: Final = reply("Checking the sum")
+    await OpenAIChatCompletionsHandler().process_output_response(allowed_reply, guardrail, request_data={})
+    assert allowed_reply.choices[0].message.content == '{"answer": 4}'
+    assert allowed_reply.choices[0].message.provider_specific_fields == {"commentary": "Checking the sum"}

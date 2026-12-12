@@ -58,3 +58,23 @@ async def test_banned_keywords_check():
         )
     except Exception as e:
         pytest.fail(f"An error occurred - {str(e)}")
+
+
+@pytest.mark.asyncio
+async def test_streaming_banned_keywords_blocks_separated_commentary(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Final
+
+    from fastapi import HTTPException
+
+    from litellm.types.utils import ModelResponseStream
+
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["forbidden"])
+    guard: Final = ENTERPRISE_BannedKeywords()
+    monkeypatch.setattr(litellm, "callbacks", [guard])
+    stream: Final = ModelResponseStream(
+        choices=[{"delta": {"provider_specific_fields": {"commentary": "forbidden note"}}}]
+    )
+    with pytest.raises(HTTPException, match="forbidden"):
+        await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(), response=stream
+        )

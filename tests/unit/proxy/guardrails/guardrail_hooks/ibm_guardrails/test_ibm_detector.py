@@ -122,3 +122,35 @@ async def test_orchestrator_detection_blocks_the_request_and_names_the_detector(
         )
 
     assert "- HAP (detector: hap-detector, score: 0.970)\n  Text: 'hello'" in str(blocked.value)
+
+
+@pytest.mark.asyncio
+async def test_detector_blocks_sensitive_separated_commentary(respx_mock: respx.MockRouter) -> None:
+    from typing import Final
+
+    from litellm.types.utils import ModelResponse
+
+    guardrail: Final = IBMGuardrailDetector(
+        guardrail_name="ibm",
+        auth_token="test",
+        base_url=_BASE_URL,
+        detector_id="hap",
+        is_detector_server=True,
+        event_hook="post_call",
+        default_on=True,
+    )
+    route: Final = respx_mock.post(_DETECTOR_SERVER_URL).respond(json=[[_HAP_DETECTION], []])
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "Safe answer",
+                    "provider_specific_fields": {"commentary": "note secret"},
+                }
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="IBM Guardrail Detector failed"):
+        await guardrail.async_post_call_success_hook(data={}, user_api_key_dict=UserAPIKeyAuth(), response=response)
+    assert json.loads(route.calls.last.request.content)["contents"] == ["note secret", "Safe answer"]

@@ -27,6 +27,7 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     write_anthropic_server_tool_call_arguments,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, write_message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -395,6 +396,8 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
                 if isinstance(text, str) and text:
                     pending.append((text, functools.partial(write_field, choice, "text")))
                 continue
+            if commentary := message_commentary(message):
+                pending.append((commentary, functools.partial(write_message_commentary, message)))
             content = getattr(message, "content", None)
             if isinstance(content, str) and content:
                 pending.append((content, functools.partial(setattr, message, "content")))
@@ -548,6 +551,10 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
             return
         if delta is None:
             return
+
+        if commentary := message_commentary(delta):
+            restored: Final = await self._rehydrate((commentary,), session_id)
+            write_message_commentary(delta, restored[0])
 
         await self._restore_content_window(delta, (index, None), carries, session_id, is_final)
 

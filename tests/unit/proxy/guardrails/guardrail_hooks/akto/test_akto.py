@@ -1989,3 +1989,90 @@ async def test_logging_only_sends_each_attachment_once() -> None:
     assert json.loads(file_call.kwargs["data"])["files"] == [
         {"filename": "a.png", "type": "image", "url": "https://example.com/a.png"}
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["block", "mask"])
+@pytest.mark.parametrize("flagged_text", ["answer secret", "note secret"])
+async def test_separated_commentary_is_scanned_and_masked_independently(action: str, flagged_text: str) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    def respond(**kwargs: object) -> httpx.Response:
+        payload: Final = json.loads(kwargs["data"])
+        wrapped: Final = json.loads(payload["responsePayload"])
+        response_body: Final = json.loads(wrapped["body"])
+        scanned: Final = [choice["message"].get("content") for choice in response_body["choices"]]
+        flagged: Final = flagged_text in scanned
+        if action == "block":
+            return _response(
+                {"data": {"guardrailsResult": {"Allowed": not flagged, "Reason": "Blocked text", "behaviour": "block"}}}
+            )
+        return _response(
+            {
+                "data": {
+                    "guardrailsResult": {
+                        "Allowed": True,
+                        "Modified": flagged,
+                        "ModifiedPayload": payload["responsePayload"].replace(flagged_text, "[MASKED]"),
+                        "behaviour": "alert",
+                    }
+                }
+            }
+        )
+
+    guard: Final = _akto("post_call", unreachable_fallback="fail_closed")
+    guard.async_handler.post = AsyncMock(side_effect=respond)
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "content": "answer secret",
+                    "provider_specific_fields": {
+                        "commentary": "note secret",
+                        "commentary_annotations": [{"start_index": 0, "end_index": 4}],
+                    },
+                }
+            }
+        ]
+    )
+    if action == "block":
+        with pytest.raises(GuardrailRaisedException, match="Blocked text"):
+            await OpenAIChatCompletionsHandler().process_output_response(response, guard, request_data={})
+    else:
+        result: Final = await OpenAIChatCompletionsHandler().process_output_response(response, guard, request_data={})
+        assert result.choices[0].message.content == ("[MASKED]" if flagged_text == "answer secret" else "answer secret")
+        assert result.choices[0].message.provider_specific_fields["commentary"] == (
+            "[MASKED]" if flagged_text == "note secret" else "note secret"
+        )
+        assert ("commentary_annotations" in result.choices[0].message.provider_specific_fields) == (
+            flagged_text == "answer secret"
+        )
+
+
+@pytest.mark.asyncio
+async def test_post_call_only_scan_receives_prior_commentary_as_history_text() -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    def respond(**kwargs: object) -> httpx.Response:
+        payload: Final = json.loads(kwargs["data"])
+        history: Final = json.loads(json.loads(payload["requestPayload"])["body"])["messages"]
+        blocked: Final = any(message.get("content") == "prior note secret" for message in history)
+        return _mock_blocked_response("Rejected") if blocked else _mock_allowed_response()
+
+    guard: Final = _akto("post_call", unreachable_fallback="fail_closed")
+    guard.async_handler.post = AsyncMock(side_effect=respond)
+    history: Final = [
+        {
+            "role": "assistant",
+            "content": "prior answer",
+            "provider_specific_fields": {"commentary": "prior note secret"},
+        }
+    ]
+    request: Final = {"messages": history}
+    response: Final = ModelResponse(choices=[{"message": {"content": "current answer"}}])
+    with pytest.raises(GuardrailRaisedException, match="Rejected"):
+        await OpenAIChatCompletionsHandler().process_output_response(response, guard, request_data=request)
+    assert request["messages"] == history
+    assert len(history) == 1
+    assert history[0]["content"] == "prior answer"
+    assert guard.async_handler.post.await_count == 1

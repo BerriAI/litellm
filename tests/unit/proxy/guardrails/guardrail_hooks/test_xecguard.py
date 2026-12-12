@@ -8,14 +8,15 @@ suite lives in ``test_xecguard_live.py``.
 
 import json
 import os
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 import respx
-
 from fastapi.exceptions import HTTPException
+
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import (
     XecGuardGuardrail,
     XecGuardMissingCredentials,
@@ -23,6 +24,57 @@ from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import (
 from litellm.types.proxy.guardrails.guardrail_hooks.xecguard import (
     XecGuardConfigModel,
 )
+from litellm.types.utils import ModelResponse
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatch", ["request", "response", "logging"])
+async def test_commentary_reaches_full_history_scans_and_logging(
+    respx_mock: respx.MockRouter, httpx_transport: None, dispatch: Literal["request", "response", "logging"]
+) -> None:
+    scan: Final = respx_mock.post("https://api.test.xecguard.local/xecguard/v1/scan").respond(json={"decision": "SAFE"})
+    guardrail: Final = XecGuardGuardrail(api_key="unused", api_base="https://api.test.xecguard.local")
+    history: Final = [
+        {"role": "system", "content": "Keep private data private"},
+        {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking private data."}},
+        {"role": "user", "content": "Continue"},
+    ]
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "Done",
+                    "provider_specific_fields": {"commentary": "Verifying."},
+                }
+            }
+        ]
+    )
+    if dispatch == "logging":
+        await guardrail.async_logging_hook(
+            kwargs={"messages": history, "standard_logging_object": {}}, result=response, call_type="acompletion"
+        )
+    elif dispatch == "request":
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data={"messages": history}, guardrail_to_apply=guardrail
+        )
+    else:
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=guardrail, request_data={"messages": history}
+        )
+    expected_history: Final = (
+        [{"role": "assistant", "content": "Checking private data."}, {"role": "assistant", "content": "Paris"}]
+        if dispatch == "request"
+        else [{"role": "assistant", "content": "Checking private data.\nParis"}]
+    )
+    expected: Final = [
+        {"role": "system", "content": "Keep private data private"},
+        *expected_history,
+        {"role": "user", "content": "Continue"},
+        *([{"role": "assistant", "content": "Verifying.\nDone"}] if dispatch != "request" else []),
+    ]
+    assert json.loads(scan.calls.last.request.content)["messages"] == expected
+
 
 # ---------------------------------------------------------------------------
 # Fixtures

@@ -3,6 +3,7 @@ Handler for transforming /chat/completions api requests to litellm.responses req
 """
 
 import hashlib
+import io
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import accumulate, chain, count
@@ -30,6 +31,8 @@ from litellm.completion_extras.litellm_responses_transformation.history import (
     Phase,
     UnknownPhase,
     message_item_phase,
+    output_commentary,
+    output_commentary_annotations,
     output_message_text,
     reasoning_input_item,
     replay_fields,
@@ -55,7 +58,10 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    COMMENTARY_FIELDS,
+    is_unrendered_block_without_text,
+)
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
     whole_prompt_cache_breakpoint_or_none,
@@ -70,6 +76,7 @@ from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
@@ -677,11 +684,21 @@ def _reasoning_ids(items: Sequence[Mapping[str, object]]) -> frozenset[str]:
     return frozenset(item_id for item_id in ids if isinstance(item_id, str))
 
 
-def _assistant_replay_items(msg: "AllMessageValues", replay_tool_search: bool) -> tuple[Mapping[str, object], ...]:
+def _note_input_items(msg: "AllMessageValues", replay_openai_history: bool) -> tuple[Mapping[str, object], ...]:
+    note: Final = message_commentary(msg)
+    if note is None:
+        return ()
+    phase: Final[Mapping[str, object]] = {PHASE_FIELD: "commentary"} if replay_openai_history else {}
+    return ({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": note}], **phase},)
+
+
+def _assistant_replay_items(
+    msg: "AllMessageValues", replay_tool_search: bool, replay_openai_history: bool
+) -> tuple[Mapping[str, object], ...]:
     searched: Final = _tool_search_input_items(msg) if replay_tool_search else ()
     searched_reasoning_ids: Final = _reasoning_ids(searched)
     reasoning: Final = (item for item in _reasoning_input_items(msg) if item.get("id") not in searched_reasoning_ids)
-    return (*searched, *reasoning)
+    return (*searched, *reasoning, *_note_input_items(msg, replay_openai_history))
 
 
 def _as_chat_reasoning_items(
@@ -721,6 +738,11 @@ class _StreamEvent(Protocol):
 def _stream_output_index(chunk: _StreamEvent) -> int | None:
     output_index: Final = chunk.get("output_index")
     return output_index if isinstance(output_index, int) and not isinstance(output_index, bool) else None
+
+
+def _completed_commentary_annotations(chunk: _StreamEvent) -> tuple[Mapping[str, object], ...]:
+    response: Final = as_str_mapping(chunk.get("response")) or {}
+    return output_commentary_annotations(as_object_list(response.get("output")) or ())
 
 
 _TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
@@ -868,20 +890,40 @@ def _fold_choices_into_one(
     trailing_reasoning_content: str | None,
     trailing_reasoning_items: Sequence[_BuiltReasoningItem],
     tool_search_items: Sequence[Mapping[str, object]],
+    output_items: Sequence[object],
     structured_output: bool = False,
 ) -> "Choices":
     """Clients that only read choices[0] must still see every text and tool call.
 
-    Under a structured ``response_format`` each message item is a complete document, so
-    ``content`` is the first one, the same item the openai SDK returns as ``output_parsed``.
+    Under a structured ``response_format`` each answer item is a complete document, so ``content``
+    is the first one, and progress notes before it still go to ``commentary``.
     """
     from litellm.types.utils import Choices, Message
 
     messages: Final = tuple(choice.message for choice in choices)
-    content_messages: Final = messages[:1] if structured_output else messages
+    answers: Final = tuple(m for m in messages if m.content and requested_phase(m) != "commentary")
+    content_messages: Final = (
+        answers[:1]
+        if structured_output and answers
+        else tuple(m for m in messages if requested_phase(m) != "commentary")
+        if answers
+        else messages
+    )
     texts: Final = tuple(str(message.content or "") for message in content_messages)
-    offsets: Final = (0, *accumulate(len(text) for text in texts))
+    visible_indices: Final = tuple(index for index, text in enumerate(texts) if text)
+    paragraph_starts: Final = frozenset(
+        index
+        for previous, index in zip(visible_indices, visible_indices[1:])
+        if requested_phase(content_messages[index]) == "commentary"
+        and (content_messages[index].provider_specific_fields or {}).get("responses_output_index")
+        != (content_messages[previous].provider_specific_fields or {}).get("responses_output_index")
+    )
+    separators: Final = tuple("\n\n" if index in paragraph_starts else "" for index in range(len(texts)))
+    ends: Final = tuple(accumulate(len(separator) + len(text) for separator, text in zip(separators, texts)))
+    offsets: Final = tuple(end - len(text) for end, text in zip(ends, texts))
+    commentary: Final = output_commentary(output_items)
     annotations: Final = tuple(_shifted_annotations(content_messages, offsets))
+    commentary_annotations: Final = output_commentary_annotations(output_items) if commentary else ()
     reasoning_contents: Final = (*(_message_reasoning_content(m) for m in messages), trailing_reasoning_content)
     reasoning_items: Final = (
         *chain.from_iterable(_message_reasoning_items(m) for m in messages),
@@ -890,12 +932,17 @@ def _fold_choices_into_one(
     return Choices(
         message=Message(
             role=messages[0].role if messages else "assistant",
-            content="".join(texts) if messages else None,
+            content="".join(separator + text for separator, text in zip(separators, texts)) if messages else None,
             annotations=list(annotations) or None,
             tool_calls=list(tool_calls) or None,
             reasoning_content=" ".join(value for value in reasoning_contents if value) or None,
             reasoning_items=_as_chat_reasoning_items(reasoning_items),
-            provider_specific_fields=_tool_search_provider_fields(tool_search_items),
+            provider_specific_fields={
+                **(_tool_search_provider_fields(tool_search_items) or {}),
+                **({"commentary": commentary} if commentary else {}),
+                **({"commentary_annotations": list(commentary_annotations)} if commentary_annotations else {}),
+            }
+            or None,
         ),
         finish_reason="tool_calls" if tool_calls else "stop",
         index=0,
@@ -926,16 +973,23 @@ def completed_stream_history(
     structured_output: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
+    commentary: Final = output_commentary(items)
+    annotations: Final = output_commentary_annotations(items) if commentary else ()
+    provider_fields: Final = {
+        **(tool_search_fields or {}),
+        **({"commentary": commentary} if commentary else {}),
+        **({"commentary_annotations": list(annotations)} if annotations else {}),
+    }
     calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
     streamed_message: Final = {
         "role": "assistant",
         "content": output_message_text(items, first_message_only=structured_output),
         "tool_calls": [tool_call_dict_from_output_item(call, index) for index, call in enumerate(calls)],
         "reasoning_items": list(_reasoning_items_from_output_items(items)),
-        "provider_specific_fields": tool_search_fields,
+        "provider_specific_fields": provider_fields,
     }
     fields: Final = {
-        **(tool_search_fields or {}),
+        **provider_fields,
         **replay_fields(items, streamed_message, completed=completed, first_message_only=structured_output),
     }
     return fields or None
@@ -1323,6 +1377,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                                 "role": item.get("role", "assistant"),
                                 "content": response_text if response_text else "",
                                 "annotations": annotations,
+                                "provider_specific_fields": {"phase": item.get("phase")},
                             },
                             finish_reason="stop",
                             index=index,
@@ -1460,7 +1515,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         )
                     )
             elif role == "assistant" and tool_calls and isinstance(tool_calls, list):
-                input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_openai_history))
                 if content:
                     input_items.append(
                         {
@@ -1505,7 +1560,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         raise ValueError(f"tool call not supported: {tool_call}")
             elif content is not None:
                 if role == "assistant":
-                    input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                    input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_openai_history))
                 input_items.append(
                     {
                         "type": "message",
@@ -1520,7 +1575,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     }
                 )
             elif role == "assistant":
-                input_items.extend(_assistant_replay_items(msg, replay_tool_search))
+                input_items.extend(_assistant_replay_items(msg, replay_tool_search, replay_openai_history))
 
         return input_items, instructions
 
@@ -1795,7 +1850,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             output_items: List of items from ResponsesAPIResponse.output
             handle_raw_dict_callback: Optional callback for handling raw dict items
             structured_output: The chat request carried a json response_format, so only the
-                first message item becomes content
+                first answer item becomes content
             replay_openai_history: Record the output's item sequence for the next turn
             completed: The response finished, so its item sequence is whole
             keeps_every_reasoning_item: Keep each reasoning item before an answer, not only the last
@@ -1828,7 +1883,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         accumulated_tool_calls: Final[list[Mapping[str, object]]] = []
         tool_call_index = 0
 
-        for item in output_items:
+        for output_position, item in enumerate(output_items):
             if isinstance(item, ResponseReasoningItem):
                 pending_reasoning_items = (
                     *(pending_reasoning_items if replay_openai_history or keeps_every_reasoning_item else ()),
@@ -1858,6 +1913,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         content=response_text if response_text else "",
                         reasoning_content=reasoning_content,
                         annotations=annotations,
+                        provider_specific_fields={
+                            "phase": getattr(item, "phase", None),
+                            "responses_output_index": output_position,
+                        },
                         reasoning_items=cast(
                             list[ChatCompletionReasoningItem] | None,
                             (list(pending_reasoning_items) or None),
@@ -1920,7 +1979,20 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 elif handle_raw_dict_callback is not None:
                     choice, index = handle_raw_dict_callback(item=raw_item, index=index)
                     if choice is not None:
-                        choices.append(choice)
+                        choices.append(
+                            choice.model_copy(
+                                update={
+                                    "message": choice.message.model_copy(
+                                        update={
+                                            "provider_specific_fields": {
+                                                **(choice.message.provider_specific_fields or {}),
+                                                "responses_output_index": output_position,
+                                            }
+                                        }
+                                    )
+                                }
+                            )
+                        )
             else:
                 pass  # don't fail request if item in list is not supported
 
@@ -1942,6 +2014,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             trailing_reasoning_content=reasoning_content,
             trailing_reasoning_items=pending_reasoning_items,
             tool_search_items=tool_search_items,
+            output_items=output_items,
             structured_output=structured_output,
         )
         if not replay_openai_history:
@@ -2563,7 +2636,36 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._message_phases: Mapping[int, Phase] = MappingProxyType({})
         self._reasoning_summary_streamed: bool = False
         self._summary_streamed_outputs: frozenset[int | None] = frozenset()
+        self._commentary_texts: tuple[tuple[int | None, io.StringIO], ...] = ()
+        self._released_note_count: int = 0
+        self._notes_released_as_commentary: bool = False
+        self._notes_released_as_content: bool = False
+        self._answer_streamed: bool = False
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
+        self._stream_end: Exception | None = None
+
+    def __next__(self) -> Union["GenericStreamingChunk", "ModelResponseStream"]:
+        if self._stream_end is not None:
+            raise self._stream_end
+        try:
+            return super().__next__()
+        except Exception as stream_end:  # noqa: BLE001  # any upstream failure re-raises after held notes go out
+            return self._held_notes_before(stream_end)
+
+    async def __anext__(self) -> Union["GenericStreamingChunk", "ModelResponseStream"]:
+        if self._stream_end is not None:
+            raise self._stream_end
+        try:
+            return await super().__anext__()
+        except Exception as stream_end:  # noqa: BLE001  # any upstream failure re-raises after held notes go out
+            return self._held_notes_before(stream_end)
+
+    def _held_notes_before(self, stream_end: Exception) -> "ModelResponseStream":
+        if not self._held_notes():
+            raise stream_end
+        self._stream_end = stream_end
+        released: Final = self._with_held_notes(self._empty_content_chunk(), terminal_event=None)
+        return self._with_served_service_tier(self._with_stream_scoped_id(released))
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
@@ -2615,7 +2717,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             tool_call_index_map: Per-stream output_index -> sequential tool_call index map
             keeps_raw_reasoning_text: Keep a reasoning item's raw `reasoning_text`, which only Messages clients read
             replays_openai_history: Record the completed output's item sequence for the next turn
-            structured_output: Only the first message item became content
+            structured_output: Only the first answer item became content
             item_phase: Phase of the message item this chunk belongs to
             reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
 
@@ -2928,9 +3030,10 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             if output_index in self._tool_call_index_map and output_index not in self._tool_arguments_streamed_outputs
             else None
         )
+        commentary_delta: Final = self._buffer_commentary(event)
         translated: Final = (
             self._empty_content_chunk()
-            if self._is_text_delta_after_structured_answer(event)
+            if commentary_delta or self._is_text_delta_after_structured_answer(event)
             else reasoning_chunk
             if reasoning_chunk is not None
             else _tool_arguments_stream_chunk(unstreamed_tool_arguments, self._tool_call_index_map[output_index])
@@ -2945,17 +3048,94 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
             )
         )
+        if translated.choices[0].delta.content:
+            self._answer_streamed = True
         if unstreamed_tool_arguments or _starts_streaming_tool_arguments(event):
             self._tool_arguments_streamed_outputs = self._tool_arguments_streamed_outputs | {output_index}
-        if self._structured_output and _is_message_item_done(event):
+        if self._structured_output and self._answer_streamed and _is_message_item_done(event):
             self._first_message_item_done = True
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
-        return self._with_served_service_tier(self._with_stream_scoped_id(translated))
+        return self._with_served_service_tier(self._with_stream_scoped_id(self._release_commentary(event, translated)))
+
+    def _buffer_commentary(self, chunk: _StreamEvent) -> bool:
+        event: Final = _responses_event_type(chunk)
+        index: Final = _stream_output_index(chunk)
+        item: Final = as_str_mapping(chunk.get("item"))
+        if event == "response.output_item.added" and item and item.get("phase") == "commentary":
+            self._commentary_texts = (*self._commentary_texts, (index, io.StringIO()))
+        if event != "response.output_text.delta":
+            return False
+        text: Final = chunk.get("delta")
+        if not isinstance(text, str):
+            return False
+        note: Final = next((buffer for position, buffer in reversed(self._commentary_texts) if position == index), None)
+        if note is None:
+            return False
+        note.write(text)
+        return True
+
+    def _release_commentary(self, chunk: _StreamEvent, translated: "ModelResponseStream") -> "ModelResponseStream":
+        """Notes are held until the answer starts, a tool call starts, or the response ends, since only
+        then is it known whether they are ``commentary`` or content, and go out in front of what follows."""
+        choice: Final = translated.choices[0]
+        terminal: Final = _responses_event_type(chunk) in ("response.completed", "response.incomplete")
+        failed: Final = _responses_event_type(chunk) in ("response.failed", "error")
+        starts_tool_call: Final = bool(choice.delta.tool_calls) and not self._answer_streamed
+        if not (terminal or failed or choice.delta.content or starts_tool_call):
+            return translated
+        return self._with_held_notes(translated, terminal_event=chunk if terminal else None)
+
+    def _held_notes(self) -> str:
+        texts: Final = (note.getvalue() for _, note in self._commentary_texts[self._released_note_count :])
+        return "\n\n".join(text for text in texts if text)
+
+    def _with_held_notes(
+        self, translated: "ModelResponseStream", terminal_event: _StreamEvent | None
+    ) -> "ModelResponseStream":
+        choice: Final = translated.choices[0]
+        terminal: Final = terminal_event is not None
+        text: Final = self._held_notes()
+        self._released_note_count = len(self._commentary_texts)
+        notes_in_content: Final = self._notes_released_as_content
+        if text and not self._answer_streamed:
+            self._notes_released_as_content = True
+            content_delta: Final = choice.delta.model_copy(
+                update={"content": ("\n\n" if notes_in_content else "") + text}
+            )
+            return translated.model_copy(
+                update={
+                    "choices": [choice.model_copy(update={"delta": content_delta})],
+                    "provider_specific_fields": {
+                        **(translated.provider_specific_fields or {}),
+                        PHASE_FIELD: "commentary",
+                    },
+                }
+            )
+        released_before: Final = self._notes_released_as_commentary
+        self._notes_released_as_commentary = released_before or bool(text)
+        if not text and not (terminal and (released_before or notes_in_content)):
+            return translated
+        dropped: Final[frozenset[str]] = (
+            COMMENTARY_FIELDS if notes_in_content else frozenset({"commentary"}) if released_before else frozenset()
+        )
+        annotations: Final = (
+            _completed_commentary_annotations(terminal_event)
+            if terminal_event is not None and not notes_in_content
+            else ()
+        )
+        carried: Final[Mapping[str, object]] = choice.delta.provider_specific_fields or {}
+        fields: Final = {
+            **{key: value for key, value in carried.items() if key not in dropped},
+            **({"commentary": text} if text else {}),
+            **({"commentary_annotations": list(annotations)} if annotations else {}),
+        }
+        delta: Final = choice.delta.model_copy(update={"provider_specific_fields": fields or None})
+        return translated.model_copy(update={"choices": [choice.model_copy(update={"delta": delta})]})
 
     def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
-        """Under a structured response_format the first message item is the whole answer, so
+        """Under a structured response_format the first answer item is the whole document, so
         text from any later message item is dropped, matching the non-stream fold."""
         return (
             self._structured_output

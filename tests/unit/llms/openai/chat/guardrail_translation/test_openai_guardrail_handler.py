@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseFunctionWebSearch
 
-
+from litellm import stream_chunk_builder
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
@@ -21,7 +21,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
-from litellm.types.llms.openai import ChatCompletionToolCallChunk
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -2131,6 +2131,127 @@ class StructuredRedactionGuardrail(CustomGuardrail):
         return inputs
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [True, False])
+async def test_replayed_commentary_masked_without_changing_answer_or_other_fields(structured: bool) -> None:
+    guardrail: Final = (
+        StructuredRedactionGuardrail()
+        if structured
+        else TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    )
+    marker, masked = ("POISON", "[BLOCKED]") if structured else ("world", "[MASKED]")
+    message: Final = {
+        "role": "assistant",
+        "content": '{"ok":true}',
+        "provider_specific_fields": {"commentary": f"Checking {marker}", "phase": "final_answer", "commentary_annotations": [{"start_index": 0, "end_index": 8, "url": "https://example.test/note"}]},
+    }
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        {"messages": [{"role": "user", "content": f"Hello {marker}"}, message, {"role": "user", "content": "Next?"}]},
+        guardrail,
+    )
+    assert result["messages"] == [
+        {"role": "user", "content": f"Hello {masked}"},
+        {**message, "provider_specific_fields": {"commentary": f"Checking {masked}", "phase": "final_answer"}},
+        {"role": "user", "content": "Next?"},
+    ]
+
+
+class _StructuredHistoryRewriter(CustomGuardrail):
+    def __init__(self, rows: tuple[AllMessageValues, ...]) -> None:
+        super().__init__(guardrail_name="history-rewriter")
+        self.rows: Final = rows
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"structured_messages": list(self.rows)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        ({"role": "assistant", "content": "Combined"},),
+        ({"role": "system", "content": "Summary"}, {"role": "assistant", "content": "Answer"}),
+        (
+            {"role": "assistant", "content": [{"type": "text", "text": "Summary"}]},
+            {"role": "assistant", "content": "Answer"},
+        ),
+    ],
+    ids=["merged-turns", "note-changed-role", "multipart-note"],
+)
+async def test_rejects_structured_rewrites_that_cannot_be_restored_to_a_commentary_field(
+    replacement: tuple[AllMessageValues, ...],
+) -> None:
+    message: Final = {"role": "assistant", "content": "Answer", "provider_specific_fields": {"commentary": "Note"}}
+    guardrail: Final = _StructuredHistoryRewriter(replacement)
+    with pytest.raises(UnappliableRequestRewrite) as error:
+        await OpenAIChatCompletionsHandler().process_input_messages({"messages": [message]}, guardrail)
+    assert error.value.guardrail_name == "history-rewriter"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_returned_commentary_masked_without_changing_final_answer(streaming: bool) -> None:
+    fields: Final = {"commentary": "Checking world", "phase": "final_answer"}
+    answer: Final = '{"ok":true}'
+    handler: Final = OpenAIChatCompletionsHandler()
+    guardrail: Final = TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    if streaming:
+        chunks: Final = [
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(content=answer))]),
+            ModelResponseStream(
+                choices=[StreamingChoices(index=1, delta=Delta(provider_specific_fields=fields), finish_reason="stop")]
+            ),
+        ]
+        await handler.process_output_streaming_response(chunks, guardrail, deliver_ended_stream_rewrites=True)
+        assert chunks[0].choices[0].delta.content == answer
+        returned_fields = chunks[1].choices[0].delta.provider_specific_fields
+    else:
+        response: Final = ModelResponse(
+            choices=[Choices(message=Message(content=answer, provider_specific_fields=fields))]
+        )
+        guarded: Final = await handler.process_output_response(response, guardrail)
+        assert guarded.choices[0].message.content == answer
+        returned_fields = guarded.choices[0].message.provider_specific_fields
+    assert returned_fields == {"commentary": "Checking [MASKED]", "phase": "final_answer"}
+
+
+@pytest.mark.asyncio
+async def test_streamed_notes_reach_the_guardrail_joined_like_a_non_stream_reply() -> None:
+    chunks: Final = [
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(content="It is ", provider_specific_fields={"commentary": "Checking world"})
+                )
+            ]
+        ),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="sunny."))]),
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(provider_specific_fields={"commentary": "Done"}), finish_reason="stop"
+                )
+            ]
+        ),
+    ]
+    guardrail: Final = MockGuardrail()
+
+    await OpenAIChatCompletionsHandler().process_output_streaming_response(
+        chunks, guardrail, deliver_ended_stream_rewrites=True
+    )
+
+    assert guardrail.last_inputs is not None
+    assert "Checking world\n\nDone" in guardrail.last_inputs["texts"]
+    rebuilt: Final = stream_chunk_builder(chunks)
+    assert rebuilt.choices[0].message.provider_specific_fields["commentary"] == "CHECKING WORLD\n\nDONE"
+
+
 class ToolSynthesizingGuardrail(CustomGuardrail):
     """Appends its own function tool to whatever tools it was given, like a
     retrieval/recovery guardrail that injects a tool the model can later call."""
@@ -3197,6 +3318,35 @@ class TestJsonModePreambleText:
         )
 
         assert chunk.choices[0].delta.provider_specific_fields == {"json_mode_preamble_text": "write to <EMAIL>"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_a_note_and_a_preamble_are_each_masked_in_their_own_field(self, streaming: bool) -> None:
+        fields: Final = {
+            "commentary": "Note for alice@example.com",
+            "json_mode_preamble_text": "Preamble for alice@example.com",
+        }
+        expected: Final = {
+            "commentary": "Note for <EMAIL>",
+            "json_mode_preamble_text": "Preamble for <EMAIL>",
+        }
+        handler: Final = OpenAIChatCompletionsHandler()
+        guardrail: Final = _EmailMaskingGuardrail(guardrail_name="mask")
+        if streaming:
+            chunks: Final = [
+                self._stream_chunk(Delta(content='{"answer": 42}', provider_specific_fields=fields)),
+                self._stream_chunk(Delta(), finish_reason="stop"),
+            ]
+            await handler.process_output_streaming_response(
+                chunks, guardrail, litellm_logging_obj=None, deliver_ended_stream_rewrites=True
+            )
+            assert chunks[0].choices[0].delta.provider_specific_fields == expected
+            return
+        response: Final = ModelResponse(
+            choices=[Choices(message=Message(content='{"answer": 42}', provider_specific_fields=fields))]
+        )
+        await handler.process_output_response(response=response, guardrail_to_apply=guardrail)
+        assert response.choices[0].message.provider_specific_fields == expected
 
 
 class _FirstTextOnlyGuardrail(CustomGuardrail):

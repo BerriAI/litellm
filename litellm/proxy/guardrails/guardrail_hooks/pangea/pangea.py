@@ -1,4 +1,5 @@
 # litellm/proxy/guardrails/guardrail_hooks/pangea.py
+import asyncio
 import os
 from collections.abc import Callable, Mapping, Sized
 from typing import TYPE_CHECKING, Final
@@ -19,6 +20,11 @@ from litellm.llms.anthropic.common_utils import (
     message_dict_with_server_tool_calls_split_out,
     validated_object_mapping,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_commentary,
+    stream_item_field,
+    write_message_commentary,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -27,6 +33,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_to_applied_guardrails_header,
 )
+from litellm.proxy.guardrails._content_utils import project_message_commentary, restore_message_commentary
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     Choices,
@@ -45,6 +52,14 @@ def _json_len(value: object) -> int:
     if isinstance(value, Sized):
         return len(value)
     raise TypeError(f"object of type '{type(value).__name__}' has no len()")
+
+
+_COMMENTARY_KEYS: Final = ("commentary", "commentary_annotations")
+
+
+def _with_commentary_fields(message: object, commentary_fields: Mapping[str, object]) -> Mapping[object, object]:
+    kept: Final = validated_object_mapping(stream_item_field(message, "provider_specific_fields")) or {}
+    return {**{key: value for key, value in kept.items() if key not in _COMMENTARY_KEYS}, **commentary_fields}
 
 
 def _choice_with_message(choice: object, rewrite: Callable[[object], object]) -> object:
@@ -201,7 +216,7 @@ class PangeaHandler(CustomGuardrail):
 
         ai_guard_payload: Final[dict[str, object]] = {
             "debug": False,
-            "input": {"messages": messages, "tools": data.get("tools")},
+            "input": {"messages": project_message_commentary(messages), "tools": data.get("tools")},
             "event_type": "input",
         }
         if self.pangea_input_recipe:
@@ -218,7 +233,15 @@ class PangeaHandler(CustomGuardrail):
         if call_type == "text_completion" or call_type == "atext_completion":
             data = transformer.update_original_body(subscript(output, "messages"))
         else:
-            data["messages"] = subscript(output, "messages")
+            replacements: Final = subscript(output, "messages")
+            restored: Final = (
+                restore_message_commentary(messages, replacements)
+                if project_message_commentary(messages) is not messages
+                else replacements
+            )
+            if restored is None:
+                raise HTTPException(status_code=400, detail="Pangea returned an invalid masked message batch")
+            data["messages"] = restored
         return data
 
     @log_guardrail_information
@@ -288,7 +311,7 @@ class PangeaHandler(CustomGuardrail):
         ai_guard_payload: Final[dict[str, object]] = {
             "debug": False,
             "input": {
-                "messages": input_messages,
+                "messages": project_message_commentary(input_messages),
                 "tools": data.get("tools"),
                 "choices": choices,
             },
@@ -302,15 +325,73 @@ class PangeaHandler(CustomGuardrail):
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
 
         pangea_result: Final = decoded_json_object(ai_guard_response.get("result", {}))
+        notes: Final = (
+            await self._inspect_output_commentary(response, ai_guard_payload)
+            if isinstance(response, ModelResponse)
+            else ()
+        )
         if not pangea_result.get("transformed"):
             return
 
+        original_indexes: Final = tuple(choice.index for choice in response.choices)
         output: Final = pangea_result.get("output", {})
         response.choices = [  # pyright: ignore[reportAttributeAccessIssue]  # Pangea returns untyped choice dicts
             _choice_with_message(choice, message_dict_with_server_tool_calls_split_out)
             for choice in iter_items(subscript(output, "choices"))
         ]
+        if (
+            notes
+            and tuple((validated_object_mapping(choice) or {}).get("index") for choice in response.choices)
+            != original_indexes
+        ):
+            raise HTTPException(status_code=400, detail="Pangea returned an invalid masked choice batch")
+        for index, fields in notes:
+            if not (
+                (choice := validated_object_mapping(response.choices[index])) is not None
+                and isinstance(message := choice.get("message"), dict)
+            ):
+                raise HTTPException(status_code=400, detail="Pangea returned an invalid masked choice")
+            message["provider_specific_fields"] = _with_commentary_fields(choice.get("message"), fields)
         return response
+
+    async def _inspect_output_commentary(
+        self, response: ModelResponse, payload: Mapping[str, object]
+    ) -> tuple[tuple[int, Mapping[str, object]], ...]:
+        return tuple(
+            await asyncio.gather(
+                *(
+                    self._inspect_choice_commentary(index, choice, note, payload)
+                    for index, choice in enumerate(response.choices)
+                    if (note := message_commentary(choice.message))
+                )
+            )
+        )
+
+    async def _inspect_choice_commentary(
+        self, index: int, choice: Choices, note: str, payload: Mapping[str, object]
+    ) -> tuple[int, Mapping[str, object]]:
+        note_payload: Final = {
+            **payload,
+            "input": {
+                **decoded_json_object(payload["input"]),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": note}}],
+            },
+        }
+        verdict: Final = decoded_json_object(
+            (await self._call_pangea_ai_guard("v1beta/guard", note_payload, "async_post_call_success_hook")).get(
+                "result", {}
+            )
+        )
+        if verdict.get("transformed"):
+            output_choices: Final = subscript(verdict.get("output", {}), "choices")
+            if _json_len(output_choices) != 1:
+                raise HTTPException(status_code=400, detail="Pangea returned an invalid masked commentary batch")
+            replacement: Final = subscript(subscript(subscript(output_choices, 0), "message"), "content")
+            if not isinstance(replacement, str):
+                raise HTTPException(status_code=400, detail="Pangea returned an invalid masked commentary")
+            write_message_commentary(choice.message, replacement)
+        fields: Final = choice.message.provider_specific_fields or {}
+        return index, {key: fields[key] for key in _COMMENTARY_KEYS if key in fields}
 
     @log_guardrail_information
     async def async_post_call_success_hook(

@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -19,6 +20,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_attributes, require_get, subscript
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_commentary,
+    message_text_fields,
+    write_message_commentary,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -217,7 +223,10 @@ class AimGuardrail(CustomGuardrail):
         are rejected; the flatten drops those fields, so any role outside
         ``{system, user, assistant}`` collapses to ``user`` for the AIM POST."""
         safe_roles: Final = {"system", "user", "assistant"}
-        return [{**m, "role": "user"} if m["role"] not in safe_roles else m for m in build_inspection_messages(data)]
+        return [
+            {**m, "role": "user"} if m["role"] not in safe_roles else m
+            for m in build_inspection_messages(data, include_commentary=True)
+        ]
 
     @staticmethod
     def _rejection(message: str, *, openai_code: str | None = None) -> ProxyException:
@@ -262,7 +271,7 @@ class AimGuardrail(CustomGuardrail):
                 "so the request cannot be rewritten without forwarding unredacted text."
             ) from None
         redacted_messages: Final = list(redacted_chat_model["all_redacted_messages"])
-        if len(redacted_messages) != len(build_inspection_messages(data)):
+        if len(redacted_messages) != len(build_inspection_messages(data, include_commentary=True)):
             raise self._rejection(
                 "Aim: anonymize action returned a redacted batch of a different "
                 "size than the inspected input, so the request cannot be "
@@ -271,7 +280,7 @@ class AimGuardrail(CustomGuardrail):
         # Write back to ``messages`` AND ``input``. The Responses-API
         # backend reads ``input``; writing only to ``messages`` would let
         # unredacted text reach the LLM for ``/v1/responses`` calls.
-        if not apply_redacted_messages_back(data, redacted_messages):
+        if not apply_redacted_messages_back(data, redacted_messages, include_commentary=True):
             raise self._rejection(
                 "Aim: anonymize action returned a redacted batch of a different "
                 "size than the inspected input, so the request cannot be "
@@ -383,11 +392,19 @@ class AimGuardrail(CustomGuardrail):
     ) -> LLMResponseTypes:
         if not (isinstance(response, ModelResponse) and response.choices):
             return response
+
         # Inspect every choice — when ``n>1`` the additional completions
         # used to bypass Aim entirely because the hook only inspected
         # ``choices[0]``. Run inspections concurrently so multi-completion
         # responses don't pay an n× latency penalty.
-        choices_to_inspect: Final = [c for c in response.choices if isinstance(c, Choices)]
+        def fields(choice: Choices) -> tuple[tuple[Choices, str, str], ...]:
+            return tuple((choice, field, text) for field, text in message_text_fields(choice.message)) or (
+                (choice, "content", choice.message.content or ""),
+            )
+
+        choices_to_inspect: Final = tuple(
+            chain.from_iterable(fields(choice) for choice in response.choices if isinstance(choice, Choices))
+        )
         if not choices_to_inspect:
             return response
         # ``return_exceptions=True`` lets every inspection finish even if
@@ -397,15 +414,15 @@ class AimGuardrail(CustomGuardrail):
             *(
                 self.call_aim_guardrail_on_output(
                     data,
-                    choice.message.content or "",
+                    text,
                     hook="output",
                     key_alias=user_api_key_dict.key_alias,
                 )
-                for choice in choices_to_inspect
+                for _, _, text in choices_to_inspect
             ),
             return_exceptions=True,
         )
-        for choice, aim_output_guardrail_result in zip(choices_to_inspect, results):
+        for (choice, field, _), aim_output_guardrail_result in zip(choices_to_inspect, results):
             if isinstance(aim_output_guardrail_result, BaseException):
                 raise aim_output_guardrail_result
             if aim_output_guardrail_result and (
@@ -415,8 +432,11 @@ class AimGuardrail(CustomGuardrail):
                     str(detection_message),
                     openai_code="content_policy_violation",
                 )
-            if aim_output_guardrail_result and aim_output_guardrail_result.get("redacted_output"):
-                choice.message.content = aim_output_guardrail_result.get("redacted_output")
+            if aim_output_guardrail_result and (replacement := aim_output_guardrail_result.get("redacted_output")):
+                if field == "commentary" and isinstance(replacement, str):
+                    write_message_commentary(choice.message, replacement)
+                elif field == "content":
+                    choice.message.content = replacement
         return response
 
     async def async_post_call_streaming_iterator_hook(
@@ -440,7 +460,15 @@ class AimGuardrail(CustomGuardrail):
             while True:
                 result: SupportsGet = require_get(_DECODED_JSON.validate_python(json.loads(await websocket.recv())))
                 if verified_chunk := result.get("verified_chunk"):
-                    yield ModelResponseStream.model_validate(verified_chunk)
+                    try:
+                        yield await self._checked_stream_commentary(
+                            ModelResponseStream.model_validate(verified_chunk),
+                            request_data,
+                            user_api_key_dict.key_alias,
+                        )
+                    except Exception:
+                        sender.cancel()
+                        raise
                 else:
                     sender.cancel()
                     if result.get("done"):
@@ -451,6 +479,26 @@ class AimGuardrail(CustomGuardrail):
                         raise StreamingCallbackError(blocking_message)
                     verbose_proxy_logger.error("Unknown message received from AIM: %s", result)
                     return
+
+    async def _checked_stream_commentary(
+        self, chunk: ModelResponseStream, request_data: dict[str, object], key_alias: str | None
+    ) -> ModelResponseStream:
+        for choice in chunk.choices:
+            if not (note := message_commentary(choice.delta)):
+                continue
+            if not (
+                verdict := await self.call_aim_guardrail_on_output(
+                    request_data, note, hook="output", key_alias=key_alias
+                )
+            ):
+                continue
+            if blocking_note := verdict.get("detection_message"):
+                from litellm.proxy.proxy_server import StreamingCallbackError
+
+                raise StreamingCallbackError(str(blocking_note))
+            if isinstance(masked_note := verdict.get("redacted_output"), str):
+                write_message_commentary(choice.delta, masked_note)
+        return chunk
 
     async def forward_the_stream_to_aim(
         self,

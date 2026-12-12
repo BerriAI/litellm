@@ -13,6 +13,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]
     httpxSpecialProvider,
@@ -326,7 +327,7 @@ class RepelloAIGuardrail(CustomGuardrail):
 
     @staticmethod
     def _extract_prompt_message_text(data: dict[str, object]) -> list[str]:
-        messages: Final = build_inspection_messages(data)
+        messages: Final = build_inspection_messages(data, include_commentary=True)
         return [content for message in messages if isinstance(content := message.get("content"), str) and content]
 
     @staticmethod
@@ -524,6 +525,8 @@ class RepelloAIGuardrail(CustomGuardrail):
                 continue
             message = choice.get("message")
             if _is_object_dict(message):
+                if commentary := message_commentary(message):
+                    parts.append(commentary)
                 content = message.get("content")
                 if isinstance(content, str) and content:
                     parts.append(content)

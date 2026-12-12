@@ -2005,6 +2005,15 @@ class TestGetPromptTextToolCalls:
 
 
 class TestCompletionResponseTextPartsToolCalls:
+    def test_commentary_is_scanned_in_replayed_history_and_returned_text(self) -> None:
+        from litellm.types.utils import ModelResponse
+
+        guardrail: Final = _make_guardrail()
+        message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": "Checking."}}
+        response: Final = ModelResponse(choices=[{"message": message}])
+        assert guardrail.get_prompt_text_for_dlp([message]) == "Checking.\nParis"
+        assert guardrail._completion_response_text_parts(response) == ["Checking.", "Paris"]
+
     def test_response_tool_call_args_included(self):
         """Model-generated tool_call arguments must appear in the DLP scan text."""
         from litellm.types.utils import Choices, Message, ModelResponse

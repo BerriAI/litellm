@@ -12,6 +12,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.utils import LLMResponseTypes
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.proxy.guardrails._content_utils import (
     is_text_content_call_type,
     iter_message_text,
@@ -108,6 +109,8 @@ class ENTERPRISE_BannedKeywords(CustomLogger):
             content = getattr(message, "content", None)
             if isinstance(content, str):
                 self.test_violation(test_str=content)
+            if note := message_commentary(message):
+                self.test_violation(test_str=note)
 
     async def async_post_call_streaming_hook(
         self,

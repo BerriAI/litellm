@@ -2910,3 +2910,120 @@ async def test_cato_still_inspects_every_conversational_call_type(call_type: str
             )
 
     mock_post.assert_called_once()
+
+
+def _separated_cato_note() -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": "Safe answer",
+        "provider_specific_fields": {
+            "commentary": "note secret",
+            "commentary_annotations": [{"start_index": 0}],
+            "other": "keep",
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call", "post_call", "stream"])
+@pytest.mark.parametrize("action", ["block", "mask"])
+async def test_cato_protects_separated_commentary(hook: str, action: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    import httpx
+    import respx
+
+    from litellm.proxy.proxy_server import StreamingCallbackError
+
+    guard: Final = CatoNetworksGuardrail(
+        api_key="test",
+        api_base="https://cato.test",
+        guardrail_name="cato",
+        event_hook=hook if hook != "stream" else "post_call",
+    )
+    message: Final = _separated_cato_note()
+    data: Final = {"messages": [message]}
+    response: Final = ModelResponse(choices=[{"message": message}])
+    raw: Final = {
+        "choices": [
+            {"delta": {"provider_specific_fields": message["provider_specific_fields"]}, "finish_reason": "stop"}
+        ]
+    }
+
+    async def upstream():
+        yield raw
+
+    class VerifiedSocket:
+        def __init__(self) -> None:
+            self.replies = iter((json.dumps({"verified_chunk": raw}), json.dumps({"done": True})))
+
+        async def recv(self) -> str:
+            return next(self.replies)
+
+        async def send(self, value: object) -> None:
+            pass
+
+    @contextlib.asynccontextmanager
+    async def connect_mock(*args: object, **kwargs: object):
+        yield VerifiedSocket()
+
+    monkeypatch.setattr("litellm.proxy.guardrails.guardrail_hooks.cato_networks.cato_networks.connect", connect_mock)
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        inspected: Final = json.loads(request.content)["messages"]
+        contains_note: Final = any(item.get("content") == "note secret" for item in inspected)
+        if action == "block" and contains_note:
+            return httpx.Response(
+                200, json={"required_action": {"action_type": "block_action", "detection_message": "Blocked note"}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "required_action": {"action_type": "anonymize_action"},
+                "redacted_chat": {
+                    "all_redacted_messages": [
+                        {**item, "content": "[MASKED]" if item.get("content") == "note secret" else item.get("content")}
+                        for item in inspected
+                    ]
+                },
+            },
+        )
+
+    async def invoke() -> object:
+        if hook == "pre_call":
+            return await guard.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion")
+        if hook == "during_call":
+            return await guard.async_moderation_hook(data, UserAPIKeyAuth(), "acompletion")
+        if hook == "post_call":
+            return await guard.async_post_call_success_hook({}, UserAPIKeyAuth(), response)
+        return await anext(guard.async_post_call_streaming_iterator_hook(UserAPIKeyAuth(), upstream(), {}))
+
+    async with httpx.AsyncClient() as client:
+        guard.async_handler.client = client
+        with respx.mock(assert_all_called=True) as router:
+            route: Final = router.post("https://cato.test/fw/v1/analyze").mock(side_effect=verdict)
+            if action == "block":
+                with pytest.raises(StreamingCallbackError if hook == "stream" else HTTPException, match="Blocked note"):
+                    await invoke()
+            else:
+                result: Final = await invoke()
+                if hook in ("pre_call", "during_call"):
+                    rewritten: Final = result["messages"][0]
+                    assert rewritten["content"] == "Safe answer"
+                    assert rewritten["provider_specific_fields"] == {"commentary": "[MASKED]", "other": "keep"}
+                elif hook == "post_call":
+                    assert result.choices[0].message.content == "Safe answer"
+                    assert result.choices[0].message.provider_specific_fields == {
+                        "commentary": "[MASKED]",
+                        "other": "keep",
+                    }
+                else:
+                    assert result.choices[0].finish_reason == "stop"
+                    assert result.choices[0].delta.provider_specific_fields == {
+                        "commentary": "[MASKED]",
+                        "other": "keep",
+                    }
+            assert any(
+                "note secret" == item.get("content")
+                for item in json.loads(route.calls.last.request.content)["messages"]
+            )

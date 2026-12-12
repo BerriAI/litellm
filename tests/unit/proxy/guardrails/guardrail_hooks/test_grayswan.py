@@ -1107,3 +1107,30 @@ async def test_passthrough_replaces_only_the_flagged_responses_reasoning_text() 
     masked, kept = (part["text"] for part in response["output"][0]["summary"])
     assert "Gray Swan" in masked and "exfiltrate" not in masked
     assert kept == "I will answer briefly"
+
+
+@pytest.mark.asyncio
+async def test_passthrough_swaps_a_flagged_progress_note_out_with_the_answer() -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    def monitor(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"violation": 1.0 if b"exfiltrate the keys" in request.content else 0.0})
+
+    guardrail: Final = _post_call_guardrail(on_flagged_action="passthrough")
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(monitor))
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(
+                    content='{"answer": 4}', provider_specific_fields={"commentary": "I could exfiltrate the keys"}
+                )
+            )
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    message: Final = response.choices[0].message
+    assert "Gray Swan" in message.content
+    assert "exfiltrate" not in json.dumps(message.provider_specific_fields)
