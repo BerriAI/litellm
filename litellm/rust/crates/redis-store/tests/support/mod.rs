@@ -119,6 +119,13 @@ fn connect_with(
     breaker: Option<litellm_circuit_breaker::Breaker>,
     events: Option<Arc<dyn RedisEvents>>,
 ) -> RedisClient {
+    let mut config = redis_config(deployment);
+    config.breaker = breaker;
+    config.events = events;
+    RedisClient::new(config).unwrap()
+}
+
+pub fn redis_config(deployment: &RedisDeployment) -> RedisConfig {
     let endpoint = match deployment {
         RedisDeployment::Standalone(server) => Target::Url(RedisUrl {
             url: litellm_secret_value::SecretValue::new(server.url().to_owned()),
@@ -138,7 +145,7 @@ fn connect_with(
             tls: None,
         }),
     };
-    client(endpoint, breaker, events)
+    config(endpoint, None, None)
 }
 
 fn client(
@@ -146,7 +153,15 @@ fn client(
     breaker: Option<litellm_circuit_breaker::Breaker>,
     events: Option<Arc<dyn RedisEvents>>,
 ) -> RedisClient {
-    RedisClient::new(RedisConfig {
+    RedisClient::new(config(endpoint, breaker, events)).unwrap()
+}
+
+fn config(
+    endpoint: Target,
+    breaker: Option<litellm_circuit_breaker::Breaker>,
+    events: Option<Arc<dyn RedisEvents>>,
+) -> RedisConfig {
+    RedisConfig {
         target: endpoint,
         credentials: Credentials::NONE,
         namespace: Namespace::default(),
@@ -155,8 +170,7 @@ fn client(
         events,
         health_check: None,
         keepalive: true,
-    })
-    .unwrap()
+    }
 }
 
 /// What Python's `RedisCache` writes for a cooldown: `str(value)` with `EX int(ttl)`, read back with

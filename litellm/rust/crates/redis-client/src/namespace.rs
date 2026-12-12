@@ -1,3 +1,5 @@
+use redis::cluster_routing::Slot;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Namespace(Option<String>);
 
@@ -20,12 +22,42 @@ impl Namespace {
         }
     }
 
-    /// A second key in the cluster slot of `key`, so one script may touch both. `None` when no hash
-    /// tag can name that slot: `key` is hashed whole and holds a `}`.
-    pub(crate) fn sibling(&self, key: &str, label: &str) -> Option<String> {
+    /// A second key tagged with the hashed part of `key`, if that part can fit in a hash tag.
+    pub fn sibling(&self, key: &str, label: &str) -> Option<String> {
         let stored = self.apply(key);
         let tag = hash_tag(&stored);
         (!tag.contains('}')).then(|| format!("{{{tag}}}:{label}:{key}"))
+    }
+
+    /// Preserve existing sibling keys and use a slot-matching suffix when the tag is unrepresentable.
+    pub fn colocated_sibling(&self, key: &str, label: &str) -> Option<String> {
+        let stored = self.apply(key);
+        let slot = Slot::for_key(&stored);
+        self.sibling(key, label)
+            .filter(|sibling| Slot::for_key(self.apply(sibling)) == slot)
+            .or_else(|| {
+                let label = label
+                    .replace('%', "%25")
+                    .replace('{', "%7b")
+                    .replace('}', "%7d");
+                let mut sibling = format!("{stored}:{label}:").into_bytes();
+                let suffix = sibling.len();
+                sibling.extend_from_slice(b"AAA");
+                // When Redis hashes the whole key, a brace-free suffix can match its slot.
+                let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+                let n = letters.len();
+                for i in 0..n.pow(3) {
+                    sibling[suffix..].copy_from_slice(&[
+                        letters[i % n],
+                        letters[i / n % n],
+                        letters[i / n / n],
+                    ]);
+                    if Slot::for_key(&sibling) == slot {
+                        return String::from_utf8(sibling).ok();
+                    }
+                }
+                None
+            })
     }
 }
 
@@ -49,7 +81,7 @@ fn is_prefixed(key: &str, namespace: &str) -> bool {
 mod tests {
     use rstest::rstest;
 
-    use super::Namespace;
+    use super::{Namespace, Slot};
 
     #[rstest]
     #[case::plain(Namespace::new("litellm"), "spend:key:abc", "litellm:spend:key:abc")]
@@ -95,5 +127,27 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(namespace.sibling(key, "lease").as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::closing_brace("billing}", "batch-1")]
+    #[case::empty_tag("billing{}", "batch-2")]
+    #[case::unclosed_tag_after_closing_brace("billing}{", "batch{3}")]
+    #[case::opening_brace("billing{region", "batch-4")]
+    fn a_receipt_stays_in_the_queue_slot_when_the_queue_cannot_be_used_as_a_hash_tag(
+        #[case] namespace: &str,
+        #[case] delivery: &str,
+    ) {
+        let namespace = Namespace::new(namespace);
+        let queue = "spend";
+        let receipt = namespace.colocated_sibling(queue, delivery).unwrap();
+        assert_eq!(
+            Slot::for_key(namespace.apply(&receipt)),
+            Slot::for_key(namespace.apply(queue))
+        );
+        assert_ne!(
+            receipt,
+            namespace.colocated_sibling(queue, "another batch").unwrap()
+        );
     }
 }

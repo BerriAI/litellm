@@ -1,11 +1,29 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Final
+from uuid import uuid4
 
 from litellm.redis.stores.transaction_buffer.handle import TransactionBufferHandle
 
-__all__ = ["TransactionBufferStore"]
+__all__ = ["LegacySpendBatch", "TransactionBufferStore"]
+
+
+@dataclass(frozen=True, slots=True)
+class LegacySpendBatch:
+    """What one delivery appends to each queue, as ``(queue, value)`` pairs.
+
+    Redis scripting lets a retry reuse the delivery's receipts. When the Redis ACL denies scripting,
+    publication uses the old list pipeline and an ambiguous failure can replay a write.
+    """
+
+    delivery: str
+    entries: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def fresh(cls, entries: Iterable[tuple[str, str]]) -> LegacySpendBatch:
+        return cls(str(uuid4()), tuple(entries))
 
 
 class TransactionBufferStore:
@@ -38,12 +56,17 @@ class TransactionBufferStore:
     async def lengths(self, queues: Sequence[str]) -> Sequence[int]:
         return await self._handle.lengths(tuple(queues)) if queues else ()
 
+    async def publish_legacy(self, batch: LegacySpendBatch, max_len: int = 10_000, ttl: int = 86_400) -> Sequence[int]:
+        """Appends the batch to its queues and returns their lengths in first-seen queue order."""
+        return await self._handle.publish_legacy(batch.delivery, batch.entries, max(0, max_len), max(0, ttl))
+
     async def pop(self, queue: str, count: int) -> Sequence[str]:
         """Takes up to ``count`` of the oldest values out of the queue. Empty when the queue is."""
         return await self._handle.pop(queue, count)
 
     async def pop_all(self, takes: Sequence[tuple[str, int]]) -> Sequence[Sequence[str]]:
-        """Takes up to each queue's count of its oldest values in one round trip, in the order given."""
+        """Takes up to each queue's count of its oldest values in one round trip, in the order given. A queue
+        whose pop failed reads as empty when another queue gave up values."""
         if not takes:
             return ()
         return await self._handle.pop_all(tuple(takes))

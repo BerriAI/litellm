@@ -5,8 +5,8 @@
 //! The Python proxy's spend log monitor decides when the writer flushes, so the gateway runs its
 //! own: a pass every batch write interval and its jitter, or at once when a row asks for
 //! it, and a last drain at shutdown. A pass that fails keeps its rows at the head of the queue for
-//! the next one. Python parks a failed pass in its Redis transaction buffer, which only a config
-//! `admit` leaves to Python turns on.
+//! the next one, unless `Delivery` parks it in the Redis transaction buffer as Python does. A
+//! legacy pass keeps the batch Redis refused instead, and sends it again first.
 
 use std::{
     sync::{Arc, Weak},
@@ -15,23 +15,30 @@ use std::{
 
 use litellm_callbacks::ErasedCallback;
 use litellm_callbacks_budgets::{Budgets, SpendReader};
-use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
-use litellm_config::Environment;
+use litellm_callbacks_spend_log::{ChargeForm, SpendLogCallback, SpendLogParts};
+use litellm_config::{Accounting, Environment, SpendSettings};
 use litellm_redaction::TokenRedactor;
 use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCounters};
 use litellm_repositories::{Database, SpendLogRepository};
 use litellm_spend_log_writer::{
-    LedgerStore, PgLedgerStore, SpendLogFlusher, SpendLogWriter, WriterSettings,
+    SpendLogWriter, WriterSettings,
+    ledger::{LedgerStore, PgLedgerStore, SpendLogFlusher},
 };
 use rand::Rng;
 use tokio::sync::Notify;
 
-use super::{Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL};
+mod legacy_batch;
+use super::{
+    Registered, budget_check::BudgetCheck, parallel_request_limiter::REDIS_DEFAULT_TTL,
+    request_errors::RequestErrors,
+};
 use crate::{
     RedisClients,
     host::{FreeModels, Rows, RustSpendLogHost},
     periodic,
 };
+use legacy_batch::LegacyQueues;
+use litellm_redis_store::transaction_buffer::{MAX_PARKED_ROWS, TransactionBuffer};
 
 /// `_BATCH_WRITE_JITTER_MAX_SECONDS`.
 const JITTER_MAX_SECONDS: u64 = 5;
@@ -66,11 +73,92 @@ fn settings(environment: &Environment) -> WriterSettings {
     }
 }
 
+/// Where a pass of queued rows goes, fixed when the writer starts.
+enum Delivery {
+    /// The row and its delivery go to Postgres. A failed pass is parked in `park` for a Python
+    /// pod to write, or stays queued without one.
+    Ledger {
+        park: Option<TransactionBuffer>,
+        keep_logs: bool,
+    },
+    /// Balance and daily aggregates go to the Redis lists the Python spend writer drains.
+    Legacy {
+        queues: LegacyQueues,
+        keep_logs: bool,
+    },
+}
+
+impl Default for Delivery {
+    fn default() -> Self {
+        Self::Ledger {
+            park: None,
+            keep_logs: true,
+        }
+    }
+}
+
+impl Delivery {
+    /// The delivery that serves `asked`, or the default when the gateway has none for it:
+    /// buffered settings with no Redis `buffer`, and unbuffered ones that turn the ledger or
+    /// the logs off. [`Delivery::settings`] then differs from `asked`, which `admit` reads.
+    fn serving(asked: SpendSettings, buffer: Option<TransactionBuffer>) -> Self {
+        match (asked, buffer) {
+            (
+                SpendSettings {
+                    accounting: Accounting::Ledger,
+                    buffered: true,
+                    keep_logs,
+                },
+                Some(buffer),
+            ) => Self::Ledger {
+                park: Some(buffer),
+                keep_logs,
+            },
+            (
+                SpendSettings {
+                    accounting: Accounting::Legacy,
+                    buffered: true,
+                    keep_logs,
+                },
+                Some(buffer),
+            ) => Self::Legacy {
+                queues: LegacyQueues::new(buffer),
+                keep_logs,
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// The spend settings this delivery carries out.
+    fn settings(&self) -> SpendSettings {
+        match self {
+            Self::Ledger { park, keep_logs } => SpendSettings {
+                accounting: Accounting::Ledger,
+                buffered: park.is_some(),
+                keep_logs: *keep_logs,
+            },
+            Self::Legacy { keep_logs, .. } => SpendSettings {
+                accounting: Accounting::Legacy,
+                buffered: true,
+                keep_logs: *keep_logs,
+            },
+        }
+    }
+
+    fn buffer(&self) -> Option<&TransactionBuffer> {
+        match self {
+            Self::Ledger { park, .. } => park.as_ref(),
+            Self::Legacy { queues, .. } => Some(queues.buffer()),
+        }
+    }
+}
+
 /// The spend log writer the callback queues to, and what wakes its flush loop.
 pub struct SpendLogs<S: LedgerStore = PgLedgerStore> {
     writer: Arc<SpendLogWriter<S>>,
     wake: Arc<Notify>,
     interval: Duration,
+    delivery: Delivery,
 }
 
 /// The spend log callback and what it keeps for the life of the process: the writer it queues
@@ -84,6 +172,9 @@ pub struct SpendLog {
     budgets: Arc<Budgets>,
     /// The rows a cold spend counter is seeded from.
     rows: Arc<Rows>,
+    /// The failed calls a buffered delivery counts for the Python writer. Only that delivery
+    /// logs a failed call's row.
+    request_errors: Option<Arc<RequestErrors>>,
 }
 
 impl SpendLog {
@@ -91,19 +182,44 @@ impl SpendLog {
     /// when there is one, and the writer it queues to, whose flush loop runs every
     /// `batch_write_at` and its jitter from here on. A cold counter with no row starts from the
     /// spend `auth_cache` holds.
-    pub fn start(
+    pub(crate) fn start(
         database: &Database,
         redis: &RedisClients,
         environment: &Environment,
         batch_write_at: Duration,
         auth_cache: Arc<AuthCache>,
+        asked: SpendSettings,
     ) -> Self {
         let settings = settings(environment);
         let store = PgLedgerStore::new(
             SpendLogRepository::new(database.clone()),
             settings.transaction_timeout,
         );
-        let logs = SpendLogs::flushed(store, settings, batch_write_at);
+        let delivery = Delivery::serving(
+            asked,
+            redis.transaction_buffer.clone().map(|client| {
+                let max_len = environment
+                    .redis_transaction_buffer_max_len
+                    .unwrap_or(10_000)
+                    .max(0) as u64;
+                let ttl = environment
+                    .redis_transaction_buffer_ttl_seconds
+                    .unwrap_or(86_400)
+                    .max(0) as u64;
+                TransactionBuffer::new(client).with_limits(
+                    usize::try_from(max_len).unwrap_or(usize::MAX),
+                    Duration::from_secs(ttl),
+                )
+            }),
+        );
+        let form = match delivery {
+            Delivery::Ledger { .. } => ChargeForm::Ledger,
+            Delivery::Legacy { .. } => ChargeForm::Legacy,
+        };
+        let request_errors = delivery
+            .buffer()
+            .map(|_| Arc::new(RequestErrors::default()));
+        let logs = SpendLogs::flushed(store, settings, batch_write_at, delivery);
         let counters = SpendCounters::new(redis.coordination.clone().map(|client| Remote {
             client,
             default_ttl: REDIS_DEFAULT_TTL,
@@ -120,14 +236,35 @@ impl SpendLog {
             writer: logs.writer.clone(),
             budgets: budgets.clone(),
             tokens: Arc::new(TokenRedactor::new(0, Vec::new())),
-        });
+        })
+        .charging(form);
+        let callback = match request_errors {
+            Some(_) => callback,
+            None => callback.skipping_failed_calls(),
+        };
         Self {
             logs,
             callback: Arc::new(callback),
             host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
             budgets,
             rows,
+            request_errors,
         }
+    }
+
+    /// The spend settings the writer carries out, which a config has to ask for to be served.
+    pub(crate) fn settings(&self) -> SpendSettings {
+        self.logs.delivery.settings()
+    }
+
+    /// The Redis lists a buffered delivery appends to, which the request counters share, and
+    /// the failed calls it counts for them.
+    pub(crate) fn buffered(&self) -> Option<(TransactionBuffer, Arc<RequestErrors>)> {
+        self.logs
+            .delivery
+            .buffer()
+            .cloned()
+            .zip(self.request_errors.clone())
     }
 
     /// The spend counters the callback charges, which a spend reset another pod announces is
@@ -145,9 +282,19 @@ impl SpendLog {
         )
     }
 
-    /// The callback as one config's callback stage runs it.
-    pub(crate) fn to_registered(&self) -> Registered {
-        Registered::with_host(self.callback.clone(), self.host.clone())
+    /// The callbacks as one config's callback stage runs them: the spend log, then the count of
+    /// failed calls when they are counted.
+    pub(crate) fn to_registered(&self) -> impl Iterator<Item = Registered> + use<> {
+        let counted = self
+            .request_errors
+            .clone()
+            .map(|errors| Registered::from(errors as Arc<dyn ErasedCallback>));
+        [Registered::with_host(
+            self.callback.clone(),
+            self.host.clone(),
+        )]
+        .into_iter()
+        .chain(counted)
     }
 
     /// Writes what is still queued, for up to [`DRAIN_DEADLINE`], once the gateway stops serving.
@@ -158,7 +305,12 @@ impl SpendLog {
 
 impl<S: LedgerStore + 'static> SpendLogs<S> {
     /// A writer over `store` whose flush loop runs every `interval` from here on.
-    fn flushed(store: S, settings: WriterSettings, interval: Duration) -> Arc<Self> {
+    fn flushed(
+        store: S,
+        settings: WriterSettings,
+        interval: Duration,
+        delivery: Delivery,
+    ) -> Arc<Self> {
         let wake = Arc::new(Notify::new());
         let woken = wake.clone();
         let writer = Arc::new(SpendLogWriter::new(
@@ -169,22 +321,58 @@ impl<S: LedgerStore + 'static> SpendLogs<S> {
             writer,
             wake,
             interval,
+            delivery,
         });
         litellm_call_scope::spawn_detached(spend_logs_write_loop(Arc::downgrade(&logs)));
         logs
     }
 
-    /// Writes batches until the queue is empty or a batch write fails.
+    /// Delivers what is queued until the queue is empty or a delivery fails. A failed ledger
+    /// batch is parked in Redis, or stays queued without a buffer to park it in.
     async fn flush(&self) {
+        let (park, keep_logs) = match &self.delivery {
+            Delivery::Legacy { queues, keep_logs } => {
+                if let Err(error) = Box::pin(queues.deliver(&self.writer, *keep_logs)).await {
+                    tracing::warn!(
+                        %error,
+                        "Spend tracking - Redis refused the legacy spend batch, the next pass sends it again"
+                    );
+                }
+                return;
+            }
+            Delivery::Ledger { park, keep_logs } => (park, *keep_logs),
+        };
         while !self.writer.is_empty() {
-            if let Err(error) = Box::pin(self.writer.flush(PASS_ROWS, None)).await {
+            let Err(failure) = Box::pin(
+                self.writer
+                    .flush_with_policy(PASS_ROWS, None, !keep_logs, false),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Some(buffer) = park else {
                 tracing::error!(
-                    error = %litellm_error::Report::new(&error),
+                    error = %litellm_error::Report::new(&failure.error),
                     queued = self.writer.len(),
                     "Spend tracking - the spend log pass failed, its rows stay queued"
                 );
                 return;
+            };
+            let rows = self.writer.take_failed_pass(failure.pass);
+            let encoded: Vec<_> = rows.iter().map(|row| row.to_json()).collect();
+            match buffer.park_spend_logs(&encoded).await {
+                Ok(size) => tracing::warn!(
+                    parked = rows.len(),
+                    dropped = size.saturating_sub(MAX_PARKED_ROWS),
+                    "parked failed ledger write in Redis"
+                ),
+                Err(error) => {
+                    tracing::warn!(%error, "Redis parking failed, keeping ledger rows for retry");
+                    self.writer.enqueue(rows, true);
+                }
             }
+            return;
         }
     }
 
@@ -256,7 +444,7 @@ mod tests {
         }
     }
 
-    fn row(request_id: &str) -> QueuedSpendLog {
+    pub(super) fn row(request_id: &str) -> QueuedSpendLog {
         let row = json!({
             "request_id": request_id,
             "call_type": "anthropic_messages",
@@ -303,6 +491,7 @@ mod tests {
             Shared(ledger.clone()),
             WriterSettings::default(),
             Duration::from_secs(3_600),
+            Delivery::default(),
         );
         let rows = (0..queued).map(|n| row(&format!("row-{n}"))).collect();
         logs.writer.enqueue(rows, false);
