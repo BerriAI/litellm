@@ -764,3 +764,35 @@ def test_zero_hours_still_expires_immediately() -> None:
     now: Final = datetime(2026, 7, 15, 10, 17, tzinfo=timezone.utc)
 
     assert get_next_standardized_reset_time("0h", now, "Asia/Tokyo") == now
+
+
+@pytest.mark.parametrize(
+    "weekly_reset_day,expected_iso",
+    (
+        (0, "2026-12-14T00:00:00+00:00"),
+        (4, "2026-12-18T00:00:00+00:00"),
+        (5, "2026-12-12T00:00:00+00:00"),
+        (6, "2026-12-13T00:00:00+00:00"),
+    ),
+)
+@pytest.mark.parametrize("duration", ["7d", "1w", "weekly"])
+def test_weekly_reset_day_anchors_from_friday(duration: str, weekly_reset_day: int, expected_iso: str) -> None:
+    friday_now: Final = datetime(2026, 12, 11, 5, 0, tzinfo=timezone.utc)
+    reset: Final = get_next_standardized_reset_time(
+        duration, friday_now, "UTC", time(0, 0), weekly_reset_day=weekly_reset_day
+    )
+    assert reset == datetime.fromisoformat(expected_iso)
+
+
+def test_weekly_reset_day_exact_instant_and_dst() -> None:
+    sat_mid: Final = datetime(2026, 12, 12, 0, 0, tzinfo=timezone.utc)
+    assert get_next_standardized_reset_time("7d", sat_mid, "UTC", time(0, 0), weekly_reset_day=5) == datetime(
+        2026, 12, 19, 0, 0, tzinfo=timezone.utc
+    )
+    fri_dst: Final = datetime(2026, 3, 6, 15, 0, tzinfo=timezone.utc)
+    reset: Final = get_next_standardized_reset_time("7d", fri_dst, "America/New_York", time(0, 0), weekly_reset_day=5)
+    assert reset == datetime.fromisoformat("2026-03-07T00:00:00-05:00")
+    assert get_budget_window_start("7d", reset, "America/New_York", time(0, 0)) == datetime.fromisoformat(
+        "2026-02-28T00:00:00-05:00"
+    )
+    assert get_next_standardized_reset_time("14d", datetime(2026, 12, 11, 5, 0, tzinfo=timezone.utc), "UTC", time(0, 0), weekly_reset_day=5) == datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc)
