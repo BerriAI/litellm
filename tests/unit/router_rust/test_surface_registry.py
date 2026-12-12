@@ -419,6 +419,43 @@ async def test_a_model_info_refresh_with_no_price_change_keeps_the_cached_deploy
         router.retire()
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_scheduled_price_coming_due_reaches_the_cached_deployment_price_without_hanging() -> None:
+    model: Final = "openai/scheduled-price-test"
+    base: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    litellm.register_model({model: base})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "scheduled-price-group",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>"},
+                "model_info": {"id": "scheduled-price-deployment"},
+            }
+        ]
+    )
+    try:
+        registry: Final = router.registry()
+        before: Final = registry.deployment_model_info("scheduled-price-deployment", model, cached=True)
+        litellm.register_model(
+            {
+                model: {
+                    **base,
+                    "scheduled_pricing": [{"effective_at": "2020-01-01T00:00:00Z", "input_cost_per_token": 0.005}],
+                }
+            }
+        )
+
+        after: Final = registry.deployment_model_info("scheduled-price-deployment", model, cached=True)
+
+        assert before is not None
+        assert before["input_cost_per_token"] == 0.001
+        assert after is not None
+        assert after["input_cost_per_token"] == 0.005
+    finally:
+        router.retire()
+
+
 async def test_a_model_re_added_under_the_same_id_gets_its_discovered_limits_after_the_next_refresh() -> None:
     router: Final = Router(model_list=[_local_deployment("local-group")])
     try:

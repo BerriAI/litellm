@@ -57,11 +57,12 @@ class _Writes:
 _WRITES: Final = _Writes()
 
 
-def model_cost_version() -> ModelCostVersion:
+def model_cost_version(*, apply_due_prices: bool = True) -> ModelCostVersion:
     import litellm
 
     table: Final = litellm.model_cost
-    _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
+    if apply_due_prices:
+        _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
     return ModelCostVersion(table=id(table), size=len(table), writes=_WRITES.count)
 
 
@@ -88,7 +89,8 @@ _SCHEDULE_CHECK: Final = _ScheduleCheck()
 
 
 def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
-    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive."""
+    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive. It
+    runs inside that move's lock, so it reads the version with ``model_cost_version(apply_due_prices=False)``."""
     with _SCHEDULE_CHECK.lock:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
