@@ -1,5 +1,8 @@
+import _hashlib
+import hashlib
+import hmac
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import pytest
@@ -16,6 +19,7 @@ from litellm.integrations.prompt_cache_alerts.evidence import (
     cache_counters,
     cacheable_prefix,
     fingerprint_key,
+    keyed_digest,
 )
 
 _KEY: Final = fingerprint_key("evidence-test-salt")
@@ -150,3 +154,51 @@ def test_a_marked_message_keeps_its_whole_identity_while_serializing_its_fields_
 )
 def test_only_one_explicit_five_minute_breakpoint_is_supported(body: object, expected: PrefixEvidence) -> None:
     assert cacheable_prefix(body, _KEY) == expected
+
+
+_FIPS_SALT_KEY: Final = "sk-" + bytes(range(32)).hex()
+_BLAKE2B: Final = hashlib.blake2b
+
+
+def _blake2b_refused_for_security(data: bytes = b"", *, usedforsecurity: bool = True, **kwargs: object) -> object:
+    if usedforsecurity:
+        raise ValueError("blake2b is blocked when usedforsecurity=True")
+    return _BLAKE2B(data, usedforsecurity=False, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards blake2b's own keywords
+
+
+@pytest.fixture
+def fips_image(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """FIPS mode on, with BLAKE2b refused for security use as the FIPS image's Python does."""
+    monkeypatch.setattr(
+        "litellm.integrations.prompt_cache_alerts.evidence.fips_mode_active", lambda: True, raising=False
+    )
+    monkeypatch.setattr("litellm.proxy.common_utils.encrypt_decrypt_utils._FIPS_PROPERTIES", None)
+    monkeypatch.setattr(hashlib, "blake2b", _blake2b_refused_for_security)
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    return lambda salt_key: monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
+
+
+_needs_shared_openssl: Final = pytest.mark.skipif(
+    not hasattr(_hashlib, "__file__"), reason="this Python links OpenSSL statically, out of ctypes reach"
+)
+
+
+@_needs_shared_openssl
+def test_fips_mode_keys_prefixes_with_a_kbkdf_key_from_the_salt_key(fips_image: Callable[[str], None]) -> None:
+    label: Final = b"litellm-prompt-cache:fingerprint:"
+    fixed_input: Final = (1).to_bytes(4, "big") + label + b"\x00" + (256).to_bytes(4, "big")
+    key: Final = fingerprint_key(_FIPS_SALT_KEY)
+    assert key == hmac.digest(_FIPS_SALT_KEY.encode(), fixed_input, "sha256")
+    fips_image("another-salt-key")
+    assert fingerprint_key(_FIPS_SALT_KEY) != key
+
+
+@pytest.mark.usefixtures("fips_image")
+def test_fips_mode_fingerprints_prefixes_and_configs_with_hmac_sha256() -> None:
+    key: Final = bytes(range(32))
+    assert _prefix(_body(), key) == _prefix(_body(question="something else", max_tokens=8), key)
+    assert _prefix(_body(), key) != _prefix(_body(tools=[{"name": "lookup", "input_schema": {}}]), key)
+    assert len(_prefix(_body(), key)) == 64
+    config: Final = ("claude-sonnet-5-5", None, "anthropic-api-key")
+    digest: Final = hashlib.sha256(json.dumps(config).encode()).digest()
+    assert keyed_digest(key, *config) == hmac.new(key, digest, hashlib.sha256).hexdigest()

@@ -281,7 +281,6 @@ impl QueuedSpendLog {
             prompt_tokens: 0,
             completion_tokens: 0,
             request_tags: "[]".into(),
-            ai_tool: None,
             end_user: String::new(),
             api_base: String::new(),
             model_group: String::new(),

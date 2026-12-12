@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_mod
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens_async
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_tpm_tokens
 from litellm.router_utils.router_callbacks.track_deployment_metrics import billed_deployment_tokens
 
 
@@ -106,7 +107,7 @@ class LowestCostLoggingHandler(CustomLogger):
                 if isinstance(response_obj, ModelResponse):
                     _usage: Final = getattr(response_obj, "usage", None)
                     if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = _usage.total_tokens
+                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                 self._count_usage(str(model_group), str(id), total_tokens)
 
@@ -145,7 +146,7 @@ class LowestCostLoggingHandler(CustomLogger):
                 if isinstance(response_obj, ModelResponse):
                     _usage: Final = getattr(response_obj, "usage", None)
                     if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = _usage.total_tokens
+                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                 await self._async_count_usage(str(model_group), str(id), total_tokens)
 

@@ -647,17 +647,3 @@ def in_operator_error(value: Container[object]) -> str:
     with pytest.raises(TypeError) as native:
         _ = "key" in value
     return str(native.value)
-
-
-@pytest.fixture(autouse=True)
-def _teams_have_no_budget_scopes() -> Iterator[None]:
-    """Team loads and budget edits read LiteLLM_BudgetScope; unit prisma doubles do not model that table."""
-    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
-
-    async def no_scopes(*_args: object) -> tuple[()]:
-        return ()
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(BudgetScopeRepository, "for_team", no_scopes)
-        patch.setattr(BudgetScopeRepository, "for_budget", no_scopes)
-        yield

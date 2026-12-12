@@ -29,19 +29,27 @@ const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
 ];
 
 /// The `litellm_params` beyond the typed ones that the router or the messages call reads as
-/// Python's does.
-const HONORED_EXTRA_PARAMS: [&str; 3] = ["weight", "additional_drop_params", "request_timeout"];
+/// Python's does. `base_model` names the model whose prices, context window and capabilities the
+/// deployment takes.
+const HONORED_EXTRA_PARAMS: [&str; 4] = [
+    "weight",
+    "additional_drop_params",
+    "request_timeout",
+    "base_model",
+];
 
 /// The `model_info` keys the router reads as Python's does. `access_groups` only decides which
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
 /// window the pre-call checks hold a prompt to. `db_model` only marks a model the database stores,
-/// and `blocked`, which boot copies from its row, is honored while it is `false`.
-const HONORED_MODEL_INFO: [&str; 5] = [
+/// and `blocked`, which boot copies from its row, is honored while it is `false`. `base_model`
+/// names the model whose prices and context window the deployment takes.
+const HONORED_MODEL_INFO: [&str; 6] = [
     "id",
     "access_groups",
     "max_input_tokens",
     "db_model",
     "blocked",
+    "base_model",
 ];
 const BLOCKED: &str = "blocked";
 
@@ -233,9 +241,11 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         tpd: _,
         rpd: _,
         daily_reset_time: _,
+        tpm_counts_cached_tokens,
         drop_params: _,
         aws_bedrock_project_id: _,
         claude_platform: _,
+        cache_control_injection_points: _,
         api_key,
         api_base,
         timeout,
@@ -262,6 +272,10 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         (
             "api_base",
             api_base.as_deref().is_some_and(|base| !is_sendable(base)),
+        ),
+        (
+            "tpm_counts_cached_tokens",
+            *tpm_counts_cached_tokens == Some(false),
         ),
         ("timeout", is_not_positive(timeout)),
         ("stream_timeout", is_not_positive(stream_timeout)),
@@ -522,8 +536,8 @@ mod tests {
     #[rstest]
     #[case::a_typed_param("      max_retries: 2\n", "model_list.litellm_params.max_retries")]
     #[case::a_param_the_router_does_not_read(
-        "      cache_control_injection_points: [{location: message, role: system}]\n",
-        "model_list.litellm_params.cache_control_injection_points"
+        "      mock_response: hello\n",
+        "model_list.litellm_params.mock_response"
     )]
     #[case::an_api_base_without_a_scheme(
         "      api_base: api.anthropic.com\n",
@@ -551,8 +565,8 @@ mod tests {
         "model_list.litellm_params.request_timeout"
     )]
     #[case::model_info_beyond_the_id(
-        "    model_info:\n      id: claude-a\n      base_model: claude-haiku-5-5\n",
-        "model_list.model_info.base_model"
+        "    model_info:\n      id: claude-a\n      ptu_count: 1\n",
+        "model_list.model_info.ptu_count"
     )]
     #[case::an_unknown_model_key("    guardrails: [pii]\n", "model_list.guardrails")]
     fn a_deployment_the_rust_app_does_not_honor_names_its_group(

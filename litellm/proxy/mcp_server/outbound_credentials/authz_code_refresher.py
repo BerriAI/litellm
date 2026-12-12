@@ -274,7 +274,8 @@ class AuthorizationCodeRefresher:
             )
         is_http_200_error: Final = status_code == 200 and (bool(error) or body.get("ok") is False)
         is_explicit_401_error: Final = status_code == 401 and bool(error)
-        if status_code == 400 or is_explicit_401_error or is_http_200_error:
+        is_forbidden_invalid_grant: Final = status_code == 403 and error_code == "invalid_grant"
+        if any((status_code == 400, is_explicit_401_error, is_http_200_error, is_forbidden_invalid_grant)):
             return (
                 CredError.of_unauthorized("The upstream OAuth grant is no longer valid; sign in again."),
                 True,

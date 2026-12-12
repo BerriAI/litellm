@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import io
+import itertools
 import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
@@ -3067,6 +3068,47 @@ class TestStreamingScanDedup:
 
         assert out == chunks
         assert [scan["texts"] for scan in guardrail.scans] == [["abc"]]
+
+    @pytest.mark.asyncio
+    async def test_end_of_stream_only_stream_work_grows_linearly_with_stream_length(self):
+        short_stream_reads: Final = await _choices_reads_for_end_of_stream_only_stream(200)
+        long_stream_reads: Final = await _choices_reads_for_end_of_stream_only_stream(400)
+
+        assert long_stream_reads <= 2.5 * short_stream_reads
+
+
+_CHOICES_READS: Final = itertools.count()
+
+
+class _ChoicesReadCountingChunk(ModelResponseStream):
+    def __getattribute__(self, name: str) -> object:
+        if name == "choices":
+            next(_CHOICES_READS)
+        return super().__getattribute__(name)
+
+
+async def _choices_reads_for_end_of_stream_only_stream(length: int) -> int:
+    chunks: Final = [
+        _ChoicesReadCountingChunk(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(content="x", role="assistant"),
+                    finish_reason="stop" if position == length - 1 else None,
+                )
+            ]
+        )
+        for position in range(length)
+    ]
+    guardrail: Final = _ScanCountingGuardrail(end_of_stream_only=True)
+    reads_before: Final = next(_CHOICES_READS)
+
+    out: Final = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+    reads_after: Final = next(_CHOICES_READS)
+    assert out == chunks
+    assert [scan["texts"] for scan in guardrail.scans] == [["x" * length]]
+    return reads_after - reads_before - 1
 
 
 class _BackgroundScanGuardrail(_MarkerBlockingScanGuardrail):

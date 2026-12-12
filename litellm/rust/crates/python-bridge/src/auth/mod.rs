@@ -1,4 +1,5 @@
 mod call;
+mod caller;
 pub(crate) mod convert;
 mod host;
 mod jwt;
@@ -11,6 +12,7 @@ pub(crate) use call::{
     AuthCall, AuthOutcome, AuthStep, ClaimIdentityView, DenialView, IdentityView, KeyContextView,
     MappingView, PlanView, TeamGrantView,
 };
+pub(crate) use caller::auth_database_unavailable_caller;
 pub(crate) use jwt::{
     MappedClaimsView, jwt_claims, jwt_is_allowed_domain, jwt_is_jwt, jwt_presents_claims,
     jwt_unverified_claims,

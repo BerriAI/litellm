@@ -5,8 +5,8 @@ import jwt
 from jwt.algorithms import Algorithm, HMACAlgorithm
 from jwt.exceptions import InvalidKeyError
 
-# SP 800-131A Rev. 2 Table 9: HMAC keys shorter than 112 bits are disallowed.
-_MIN_HMAC_KEY_BYTES: Final = 14
+from litellm.proxy.common_utils.fips_sigv4 import MIN_HMAC_KEY_BYTES
+
 _HASHES: Final = {"sha256": HMACAlgorithm.SHA256, "sha384": HMACAlgorithm.SHA384, "sha512": HMACAlgorithm.SHA512}
 
 
@@ -21,7 +21,7 @@ class _ProviderHMAC(HMACAlgorithm):
 
     def prepare_key(self, key: str | bytes) -> bytes:
         key_bytes: Final = super().prepare_key(key)
-        if len(key_bytes) < _MIN_HMAC_KEY_BYTES:
+        if len(key_bytes) < MIN_HMAC_KEY_BYTES:
             raise InvalidKeyError("general_settings.fips_mode is on and needs an HMAC key of at least 112 bits")
         return key_bytes
 
