@@ -112,8 +112,9 @@ class TestTruncateBase64InString:
         [
             'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n' * 50_000 + ";base64,",
             "data:" * 200_000 + ";base64,",
+            "data:image/x;" * 40_000 + ";base64,",
         ],
-        ids=["sse_lines", "whitespace_free_prefixes"],
+        ids=["sse_lines", "whitespace_free_prefixes", "parameter_like_segments"],
     )
     def test_repeated_data_prefixes_without_data_uris_are_scanned_in_linear_time(self, text: str):
         assert _truncate_base64_in_string(text) == text

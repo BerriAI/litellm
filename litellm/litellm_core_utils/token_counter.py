@@ -34,6 +34,7 @@ from litellm.constants import (
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
     DEFAULT_MAX_RECURSE_DEPTH,
+    MAX_DATA_URI_HEADER_CHARS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
     MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES,
@@ -63,6 +64,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    is_pdf_base64_source,
+    is_pdf_data_uri,
+    pdf_data_uri_payload,
+)
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -347,7 +353,7 @@ def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:
 
 def _auto_image_dimensions(data: str) -> tuple[int, int] | None:
     """Read bounded inline image data without fetching caller-supplied URLs."""
-    if not data.startswith("data:image/"):
+    if not (data.startswith("data:") and data[5:11].lower() == "image/"):
         return None
     max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
     max_encoded_length: Final = 4 * ((max_bytes + 2) // 3)
@@ -355,7 +361,12 @@ def _auto_image_dimensions(data: str) -> tuple[int, int] | None:
     if max_bytes <= 0 or len(data) > max_encoded_length + 128:
         return None
     header, separator, encoded = data.partition(",")
-    if not separator or len(header) > 128 or not header.endswith(";base64") or len(encoded) > max_encoded_length:
+    if (
+        not separator
+        or len(header) > MAX_DATA_URI_HEADER_CHARS
+        or not header.endswith(";base64")
+        or len(encoded) > max_encoded_length
+    ):
         return None
     try:
         image_data: Final = base64.b64decode(encoded, validate=True)
@@ -677,7 +688,8 @@ _DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
 
 
 def _is_pdf_block(block: Mapping[str, object]) -> bool:
-    return (_block_str_field(block, "file", "file_data") or "").startswith("data:application/pdf")
+    file_data: Final = _block_str_field(block, "file", "file_data") or ""
+    return file_data.startswith("data:application/pdf") or is_pdf_data_uri(file_data)
 
 
 def _bedrock_data_uri_media_scope(
@@ -1887,9 +1899,8 @@ def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
 
 
 def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
-    if not data_url.startswith(PDF_DATA_URL_PREFIX) or data_url.startswith(
-        TRUNCATED_BASE64_MARKER, len(PDF_DATA_URL_PREFIX)
-    ):
+    payload: Final = pdf_data_uri_payload(data_url)
+    if payload is None or payload.startswith(TRUNCATED_BASE64_MARKER):
         return None
     try:
         from pypdf import PdfReader
@@ -1898,7 +1909,7 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
         return None
     return _pdf_or_none(
         lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
-            _PdfReader, PdfReader(io.BytesIO(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])))
+            _PdfReader, PdfReader(io.BytesIO(base64.b64decode(payload)))
         )
     )
 
@@ -2124,9 +2135,14 @@ def _inline_pdf_data_url(block: Mapping[str, object]) -> str | None:
         case {"type": "file", "file": {"file_data": str() as data}} | {
             "type": "document",
             "source": {"type": "url", "url": str() as data},
-        } if data.startswith(PDF_DATA_URL_PREFIX):
-            return data
-        case {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": str() as data}}:
+        } if is_pdf_data_uri(data):
+            return (
+                data if data.startswith(PDF_DATA_URL_PREFIX) else f"{PDF_DATA_URL_PREFIX}{pdf_data_uri_payload(data)}"
+            )
+        case {
+            "type": "document",
+            "source": {"type": "base64", "media_type": str() as media_type, "data": str() as data},
+        } if is_pdf_base64_source(media_type):
             return f"{PDF_DATA_URL_PREFIX}{data}"
         case _:
             return None

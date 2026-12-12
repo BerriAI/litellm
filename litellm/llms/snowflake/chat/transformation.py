@@ -26,7 +26,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     create_anthropic_image_param,
     select_anthropic_content_block_type_for_file,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
+from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media, parse_data_uri
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -157,6 +157,9 @@ def _str_field(container: object, key: str) -> str | None:
 
 
 def _data_uri_media_type(url: str) -> str:
+    parsed: Final = parse_data_uri(url)
+    if parsed is not None:
+        return parsed.media_type
     match: Final = re.match(r"data:([^;,]+)", url)
     return match.group(1) if match else ""
 

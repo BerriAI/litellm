@@ -4,6 +4,7 @@ Helper functions to handle images passed in messages
 
 import asyncio
 import base64
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,12 @@ from httpx import USE_CLIENT_DEFAULT, Response
 import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, NON_LLM_CONNECTION_TIMEOUT
+from litellm.constants import (
+    MAX_DATA_URI_HEADER_CHARS,
+    MAX_DATA_URI_PARAMETERS,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    NON_LLM_CONNECTION_TIMEOUT,
+)
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,
 )
@@ -264,6 +270,119 @@ def _bare_media_type(media_type: str) -> str:
     return media_type.split(";", 1)[0].strip().lower()
 
 
+@dataclass(frozen=True, slots=True)
+class DataUri:
+    media_type: str
+    data: str
+    is_base64: bool
+    parameters: tuple[str, ...] = ()
+
+
+_URL_SURROUNDING_CHARS: Final = "".join(map(chr, range(0x21)))
+_LEADING_URL_SURROUNDING_CHARS: Final = re.compile(r"[\x00-\x20]*")
+
+
+def _first_url_char(url: str) -> int:
+    leading: Final = _LEADING_URL_SURROUNDING_CHARS.match(url)
+    return leading.end() if leading else 0
+
+
+def has_data_scheme(url: str) -> bool:
+    start: Final = _first_url_char(url)
+    return url[start : start + 5].lower() == "data:"
+
+
+@dataclass(frozen=True, slots=True)
+class DataUriHeader:
+    media_type: str
+    is_base64: bool
+    parameters: tuple[str, ...]
+    payload_start: int
+
+
+def parse_data_uri_header(url: str) -> DataUriHeader | None:
+    """What `parse_data_uri` reads, without copying the payload, for callers that only need the media type."""
+    start: Final = _first_url_char(url)
+    comma: Final = url.find(",", start, start + MAX_DATA_URI_HEADER_CHARS + 1) if url.startswith("data:", start) else -1
+    if comma < 0:
+        return None
+    header: Final = url[start + 5 : comma].replace("\\/", "/")
+    is_base64: Final = header.endswith(";base64")
+    media_type, *parameters = header.removesuffix(";base64" if is_base64 else "").split(";")
+    stripped_parameters: Final = tuple(parameter.strip() for parameter in parameters)
+    if any(character.isspace() for character in media_type) or not all(stripped_parameters):
+        return None
+    if len(stripped_parameters) > MAX_DATA_URI_PARAMETERS:
+        return None
+    return DataUriHeader(media_type.lower(), is_base64, stripped_parameters, comma + 1)
+
+
+def unpadded_base64_data_uri(url: str) -> str | None:
+    """The data URI without surrounding whitespace when it has the strict base64 spelling, else None."""
+    header: Final = parse_data_uri_header(url)
+    return url.strip(_URL_SURROUNDING_CHARS) if header is not None and header.is_base64 else None
+
+
+def parse_data_uri(url: str) -> DataUri | None:
+    """The data URI spellings providers accept, which are the ones token counting and log trimming also read."""
+    header: Final = parse_data_uri_header(url)
+    if header is None:
+        return None
+    payload: Final = url[header.payload_start :].rstrip(_URL_SURROUNDING_CHARS)
+    return DataUri(header.media_type, payload, header.is_base64, header.parameters)
+
+
+_LENIENT_BASE64_MARKER: Final = re.compile(r"(?:^|;)\s*base64\s*(?:;|$)", re.IGNORECASE)
+_LENIENT_BASE64_SEPARATOR: Final = re.compile(r";\s*base64\s*,", re.IGNORECASE)
+_BASE64_SEPARATOR: Final = ";base64,"
+
+
+def _base64_separator_span(uri: str, start: int) -> tuple[int, int] | None:
+    literal: Final = uri.find(_BASE64_SEPARATOR, start)
+    if literal >= 0:
+        return literal, literal + len(_BASE64_SEPARATOR)
+    lenient: Final = _LENIENT_BASE64_SEPARATOR.search(uri, start)
+    return lenient.span() if lenient else None
+
+
+def _comma_span(uri: str, start: int) -> tuple[int, int] | None:
+    comma: Final = uri.find(",", start)
+    return (comma, comma + 1) if comma >= 0 else None
+
+
+def parse_data_uri_leniently(url: str) -> DataUri | None:
+    """Media type and payload of a data URI in any spelling, so guardrails scan whatever an upstream API accepts."""
+    trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
+    if trimmed[:5].lower() != "data:":
+        return None
+    separator: Final = _base64_separator_span(trimmed, 5)
+    split: Final = separator or _comma_span(trimmed, 5)
+    if split is None:
+        return None
+    header: Final = trimmed[5 : split[0]]
+    return DataUri(
+        header.partition(";")[0].partition(",")[0].replace("\\/", "/").strip().lower(),
+        trimmed[split[1] :],
+        separator is not None or _LENIENT_BASE64_MARKER.search(header) is not None,
+    )
+
+
+def pdf_data_uri_payload(data: str) -> str | None:
+    parsed: Final = parse_data_uri(data) if is_pdf_data_uri(data) else None
+    return None if parsed is None else parsed.data
+
+
+def is_pdf_data_uri(data: str) -> bool:
+    header: Final = parse_data_uri_header(data)
+    return header is not None and header.is_base64 and header.media_type == "application/pdf"
+
+
+def is_pdf_base64_source(media_type: str) -> bool:
+    if len(media_type) > MAX_DATA_URI_HEADER_CHARS - len("data:;base64") or "," in media_type:
+        return False
+    return is_pdf_data_uri(f"data:{media_type};base64,")
+
+
 def is_pdf_media_type(media_type: str) -> bool:
     return _bare_media_type(media_type) in _PDF_MEDIA_TYPES
 
@@ -496,8 +615,10 @@ def _inlined_file(file: Mapping[str, object], url: str, data_url: str) -> Mappin
 
 
 def _base64_source(url: str, data_url: str) -> Mapping[str, str]:
-    fetched_media_type, data = data_url.removeprefix("data:").split(";base64,", 1)
-    media_type: Final = "application/pdf" if url.lower().endswith(".pdf") else fetched_media_type
+    header, marker, data = data_url.rpartition(_BASE64_SEPARATOR)
+    if not (marker and header.startswith("data:")):
+        raise litellm.ImageFetchError(f"Error: Fetched media is not a base64 data URI. url={url}")
+    media_type: Final = "application/pdf" if url.lower().endswith(".pdf") else _bare_media_type(header[5:])
     return {"type": "base64", "media_type": media_type, "data": data}
 
 

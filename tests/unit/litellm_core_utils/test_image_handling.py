@@ -3,7 +3,9 @@ import base64
 import copy
 import threading
 import time
+import tracemalloc
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Final
@@ -18,6 +20,7 @@ from litellm.litellm_core_utils import url_utils
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     MAX_CONCURRENT_REMOTE_MEDIA_FETCHES,
+    DataUri,
     RemoteMedia,
     async_convert_url_to_base64,
     async_format_pdf_links,
@@ -26,7 +29,11 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
     format_pdf_links,
     inline_remote_media,
+    is_pdf_data_uri,
     is_unformatted_pdf_link_image,
+    parse_data_uri,
+    parse_data_uri_header,
+    parse_data_uri_leniently,
     serves_pdf,
 )
 from litellm.litellm_core_utils.url_utils import SSRFError
@@ -234,6 +241,61 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
 
     # Should fail fast without downloading anywhere near 1 petabyte
     assert "exceeds maximum allowed size" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("data:image/png;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        (
+            "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
+            DataUri("image/png", "iVBORw0KGgo=", True, ("charset=utf-8",)),
+        ),
+        ("data:audio/pcm;rate=24000;base64,AAAA", DataUri("audio/pcm", "AAAA", True, ("rate=24000",))),
+        (" \t\ndata:image/png;base64,iVBORw0KGgo=\r\n", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:Image/PNG;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:image/png;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", False, ("BASE64",))),
+        ("DATA:image/png;base64,iVBORw0KGgo=", None),
+        ("data:image/png; base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", False, ("base64",))),
+        ("data: image/png;base64,iVBORw0KGgo=", None),
+        ("data:image /png;base64,iVBORw0KGgo=", None),
+        ("data:image/png;;base64,iVBORw0KGgo=", None),
+        ("data:image/png;" + "p=q;" * 17 + "base64,iVBORw0KGgo=", None),
+        ("data:image/png;name=" + "a" * 120 + ";base64,iVBORw0KGgo=", None),
+        ("data:image/png ;base64,iVBORw0KGgo=", None),
+        (
+            "data:application/pdf; qs=0.001;base64,JVBERi0=",
+            DataUri("application/pdf", "JVBERi0=", True, ("qs=0.001",)),
+        ),
+        (r"data:image\/jpeg;base64,/9j/", DataUri("image/jpeg", "/9j/", True)),
+        ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
+        ("data:;base64,AAAA", DataUri("", "AAAA", True)),
+        ("data:image/png;base64", None),
+        ("https://example.com/a.png", None),
+    ],
+)
+def test_parse_data_uri(url: str, expected: DataUri | None) -> None:
+    assert parse_data_uri(url) == expected
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("DATA:Image/PNG;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("\x01 data: image/png ; charset=utf-8 ; base64 ,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:image/jpeg;base64;x=y,/9j/", DataUri("image/jpeg", "/9j/", True)),
+        ("data:image/png" + ";" * 10_000 + ";base64,AAAA", DataUri("image/png", "AAAA", True)),
+        ("data:application/pdf;name=a,b.pdf;base64,JVBERi0=", DataUri("application/pdf", "JVBERi0=", True)),
+        ("data:image/png;base64;name=a,b.png;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:image/png;n=a,b;BASE64,AAAA;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
+        ("data:text/x,SECRET;base64,AAAA", DataUri("text/x", "AAAA", True)),
+        ("data:image/png,x;y;base64,AAAA", DataUri("image/png", "AAAA", True)),
+        ("https://example.com/a.png", None),
+    ],
+)
+def test_parse_data_uri_leniently_reads_every_spelling_a_provider_might_accept(url: str, expected: DataUri | None) -> None:
+    assert parse_data_uri_leniently(url) == expected
 
 
 def test_data_url_is_returned_unchanged_without_fetch(monkeypatch):
@@ -1000,3 +1062,108 @@ async def test_format_pdf_links_leaves_messages_without_pdf_links_alone(probe_se
 
     assert await _format_pdf_links(mode, messages) == tuple(messages)
     assert probe_server.seen == []
+
+
+@pytest.mark.parametrize("read", [parse_data_uri, parse_data_uri_leniently])
+def test_a_huge_data_uri_header_is_read_without_copying_it_many_times(read: Callable[[str], DataUri | None]) -> None:
+    url: Final = "data:image/png" + ";" * 1_000_000 + ";base64,AAAA"
+    tracemalloc.start()
+    try:
+        read(url)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 4 * len(url)
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("data:application/pdf;base64,JVBERi0=", True),
+        ("data:Application/PDF;charset=utf-8;base64,JVBERi0=", True),
+        (" data:application/pdf;base64,JVBERi0=", True),
+        ("data:application/pdf;BASE64,JVBERi0=", False),
+        ("data:image/png;base64,iVBORw0KGgo=", False),
+        ("data:application/pdf,%PDF-", False),
+    ],
+)
+def test_is_pdf_data_uri_matches_the_pdf_payload_reader(url: str, expected: bool) -> None:
+    assert is_pdf_data_uri(url) is expected
+    assert (image_handling.pdf_data_uri_payload(url) is not None) is expected
+
+
+@pytest.mark.parametrize(
+    "read_header",
+    [is_pdf_data_uri, parse_data_uri_header, image_handling.has_data_scheme, image_handling.pdf_data_uri_payload],
+)
+def test_reading_only_the_media_type_does_not_copy_a_large_payload(read_header: Callable[[str], object]) -> None:
+    url: Final = "  data:image/png;base64," + "A" * 8_000_000 + "  "
+    tracemalloc.start()
+    try:
+        read_header(url)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 64_000
+
+
+@pytest.mark.parametrize(
+    "media_type, expected",
+    [
+        ("application/pdf", True),
+        ("application/pdf;name=" + "a" * 95, True),
+        ("application/pdf;name=" + "a" * 96, False),
+        ("image/png", False),
+        ("application/pdf;base64,JVBERi0=", False),
+    ],
+)
+def test_is_pdf_base64_source_reads_only_a_header_the_strict_reader_accepts(media_type: str, expected: bool) -> None:
+    assert image_handling.is_pdf_base64_source(media_type) is expected
+
+
+def test_is_pdf_base64_source_does_not_copy_a_huge_media_type() -> None:
+    media_type: Final = "application/pdf;" + "a" * 8_000_000
+    tracemalloc.start()
+    try:
+        image_handling.is_pdf_base64_source(media_type)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 64_000
+
+
+@pytest.mark.parametrize(
+    "fetched_content_type, media_type",
+    [("image/png", "image/png"), ("Image/PNG; charset=binary", "image/png"), ("image/png,x", "image/png,x")],
+)
+def test_a_fetched_document_source_keeps_the_downloaded_payload_whatever_the_content_type(
+    monkeypatch: pytest.MonkeyPatch, fetched_content_type: str, media_type: str
+) -> None:
+    image_url: Final = f"http://img.example/{uuid.uuid4()}.png"
+    monkeypatch.setattr(
+        image_handling, "convert_url_to_base64", lambda url: f"data:{fetched_content_type};base64,iVBORw0KGgo="
+    )
+    messages: Final = [
+        {"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": image_url}}]},
+    ]
+
+    inlined: Final = inline_remote_media(messages, should_inline=image_handling.inline_every_remote_url)
+
+    assert inlined[0]["content"][0]["source"] == {"type": "base64", "media_type": media_type, "data": "iVBORw0KGgo="}
+
+
+@pytest.mark.parametrize("separator", [";base64,", "; BASE64 ,", ","])
+def test_the_lenient_reader_copies_a_large_payload_only_once(separator: str) -> None:
+    url: Final = "data:application/pdf" + separator + "!" * 8_000_000
+    tracemalloc.start()
+    try:
+        parsed: Final = parse_data_uri_leniently(url)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert parsed is not None
+    assert peak < 1.2 * len(url)

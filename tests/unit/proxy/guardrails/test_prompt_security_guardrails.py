@@ -1347,3 +1347,130 @@ async def test_messages_api_pdf_reaches_file_sanitization_and_is_blocked() -> No
     assert blocked.value.status_code == 400
     assert "Malicious File" in str(blocked.value.detail)
     assert upload.call_args.kwargs["files"]["file"][1] == pdf
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("process", "item", "detail_prefix"),
+    [
+        (
+            "_process_image_url_item",
+            {"type": "image_url", "image_url": {"url": "DATA:image/png;BASE64," + base64.b64encode(b"img").decode()}},
+            "File",
+        ),
+        (
+            "_process_image_url_item",
+            {"type": "image_url", "image_url": {"url": " data:image/png;base64," + base64.b64encode(b"img").decode()}},
+            "File",
+        ),
+        (
+            "_process_document_item",
+            {"type": "file", "file": {"file_data": "DATA:application/pdf;BASE64," + base64.b64encode(b"%PDF").decode()}},
+            "Document",
+        ),
+    ],
+)
+async def test_every_data_uri_spelling_a_provider_accepts_is_sanitized(
+    monkeypatch: pytest.MonkeyPatch, process: str, item: dict[str, object], detail_prefix: str
+):
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(guardrail_name="test-guard", event_hook="pre_call", default_on=True)
+    guardrail.poll_interval = 0
+    upload_response = Response(
+        json={"jobId": "block-job"},
+        status_code=200,
+        request=Request(method="POST", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+    poll_response = Response(
+        json={"status": "done", "metadata": {"action": "block", "violations": ["Sensitive Data"]}},
+        status_code=200,
+        request=Request(method="GET", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=upload_response)):
+        with patch.object(guardrail.async_handler, "get", AsyncMock(return_value=poll_response)):
+            with pytest.raises(HTTPException) as exc_info:
+                await getattr(guardrail, process)(item, None)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == f"{detail_prefix} blocked by Prompt Security. Violations: Sensitive Data"
+
+
+@pytest.mark.asyncio
+async def test_rewritten_data_uri_keeps_every_media_type_parameter(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(
+        guardrail_name="test-guard", event_hook="pre_call", default_on=True, block_on_file_modify=False
+    )
+    guardrail.poll_interval = 0
+    item = {"type": "file", "file": {"file_data": "data:audio/pcm;rate=24000;base64," + base64.b64encode(b"pcm").decode()}}
+    upload_response = Response(
+        json={"jobId": "modify-job"},
+        status_code=200,
+        request=Request(method="POST", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+    poll_response = Response(
+        json={"status": "done", "content": "clean", "metadata": {"action": "modify", "violations": ["Sensitive Data"]}},
+        status_code=200,
+        request=Request(method="GET", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=upload_response)):
+        with patch.object(guardrail.async_handler, "get", AsyncMock(return_value=poll_response)):
+            result = await guardrail._process_document_item(item, None)
+
+    assert result["file"]["file_data"] == "data:audio/pcm;rate=24000;base64," + base64.b64encode(b"clean").decode()
+
+
+_UNSCANNED: Final = base64.b64encode(b"unscanned-original").decode()
+
+
+@pytest.mark.parametrize(
+    "header, rewritten_header",
+    [
+        ("data:image/png;base64,", "data:image/png;base64,"),
+        ("data:Image/PNG;charset=x;base64,", "data:image/png;charset=x;base64,"),
+        ("data:image/png;n=a,b;base64,", "data:image/png;base64,"),
+        (f"data:image/png;base64;x=y,{_UNSCANNED},;base64,", "data:image/png;base64,"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["image_url", "file"])
+@pytest.mark.asyncio
+async def test_a_sanitized_attachment_holds_only_the_sanitized_bytes_under_a_readable_header(
+    monkeypatch: pytest.MonkeyPatch, header: str, rewritten_header: str, kind: str
+) -> None:
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(
+        guardrail_name="test-guard", event_hook="pre_call", default_on=True, block_on_file_modify=False
+    )
+    guardrail.poll_interval = 0
+    url = header + base64.b64encode(b"image-content").decode()
+    item = (
+        {"type": "image_url", "image_url": {"url": url}}
+        if kind == "image_url"
+        else {"type": "file", "file": {"file_data": url}}
+    )
+    upload_response = Response(
+        json={"jobId": "modify-job"},
+        status_code=200,
+        request=Request(method="POST", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+    poll_response = Response(
+        json={"status": "done", "content": "clean", "metadata": {"action": "modify", "violations": ["PII"]}},
+        status_code=200,
+        request=Request(method="GET", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=upload_response)):
+        with patch.object(guardrail.async_handler, "get", AsyncMock(return_value=poll_response)):
+            result = (
+                await guardrail._process_image_url_item(item, None)
+                if kind == "image_url"
+                else await guardrail._process_document_item(item, None)
+            )
+
+    rewritten = result["image_url"]["url"] if kind == "image_url" else result["file"]["file_data"]
+    assert rewritten == rewritten_header + base64.b64encode(b"clean").decode()

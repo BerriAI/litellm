@@ -1143,3 +1143,27 @@ def test_ollama_drop_params_sends_the_text_without_the_audio(
 
     assert json.loads(route.calls.last.request.content)["prompt"] == "### User:\nWhat does the audio say?\n\n"
     assert response.choices[0].message.content == "Sunny"
+
+
+_PNG_A: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x01" * 31).decode()
+_PNG_B: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x02" * 31).decode()
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        f"data:image/png;base64,{_PNG_A}",
+        f"data:Image/png;base64,{_PNG_A}",
+        f"data:Image/png;n=a,b;base64,{_PNG_A},{_PNG_B}",
+        f"data:image/png;base64,{_PNG_A},{_PNG_B}",
+    ],
+)
+def test_ollama_sends_the_image_payload_a_guardrail_scans(image_url: str) -> None:
+    from litellm.litellm_core_utils.prompt_templates.factory import convert_to_ollama_image
+    from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently
+    from litellm.llms.ollama.common_utils import convert_image
+
+    scanned: Final = parse_data_uri_leniently(image_url)
+
+    assert scanned is not None
+    assert convert_image(convert_to_ollama_image(image_url)) == scanned.data

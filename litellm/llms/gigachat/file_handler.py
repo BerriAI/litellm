@@ -15,6 +15,7 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -43,16 +44,17 @@ def _parse_data_url(data_url: str) -> tuple[bytes, str, str] | None:
     Returns:
         Tuple of (content_bytes, content_type, extension) or None
     """
+    parsed: Final = parse_data_uri(data_url)
+    if parsed is not None:
+        return _decoded(parsed.media_type, parsed.data) if parsed.is_base64 else None
     match: Final = re.match(r"data:([^;]+);base64,(.+)", data_url)
-    if not match:
+    return _decoded(match.group(1), match.group(2)) if match else None
+
+
+def _decoded(content_type: str, base64_data: str) -> tuple[bytes, str, str] | None:
+    if not (content_type and base64_data):
         return None
-
-    content_type: Final = match.group(1)
-    base64_data: Final = match.group(2)
-    content_bytes: Final = base64.b64decode(base64_data)
-    ext: Final = content_type.split("/")[-1].split(";")[0] or "jpg"
-
-    return content_bytes, content_type, ext
+    return base64.b64decode(base64_data), content_type, content_type.split("/")[-1].split(";")[0] or "jpg"
 
 
 def _content_type_or_default(headers: Mapping[str, str]) -> str:

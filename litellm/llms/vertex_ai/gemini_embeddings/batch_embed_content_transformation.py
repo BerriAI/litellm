@@ -18,6 +18,7 @@ from typing_extensions import Self
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_get, subscript
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.llms.base_llm.embedding.transformation import (
     extra_body_fields,
     over_extra_body_items,
@@ -156,26 +157,31 @@ def _parse_data_url(
     Raises:
         ValueError: If data URL format is invalid or MIME type is unsupported
     """
-    if not data_url.startswith("data:"):
-        raise ValueError(f"Invalid data URL format: {data_url[:50]}...")
-
-    if "," not in data_url:
-        raise ValueError(f"Invalid data URL format (missing comma): {data_url[:50]}...")
-
-    metadata, base64_data = data_url.split(",", 1)
-    declared_media_type: Final = metadata[5:].split(";")[0]
+    media_type, base64_data = _data_url_parts(data_url)
 
     if mime_type_override is not None:
         return mime_type_override, base64_data
 
     supported_mime_types: Final = _supported_mime_types(custom_llm_provider)
-    if declared_media_type not in supported_mime_types:
+    if media_type not in supported_mime_types:
         raise ValueError(
-            f"Unsupported MIME type for embedding: {declared_media_type}. "
+            f"Unsupported MIME type for embedding: {media_type}. "
             f"Supported types: {', '.join(sorted(supported_mime_types))}"
         )
 
-    return declared_media_type, base64_data
+    return media_type, base64_data
+
+
+def _data_url_parts(data_url: str) -> tuple[str, str]:
+    parsed: Final = parse_data_uri(data_url)
+    if parsed is not None:
+        return parsed.media_type, parsed.data
+    if not data_url.startswith("data:"):
+        raise ValueError(f"Invalid data URL format: {data_url[:50]}...")
+    if "," not in data_url:
+        raise ValueError(f"Invalid data URL format (missing comma): {data_url[:50]}...")
+    metadata, base64_data = data_url.split(",", 1)
+    return metadata[5:].split(";")[0], base64_data
 
 
 def _is_data_url(s: str) -> bool:

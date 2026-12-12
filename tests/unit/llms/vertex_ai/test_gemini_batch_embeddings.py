@@ -156,6 +156,8 @@ def test_is_multimodal_input_detection():
 
     assert _is_multimodal_input("data:image/png;base64,iVBORw0KGgo=") is True
     assert _is_multimodal_input(["text", "data:image/png;base64,abc"]) is True
+    assert _is_multimodal_input(" data:image/png;charset=utf-8;base64,iVBORw0KGgo=") is False
+    assert _is_multimodal_input("data:image/png;;base64,iVBORw0KGgo=") is True
 
     assert _is_multimodal_input("files/abc123") is True
     assert _is_multimodal_input(["text", "files/myfile"]) is True
@@ -194,7 +196,7 @@ def test_parse_data_url_invalid_format():
     with pytest.raises(ValueError, match="Invalid data URL format"):
         _parse_data_url("not-a-data-url")
 
-    with pytest.raises(ValueError, match="missing comma"):
+    with pytest.raises(ValueError, match="Invalid data URL format"):
         _parse_data_url("data:image/png;base64")
 
 
