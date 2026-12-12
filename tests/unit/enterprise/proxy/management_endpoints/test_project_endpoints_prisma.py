@@ -19,6 +19,7 @@ import pytest
 import time_machine
 
 import litellm
+from litellm_enterprise.proxy.management_endpoints import project_endpoints
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
     new_project,
     update_project,
@@ -2144,7 +2145,10 @@ class _FakeUserTable:
 @pytest.fixture
 def project_access_db(monkeypatch):
     db = mock.MagicMock(
-        litellm_teamtable=_FakeTeamTable(), litellm_projecttable=_FakeProjectTable(), litellm_usertable=_FakeUserTable()
+        litellm_teamtable=_FakeTeamTable(),
+        litellm_projecttable=_FakeProjectTable(),
+        litellm_usertable=_FakeUserTable(),
+        query_raw=mock.AsyncMock(return_value=[]),
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", mock.MagicMock(db=db))
 
@@ -2209,6 +2213,49 @@ async def test_project_info_allows_team_members_and_org_admins_of_the_team_org(p
     )
 
     assert project.project_id == project_id
+
+
+async def _never_answers(*_: object) -> list[dict[str, object]]:
+    await asyncio.sleep(3600)
+    return []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "breakdown_query",
+    [mock.AsyncMock(side_effect=RuntimeError("database unavailable")), _never_answers],
+    ids=["query fails", "query runs past the time limit"],
+)
+async def test_project_info_loads_without_the_breakdown_when_its_query_fails_or_stalls(
+    project_access_db, monkeypatch, breakdown_query
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server.prisma_client.db, "query_raw", breakdown_query)
+    monkeypatch.setattr(project_endpoints, "_MODEL_SPEND_TIMEOUT_SECONDS", 0.05)
+
+    project = await project_info(
+        project_id="p-a1",
+        user_api_key_dict=_caller("member"),
+        team_access=await _team_access_over_cached_users(),
+    )
+
+    assert (project.project_id, project.model_spend) == ("p-a1", None)
+
+
+@pytest.mark.asyncio
+async def test_project_info_reports_the_breakdown_the_query_returns(project_access_db, monkeypatch):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server.prisma_client.db,
+        "query_raw",
+        mock.AsyncMock(return_value=[{"model": "model-a", "spend": 1.5}]),
+    )
+
+    project = await project_info(
+        project_id="p-a1",
+        user_api_key_dict=_caller("member"),
+        team_access=await _team_access_over_cached_users(),
+    )
+
+    assert project.model_spend == {"model-a": 1.5}
 
 
 @pytest.mark.asyncio
