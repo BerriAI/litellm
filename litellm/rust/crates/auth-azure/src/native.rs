@@ -116,6 +116,19 @@ impl ValidatedAzureRequest {
             NativeAzureRequest::DeveloperTools { .. } => "developer-tools",
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn client_id(&self) -> Option<&str> {
+        match &self.request {
+            NativeAzureRequest::ClientSecret { client_id, .. }
+            | NativeAzureRequest::ClientAssertion { client_id, .. }
+            | NativeAzureRequest::WorkloadIdentity { client_id, .. } => Some(client_id.value()),
+            NativeAzureRequest::ManagedIdentity { client_id, .. } => client_id
+                .as_ref()
+                .map(|client_id| client_id.value().as_str()),
+            NativeAzureRequest::DeveloperTools { .. } => None,
+        }
+    }
 }
 
 pub(crate) enum CredentialAttempt {

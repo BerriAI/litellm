@@ -213,8 +213,6 @@ pub enum AzureIdentity {
         client_id: String,
         client_secret: SecretValue,
     },
-    /// azure-identity's `ManagedIdentityCredential`, which exchanges the pod's projected token for this client id
-    /// on AKS Workload Identity and asks the instance metadata service everywhere else.
     ManagedIdentity {
         client_id: String,
     },
@@ -720,6 +718,7 @@ mod tests {
     struct ChainAcquirer {
         terminal_on: Option<&'static str>,
         requests: Mutex<Vec<&'static str>>,
+        client_ids: Mutex<Vec<Option<String>>>,
         succeed_on: Option<&'static str>,
     }
 
@@ -730,6 +729,10 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn Future<Output = CredentialAttempt> + Send + '_>> {
             let kind = request.kind();
             self.requests.lock().unwrap().push(kind);
+            self.client_ids
+                .lock()
+                .unwrap()
+                .push(request.client_id().map(str::to_owned));
             Box::pin(async move {
                 if self.succeed_on == Some(kind) {
                     CredentialAttempt::Resolved(ResolvedCredential::AccessToken {
@@ -1079,6 +1082,7 @@ mod tests {
         let acquirer = Arc::new(ChainAcquirer {
             terminal_on: None,
             requests: Mutex::new(Vec::new()),
+            client_ids: Mutex::default(),
             succeed_on: Some("developer-tools"),
         });
         let service = AzureAuthService::with_acquirer(acquirer.clone());
@@ -1130,6 +1134,7 @@ mod tests {
         let acquirer = Arc::new(ChainAcquirer {
             terminal_on: None,
             requests: Mutex::new(Vec::new()),
+            client_ids: Mutex::default(),
             succeed_on: Some(expected),
         });
         let service = AzureAuthService::with_acquirer(acquirer.clone());
@@ -1154,6 +1159,10 @@ mod tests {
 
         assert_eq!(credential.secret().expose(), "chain-token");
         assert_eq!(*acquirer.requests.lock().unwrap(), [expected]);
+        assert_eq!(
+            *acquirer.client_ids.lock().unwrap(),
+            [Some("configured-client".to_owned())]
+        );
     }
 
     #[rstest::rstest]
@@ -1162,6 +1171,7 @@ mod tests {
         let acquirer = Arc::new(ChainAcquirer {
             terminal_on: None,
             requests: Mutex::new(Vec::new()),
+            client_ids: Mutex::default(),
             succeed_on: Some("developer-tools"),
         });
         let service = AzureAuthService::with_acquirer(acquirer.clone());
@@ -1191,6 +1201,7 @@ mod tests {
         let acquirer = Arc::new(ChainAcquirer {
             terminal_on: terminal.then_some("developer-tools"),
             requests: Mutex::new(Vec::new()),
+            client_ids: Mutex::default(),
             succeed_on: None,
         });
         let service = AzureAuthService::with_acquirer(acquirer);
@@ -1222,6 +1233,7 @@ mod tests {
         let acquirer = Arc::new(ChainAcquirer {
             terminal_on: Some("managed-identity"),
             requests: Mutex::new(Vec::new()),
+            client_ids: Mutex::default(),
             succeed_on: Some("developer-tools"),
         });
         let service = AzureAuthService::with_acquirer(acquirer.clone());
