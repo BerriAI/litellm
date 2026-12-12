@@ -4973,6 +4973,23 @@ def catalog_with_runtime_registrations() -> Mapping[str, Mapping[str, object]]:
     return _RegisteredCatalog(model_cost_inputs)
 
 
+def _is_unregistered_row(row: Mapping[str, object]) -> bool:
+    return isinstance(row, dict) and not isinstance(row, AliasedCostEntry)
+
+
+def runtime_registration(key: str, rows: Mapping[str, Mapping[str, object]]) -> Mapping[str, object] | None:
+    row: Final = rows.get(key)
+    return None if row is None or _is_unregistered_row(row) else row
+
+
+def lists_any(keys: Iterable[str]) -> bool:
+    return any(GetModelCostMap.loaded_model_cost_map_key(key) is not None for key in keys)
+
+
+def live_model_cost_rows() -> Mapping[str, Mapping[str, object]]:
+    return _builtin_cost_map()
+
+
 def runtime_model_cost_registrations(
     model: str, custom_llm_provider: str
 ) -> tuple[tuple[str, Mapping[str, object]], ...]:
@@ -7488,6 +7505,9 @@ def get_utc_datetime() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+_OLLAMA_ROUTES: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
+
+
 def get_max_tokens(model: str) -> int | None:
     """
     Get the maximum number of output tokens allowed for a given model.
@@ -7526,6 +7546,9 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
+        row: Final = _builtin_cost_map().get(model)
+        if row is not None and model.partition("/")[0] in _OLLAMA_ROUTES and row.get("max_output_tokens") is None:
+            return get_model_info(model)["max_output_tokens"]
         if model in litellm.model_cost and "max_output_tokens" in litellm.model_cost[model]:
             return litellm.model_cost[model]["max_output_tokens"]
         get_llm_provider: Final = litellm_utils.get_llm_provider
@@ -11804,7 +11827,7 @@ class ProviderConfigManager:
             # Dynamic model listing for Ollama server
             from litellm.llms.ollama.common_utils import OllamaModelInfo
 
-            return OllamaModelInfo()
+            return OllamaModelInfo(provider.value)
         elif LlmProviders.VLLM == provider:
             from litellm.llms.vllm.common_utils import VLLMModelInfo
 

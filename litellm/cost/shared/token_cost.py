@@ -18,6 +18,7 @@ from litellm.types.utils import (
     CacheCreationTokenDetails,
     CostPerToken,
     ModelInfo,
+    ModelInfoBase,
     Usage,
 )
 from litellm.utils import get_model_info, get_model_info_for_call
@@ -124,7 +125,7 @@ def generic_cost_per_token(
     custom_llm_provider: str,
     service_tier: str | None = None,
     data_residency: str | None = None,
-    model_info: ModelInfo | None = None,
+    model_info: ModelInfoBase | None = None,
     vertex_location: str | None = None,
     current_time: datetime | None = None,
 ) -> tuple[float, float]:

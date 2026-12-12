@@ -1,7 +1,9 @@
 import base64
 import io
+import os
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Final, Protocol, overload
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Protocol, overload
 
 import httpx
 from openai.types.chat import ChatCompletionChunk
@@ -17,10 +19,21 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
+if TYPE_CHECKING:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_SERVER_LOOKUP_TIMEOUT: Final = httpx.Timeout(5.0)
+_SERVER_REPORTED_FIELDS: Final = frozenset(
+    {"max_tokens", "max_input_tokens", "max_output_tokens", "supports_function_calling"}
+)
+
+
+def ollama_chat_api_key(api_key: str | None) -> str | None:
+    return api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
 
 
 class _JsonLookup(Protocol):
@@ -133,6 +146,9 @@ class OllamaModelInfo(BaseLLMModelInfo):
     Returns the union of all model names.
     """
 
+    def __init__(self, custom_llm_provider: str = "ollama") -> None:
+        self.custom_llm_provider: Final = custom_llm_provider
+
     @staticmethod
     def get_api_key(api_key: str | None = None) -> str | None:
         """Get API key from environment variables or litellm configuration"""
@@ -222,18 +238,71 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _is_static_ollama_model(model: str) -> bool:
-        from litellm import model_cost
-
+    def _potential_model_names(model: str) -> tuple[str, ...]:
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        potential_model_names: Final = {
-            model,
-            stripped_model,
-            "ollama/" + stripped_model,
-            "ollama_chat/" + stripped_model,
-        }
-        model_cost_keys: Final = {key.lower() for key in (*model_cost,)}
-        return any(name.lower() in model_cost_keys for name in potential_model_names)
+        return (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+
+    @staticmethod
+    def _cost_map_keys(model: str) -> tuple[str, ...]:
+        from litellm.utils import live_model_cost_rows
+
+        rows: Final = live_model_cost_rows()
+        names: Final = OllamaModelInfo._potential_model_names(model)
+        missed: Final = frozenset(name.casefold() for name in names if name not in rows)
+        by_casefold: Final = MappingProxyType(
+            {key.casefold(): key for key in rows if missed and key.casefold() in missed}
+        )
+        found: Final = (name if name in rows else by_casefold.get(name.casefold()) for name in names)
+        return tuple(dict.fromkeys(key for key in found if key is not None))
+
+    @staticmethod
+    def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
+        return frozenset(field for field, value in row.items() if value is not None)
+
+    def _own_registrations(
+        self, rows: tuple[tuple[str, Mapping[str, object] | None], ...]
+    ) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+        unmapped: Final = tuple((key, row) for key, row in rows if row is not None)
+        if len(unmapped) != len(rows):
+            return None
+        own: Final = tuple(
+            (key, row) for key, row in unmapped if row.get("litellm_provider") in (None, self.custom_llm_provider)
+        )
+        return own if own or not unmapped else None
+
+    def _registrations_to_complete(self, model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+        from litellm.utils import (
+            catalog_with_runtime_registrations,
+            lists_any,
+            live_model_cost_rows,
+            runtime_registration,
+        )
+
+        live: Final = live_model_cost_rows()
+        registered: Final = catalog_with_runtime_registrations()
+        registered_names: Final = (name for name in OllamaModelInfo._potential_model_names(model) if name in registered)
+        keys: Final = tuple(dict.fromkeys((*OllamaModelInfo._cost_map_keys(model), *registered_names)))
+        registrations: Final = self._own_registrations(
+            tuple((key, runtime_registration(key, live if key in live else registered)) for key in keys)
+        )
+        if registrations is None:
+            return None
+        if registrations and not any(key in registered for key, _ in registrations):
+            return None
+        if registrations and _SERVER_REPORTED_FIELDS <= OllamaModelInfo._set_fields(registrations[0][1]):
+            return None
+        return None if lists_any(keys) else registrations
+
+    @staticmethod
+    def _with_registration(
+        looked_up: Mapping[str, object] | FailedLookup[Mapping[str, object]],
+        key: str,
+        registration: Mapping[str, object],
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        runtime: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
+        registered: Final = {field: value for field, value in registration.items() if value is not None}
+        merged: Final = {**runtime, **registered, "key": key}
+        return FailedLookup(merged) if isinstance(looked_up, FailedLookup) else merged
 
     @staticmethod
     def _supports_function_calling(ollama_model_info: object) -> bool:
@@ -263,6 +332,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         model: str,
         api_base: str | None,
         api_key: str | None,
+        timeout: httpx.Timeout | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
@@ -277,6 +347,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
                 url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
+                timeout=timeout,
             )
             response.raise_for_status()
         except Exception:
@@ -309,15 +380,62 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "max_output_tokens": max_tokens,
         }
 
+    def server_fields_to_discover(self, model: str) -> frozenset[str]:
+        from litellm.utils import (
+            catalog_with_runtime_registrations,
+            lists_any,
+            live_model_cost_rows,
+            runtime_registration,
+        )
+
+        keys: Final = self._cost_map_keys(model)
+        rows: Final = live_model_cost_rows()
+        if self._own_registrations(tuple((key, runtime_registration(key, rows)) for key in keys)) is None:
+            return frozenset()
+        registered: Final = catalog_with_runtime_registrations()
+        registrations: Final = self._own_registrations(
+            tuple((key, runtime_registration(key, registered)) for key in keys if key in registered)
+        )
+        missing: Final = _SERVER_REPORTED_FIELDS - (
+            self._set_fields(registrations[0][1]) if registrations else frozenset()
+        )
+        return frozenset() if not missing or lists_any(keys) else missing
+
+    async def aget_server_model_info(
+        self,
+        model: str,
+        api_base: str | None,
+        headers: Mapping[str, str],
+        client: "AsyncHTTPHandler",
+        fields: frozenset[str],
+    ) -> Mapping[str, int]:
+        response: Final = await client.post(
+            url=join_api_base(self.get_server_api_base(api_base), "api/show"),
+            json={"name": self._strip_ollama_model_prefix(model)},
+            headers=dict(headers),
+            timeout=_SERVER_LOOKUP_TIMEOUT,
+        )
+        response.raise_for_status()
+        model_info: Final = _DECODED_JSON.validate_python(response.json())
+        context_length: Final = self._get_max_tokens(model_info)
+        window: Final = (
+            {"max_tokens": context_length, "max_input_tokens": context_length, "max_output_tokens": context_length}
+            if isinstance(context_length, int) and not isinstance(context_length, bool)
+            else {}
+        )
+        reported: Final = {**window, "supports_function_calling": self._supports_function_calling(model_info)}
+        return MappingProxyType({field: value for field, value in reported.items() if field in fields})
+
     def get_model_info(
         self,
         model: str,
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, object] | None:
-        if self._is_static_ollama_model(model):
+        looked_up: Final = self.look_up_model_info(model=model, api_base=api_base, api_key=api_key)
+        if looked_up is None:
             return None
-        return self.get_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
 
     def look_up_model_info(
         self,
@@ -325,9 +443,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
-        if self._is_static_ollama_model(model):
+        registrations: Final = self._registrations_to_complete(model)
+        if registrations is None:
             return None
-        return self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        looked_up: Final = self._look_up_runtime_model_info(
+            model=model, api_base=api_base, api_key=api_key, timeout=_SERVER_LOOKUP_TIMEOUT if registrations else None
+        )
+        return self._with_registration(looked_up, *registrations[0]) if registrations else looked_up
 
     def validate_environment(
         self,

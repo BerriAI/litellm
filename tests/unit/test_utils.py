@@ -2475,6 +2475,27 @@ def test_get_model_info_derives_max_tokens_from_the_output_limit() -> None:
     assert litellm.get_max_tokens(model) == 128000
 
 
+@pytest.mark.respx(assert_all_called=False)
+def test_get_max_tokens_of_a_price_only_lemonade_registration_raises(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LEMONADE_API_BASE", "http://lemonade-max-tokens.test/api/v1")
+    respx_mock.get("http://lemonade-max-tokens.test/api/v1/models/price-probe").respond(500)
+    litellm.register_model(
+        {
+            "lemonade/price-probe": {
+                "litellm_provider": "lemonade",
+                "mode": "chat",
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 2e-7,
+            }
+        }
+    )
+
+    with pytest.raises(Exception, match="isn't mapped yet"):
+        litellm.get_max_tokens("lemonade/price-probe")
+
+
 def test_get_model_info_derives_max_tokens_from_the_input_limit_when_the_row_has_no_output_limit() -> None:
     model: Final = "derived-max-tokens-embedding-model"
     litellm.register_model(
@@ -5970,20 +5991,18 @@ class _EntryReadDuringARegistration(dict[str, object]):
         return super().__contains__(key)
 
 
-@pytest.mark.parametrize("walk", ["fal_ai", "fireworks_ai", "ollama", "gpt-5"])
+@pytest.mark.parametrize("walk", ["fal_ai", "fireworks_ai", "gpt-5"])
 def test_request_path_cost_map_walks_survive_a_registration_mid_walk(
     monkeypatch: pytest.MonkeyPatch, walk: str
 ) -> None:
     from litellm.cost.image.providers.fal_ai import _keyed_rows
     from litellm.litellm_core_utils.model_cost_table import publish
     from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
-    from litellm.llms.ollama.common_utils import OllamaModelInfo
     from litellm.llms.openai.chat.gpt_reasoning_transformation import _catalogue_declares_default_effort
 
     walks: Final[Mapping[str, Callable[[], object]]] = {
         "fal_ai": lambda: _keyed_rows("lit-5853-model", "standard"),
         "fireworks_ai": FireworksAIConfig._get_fireworks_index,
-        "ollama": lambda: OllamaModelInfo._is_static_ollama_model("ollama/lit-5853-model"),
         "gpt-5": _catalogue_declares_default_effort,
     }
     monkeypatch.setattr(

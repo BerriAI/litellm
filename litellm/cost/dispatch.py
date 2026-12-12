@@ -563,6 +563,7 @@ def _cost_map_row_cost(call: _PricedCall) -> tuple[float, float]:
             custom_llm_provider=call.custom_llm_provider,
             service_tier=call.service_tier,
             data_residency=call.data_residency,
+            model_info=row,
         )
     verbose_logger.debug("No per-token, tiered, or per-second pricing for model=%s; cost is 0", call.model)
     return 0.0, 0.0
