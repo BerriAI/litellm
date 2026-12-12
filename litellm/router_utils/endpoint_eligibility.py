@@ -2,7 +2,7 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import Final, TypeVar
+from typing import Final
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_validator
 
@@ -30,14 +30,6 @@ CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _endpoint_path(endpoint: str) -> str:
-    rooted: Final = "/" + endpoint.strip().strip("/").casefold()
-    path: Final = rooted.removeprefix("/openai").removeprefix("/v1beta").removeprefix("/v1")
-    return "/" + path.rsplit(":", 1)[-1] if ":" in path else path
-
-
-CHAT_ENDPOINTS: Final = frozenset(_endpoint_path(endpoint) for endpoint in CHAT_ENDPOINT_BY_CALL.values())
-_Deployment = TypeVar("_Deployment", bound=Mapping[str, object])
 _ENFORCE_FLAG: Final = TypeAdapter(bool | None)
 _REQUEST_SELECTION: Final[ContextVar[tuple[str | None, str | None]]] = ContextVar(
     "router_request_endpoint", default=(None, None)

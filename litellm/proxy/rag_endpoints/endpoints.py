@@ -14,9 +14,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 from urllib.parse import urlsplit
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
 from starlette.datastructures import UploadFile
 from typing_extensions import TypedDict
@@ -45,6 +45,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.openai_files_endpoints.common_utils import (
     EXPLICIT_CREDENTIAL_KEYS,
     ManagedProviderFileRegistrar,
@@ -387,7 +388,7 @@ async def _rag_ingest_body(request: Request) -> Mapping[str, object]:
         return body
     form_request: Final = body.get("request")
     parsed: Final[object] = (
-        orjson.loads(form_request) if isinstance(form_request, (str, bytes)) and form_request else None
+        meteorjson.loads(form_request) if isinstance(form_request, (str, bytes)) and form_request else None
     )
     return (
         _TEAM_PROVIDER_CREDENTIALS_ADAPTER.validate_python(parsed) if isinstance(parsed, dict) else MappingProxyType({})
@@ -746,7 +747,7 @@ async def parse_rag_ingest_request(
         # Parse JSON from 'request' form field (contains full request body as JSON)
         request_json_str: Final[str | bytes | None] = form_data.get("request")
         if request_json_str:
-            request_data: Final = orjson.loads(request_json_str)
+            request_data: Final = meteorjson.loads(request_json_str)
             ingest_options = request_data.get("ingest_options", {})
             file_url = request_data.get("file_url")
             file_id = request_data.get("file_id")
@@ -835,13 +836,13 @@ async def parse_rag_ingest_request(
 @router.post(
     "/v1/rag/ingest",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 @router.post(
     "/rag/ingest",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 async def rag_ingest(
@@ -1044,13 +1045,13 @@ async def rag_ingest(
 @router.post(
     "/v1/rag/query",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 @router.post(
     "/rag/query",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 async def rag_query(

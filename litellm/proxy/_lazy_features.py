@@ -372,13 +372,13 @@ class LazyFeatureMiddleware:
         self.app = app
         self._fastapi_app = fastapi_app
         self._features = features
-        # SERVER_ROOT_PATH is a process-startup env var, cache the normalized
-        # form once instead of recomputing per request. Lazy import to avoid
+        # SERVER_ROOT_PATH is a process-startup env var, cache it
+        # once instead of recomputing per request. Lazy import to avoid
         # pulling proxy.utils into this module's import graph at startup
         # (proxy_server imports both).
         from litellm.proxy.utils import get_server_root_path
 
-        self._root_path = get_server_root_path().rstrip("/")
+        self._root_path = get_server_root_path()
         # Loaded set / per-feature locks live on app.state so the warm endpoint
         # and the middleware share them — preventing duplicate registrations
         # when both paths fire for the same feature.
@@ -403,7 +403,7 @@ class LazyFeatureMiddleware:
             # resolves SERVER_ROOT_PATHS prefixes there per request. The
             # `+ "/"` boundary prevents false-positive matches (e.g. /apiv2
             # against root /api); a pre-stripped path is left alone.
-            root_path: Final = str(_scope_value(scope, "root_path")).rstrip("/") or self._root_path
+            root_path: Final = str(_scope_value(scope, "root_path")) or self._root_path
             if root_path and path.startswith(root_path + "/"):
                 path = path[len(root_path) :]  # rebind-ok: local strip after the boundary check above
             for feat in self._features:

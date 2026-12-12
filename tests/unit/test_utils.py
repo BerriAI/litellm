@@ -1499,6 +1499,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                         "cache_read_input_token_cost": {"type": "number"},
                         "explicit_cache_read_input_token_cost": {"type": "number"},
                         "cache_creation_input_token_cost": {"type": "number"},
+                        "cache_creation_input_token_cost_above_12hr": {"type": "number"},
                         "output_cost_per_reasoning_token": {"type": "number"},
                         "max_results_range": {
                             "type": "array",
@@ -9435,8 +9436,9 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 def test_get_model_info_gemini(monkeypatch):
     """
     Check rate-limit metadata for supported non-video Gemini model families.
-    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    Gemini 4 Live, Live Translate, and Transcribe Live 1 list RPM as "Not set" in every tier:
     https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-transcribe-live-1
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -9458,7 +9460,11 @@ def test_get_model_info_gemini(monkeypatch):
             and "genie" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+            if model not in (
+                "gemini/gemini-4-live",
+                "gemini/gemini-4-live-translate",
+                "gemini/gemini-transcribe-live-1",
+            ):
                 assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 

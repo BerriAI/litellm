@@ -1,13 +1,27 @@
+import type { TFunction } from "i18next";
 import { uiHref } from "@/utils/uiHref";
 
-import type { ArtifactVisibility } from "./api";
+import type { Artifact, ArtifactVisibility } from "./api";
 
 export const ARTIFACT_VISIBILITIES = [
   "private",
   "team",
+  "org",
   "everyone",
   "public",
 ] as const satisfies readonly ArtifactVisibility[];
+
+type ArtifactAudience = NonNullable<Artifact["max_audience"]>;
+
+const AUDIENCES = ["none", "users", "team", "org", "everyone", "public"] as const satisfies readonly ArtifactAudience[];
+
+const AUDIENCE_NEEDED: Record<ArtifactVisibility, ArtifactAudience> = {
+  private: "none",
+  team: "team",
+  org: "org",
+  everyone: "everyone",
+  public: "public",
+};
 
 export const artifactViewerHref = (artifactId: string): string =>
   `${uiHref("artifact")}?id=${encodeURIComponent(artifactId)}`;
@@ -16,17 +30,29 @@ interface SharingAllowed {
   publicLinks: boolean;
   everyone: boolean;
   team: boolean;
+  org?: boolean;
+  /** The widest audience an admin's limit allows this artifact. Absent or null when no limit is set. */
+  maxAudience?: ArtifactAudience | null;
 }
 
 export const selectableVisibilities = (allowed: SharingAllowed, current: ArtifactVisibility): ArtifactVisibility[] => {
   const offered: Record<ArtifactVisibility, boolean> = {
     private: true,
     team: allowed.team,
+    org: allowed.org ?? false,
     everyone: allowed.everyone,
     public: allowed.publicLinks,
   };
-  return ARTIFACT_VISIBILITIES.filter((visibility) => visibility === current || offered[visibility]);
+  const withinLimit = (visibility: ArtifactVisibility): boolean =>
+    allowed.maxAudience == null ||
+    AUDIENCES.indexOf(AUDIENCE_NEEDED[visibility]) <= AUDIENCES.indexOf(allowed.maxAudience);
+  return ARTIFACT_VISIBILITIES.filter(
+    (visibility) => visibility === current || (offered[visibility] && withinLimit(visibility)),
+  );
 };
+
+/** Whether new people can be invited. A limit of none still lets the people already invited be removed. */
+export const allowsNewInvites = (maxAudience?: ArtifactAudience | null): boolean => maxAudience !== "none";
 
 const FRAME_POLICY = [
   "default-src 'none'",
@@ -54,3 +80,12 @@ export const artifactFrameDocument = (html: string): string =>
   `<meta http-equiv="Content-Security-Policy" content="${FRAME_POLICY}">` +
   `<style>html,body{height:100%;margin:0}iframe{display:block;width:100%;height:100%;border:0}</style></head>` +
   `<body><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${asAttribute(html)}"></iframe></body></html>`;
+
+export function sharedLabel(share: NonNullable<Artifact["shared_via"]>, t: TFunction): string {
+  switch (share.kind) {
+    case "direct":
+      return t("artifacts.browse.sharedDirect");
+    case "team":
+      return t("artifacts.browse.via", { team: share.team_alias ?? share.team_id });
+  }
+}

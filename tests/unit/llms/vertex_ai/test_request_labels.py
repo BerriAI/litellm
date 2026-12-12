@@ -118,12 +118,12 @@ def claude_labels(litellm_params: dict[str, JsonValue], optional_params: dict[st
     return decoded_labels(claude_headers(litellm_params, optional_params))
 
 
-LABELLED_SURFACES: Final = [gemini_labels, embedding_labels]
+LABELLED_SURFACES: Final = [gemini_labels, embedding_labels, gemini_image_labels]
 REQUESTER_METADATA_SURFACES: Final = [*LABELLED_SURFACES, rerank_labels]
-SETTING_GATED_SURFACES: Final = [gemini_image_labels, multimodal_embedding_labels, google_genai_labels]
+SETTING_GATED_SURFACES: Final = [multimodal_embedding_labels, google_genai_labels]
 ALL_SURFACES: Final = [*REQUESTER_METADATA_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
 CALLER_LABEL_SURFACES: Final = [*LABELLED_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
-BODY_SURFACES_ADDED_BY_THE_SETTING: Final = [gemini_image_labels, multimodal_embedding_labels]
+BODY_SURFACES_ADDED_BY_THE_SETTING: Final = [multimodal_embedding_labels]
 
 
 def metadata(key: str = "metadata", **fields: JsonValue) -> dict[str, JsonValue]:

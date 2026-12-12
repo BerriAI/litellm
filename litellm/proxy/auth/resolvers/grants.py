@@ -143,11 +143,44 @@ class _UserModelColumn(LiteLLMBaseModel):
     models: tuple[str, ...] = ()
 
 
-def user_models(user_object: LiteLLM_UserTable) -> tuple[str, ...]:
+@dataclass(frozen=True, slots=True)
+class UnrestrictedModelGrant:
+    """The user's ``models`` column is explicitly empty (no user-level model restriction)."""
+
+
+@dataclass(frozen=True, slots=True)
+class RestrictedModelGrant:
+    """The user's ``models`` column names an explicit non-empty model allowlist."""
+
+    models: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UnreadableModelGrant:
+    """The user row or its ``models`` column could not be read or parsed; callers must fail closed."""
+
+
+UserModelGrant: TypeAlias = UnrestrictedModelGrant | RestrictedModelGrant | UnreadableModelGrant
+
+
+def read_user_model_grant(user_object: LiteLLM_UserTable | None) -> UserModelGrant:
+    if user_object is None:
+        return UnreadableModelGrant()
     try:
-        return _UserModelColumn.model_validate(user_object.model_dump(include=_MODELS_COLUMN)).models
+        parsed: Final = _UserModelColumn.model_validate(user_object.model_dump(include=_MODELS_COLUMN)).models
     except ValidationError:
-        return ()
+        return UnreadableModelGrant()
+    if not parsed:
+        return UnrestrictedModelGrant()
+    return RestrictedModelGrant(models=parsed)
+
+
+def user_models(user_object: LiteLLM_UserTable) -> tuple[str, ...]:
+    match read_user_model_grant(user_object):
+        case RestrictedModelGrant(models=models):
+            return models
+        case UnrestrictedModelGrant() | UnreadableModelGrant():
+            return ()
 
 
 def canonical_user_id(user_id: str | None, user_object: LiteLLM_UserTable | None) -> str | None:

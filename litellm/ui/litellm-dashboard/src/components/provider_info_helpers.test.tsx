@@ -245,6 +245,12 @@ describe("provider_info_helpers", () => {
       expect(result.logo).toBeTruthy();
     });
 
+    it("should resolve the databricks slug and Databricks enum key to the Databricks display name", () => {
+      expect(getProviderLogoAndName("databricks").displayName).toBe("Databricks");
+      expect(getProviderLogoAndName("Databricks").displayName).toBe("Databricks");
+      expect(getProviderLogoAndName("databricks").logo).toBe(providerLogoMap[Providers.Databricks]);
+    });
+
     it("should resolve the qwen_ai_platform slug and Qwen_AI_Platform enum key to the Qianwen AI Platform display name", () => {
       expect(getProviderLogoAndName("qwen_ai_platform").displayName).toBe("Qianwen AI Platform");
       expect(getProviderLogoAndName("Qwen_AI_Platform").displayName).toBe("Qianwen AI Platform");
