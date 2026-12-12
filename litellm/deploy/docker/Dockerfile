@@ -359,6 +359,9 @@ FROM runtime-app AS runtime-fips
 # Copying its report is what makes BuildKit run the fips-check stage
 COPY --from=fips-check /fips-scan-report.txt /fips-scan-report.txt
 
+# Every component of the FIPS image starts with fips_mode on, with no config needed
+ENV LITELLM_FIPS_MODE=true
+
 FROM runtime-${FLAVOR} AS runtime
 
 EXPOSE 4000/tcp 4001/tcp 3000/tcp
