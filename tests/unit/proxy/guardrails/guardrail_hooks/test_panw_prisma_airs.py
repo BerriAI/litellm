@@ -211,21 +211,44 @@ class TestPanwAirsInitialization:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("environ", "config_profile_name", "expected_ai_profile"),
+        ("environ", "config_profile_name", "request_metadata", "expected_ai_profile"),
         [
             pytest.param(
                 {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
                 None,
+                {},
                 {"profile_name": "env-profile"},
                 id="env_used_without_config",
             ),
             pytest.param(
                 {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
                 "config-profile",
+                {},
                 {"profile_name": "config-profile"},
                 id="config_wins_over_env",
             ),
-            pytest.param({}, None, None, id="no_profile_without_env_or_config"),
+            pytest.param({}, None, {}, None, id="no_profile_without_env_or_config"),
+            pytest.param(
+                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                None,
+                {"profile_id": "request-id"},
+                {"profile_id": "request-id"},
+                id="request_profile_id_drops_env_name",
+            ),
+            pytest.param(
+                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                None,
+                {"profile_name": "request-profile"},
+                {"profile_name": "request-profile"},
+                id="request_profile_name_wins_over_env",
+            ),
+            pytest.param(
+                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                "config-profile",
+                {"profile_id": "request-id"},
+                {"profile_id": "request-id", "profile_name": "config-profile"},
+                id="request_profile_id_keeps_config_name",
+            ),
         ],
     )
     async def test_profile_name_env_var_reaches_scan_request(
@@ -233,6 +256,7 @@ class TestPanwAirsInitialization:
         user_api_key_dict: UserAPIKeyAuth,
         environ: Mapping[str, str],
         config_profile_name: str | None,
+        request_metadata: Mapping[str, str],
         expected_ai_profile: Mapping[str, str] | None,
     ) -> None:
         transport: Final = MagicMock(
@@ -245,7 +269,7 @@ class TestPanwAirsInitialization:
         await handler.async_pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             cache=None,
-            data=_simple_data(litellm_call_id="call-profile-env"),
+            data=_simple_data(litellm_call_id="call-profile-env", metadata=dict(request_metadata)),
             call_type="completion",
         )
 
