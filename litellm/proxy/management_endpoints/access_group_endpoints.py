@@ -25,6 +25,9 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _cache_team_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _get_team_object_from_cache,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     cache_access_object,
+    cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
+    cache_team_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
+    get_team_object_from_cache,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
@@ -459,14 +462,17 @@ async def _cache_access_group_record(record: _AccessGroupRecord) -> None:
 
 async def _sync_access_group_on_teams(
     tx: _AccessGroupTx, add: Sequence[str], remove: Sequence[str], access_group_id: str
-) -> None:
+) -> tuple[str, ...]:
     """Rows are locked in sorted team_id order, the order every spend writer locks team rows in, so this
-    cannot deadlock with them."""
+    cannot deadlock with them. Returns the aliases of the synced teams, whose cache entries go stale too."""
     to_add: Final = frozenset(add)
+    aliases: Final[list[str]] = []
     for team_id in sorted(to_add | frozenset(remove)):
         team = await tx.litellm_teamtable.find_unique(where={"team_id": team_id})
         if team is None:
             continue
+        if team.team_alias:
+            aliases.append(team.team_alias)
         current = list(team.access_group_ids or [])
         if team_id in to_add and access_group_id not in current:
             await tx.litellm_teamtable.update(
@@ -477,6 +483,7 @@ async def _sync_access_group_on_teams(
                 where={"team_id": team_id},
                 data={"access_group_ids": list(_without_access_group(current, access_group_id))},
             )
+    return tuple(aliases)
 
 
 async def _sync_access_group_on_keys(
@@ -535,23 +542,18 @@ def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_gr
 
 
 async def _evict_cached_assignments(
-    prisma_client: PrismaClient,
     team_ids: Sequence[str],
+    team_aliases: Sequence[str],
     key_tokens: Sequence[str],
     group_keys: Sequence[str] = (),
 ) -> None:
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    teams: Final = (
-        await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": list(team_ids)}})
-        if team_ids
-        else ()
-    )
     await evict_and_broadcast(
         cache_keys=(
             *group_keys,
             *(AuthObject.team(team_id).key for team_id in team_ids),
-            *(AuthObject.team_alias(team.team_alias).key for team in teams if team.team_alias),
+            *(AuthObject.team_alias(alias).key for alias in team_aliases),
             *(AuthObject.virtual_key(token).key for token in key_tokens),
         ),
         user_api_key_cache=user_api_key_cache,
@@ -608,7 +610,9 @@ async def create_access_group(
             )
 
             # Sync team and key tables to reference the new access group
-            await _sync_access_group_on_teams(tx, data.assigned_team_ids or [], (), record.access_group_id)
+            team_aliases: Final = await _sync_access_group_on_teams(
+                tx, data.assigned_team_ids or [], (), record.access_group_id
+            )
             await _sync_access_group_on_keys(tx, data.assigned_key_ids or [], (), record.access_group_id)
     except HTTPException:
         raise
@@ -622,7 +626,7 @@ async def create_access_group(
         raise
 
     await _cache_access_group_record(record)
-    await _evict_cached_assignments(prisma_client, data.assigned_team_ids or (), data.assigned_key_ids or ())
+    await _evict_cached_assignments(data.assigned_team_ids or (), team_aliases, data.assigned_key_ids or ())
 
     return await _response_for(prisma_client, record)
 
@@ -720,7 +724,7 @@ async def update_access_group(
                 data=update_data,
             )
 
-            await _sync_access_group_on_teams(tx, teams_to_add, teams_to_remove, access_group_id)
+            team_aliases: Final = await _sync_access_group_on_teams(tx, teams_to_add, teams_to_remove, access_group_id)
             await _sync_access_group_on_keys(tx, keys_to_add, keys_to_remove, access_group_id)
     except HTTPException:
         raise
@@ -736,8 +740,8 @@ async def update_access_group(
     if record is None:
         raise AttributeError("'NoneType' object has no attribute 'dict'", name="dict", obj=None)
     await _evict_cached_assignments(
-        prisma_client,
         (*teams_to_add, *teams_to_remove),
+        team_aliases,
         (*keys_to_add, *keys_to_remove),
         (AuthObject.access_group(access_group_id).key,),
     )
@@ -773,7 +777,7 @@ async def delete_access_group(
             )
             affected_key_tokens = list(all_affected_key_tokens)
 
-            await _sync_access_group_on_teams(tx, (), tuple(attached), access_group_id)
+            team_aliases: Final = await _sync_access_group_on_teams(tx, (), tuple(attached), access_group_id)
             await _sync_access_group_on_keys(tx, (), affected_key_tokens, access_group_id)
 
             detached_agent_ids: Final = await _detach_access_group_from_agents(tx, access_group_id)
@@ -782,7 +786,7 @@ async def delete_access_group(
 
         _detach_access_group_from_agent_registry(detached_agent_ids, access_group_id)
         await _evict_cached_assignments(
-            prisma_client, affected_team_ids, affected_key_tokens, (AuthObject.access_group(access_group_id).key,)
+            affected_team_ids, team_aliases, affected_key_tokens, (AuthObject.access_group(access_group_id).key,)
         )
 
     except HTTPException:
