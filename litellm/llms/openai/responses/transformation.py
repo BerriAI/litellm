@@ -436,6 +436,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             return False
         return is_gpt_reasoning_series_name(model)
 
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return None
+
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
         return model
@@ -609,9 +612,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 )
 
         lookup_name: Final = self._model_map_lookup_name(model)
-        if self._is_gpt_5_model(model=lookup_name) or (
+        gpt_reasoning_family: Final = self._is_gpt_5_model(model=lookup_name) or (
             self.custom_llm_provider == LlmProviders.OPENAI and is_openai_chat_latest_model(lookup_name)
-        ):
+        )
+        if gpt_reasoning_family:
             reasoning: Final = params.get("reasoning") or {}
             requested_effort: Final = reasoning.get("effort") if isinstance(reasoning, dict) else None
             if (
@@ -640,6 +644,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                     params["reasoning"] = remaining
                 else:
                     params.pop("reasoning", None)
+
+        declared_sampling_params: Final = self._declared_sampling_params(model)
+        if gpt_reasoning_family if declared_sampling_params is None else not declared_sampling_params:
             forwarded_reasoning: Final = params.get("reasoning")
             effort: Final = forwarded_reasoning.get("effort") if isinstance(forwarded_reasoning, dict) else None
             supports_none: Final = self._supports_reasoning_effort_none(model=lookup_name)

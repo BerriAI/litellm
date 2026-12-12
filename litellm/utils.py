@@ -6399,6 +6399,29 @@ def has_catalog_entry(model: str, custom_llm_provider: str | None) -> bool:
     return catalog_entry(model, custom_llm_provider) is not None
 
 
+def catalog_declared_flag(model: str, custom_llm_provider: str | None, key: str) -> bool | None:
+    entry: Final = catalog_entry(model, custom_llm_provider)
+    declared: Final = None if entry is None else entry.get(key)
+    return declared if isinstance(declared, bool) else None
+
+
+def declared_requires_max_completion_tokens(model: str, custom_llm_provider: str | None) -> bool | None:
+    try:
+        key: Final = get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)[
+            "key"
+        ]
+    except Exception:  # noqa: BLE001  # a name the model list cannot resolve declares nothing
+        return None
+    shipped: Final = GetModelCostMap.loaded_model_cost_map().get(key)
+    rules: Final = (
+        cast("Mapping[str, object] | None", match_capability_generalizations(key))  # cast-ok: parsed JSON object
+        if shipped is None
+        else mapped_model_fill_missing(key, shipped)
+    )
+    declared: Final = {**(rules or {}), **(shipped or {})}.get("requires_max_completion_tokens")
+    return declared if isinstance(declared, bool) else None
+
+
 def _dropped_reasoning_warning(model: str, custom_llm_provider: str | None) -> str:
     return "".join(
         (
@@ -8453,6 +8476,7 @@ def _look_up_model_info(
                 supports_url_context=_model_info.get("supports_url_context", None),
                 supports_continuation=_model_info.get("supports_continuation", None),
                 supports_reasoning=_model_info.get("supports_reasoning", None),
+                requires_max_completion_tokens=_model_info.get("requires_max_completion_tokens", None),
                 supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),

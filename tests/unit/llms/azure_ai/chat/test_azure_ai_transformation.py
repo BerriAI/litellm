@@ -2921,3 +2921,26 @@ def test_azure_ai_sends_tool_choice_only_with_tools(
     )
 
     assert request.get("tool_choice") == expected_tool_choice
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        pytest.param("gpt-7", None, id="unlisted-gpt-name"),
+        pytest.param("my-deployment", "gpt-7", id="custom-deployment-with-base-model"),
+    ],
+)
+def test_foundry_sends_max_tokens_as_max_completion_tokens_for_a_gpt_name_the_name_check_does_not_know(
+    model: str, base_model: str | None
+):
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="azure_ai", base_model=base_model, max_tokens=100
+    )
+    assert params["max_completion_tokens"] == 100
+    assert "max_tokens" not in params
+
+
+def test_foundry_keeps_max_tokens_for_a_deployment_name_the_model_list_cannot_place():
+    params: Final = litellm.get_optional_params(model="my-llama", custom_llm_provider="azure_ai", max_tokens=100)
+    assert params["max_tokens"] == 100
+    assert "max_completion_tokens" not in params

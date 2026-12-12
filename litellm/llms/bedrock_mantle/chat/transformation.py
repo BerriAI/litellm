@@ -38,6 +38,7 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse
+from litellm.utils import declared_requires_max_completion_tokens
 
 from ...base_llm.chat.transformation import BaseLLMException
 from ...bedrock.common_utils import BedrockError
@@ -243,7 +244,8 @@ class BedrockMantleChatConfig(BedrockMantleAuthMixin, OpenAILikeChatConfig):
         drop_params: bool,
         replace_max_completion_tokens_with_max_tokens: bool = True,
     ) -> dict[str, object]:  # mutable-ok: OpenAILikeChatConfig.map_openai_params signature
-        gpt_reasoning_model: Final = is_gpt_reasoning_series_name(model)
+        declared_rename: Final = declared_requires_max_completion_tokens(model, self.custom_llm_provider)
+        gpt_reasoning_model: Final = is_gpt_reasoning_series_name(model) if declared_rename is None else declared_rename
         mapped_params: Final[dict[str, object]] = super().map_openai_params(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # OpenAILikeChatConfig types its params and result as bare dicts  # mutable-ok: parent returns a dict
             non_default_params,
             optional_params,

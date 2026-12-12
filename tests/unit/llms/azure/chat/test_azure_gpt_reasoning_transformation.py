@@ -558,3 +558,47 @@ def test_azure_gpt61_sol_rows_turn_none_off(key: str):
     row: Final = litellm.model_cost[key]
     assert row["supports_none_reasoning_effort"] is False
     assert row["supports_minimal_reasoning_effort"] is False
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        pytest.param("gpt-7", None, id="unlisted-gpt-name"),
+        pytest.param("my-deployment", "gpt-7", id="custom-deployment-with-bare-base-model"),
+        pytest.param("my-deployment", "azure/gpt-7", id="custom-deployment-with-prefixed-base-model"),
+        pytest.param("GPT-6.1-SOL", None, id="listed-name-spelled-in-capitals"),
+    ],
+)
+def test_azure_sends_max_tokens_as_max_completion_tokens_when_the_model_list_says_so(
+    model: str, base_model: str | None
+):
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="azure", base_model=base_model, max_tokens=100
+    )
+    assert params["max_completion_tokens"] == 100
+    assert "max_tokens" not in params
+
+
+def test_azure_keeps_max_tokens_for_a_deployment_name_the_model_list_cannot_place():
+    params: Final = litellm.get_optional_params(model="my-deployment", custom_llm_provider="azure", max_tokens=100)
+    assert params["max_tokens"] == 100
+    assert "max_completion_tokens" not in params
+
+
+class _LogprobsDeclared(AzureOpenAIGPT5Config):
+    @classmethod
+    def _declared_flag(cls, model: str, key: str) -> bool | None:
+        return key == "supports_logprobs"
+
+
+class _LogprobsDeclaredUnsupported(AzureOpenAIGPT5Config):
+    @classmethod
+    def _declared_flag(cls, model: str, key: str) -> bool | None:
+        return False if key == "supports_logprobs" else None
+
+
+def test_azure_logprobs_follow_the_model_list_before_the_name():
+    assert "logprobs" not in AzureOpenAIGPT5Config().get_supported_openai_params("gpt-5.1")
+    assert "logprobs" in _LogprobsDeclared().get_supported_openai_params("gpt-5.1")
+    assert "logprobs" in AzureOpenAIGPT5Config().get_supported_openai_params("gpt-5.2")
+    assert "logprobs" not in _LogprobsDeclaredUnsupported().get_supported_openai_params("gpt-5.2")

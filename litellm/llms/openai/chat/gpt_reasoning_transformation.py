@@ -8,6 +8,8 @@ from typing import ClassVar, Final
 import litellm
 from litellm._logging import WarningLogger, verbose_logger
 from litellm.utils import (
+    catalog_declared_flag,
+    declared_requires_max_completion_tokens,
     declared_value_factory,
     has_catalog_entry,
     is_explicitly_disabled_factory,
@@ -358,6 +360,18 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             return False
         return cls.is_reasoning_effort_level_explicitly_disabled(model, level)
 
+    @classmethod
+    def _declared_flag(cls, model: str, key: str) -> bool | None:
+        return catalog_declared_flag(cls._model_map_lookup_name(model), None, key)
+
+    @classmethod
+    def _declared_max_tokens_rename(cls, model: str) -> bool | None:
+        return declared_requires_max_completion_tokens(cls._model_map_lookup_name(model), None)
+
+    @classmethod
+    def _restricts_sampling_params(cls, model: str) -> bool:
+        return cls._declared_flag(model, "supports_sampling_params") is not True
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         if self.is_model_gpt_5_search_model(model):
             return [
@@ -384,11 +398,15 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         if not is_chat_latest_name(model) and not supports_tool_choice(model=model):
             base_gpt_series_params.remove("tool_choice")
 
+        refused_unless_declared: Final = tuple(
+            param
+            for param, key in (("stop", "supports_stop_sequences"), ("logit_bias", "supports_logit_bias"))
+            if self._declared_flag(model, key) is not True
+        )
         non_supported_params: Final = [
             "presence_penalty",
             "frequency_penalty",
-            "stop",
-            "logit_bias",
+            *refused_unless_declared,
             "modalities",
             "prediction",
             "audio",
@@ -397,7 +415,11 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
 
         # gpt-5.1/5.2 support logprobs, top_p, top_logprobs when reasoning_effort="none"
         if not self._supports_reasoning_effort_level(model, "none"):
-            non_supported_params.extend(["logprobs", "top_p", "top_logprobs"])
+            non_supported_params.extend(
+                ["logprobs", "top_p", "top_logprobs"]
+                if self._restricts_sampling_params(model)
+                else ["logprobs", "top_logprobs"]
+            )
 
         return [param for param in base_gpt_series_params if param not in non_supported_params]
 
@@ -412,7 +434,7 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         reasoning_drop_logger: WarningLogger = verbose_logger,
     ) -> dict[str, object]:
         if self.is_model_gpt_5_search_model(model):
-            if "max_tokens" in non_default_params:
+            if "max_tokens" in non_default_params and self._declared_max_tokens_rename(model) is not False:
                 optional_params["max_completion_tokens"] = non_default_params.pop("max_tokens")
             return super()._map_openai_params(
                 non_default_params=non_default_params,
@@ -472,13 +494,16 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         # max_tokens is not supported for gpt-5 models on OpenAI API
         # Relevant issue: https://github.com/BerriAI/litellm/issues/13381
         ################################################################
-        if "max_tokens" in non_default_params:
+        if "max_tokens" in non_default_params and self._declared_max_tokens_rename(model) is not False:
             optional_params["max_completion_tokens"] = non_default_params.pop("max_tokens")
 
         # gpt-5.1/5.2 support logprobs, top_p, top_logprobs only when reasoning_effort="none"
         supports_none: Final = self._supports_reasoning_effort_level(model, "none")
+        restricts_sampling: Final = self._restricts_sampling_params(model)
         if supports_none:
-            sampling_params: Final = ["logprobs", "top_logprobs", "top_p"]
+            sampling_params: Final = (
+                ("logprobs", "top_logprobs", "top_p") if restricts_sampling else ("logprobs", "top_logprobs")
+            )
             has_sampling: Final = any(p in non_default_params for p in sampling_params)
             if has_sampling and not self.effort_resolves_to_none(model, effective_effort):
                 if litellm.drop_params or drop_params:
@@ -500,7 +525,8 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             if temperature_value is not None:
                 # a non-default temperature rides on the effort resolving to "none", not on
                 # the model merely supporting it
-                if (supports_none and self.effort_resolves_to_none(model, effective_effort)) or temperature_value == 1:
+                effort_is_none: Final = supports_none and self.effort_resolves_to_none(model, effective_effort)
+                if not restricts_sampling or temperature_value == 1 or effort_is_none:
                     optional_params["temperature"] = temperature_value
                 elif litellm.drop_params or drop_params:
                     pass

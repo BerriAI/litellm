@@ -33,6 +33,7 @@ from litellm.types.llms.azure import (
     API_VERSION_YEAR_SUPPORTED_RESPONSE_FORMAT,
 )
 from litellm.types.utils import ModelResponse
+from litellm.utils import declared_requires_max_completion_tokens
 
 from ....exceptions import UnsupportedParamsError
 from ....types.llms.openai import AllMessageValues
@@ -171,6 +172,9 @@ class AzureOpenAIConfig(BaseConfig):
         name family needs the rename, including the ``gpt-5-chat*`` models that are excluded from
         the reasoning path by https://github.com/BerriAI/litellm/issues/13781.
         """
+        declared: Final = declared_requires_max_completion_tokens(model, "azure")
+        if declared is not None:
+            return declared
         return (
             any(marker in model for marker in GPT_REASONING_SERIES_MARKERS)
             or is_chat_latest_name(model)
