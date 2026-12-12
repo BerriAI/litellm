@@ -268,6 +268,7 @@ jobs:
               tests/unit/llms/test_predibase_transformation.py
               tests/unit/llms/test_subscription_accounts.py
               tests/unit/llms/a2a
+              tests/unit/llms/ai21
               tests/unit/llms/aiml
               tests/unit/llms/aiohttp_openai
               tests/unit/llms/apiserpent
