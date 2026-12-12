@@ -85393,6 +85393,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project of the key that made the request */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -85515,6 +85517,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project of the key that made the request */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
