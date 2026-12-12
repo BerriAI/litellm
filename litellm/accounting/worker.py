@@ -167,10 +167,8 @@ async def _apply_pending_deliveries(
         return result
 
     async def drain() -> None:
-        fresh_deadline: Final = time.monotonic() + 5
-        for _ in range(batch_size):
-            if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
-                break
+        while _filled(await run_batch(retry_only=False), batch_size):
+            pass
         retry_deadline: Final = time.monotonic() + 5
         for _ in range(batch_size):
             if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
