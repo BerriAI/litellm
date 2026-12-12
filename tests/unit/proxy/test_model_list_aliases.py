@@ -5,24 +5,40 @@ GET /model_group/info (`model_group_info`). An alias the caller can complete on 
 next to its target and resolves by name.
 """
 
+import asyncio
 import json
-from collections.abc import Sequence
+import logging
+from collections.abc import Mapping, Sequence
 from itertools import chain
 from typing import Final
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from starlette.requests import Request
 
 import litellm
 from litellm import Router
+from litellm._logging import verbose_proxy_logger
+from litellm.constants import PROXY_DB_LOOKUP_MAX_CONCURRENCY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
+from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_JWTAuth,
+    LiteLLM_ModelTable,
+    LiteLLM_TeamTableCachedObj,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.auth.team_grants import team_grants
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.proxy._prisma import prisma_with_empty_config
 
 
 def _deployment(model_name: str, model: str = "openai/gpt-4.1-mini", **model_info: str | bool) -> dict[str, object]:
@@ -619,3 +635,370 @@ async def test_model_group_info_for_one_group_offers_listing_callbacks_only_the_
     assert list(rows) == [model_group]
     assert set(chain.from_iterable(recorder.offered)) == offered
     assert rows[model_group] == (await _model_group_rows(caller))[model_group]
+
+
+_TEAM_A_LISTING: Final = ["gpt-4.1-mini", "a-fast"]
+_BOTH_TEAMS_LISTING: Final = [*_TEAM_A_LISTING, "gpt-4.1", "b-fast"]
+
+
+def _team(
+    team_id: str, models: Sequence[str], aliases: Mapping[str, str], *, blocked: bool = False
+) -> LiteLLM_TeamTableCachedObj:
+    return LiteLLM_TeamTableCachedObj(
+        team_id=team_id,
+        models=list(models),
+        blocked=blocked,
+        litellm_model_table=LiteLLM_ModelTable(model_aliases=dict(aliases), updated_by="test", created_by="test"),
+    )
+
+
+def _team_a() -> LiteLLM_TeamTableCachedObj:
+    return _team("team-a", ["gpt-4.1-mini"], {"a-fast": "gpt-4.1-mini"})
+
+
+def _team_b(*, blocked: bool = False) -> LiteLLM_TeamTableCachedObj:
+    return _team("team-b", ["gpt-4.1-mini", "gpt-4.1"], {"b-fast": "gpt-4.1"}, blocked=blocked)
+
+
+def _jwt_user_in_team_a(claims: Mapping[str, object], user_id: str | None = "u") -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        user_id=user_id,
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id="team-a",
+        jwt_claims={"iss": "https://idp.example", **claims},
+        **team_grants(_team_a(), None, user_id),
+    )
+
+
+def _models_request(*headers: tuple[bytes, bytes]) -> Request:
+    return Request(
+        scope={"type": "http", "method": "GET", "path": "/v1/models", "query_string": b"", "headers": list(headers)}
+    )
+
+
+@pytest.fixture
+def team_rows(router: Router, monkeypatch: pytest.MonkeyPatch) -> UserApiKeyCache:
+    prisma: Final = prisma_with_empty_config()
+    prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(
+        proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(team_ids_jwt_field="groups", fallback_to_db_teams=True)
+    )
+    return cache
+
+
+async def _store_teams(cache: UserApiKeyCache, *teams: LiteLLM_TeamTableCachedObj) -> None:
+    for team in teams:
+        await cache.async_set_cache(key=AuthObject.team(team.team_id), value=team)
+
+
+async def _store_user_teams(cache: UserApiKeyCache, *team_ids: str) -> None:
+    await cache.async_set_cache(key=AuthObject.user("u"), value=LiteLLM_UserTable(user_id="u", teams=list(team_ids)))
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_every_team_a_jwt_names_once_per_id_with_its_own_team_first(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    assert await _v1_models(caller, request=_models_request()) == _BOTH_TEAMS_LISTING
+    anthropic: Final = await proxy_server.model_list(user_api_key_dict=caller, request=_anthropic_request())
+    assert [(row["id"], row["display_name"]) for row in anthropic["data"]] == [
+        ("gpt-4.1-mini", "gpt-4.1-mini"),
+        ("a-fast", "a-fast"),
+        ("gpt-4.1", "GPT 4.1"),
+        ("b-fast", "GPT 4.1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_an_id_once_when_two_other_teams_of_the_token_share_it(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b(), _team("team-c", ["gpt-4.1"], {"c-fast": "gpt-4.1"}))
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b", "team-c"]})
+
+    assert await _v1_models(caller, request=_models_request()) == [*_BOTH_TEAMS_LISTING, "c-fast"]
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_every_database_team_of_a_jwt_user_whose_token_names_no_team(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    await _store_user_teams(team_rows, "team-a", "team-b")
+
+    assert await _v1_models(_jwt_user_in_team_a({}), request=_models_request()) == _BOTH_TEAMS_LISTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id", ["u", None], ids=["unreadable_row", "no_user"])
+async def test_v1_models_lists_one_team_when_a_jwt_that_names_no_team_has_no_readable_user_row(
+    team_rows: UserApiKeyCache, user_id: str | None
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+
+    assert await _v1_models(_jwt_user_in_team_a({}, user_id), request=_models_request()) == _TEAM_A_LISTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claimed", "stored"),
+    [
+        pytest.param(["team-a", "team-b"], _team_b(blocked=True), id="blocked"),
+        pytest.param(["team-a", "team-b"], None, id="not_in_the_database"),
+        pytest.param(["team-a"], _team_b(), id="not_in_the_token"),
+    ],
+)
+async def test_v1_models_lists_nothing_from_a_team_that_is_blocked_missing_or_outside_the_token(
+    team_rows: UserApiKeyCache, claimed: list[str], stored: LiteLLM_TeamTableCachedObj | None
+) -> None:
+    await _store_teams(team_rows, _team_a(), *(() if stored is None else (stored,)))
+
+    assert await _v1_models(_jwt_user_in_team_a({"groups": claimed}), request=_models_request()) == _TEAM_A_LISTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("http_request", "team_id"),
+    [
+        pytest.param(_models_request((b"x-litellm-team-id", b"team-a")), None, id="team_header"),
+        pytest.param(_models_request(), "team-a", id="team_id_parameter"),
+        pytest.param(None, None, id="in_process_caller"),
+    ],
+)
+async def test_v1_models_lists_one_team_when_the_request_names_it_or_carries_no_headers(
+    team_rows: UserApiKeyCache, http_request: Request | None, team_id: str | None
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    response: Final = await proxy_server.model_list(user_api_key_dict=caller, request=http_request, team_id=team_id)
+
+    assert [row["id"] for row in response["data"]] == _TEAM_A_LISTING
+
+
+@pytest.mark.asyncio
+async def test_codex_catalog_lists_one_team_for_a_jwt_that_names_two(team_rows: UserApiKeyCache) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    codex: Final = await proxy_server.model_list(
+        user_api_key_dict=caller, request=_models_request(), client_version="0.200.0"
+    )
+
+    assert [model["slug"] for model in json.loads(codex.body)["models"]] == _TEAM_A_LISTING
+
+
+class _ListedTeamRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.listed_as: tuple[str | None, ...] = ()
+
+    async def async_filter_listed_models(
+        self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
+    ) -> Sequence[str]:
+        self.listed_as = (*self.listed_as, user_api_key_dict.team_id)
+        return model_names
+
+
+@pytest.mark.asyncio
+async def test_a_listing_callback_judges_the_names_of_each_team_that_loads_once_as_that_team(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _ListedTeamRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    ProxyLogging._callback_capabilities_cache.clear()
+    await _store_teams(team_rows, _team_a(), _team_b())
+
+    await _v1_models(_jwt_user_in_team_a({"groups": ["team-a", "team-b", "team-unknown"]}), request=_models_request())
+
+    assert sorted(recorder.listed_as, key=str) == ["team-a", "team-b"]
+
+
+@pytest.mark.asyncio
+async def test_claude_code_is_listed_another_teams_alias_under_the_name_auth_selects_that_team_by(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    assert "b-fast" in await _v1_models(caller, request=_claude_code_request())
+
+
+async def _anthropic_descriptions(
+    team: LiteLLM_TeamTableCachedObj, groups: Sequence[str]
+) -> list[tuple[str, str | None]]:
+    caller: Final = UserAPIKeyAuth(
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team.team_id,
+        jwt_claims={"groups": list(groups)},
+        **team_grants(team, None, "u"),
+    )
+    response: Final = await proxy_server.model_list(user_api_key_dict=caller, request=_anthropic_request())
+    return [(row["id"], row.get("description")) for row in response["data"]]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_listing_describes_each_row_as_the_listing_of_the_team_that_adds_it_does(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    described: Final = Router(
+        model_list=[
+            _deployment("gpt-4.1-mini", id="b-mini", team_id="team-b", description="team b's mini"),
+            _deployment("gpt-4.1-mini", description="everyone's mini"),
+            _deployment("gpt-4.1", model="openai/gpt-4.1", id="b-undescribed", team_id="team-b"),
+            _deployment("gpt-4.1", model="openai/gpt-4.1", description="everyone's 4.1"),
+            _deployment(
+                "model_name_team-b_x",
+                model="openai/gpt-4.1",
+                team_id="team-b",
+                team_public_model_name="b-chat",
+                description="team b's own model",
+            ),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", described)
+    monkeypatch.setattr(proxy_server, "llm_model_list", described.model_list)
+    team_a: Final = _team("team-a", ["gpt-4.1-mini"], {})
+    team_b: Final = _team("team-b", ["gpt-4.1-mini", "gpt-4.1", "model_name_team-b_x"], {})
+    await _store_teams(team_rows, team_a, team_b)
+
+    own: Final = await _anthropic_descriptions(team_a, ["team-a"])
+    other: Final = await _anthropic_descriptions(team_b, ["team-b"])
+    union: Final = await _anthropic_descriptions(team_a, ["team-a", "team-b"])
+
+    assert ("b-chat", "team b's own model") in union, union
+    assert union == [*own, *(row for row in other if row[0] not in dict(own))]
+
+
+class _ListingFailureFor(CustomLogger):
+    def __init__(self, team_id: str, failure: BaseException) -> None:
+        super().__init__()
+        self.team_id = team_id
+        self.failure = failure
+
+    async def async_filter_listed_models(
+        self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
+    ) -> Sequence[str]:
+        if user_api_key_dict.team_id == self.team_id:
+            raise self.failure
+        return model_names
+
+
+class _CacheThatCannotRead(UserApiKeyCache):
+    def __init__(self, unreadable: AuthObject) -> None:
+        super().__init__()
+        self.unreadable = unreadable
+
+    async def async_get_cache(
+        self, key: AuthObject, *, local_only: bool = False, model_type: type[BaseModel] | None = None
+    ) -> object:
+        if key.key == self.unreadable.key:
+            raise ConnectionError("the cache cannot be reached")
+        return await super().async_get_cache(key, local_only=local_only, model_type=model_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "groups",
+    [
+        pytest.param(["team-a", "team-b"], id="the_token_names_the_failing_team_once"),
+        pytest.param(["team-a", "team-b", "team-b"], id="the_token_names_the_failing_team_twice"),
+    ],
+)
+async def test_v1_models_lists_the_callers_own_team_and_logs_the_team_whose_listing_callback_failed_once(
+    team_rows: UserApiKeyCache,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    groups: Sequence[str],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ListingFailureFor("team-b", RuntimeError("callback failed"))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": groups})
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        listed: Final = await _v1_models(caller, request=_models_request())
+
+    assert listed == _TEAM_A_LISTING
+    assert caplog.messages.count("Could not list models as team team-b (RuntimeError)") == 1
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_the_callers_own_team_when_the_cache_cannot_read_another_team(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache: Final = _CacheThatCannotRead(AuthObject.team("team-b"))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    await _store_teams(cache, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    assert await _v1_models(caller, request=_models_request()) == _TEAM_A_LISTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failing_team", "failure"),
+    [
+        pytest.param("team-a", RuntimeError("callback failed"), id="the_callers_own_team_fails"),
+        pytest.param("team-b", asyncio.CancelledError(), id="listing_another_team_is_cancelled"),
+    ],
+)
+async def test_v1_models_still_raises_its_own_teams_failure_and_any_cancellation(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch, failing_team: str, failure: BaseException
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ListingFailureFor(failing_team, failure)])
+    ProxyLogging._callback_capabilities_cache.clear()
+    await _store_teams(team_rows, _team_a(), _team_b())
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+
+    with pytest.raises(type(failure)):
+        await _v1_models(caller, request=_models_request())
+
+
+class _CacheCountingReadsInFlight(UserApiKeyCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_flight = 0
+        self.most_in_flight = 0
+
+    async def async_get_cache(
+        self, key: AuthObject, *, local_only: bool = False, model_type: type[BaseModel] | None = None
+    ) -> object:
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        await asyncio.sleep(0)
+        self.in_flight -= 1
+        return await super().async_get_cache(key, local_only=local_only, model_type=model_type)
+
+
+@pytest.mark.asyncio
+async def test_v1_models_reads_no_more_other_teams_at_once_than_the_database_lookup_bound(
+    team_rows: UserApiKeyCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache: Final = _CacheCountingReadsInFlight()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    await _store_teams(cache, _team_a(), _team_b())
+    not_teams: Final = [f"not-a-team-{index}" for index in range(PROXY_DB_LOOKUP_MAX_CONCURRENCY + 5)]
+    caller: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b", *not_teams]})
+
+    assert await _v1_models(caller, request=_models_request()) == _BOTH_TEAMS_LISTING
+    assert cache.most_in_flight == PROXY_DB_LOOKUP_MAX_CONCURRENCY
+
+
+@pytest.mark.asyncio
+async def test_v1_models_lists_a_jwt_user_with_the_proxy_admin_role_every_team_the_token_names(
+    team_rows: UserApiKeyCache,
+) -> None:
+    await _store_teams(team_rows, _team_a(), _team_b())
+    member: Final = _jwt_user_in_team_a({"groups": ["team-a", "team-b"]})
+    admin: Final = member.model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN})
+
+    assert await _v1_models(admin, request=_models_request()) == _BOTH_TEAMS_LISTING

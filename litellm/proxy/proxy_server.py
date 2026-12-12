@@ -36,7 +36,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from itertools import chain
+from itertools import accumulate, chain, pairwise
 from types import MappingProxyType, TracebackType, UnionType
 from typing import (
     TYPE_CHECKING,
@@ -396,6 +396,7 @@ from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MAX_TIME,
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
+    PROXY_DB_LOOKUP_MAX_CONCURRENCY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     ROUTER_SETTINGS_MANAGED_OUTSIDE_CONFIG,
@@ -489,12 +490,15 @@ from litellm.proxy.analytics_endpoints.analytics_endpoints import (
 )
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload
 from litellm.proxy.artifacts.endpoints import router as artifacts_router
+from litellm.proxy.auth import core as auth_core
+from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.auth_checks import (
     ROLE_BASED_PERMISSIONS_ADAPTER,
     ExperimentalUIJWTToken,
     can_agent_call_model,
     can_key_call_resolved_model,
     get_team_object,
+    get_user_object,
     log_db_metrics,
     personal_key_team_model_access_applies,
 )
@@ -12741,6 +12745,77 @@ async def _key_model_listing(
     )
 
 
+def _with_unlisted_ids(merged: _KeyModelListing, added: _KeyModelListing) -> _KeyModelListing:
+    listed: Final = frozenset(response_id for response_id, _ in merged.entries)
+    new: Final = tuple(index for index, (response_id, _) in enumerate(added.entries) if response_id not in listed)
+    return _KeyModelListing(
+        rows=(*merged.rows, *(added.rows[index] for index in new)),
+        entries=(*merged.entries, *(added.entries[index] for index in new)),
+        labels=(*merged.labels, *(added.labels[index] for index in new)),
+    )
+
+
+async def _jwt_user_teams(user_api_key_dict: UserAPIKeyAuth) -> Sequence[str]:
+    try:
+        user: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # a user row that cannot be read keeps the one-team listing
+        return ()
+    return () if user is None else user.teams
+
+
+async def _team_model_listing(
+    user_api_key_dict: UserAPIKeyAuth,
+    team_id: str,
+    list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
+) -> tuple[str, _KeyModelListing] | None:
+    from litellm.proxy.utils import listing_auth_for_team
+
+    as_team: Final = await listing_auth_for_team(
+        user_api_key_dict, team_id, prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    return None if as_team is None else (team_id, await list_models(as_team, await request_caller_aliases(as_team)))
+
+
+async def _model_selected_team_listings(
+    user_api_key_dict: UserAPIKeyAuth,
+    list_models: Callable[[UserAPIKeyAuth, CallerAliases], Awaitable[_KeyModelListing]],
+) -> tuple[tuple[str, _KeyModelListing], ...]:
+    team_ids: Final = await proxy_jwt.model_selected_teams(
+        user_api_key_dict, litellm_jwtauth, partial(_jwt_user_teams, user_api_key_dict)
+    )
+    other_ids: Final = tuple(team_id for team_id in dict.fromkeys(team_ids) if team_id != user_api_key_dict.team_id)
+    slots: Final = asyncio.Semaphore(PROXY_DB_LOOKUP_MAX_CONCURRENCY)
+
+    async def listed_within_slots(team_id: str) -> tuple[str, _KeyModelListing] | None:
+        async with slots:
+            return await _team_model_listing(user_api_key_dict, team_id, list_models)
+
+    outcomes: Final = await asyncio.gather(*map(listed_within_slots, other_ids), return_exceptions=True)
+    for team_id, outcome in zip(other_ids, outcomes, strict=True):
+        if isinstance(outcome, Exception):
+            verbose_proxy_logger.warning("Could not list models as team %s (%s)", team_id, type(outcome).__name__)
+        elif isinstance(outcome, BaseException):
+            raise outcome
+    return tuple(outcome for outcome in outcomes if isinstance(outcome, tuple))
+
+
+def _added_row_descriptions(
+    merged: Sequence[_KeyModelListing], added_by: Sequence[tuple[str, _KeyModelListing]]
+) -> MappingProxyType[str, str]:
+    added: Final = chain.from_iterable(
+        configured_descriptions(after.labels[len(before.labels) :], llm_router, team_id=team_id).items()
+        for (before, after), (team_id, _) in zip(pairwise(merged), added_by, strict=True)
+    )
+    return MappingProxyType(dict(added))
+
+
 async def accessible_model_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
     from litellm.proxy._types import ModelAccessDeniedProxyException
 
@@ -12971,17 +13046,25 @@ async def model_list(
             object="list",
         )
 
-    key_listing: Final = await _key_model_listing(
-        user_api_key_dict,
-        caller_aliases,
-        hidden_names,
-        team_id=team_id,
+    list_models: Final = partial(
+        _key_model_listing,
+        hidden_names=hidden_names,
         include_model_access_groups=include_model_access_groups or False,
         only_model_access_groups=only_model_access_groups or False,
         include_wildcard_routes=include_wildcard_routes,
         include_metadata=include_metadata or False,
         fallback_type=fallback_type,
     )
+    lists_one_team: Final = (
+        http_request is None
+        or team_id is not None
+        or client_version is not None
+        or auth_core.team_header(client_headers) is not None
+    )
+    own_listing: Final = await list_models(user_api_key_dict, caller_aliases, team_id=team_id)
+    other_teams: Final = () if lists_one_team else await _model_selected_team_listings(user_api_key_dict, list_models)
+    merged: Final = tuple(accumulate((listing for _, listing in other_teams), _with_unlisted_ids, initial=own_listing))
+    key_listing: Final = merged[-1]
     listing: Final = key_listing.rows
     entries: Final = key_listing.entries
     labels: Final = key_listing.labels
@@ -13007,11 +13090,12 @@ async def model_list(
             listing,
             display_names=configured_display_names(labels, llm_router),
             descriptions=configured_descriptions(
-                labels,
+                own_listing.labels,
                 llm_router,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
-            ),
+            )
+            | _added_row_descriptions(merged, other_teams),
             listed_ids=claude_code_view_ids(
                 listing,
                 client_headers,
