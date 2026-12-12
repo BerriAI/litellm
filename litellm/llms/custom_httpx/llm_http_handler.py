@@ -13456,7 +13456,7 @@ class BaseLLMHTTPHandler:
         )
 
         if extra_headers:
-            headers.update(extra_headers)
+            headers.update(text_to_speech_provider_config.transform_caller_headers(extra_headers))
 
         api_base: Final = text_to_speech_provider_config.get_complete_url(
             model=model,
@@ -13562,7 +13562,7 @@ class BaseLLMHTTPHandler:
         )
 
         if extra_headers:
-            headers.update(extra_headers)
+            headers.update(text_to_speech_provider_config.transform_caller_headers(extra_headers))
 
         api_base: Final = text_to_speech_provider_config.get_complete_url(
             model=model,
