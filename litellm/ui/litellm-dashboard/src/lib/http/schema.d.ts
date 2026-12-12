@@ -13665,8 +13665,9 @@ export interface paths {
          *       `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
          *       when combined organization spend reaches each percentage of a positive max_budget.
          *       Enable `email` in `general_settings.alerting` and configure an email provider.
-         *       Each recipient is alerted once per threshold per organization budget period. Configure shared
-         *       Redis for deduplication across proxy workers and restarts.
+         *       LiteLLM queues one alert per recipient and threshold in each organization budget period.
+         *       Removing an address from a threshold cancels pending retries for that address.
+         *       New recipients only receive alerts for future crossings.
          *     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
          *     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.

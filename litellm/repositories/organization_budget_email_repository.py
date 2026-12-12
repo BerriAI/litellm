@@ -75,7 +75,7 @@ UPDATE "LiteLLM_OrganizationBudgetEmail"
 SET next_attempt_at = CURRENT_TIMESTAMP + INTERVAL '60 seconds'
 WHERE organization_id = $1 AND period = $2 AND percentage = $3 AND attempt = $4 AND $5 = ANY(pending)
 """
-_ACK: Final = """
+_CLEAR_PENDING: Final = """
 UPDATE "LiteLLM_OrganizationBudgetEmail"
 SET pending = array_remove(pending, $5::text),
     next_attempt_at = CASE WHEN cardinality(pending) = 1 THEN NULL ELSE next_attempt_at END
@@ -114,8 +114,10 @@ async def reserve_crossings(tx: BudgetEmailTransaction) -> tuple[ReservedCrossin
     return tuple(ReservedCrossing.model_validate(row) for row in await tx.query_raw(_RESERVE))
 
 
-async def acknowledge_recipient(tx: BudgetEmailTransaction, crossing: ReservedCrossing, digest: str) -> None:
-    await tx.execute_raw(_ACK, crossing.organization_id, crossing.period, crossing.percentage, crossing.attempt, digest)
+async def clear_pending_recipient(tx: BudgetEmailTransaction, crossing: ReservedCrossing, digest: str) -> None:
+    await tx.execute_raw(
+        _CLEAR_PENDING, crossing.organization_id, crossing.period, crossing.percentage, crossing.attempt, digest
+    )
 
 
 async def renew_recipient(tx: BudgetEmailTransaction, crossing: ReservedCrossing, digest: str) -> bool:

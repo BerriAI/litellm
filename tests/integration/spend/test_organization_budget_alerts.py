@@ -19,8 +19,12 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
     path: Final = tmp_path / "organization-emails.yaml"
     path.write_text(yaml.safe_dump(config))
     cap_refused: Final = Event()
+    removed_refused: Final = Event()
 
     def accept_recipient(recipient: str) -> bool:
+        if recipient == "removed@example.com" and not removed_refused.is_set():
+            removed_refused.set()
+            return False
         if recipient == "cap@example.com" and not cap_refused.is_set():
             cap_refused.set()
             return False
@@ -39,7 +43,12 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 organization_alias="Research & Design",
                 max_budget=0.24,
                 budget_duration="30d",
-                metadata={"max_budget_alert_emails": {"50": ["finance@example.com"], "100": ["cap@example.com"]}},
+                metadata={
+                    "max_budget_alert_emails": {
+                        "50": ["removed@example.com", "finance@example.com"],
+                        "100": ["cap@example.com"],
+                    }
+                },
             )
             other: Final = scenario.organization(
                 max_budget=0.12, metadata={"max_budget_alert_emails": {"50": ["other@example.com"]}}
@@ -57,6 +66,7 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             proxy.chat(model, key=second, text="Research reaches half its budget")
             half: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 2, seconds=70)[1]
             assert half.recipients == ("finance@example.com",)
+            assert removed_refused.wait(timeout=70)
             assert "50%" in half.subject and "Organization" in half.subject
             assert all(value in half.html for value in ("Research &amp; Design", "$0.12", "$0.24"))
 
@@ -82,7 +92,15 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             assert budget.status_code == 200, budget.text
             reset: Final = proxy.request("PATCH", "/organization/update", {"organization_id": org, "spend": 0})
             assert reset.status_code == 200, reset.text
-            capped: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 3, seconds=90)
+            eventually(
+                lambda: proxy.rows(
+                    'SELECT pending FROM "LiteLLM_OrganizationBudgetEmail" WHERE organization_id=%s ORDER BY percentage',
+                    (org,),
+                ),
+                lambda rows: rows == [{"pending": []}, {"pending": []}],
+                seconds=90,
+            )
+            capped: Final = inbox.deliveries()
             assert [item.recipients for item in capped] == [
                 ("other@example.com",),
                 ("finance@example.com",),

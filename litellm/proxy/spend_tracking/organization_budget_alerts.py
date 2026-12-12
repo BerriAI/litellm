@@ -16,8 +16,8 @@ from litellm.repositories.organization_budget_email_repository import (
     BudgetEmailTransaction,
     ChargedOrganization,
     ReservedCrossing,
-    acknowledge_recipient,
     charged_organizations,
+    clear_pending_recipient,
     record_crossings,
     renew_recipient,
     reserve_crossings,
@@ -111,9 +111,15 @@ async def _deliver_recipient(
     try:
         org: Final = await orgs.for_email_delivery(event.organization_id)
         info: Final = _pending_email(event, digest, org)
-        if info is None or await emailer.budget_alerts(type="max_budget_alert", user_info=info) is not False:
-            async with database.tx() as ack:
-                await acknowledge_recipient(ack, event, digest)
+        if info is None:
+            verbose_proxy_logger.info(
+                "Cancelling budget email for organization %s because the recipient is no longer configured",
+                event.organization_id,
+            )
+        elif await emailer.budget_alerts(type="max_budget_alert", user_info=info) is False:
+            return
+        async with database.tx() as completed:
+            await clear_pending_recipient(completed, event, digest)
     finally:
         renewal.cancel()
         await asyncio.gather(renewal, return_exceptions=True)
