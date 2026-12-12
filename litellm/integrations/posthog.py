@@ -288,6 +288,7 @@ class PostHogLogger(CustomBatchLogger):
             "user_api_key_metadata",
             "headers",
             "litellm_parent_otel_span",
+            "_otel_internal",
             "requester_ip_address",
             "model_group",
             "model_group_size",

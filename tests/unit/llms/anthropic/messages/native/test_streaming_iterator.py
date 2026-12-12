@@ -1755,8 +1755,50 @@ async def test_relay_teardown_dispatches_deferred_billing_when_sentinel_never_co
     assert getattr(iterator.litellm_logging_obj, "_deferred_stream_complete_args", None) is None
     assert getattr(iterator.litellm_logging_obj, "_on_deferred_stream_complete", None) is None
     assert len(worker.enqueued) == 1, "teardown billing enqueued alongside the deferred dispatch"
+    assert iterator.litellm_logging_obj.stream_success_log_in_flight
     await worker.enqueued[0]
     assert deferred_fired.is_set()
+    assert not iterator.litellm_logging_obj.stream_success_log_in_flight
+
+
+class _HeldSuccessRecorder(_SuccessRecorder):
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.released = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.entered.set()
+        await self.released.wait()
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_stream_counts_its_success_log_as_in_flight_until_the_logging_worker_finishes_it(
+    monkeypatch,
+):
+    worker: Final = _RecordingLoggingWorker()
+    monkeypatch.setattr(streaming_iterator_module, "GLOBAL_LOGGING_WORKER", worker)
+    model: Final = "claude-sonnet-5"
+    recorder: Final = _HeldSuccessRecorder()
+    logging_obj: Final = _make_priced_logging_obj("success_log_in_flight", recorder, model)
+    iterator: Final = BaseAnthropicMessagesStreamingIterator(
+        litellm_logging_obj=logging_obj, request_body={"model": model, "stream": True}
+    )
+
+    _ = await _collect(iterator, _stream_of((*_STREAM_PREFIX, *_STREAM_TAIL)))
+    in_flight_before_the_worker_starts_it: Final = logging_obj.stream_success_log_in_flight
+    (success_log,) = worker.enqueued
+    running: Final = asyncio.ensure_future(success_log)
+    await asyncio.wait_for(recorder.entered.wait(), timeout=2)
+    in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+    recorder.released.set()
+    await running
+
+    assert in_flight_before_the_worker_starts_it
+    assert in_flight_while_it_runs
+    assert len(recorder.success_kwargs) == 1
+    assert not logging_obj.stream_success_log_in_flight
 
 
 _CLAUDE_CODE_SAFEGUARD_RESULTS: Final = [

@@ -252,3 +252,39 @@ async def test_pending_stream_success_log_survives_gc_and_is_awaited_by_shutdown
     finally:
         _ = recorder.open_gate()
         await drain_logging_tasks()
+
+
+@pytest.mark.asyncio
+async def test_a_completed_stream_counts_its_success_log_as_in_flight_until_it_is_logged() -> None:
+    recorder: Final = _ParkedSuccessLogger()
+    logging_obj: Final = LitellmLogging(
+        model="gemini/gemini-3.1-pro-preview",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="ainteraction",
+        start_time=datetime(2026, 10, 9, 12, 0, 0),
+        litellm_call_id="interactions-in-flight-log",
+        function_id="interactions-in-flight-log",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    completed: Final = {"event_type": "interaction.completed", "id": "interaction-1", "status": "completed"}
+    iterator: Final = InteractionsAPIStreamingIterator(
+        response=httpx.Response(200, content=f"data: {json.dumps(completed)}\n\n".encode()),
+        model="gemini/gemini-3.1-pro-preview",
+        interactions_api_config=GoogleAIStudioInteractionsConfig(),
+        logging_obj=logging_obj,
+    )
+
+    try:
+        _ = [event async for event in iterator]
+        await asyncio.wait_for(recorder.parked.wait(), timeout=5)
+        in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+        _ = recorder.open_gate()
+        await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=5)
+
+        assert in_flight_while_it_runs
+        assert len(recorder.logged) == 1
+        assert not logging_obj.stream_success_log_in_flight
+    finally:
+        _ = recorder.open_gate()
+        await drain_logging_tasks()

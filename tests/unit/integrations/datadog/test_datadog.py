@@ -159,6 +159,24 @@ def datadog_logger(datadog_env: None) -> DataDogLogger:
     return logger
 
 
+def test_datadog_v1_payload_leaves_out_the_markers_otel_keeps_in_the_request_metadata(
+    datadog_logger: DataDogLogger,
+) -> None:
+    payload: Final = datadog_logger._create_v0_logging_payload(
+        kwargs={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "litellm_params": {"metadata": {"team": "search", "_otel_internal": {"spans_logged": {}}}},
+        },
+        response_obj={"id": "chatcmpl-1", "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
+    )
+
+    logged_metadata: Final = TypeAdapter(dict[str, object]).validate_json(payload["message"])["metadata"]
+    assert logged_metadata == {"team": "search"}
+
+
 @pytest.mark.asyncio
 async def test_add_trace_context_uses_current_span(monkeypatch):
     monkeypatch.setenv("DD_SITE", "https://fake.datadoghq.com")

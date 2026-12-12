@@ -129,7 +129,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, tracked_stream_success_log
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -261,6 +261,7 @@ from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
+from litellm.types.llms.openai import ResponseIncompleteEvent
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.semantic_cache import semantic_cache_policy
@@ -469,6 +470,9 @@ class _ProviderChunkTap:
 
     def __getattr__(self, name: str) -> object:
         return _DELEGATED_ATTRIBUTE.validate_python(getattr(self._source, name))
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        return partial_responses_incomplete_event_on_disconnect(self._source)
 
     def __aiter__(self) -> "_ProviderChunkTap":
         return self
@@ -5750,9 +5754,13 @@ class ProxyBaseLLMRequestProcessing:
         async def _on_deferred_native_stream_complete(*args: object) -> None:
             match args:
                 case (BilledRoundsDispatch(dispatch=logging_coroutine),):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
+                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                        async_coroutine=tracked_stream_success_log(_captured_native_logging_obj, logging_coroutine)
+                    )
                 case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
+                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                        async_coroutine=tracked_stream_success_log(_captured_native_logging_obj, logging_coroutine)
+                    )
                 case _ if (success := parked_success(args)) is not None:
                     await success.dispatch(_captured_native_logging_obj)
                 case _:
@@ -5826,16 +5834,18 @@ class ProxyBaseLLMRequestProcessing:
                 # callbacks fire regardless of the call-type heuristic in
                 # _is_sync_litellm_request (which only recognizes a subset of
                 # async markers stored in litellm_params).
-                spawn_logging_task(
-                    asyncio.get_running_loop(),
-                    _as_success_dispatcher(captured_logging_obj).dispatch_success_handlers(
-                        run.response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
-                    ),
-                    task_name="Deferred stream success log",
+                captured_logging_obj.track_stream_success_log(
+                    spawn_logging_task(
+                        asyncio.get_running_loop(),
+                        _as_success_dispatcher(captured_logging_obj).dispatch_success_handlers(
+                            run.response,
+                            cache_hit=cache_hit,
+                            start_time=None,
+                            end_time=None,
+                            prefer_async_handlers=True,
+                        ),
+                        task_name="Deferred stream success log",
+                    )
                 )
             except Exception as e:
                 verbose_proxy_logger.exception(

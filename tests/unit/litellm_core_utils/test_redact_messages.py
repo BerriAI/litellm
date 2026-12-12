@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.redact_messages import (
     TokenDataCheckedFields,
     _redact_responses_api_output,
     _redacted_responses_api_response,
+    logs_without_prompt_fields_once_masked,
     perform_redaction,
     redacted_model_call_details_for_custom_logger,
     redacted_response_obj_for_custom_logger,
@@ -299,6 +300,22 @@ def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_strea
     assert SECRET not in str(redacted)
     assert "151644" not in str(redacted)
     assert chunk.model_dump(include=set(prompt_fields)) == prompt_fields, "the caller's own chunk is not redacted"
+
+
+def test_a_masked_log_drops_the_vllm_prompt_fields_from_its_payload_response_only() -> None:
+    prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": f"<|im_start|>user\n{SECRET}"}
+    choices: Final = [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]
+    logged_response: Final = {"choices": choices, **prompt_fields}
+    details: Final = {"standard_logging_object": {"status": "success", "response": logged_response}}
+
+    masked, logged_details, _ = logs_without_prompt_fields_once_masked(True, None, details, None)
+
+    assert masked is True
+    assert TypeAdapter(dict[str, JsonValue]).validate_python(logged_details["standard_logging_object"]) == {
+        "status": "success",
+        "response": {"choices": choices},
+    }
+    assert logged_response == {"choices": choices, **prompt_fields}, "the caller's own payload keeps its fields"
 
 
 @pytest.mark.parametrize("shape", ["object", "dict_message", "dict_delta"])

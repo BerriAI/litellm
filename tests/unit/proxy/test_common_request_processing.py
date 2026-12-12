@@ -19617,3 +19617,88 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+class _HeldMessagesSuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+        self.logged: Final[list[bool]] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.started.set()
+        await self.released.wait()
+        self.logged.append(True)
+
+
+def _messages_stream_logging_obj(callback: CustomLogger | None = None) -> LiteLLMLoggingObj:
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="deferred-success-log-in-flight",
+        function_id="deferred-success-log-in-flight",
+        dynamic_async_success_callbacks=None if callback is None else [callback],
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-4-5", optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    return logging_obj
+
+
+@pytest.mark.asyncio
+async def test_a_native_messages_stream_released_after_its_guardrails_counts_its_success_log_as_in_flight() -> None:
+    logging_obj: Final = _messages_stream_logging_obj()
+    started: Final = asyncio.Event()
+    released: Final = asyncio.Event()
+
+    async def raw_stream():
+        yield b"event: message_stop\ndata: {}\n\n"
+
+    async def held_success_log() -> None:
+        started.set()
+        await released.wait()
+
+    ProxyBaseLLMRequestProcessing(data={"model": "claude-sonnet-4-5"})._arm_deferred_stream_dispatch(
+        response=raw_stream(),
+        route_type="anthropic_messages",
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+        logging_obj=logging_obj,
+    )
+    logging_obj._deferred_stream_complete_args = (held_success_log(),)
+    ProxyLogging._fire_deferred_stream_logging({"litellm_logging_obj": logging_obj})
+    await asyncio.wait_for(started.wait(), timeout=2)
+    in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+    released.set()
+    await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=2)
+
+    assert in_flight_while_it_runs
+    assert not logging_obj.stream_success_log_in_flight
+
+
+@pytest.mark.asyncio
+async def test_a_stream_logged_after_its_deferred_guardrails_counts_its_success_log_as_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    held: Final = _HeldMessagesSuccessLog()
+    logging_obj: Final = _messages_stream_logging_obj(held)
+
+    await ProxyBaseLLMRequestProcessing._run_deferred_stream_guardrails(
+        captured_data={"model": "claude-sonnet-4-5", "metadata": {}},
+        captured_user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+        captured_logging_obj=logging_obj,
+        assembled_response=litellm.ModelResponse(model="claude-sonnet-4-5"),
+        cache_hit=False,
+    )
+    in_flight_once_the_guardrails_ran: Final = logging_obj.stream_success_log_in_flight
+    await asyncio.wait_for(held.started.wait(), timeout=2)
+    held.released.set()
+    await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=2)
+
+    assert in_flight_once_the_guardrails_ran
+    assert held.logged == [True]
+    assert not logging_obj.stream_success_log_in_flight

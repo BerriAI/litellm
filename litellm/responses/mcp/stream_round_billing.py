@@ -335,12 +335,19 @@ class StreamedRoundBilling:
         return release == self._run_parked
 
     def _release(self, parked: Parked) -> None:
+        match parked:
+            case (BilledRoundsDispatch(spend=spend),):
+                self._logging_obj.hand_off_stream_success(spend)
+            case _:
+                pass
         if getattr(self._logging_obj, DISPATCH_RELEASE, None) is not None and not self._owns_release():
             setattr(self._logging_obj, PARKED_DISPATCH, parked)
             return
         setattr(self._logging_obj, DISPATCH_RELEASE, None)
-        spawn_logging_task(
-            asyncio.get_running_loop(), self._run_parked(*parked), task_name="Responses MCP stream success logging"
+        self._logging_obj.track_stream_success_log(
+            spawn_logging_task(
+                asyncio.get_running_loop(), self._run_parked(*parked), task_name="Responses MCP stream success logging"
+            )
         )
 
     def _disarm(self) -> None:

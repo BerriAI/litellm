@@ -2,6 +2,7 @@ import traceback
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from typing import Final, Literal, Protocol
 
 import httpx
@@ -17,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stream_cost_injection_requested,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import StreamedBytesSuccess, tracked_stream_success_log
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 from litellm.llms.custom_httpx.stream_close import cut_at_first_output_deadline
@@ -95,6 +97,15 @@ def _interactions_provider(
     )
 
 
+def _may_settle_a_background_response(
+    endpoint_type: EndpointType, url_route: str, request_body: Mapping[str, object]
+) -> bool:
+    return (
+        endpoint_type == EndpointType.OPENAI
+        and OpenAIPassthroughLoggingHandler.stream_may_settle_background_response(url_route, request_body)
+    )
+
+
 class PassThroughStreamingHandler:
     @staticmethod
     def _stamp_first_chunk_if_needed(litellm_logging_obj: LiteLLMLoggingObj) -> None:
@@ -137,7 +148,9 @@ class PassThroughStreamingHandler:
         success_logging: Callable[[], Coroutine[None, None, None]],
     ) -> None:
         if error_event is None:
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=success_logging())
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                async_coroutine=tracked_stream_success_log(litellm_logging_obj, success_logging())
+            )
             return
         error_type, message, status_code = error_event
         await PassThroughStreamingHandler.schedule_stream_failure_logging(
@@ -481,7 +494,7 @@ class PassThroughStreamingHandler:
         return parse_anthropic_error_event(complete_frames)
 
     @staticmethod
-    async def route_streaming_logging_to_handler(
+    def route_streaming_logging_to_handler(
         litellm_logging_obj: LiteLLMLoggingObj,
         passthrough_success_handler_obj: PassThroughEndpointLogging,
         url_route: str,
@@ -491,15 +504,74 @@ class PassThroughStreamingHandler:
         raw_bytes: Sequence[bytes],
         end_time: datetime,
         model: str | None = None,
-    ):
-        """
-        Route the logging for the collected chunks to the appropriate handler
+    ) -> Coroutine[None, object, None]:
+        parse: Final = partial(
+            PassThroughStreamingHandler._parsed_streaming_chunks,
+            passthrough_success_handler_obj=passthrough_success_handler_obj,
+            url_route=url_route,
+            request_body=request_body,
+            endpoint_type=endpoint_type,
+            start_time=start_time,
+            raw_bytes=raw_bytes,
+            end_time=end_time,
+            model=model,
+        )
+        if endpoint_type != EndpointType.TINYFISH and not _may_settle_a_background_response(
+            endpoint_type, url_route, request_body
+        ):
+            litellm_logging_obj.hand_off_stream_success(StreamedBytesSuccess(parse))
+        return PassThroughStreamingHandler._log_streaming_chunks(
+            litellm_logging_obj=litellm_logging_obj,
+            passthrough_success_handler_obj=passthrough_success_handler_obj,
+            url_route=url_route,
+            request_body=request_body,
+            endpoint_type=endpoint_type,
+            start_time=start_time,
+            raw_bytes=raw_bytes,
+            end_time=end_time,
+            model=model,
+            parse=parse,
+        )
 
-        Supported endpoint types:
-        - Anthropic
-        - Vertex AI
-        - OpenAI
-        """
+    @staticmethod
+    def _parsed_streaming_chunks(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        passthrough_success_handler_obj: PassThroughEndpointLogging,
+        url_route: str,
+        request_body: Mapping[str, object],
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: Sequence[bytes],
+        end_time: datetime,
+        model: str | None,
+        background_response_settled_before: bool = False,
+    ) -> object:
+        return PassThroughStreamingHandler._build_passthrough_logging_result(
+            litellm_logging_obj=litellm_logging_obj,
+            passthrough_success_handler_obj=passthrough_success_handler_obj,
+            url_route=url_route,
+            request_body=dict(request_body),
+            endpoint_type=endpoint_type,
+            start_time=start_time,
+            raw_bytes=raw_bytes,
+            end_time=end_time,
+            model=model,
+            background_response_settled_before=background_response_settled_before,
+        )[0]
+
+    @staticmethod
+    async def _log_streaming_chunks(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        passthrough_success_handler_obj: PassThroughEndpointLogging,
+        url_route: str,
+        request_body: Mapping[str, object],
+        endpoint_type: EndpointType,
+        start_time: datetime,
+        raw_bytes: Sequence[bytes],
+        end_time: datetime,
+        model: str | None,
+        parse: "partial[object]",
+    ) -> None:
         if not litellm_logging_obj.claim_stream_success():
             return
         from litellm.llms.anthropic.messages.native.streaming_iterator import (
@@ -562,6 +634,12 @@ class PassThroughStreamingHandler:
                 if endpoint_type == EndpointType.OPENAI
                 else NOT_A_SETTLEMENT
             )
+            if _may_settle_a_background_response(endpoint_type, url_route, request_body):
+                litellm_logging_obj.hand_off_stream_success(
+                    StreamedBytesSuccess(
+                        partial(parse, background_response_settled_before=leaves_the_caller_unbilled(settlement))
+                    )
+                )
             if isinstance(settlement, SettlesForCreator):
                 await passthrough_success_handler_obj.settle_for_creator(settlement)
             (
@@ -571,7 +649,7 @@ class PassThroughStreamingHandler:
                 litellm_logging_obj=litellm_logging_obj,
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 url_route=url_route,
-                request_body=request_body,
+                request_body=dict(request_body),
                 endpoint_type=endpoint_type,
                 start_time=start_time,
                 raw_bytes=raw_bytes,

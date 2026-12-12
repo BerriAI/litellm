@@ -66,7 +66,12 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     requests_background,
     without_budget_reservation,
 )
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
+from litellm.litellm_core_utils.litellm_logging import (
+    AssembledStreamSuccess,
+    BilledRoundsDispatch,
+    BilledRoundsSpend,
+    UncachedPrice,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
@@ -739,6 +744,9 @@ class BaseResponsesAPIStreamingIterator:
 
         end_time: Final = datetime.now()
         if is_async:
+            self.logging_obj.hand_off_stream_success(
+                AssembledStreamSuccess(logging_response, self._completed_response_cache_hit)
+            )
             logging_coroutine: Final = self.logging_obj.dispatch_success_handlers(
                 logging_response,
                 start_time=self.start_time,
@@ -754,8 +762,10 @@ class BaseResponsesAPIStreamingIterator:
                     self._deferred_logging_dispatch(logging_coroutine, logging_response),
                 )
             else:
-                spawn_logging_task(
-                    asyncio.get_running_loop(), logging_coroutine, task_name="Responses stream success logging"
+                self.logging_obj.track_stream_success_log(
+                    spawn_logging_task(
+                        asyncio.get_running_loop(), logging_coroutine, task_name="Responses stream success logging"
+                    )
                 )
         else:
             run_async_function(

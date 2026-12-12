@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import inspect
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -575,6 +576,56 @@ async def test_a_proxy_stream_abandoned_mid_cancel_bills_after_the_disconnect_cl
     await asyncio.sleep(0)
 
     assert events == ["disconnect recorded", "billed"]
+
+
+@pytest.mark.asyncio
+async def test_a_finished_native_stream_counts_its_success_log_as_in_flight_until_it_is_logged() -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    class HeldSuccessLog(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started: Final = asyncio.Event()
+            self.released: Final = asyncio.Event()
+
+        async def async_log_success_event(
+            self, kwargs: object, response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.started.set()
+            await self.released.wait()
+
+    held: Final = HeldSuccessLog()
+    logger: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="native-success-log-in-flight",
+        function_id="native-success-log-in-flight",
+        dynamic_async_success_callbacks=[held],
+    )
+    logger.update_environment_variables(
+        model="claude-sonnet-4-5", optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    events: Final = (
+        {"type": "message_start", "message": {"id": "msg_native", "model": "claude-sonnet-4-5", "usage": {}}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    )
+    chunks: Final = [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events]
+    stream_time: Final = datetime.datetime(2026, 1, 1)
+
+    legacy.stream_success(logger, "/v1/messages", "anthropic", {}, chunks, stream_time, stream_time, None, False)
+    in_flight_once_the_stream_ended: Final = logger.stream_success_log_in_flight
+    await asyncio.wait_for(held.started.wait(), timeout=2)
+    in_flight_while_it_runs: Final = logger.stream_success_log_in_flight
+    held.released.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert in_flight_once_the_stream_ended
+    assert in_flight_while_it_runs
+    assert not logger.stream_success_log_in_flight
 
 
 @pytest.mark.parametrize(

@@ -359,3 +359,67 @@ async def test_stream_success_log_survives_garbage_collection_while_its_callback
         await drain_logging_tasks()
 
         assert (yielded, survived, logger.parks, logger.finished.is_set()) == (1, True, 1, True)
+
+
+class _HeldSuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+        self.logged: tuple[object, ...] = ()
+
+    async def _hold(self, response_obj: object) -> None:
+        self.entered.set()
+        await self.released.wait()
+        self.logged = (*self.logged, response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        await self._hold(response_obj)
+
+    async def async_log_stream_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        await self._hold(response_obj)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_stream_counts_its_success_log_as_in_flight_until_it_is_logged() -> None:
+    recorder: Final = _HeldSuccessRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="a2a/test-agent",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="a2a_send_message_streaming",
+        start_time=datetime(2026, 11, 16, 12, 0, 0),
+        litellm_call_id="a2a-in-flight-log",
+        function_id="a2a-in-flight-log",
+        dynamic_async_success_callbacks=[recorder],
+    )
+
+    async def _stream() -> AsyncIterator[_AgentChunk]:
+        yield _AgentChunk("Hello")
+
+    iterator: Final = A2AStreamingIterator(
+        stream=_stream(),
+        request=SimpleNamespace(
+            params=SimpleNamespace(message={"role": "user", "parts": [{"kind": "text", "text": "hi"}]})
+        ),
+        logging_obj=logging_obj,
+        agent_name="test-agent",
+    )
+
+    try:
+        _ = [chunk async for chunk in iterator]
+        await asyncio.wait_for(recorder.entered.wait(), timeout=5)
+        in_flight_while_it_runs: Final = logging_obj.stream_success_log_in_flight
+        recorder.released.set()
+        await asyncio.wait_for(logging_obj.stream_success_logged(), timeout=5)
+
+        assert in_flight_while_it_runs
+        assert len(recorder.logged) == 1
+        assert not logging_obj.stream_success_log_in_flight
+    finally:
+        recorder.released.set()
+        await drain_logging_tasks()

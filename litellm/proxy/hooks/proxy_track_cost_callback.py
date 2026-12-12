@@ -668,6 +668,7 @@ def failure_spend_rows(
 
 class _ProxyDBLogger(CustomLogger):
     runs_on_no_log_requests: ClassVar[bool] = True
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
 
     def __init__(
         self,

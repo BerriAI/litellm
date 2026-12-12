@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from prisma.errors import DataError as PrismaDataError
 from prisma.errors import RawQueryError
 from redis.exceptions import DataError
@@ -28,7 +29,7 @@ from litellm.integrations.customer_budget_webhook import CustomerBudgetWebhook
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
@@ -6420,6 +6421,132 @@ async def test_completed_spend_survives_error_log_suppression(
     assert len(rows) == 1
     assert rows[0]["spend"] == pytest.approx(0.23)
     assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (10, 5)
+
+
+class _SuccessLogGate(CustomLogger):
+    def __init__(self, held: bool) -> None:
+        super().__init__()
+        self.held: Final = held
+        self.released: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        if self.held:
+            await self.released.wait()
+
+
+def _by_role(value: object, roles: Mapping[str, str]) -> object:
+    if isinstance(value, str) and value.startswith("{"):
+        return _by_role(json.loads(value), roles)
+    if isinstance(value, str):
+        return roles.get(value, value)
+    if isinstance(value, dict):
+        return {key: _by_role(item, roles) for key, item in value.items() if key not in _PER_RUN_FIELDS}
+    if isinstance(value, list):
+        return [_by_role(item, roles) for item in value]
+    return value
+
+
+_PER_RUN_FIELDS: Final = frozenset(
+    {
+        "startTime",
+        "endTime",
+        "completionStartTime",
+        "request_duration_ms",
+        "total_response_time_ms",
+        "date",
+        "accounting_delivery_id",
+    }
+)
+
+
+def _with_only_these_callbacks(monkeypatch: pytest.MonkeyPatch, callbacks: list[CustomLogger]) -> None:
+    for registered in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, registered, [])
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+
+
+async def _rows_of_a_stream_a_hook_failed_after(
+    monkeypatch: pytest.MonkeyPatch, original_exception: Exception, success_log_held: bool
+) -> tuple[list[object], list[object]]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import PrismaClient
+
+    writer: Final = DBSpendUpdateWriter()
+    prisma: Final = _tool_usage_prisma()
+    prisma.get_request_status.side_effect = functools.partial(PrismaClient.get_request_status, prisma)
+    gate: Final = _SuccessLogGate(success_log_held)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "db_spend_update_writer", writer)
+    _with_only_these_callbacks(monkeypatch, [gate, ProxyDBLogger(spend_writer=lambda: writer)])
+    metadata: Final = {"user_api_key": "test-token", "user_api_key_user_id": "test-user"}
+    response: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="hello there",
+        stream=True,
+        metadata=metadata,
+    )
+    streamed_ids: Final = {chunk.id async for chunk in response}
+    logging_obj: Final = response.logging_obj
+    if not success_log_held:
+        await logging_obj.stream_success_logged()
+    try:
+        await ProxyLogging(user_api_key_cache=UserApiKeyCache()).post_call_failure_hook(
+            request_data={"model": "gpt-4o-mini", "metadata": dict(metadata), "litellm_logging_obj": logging_obj},
+            original_exception=original_exception,
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="test-token", user_id="test-user", request_route="/chat/completions"
+            ),
+        )
+    finally:
+        gate.released.set()
+    for _ in range(100):
+        if len(prisma.spend_log_transactions) >= 2:
+            break
+        await asyncio.sleep(0.05)
+    await drain_logging_tasks()
+    roles: Final = {
+        **{streamed_id: "<response id>" for streamed_id in streamed_ids},
+        logging_obj.litellm_call_id: "<call id>",
+        logging_obj.litellm_trace_id: "<trace id>",
+    }
+    updates: Final = await writer.daily_spend_update_queue.flush_all_updates_from_in_memory_queue()
+    return (
+        [_by_role(row, roles) for row in prisma.spend_log_transactions],
+        [_by_role(row, roles) for update in updates for row in update.values()],
+    )
+
+
+@pytest.mark.parametrize(
+    "original_exception",
+    [HTTPException(status_code=400, detail={"error": "Violated content safety policy"}), RuntimeError("hook crashed")],
+    ids=["refused", "crashed"],
+)
+@pytest.mark.asyncio
+async def test_a_failure_whose_success_logged_the_request_writes_its_failure_row_under_its_call_id_billed_once(
+    monkeypatch: pytest.MonkeyPatch, original_exception: Exception
+) -> None:
+    rows_while_the_success_log_runs: Final = await _rows_of_a_stream_a_hook_failed_after(
+        monkeypatch, original_exception, success_log_held=True
+    )
+    rows_after_the_success_log: Final = await _rows_of_a_stream_a_hook_failed_after(
+        monkeypatch, original_exception, success_log_held=False
+    )
+
+    spend_logs, daily_rows = rows_after_the_success_log
+    assert rows_while_the_success_log_runs == rows_after_the_success_log
+    assert sorted((row["request_id"], row["status"], row["spend"] > 0) for row in spend_logs) == [
+        ("<call id>", "failure", False),
+        ("<response id>", "success", True),
+    ]
+    assert sum(row["spend"] for row in daily_rows) == pytest.approx(
+        sum(row["spend"] for row in spend_logs if row["status"] == "success")
+    )
 
 
 @pytest.mark.parametrize("ledger_enabled", [False, True])

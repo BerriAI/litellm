@@ -42,7 +42,7 @@ CASE: Final = replace(
             KnownStall("Subscriber._run", max_count=2),
             KnownStall("run_coroutine_job", max_count=2),
             KnownStall("user_api_key_auth.py", max_count=2),
-            KnownStall("route_streaming_logging_to_handler", max_count=2),
+            KnownStall("PassThroughStreamingHandler._log_streaming_chunks", max_count=2),
             KnownStall("TaskHandle._run_coro", max_count=2),
         ),
     ),
