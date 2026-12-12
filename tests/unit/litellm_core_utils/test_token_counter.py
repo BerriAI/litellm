@@ -3843,11 +3843,13 @@ def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_t
     assert lookup_work(100_000) > lookup_work(0) + 10_000
 
 
-def _pdf_reading_an_object_stream(looked_up: int, reads: int, padding: int) -> str:
+def _pdf_with_object_stream(
+    index: bytes, body: bytes, looked_up: int = 8, reads: int = 1, page_keys: bytes = b"", size: int = 10
+) -> str:
     """A page whose /Contents reads object `looked_up` `reads` times, where the cross-reference stream (object 7)
-    places objects 8 and 9 in object stream 6, which holds only object 9 and then `padding` spaces."""
+    declares `size` entries and places objects 8 and 9 in object stream 6, which lists `index` before `body`."""
     text: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode()
-    held: Final = b"9 0 null" + b" " * padding
+    held: Final = index + body
     bodies: Final = (
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Count 1 /Kids [ 5 0 R ] >>",
@@ -3855,9 +3857,13 @@ def _pdf_reading_an_object_stream(looked_up: int, reads: int, padding: int) -> s
         f"<< /Length {len(text)} >>\nstream\n".encode() + text + b"\nendstream",
         (
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-            f"/Contents [4 0 R{f' {looked_up} 0 R' * reads}] >>"
-        ).encode(),
-        f"<< /Type /ObjStm /N 1 /First 4 /Length {len(held)} >>\nstream\n".encode() + held + b"\nendstream",
+            f"/Contents [4 0 R{f' {looked_up} 0 R' * reads}] "
+        ).encode()
+        + page_keys
+        + b" >>",
+        f"<< /Type /ObjStm /N {len(index.split()) // 2} /First {len(index)} /Length {len(held)} >>\nstream\n".encode()
+        + held
+        + b"\nendstream",
     )
     header: Final = b"%PDF-1.5\n"
     objects: Final = tuple(
@@ -3872,15 +3878,19 @@ def _pdf_reading_an_object_stream(looked_up: int, reads: int, padding: int) -> s
     )
     xref: Final = b"".join(
         bytes((kind,)) + first.to_bytes(4, "big") + second.to_bytes(2, "big") for kind, first, second in entries
-    )
+    ) + bytes(7 * (size - len(entries)))
     xref_stream: Final = (
-        f"7 0 obj\n<< /Type /XRef /Size 10 /W [1 4 2] /Root 1 0 R /Length {len(xref)} >>\nstream\n".encode()
+        f"7 0 obj\n<< /Type /XRef /Size {size} /W [1 4 2] /Root 1 0 R /Length {len(xref)} >>\nstream\n".encode()
         + xref
         + b"\nendstream\nendobj\n"
     )
     return base64.b64encode(
         header + b"".join(objects) + xref_stream + f"startxref\n{offsets[-1]}\n%%EOF\n".encode()
     ).decode()
+
+
+def _pdf_reading_an_object_stream(looked_up: int, reads: int, padding: int) -> str:
+    return _pdf_with_object_stream(b"9 0 ", b"null" + b" " * padding, looked_up, reads)
 
 
 def test_each_read_from_an_object_stream_pypdf_has_not_cached_needs_pdf_work_for_the_whole_stream():
@@ -3894,6 +3904,37 @@ def test_each_read_from_an_object_stream_pypdf_has_not_cached_needs_pdf_work_for
     assert _pdf_cost("", _pdf_reading_an_object_stream(8, 20, 10_000)) == _pdf_cost(
         "", _pdf_reading_an_object_stream(8, 20, 0)
     )
+
+
+@pytest.mark.parametrize("index", [b"9 0 8 1 ", b"9 0 8 +1 "], ids=["offsets", "signed_offset"])
+def test_a_pdf_whose_object_stream_entries_run_into_the_next_entry_has_no_count_at_any_pdf_work_limit(index: bytes):
+    assert not _counts_within_pdf_work(_pdf_with_object_stream(index, b"((x))"), 10**12)
+    assert _counts_within_pdf_work(_pdf_with_object_stream(b"9 0 8 4 ", b"(x) (y)"), 10**6)
+
+
+def _without_a_usable_startxref(pdf_base64: str) -> str:
+    before, _, _ = base64.b64decode(pdf_base64).rpartition(b"startxref\n")
+    return base64.b64encode(before + b"startxref\n1\n%%EOF\n").decode()
+
+
+@pytest.mark.parametrize(
+    "place, page_reads", [(str, 1), (_without_a_usable_startxref, 2)], ids=["placed", "found_by_a_scan"]
+)
+def test_reads_of_the_pdf_file_past_one_for_each_of_its_bytes_add_to_the_pdf_work_it_needs(
+    place: Callable[[str], str], page_reads: int
+):
+    string_bytes: Final = 20_000
+    extra_work: Final = _least_pdf_work_that_counts(
+        place(_pdf_with_object_stream(b"9 0 ", b"null", 9, page_keys=b"/Note (" + b"a" * string_bytes + b")"))
+    ) - _least_pdf_work_that_counts(place(_pdf_with_object_stream(b"9 0 ", b"null", 9)))
+
+    assert abs(extra_work - (page_reads - 1) * string_bytes) < string_bytes // 10
+
+
+def test_the_pdf_work_a_cross_reference_stream_needs_grows_with_the_entries_it_declares():
+    assert _least_pdf_work_that_counts(
+        _pdf_with_object_stream(b"9 0 ", b"null", 9, size=50_000)
+    ) > _least_pdf_work_that_counts(_pdf_with_object_stream(b"9 0 ", b"null", 9)) + 50_000
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)

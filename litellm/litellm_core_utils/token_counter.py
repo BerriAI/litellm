@@ -1970,6 +1970,8 @@ _PDF_PAGE_WORK: Final = 640
 _PDF_CONTENT_STREAM_WORK: Final = 8
 _PDF_UNJOINED_CONTENT_WORK: Final = 128
 _PDF_SCAN_BYTES_PER_WORK: Final = 64
+_PDF_READS_PER_CHARGE: Final = 256
+_PDF_XREF_ENTRY_WORK: Final = 16
 _PDF_TOKEN_WORK: Final = 2
 _PDF_TOKEN_CLASSES: Final = bytes(
     ord(" ") if byte in b"\t\n\x0c\r " else ord("(") if byte in b"()<>[]{}/%" else ord("a") for byte in range(256)
@@ -1989,7 +1991,7 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 @contextmanager
 def pdf_count_budget(max_work: int) -> Generator[None]:
     """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content, CMap or object
-    stream byte pypdf parses plus more per content token, page, font and form."""
+    stream byte pypdf parses and per read of the file plus more per content token, page, font and form."""
     token: Final = _pdf_reading.set(_PdfReading(max_work))
     try:
         yield
@@ -2436,16 +2438,27 @@ def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
 
 class _PdfFileBytes(io.BytesIO):
     """An inline PDF's bytes, charging a whole-file scan each time pypdf takes a view of all of them, as it does to
-    measure the file and to look for every object its cross-reference table does not place."""
+    measure the file and to look for every object its cross-reference table does not place, and a unit per read past
+    one for each byte of the file, a share ordinary files stay well within although pypdf reads their objects a few
+    bytes at a time."""
 
     def __init__(self, data: bytes) -> None:
         super().__init__(data)
         self._scan_work: Final = len(data) // _PDF_SCAN_BYTES_PER_WORK + 1
+        self._unpaid_reads = -len(data)
 
     @override
     def getbuffer(self) -> memoryview:
         _charge_pdf_work((self._scan_work,))
         return super().getbuffer()
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        self._unpaid_reads += 1
+        if self._unpaid_reads >= _PDF_READS_PER_CHARGE:
+            _charge_pdf_work((self._unpaid_reads,))
+            self._unpaid_reads = 0
+        return super().read(size)
 
 
 def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
@@ -2461,15 +2474,32 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     return _pdf_or_none(
         lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
             _PdfReader,
-            ChargedPdfReader(
-                _PdfFileBytes(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])), _charge_object_stream_read
+            _charged_pdf_reader(
+                partial(
+                    ChargedPdfReader,
+                    _PdfFileBytes(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])),
+                    _pdf_stream_bytes,
+                    _charge_pdf_work,
+                )
             ),
         )
     )
 
 
-def _charge_object_stream_read(stream: object) -> None:
-    _charge_pdf_work((len(_pdf_stream_bytes(stream)),))
+def _charged_pdf_reader(open_reader: Callable[[int | None], T_Retval]) -> T_Retval:
+    """`open_reader`'s reader, its cross-reference entries capped at what `pdf_count_budget` has left to pay for."""
+    if _pdf_reading.get() is None:
+        return open_reader(None)
+    from pypdf.errors import (
+        LimitReachedError,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
+    )
+
+    try:
+        return open_reader(max(_pdf_work_left(), 0) // _PDF_XREF_ENTRY_WORK)
+    except Exception as e:
+        if isinstance(e, LimitReachedError) or isinstance(e.__cause__, LimitReachedError):
+            raise PdfCountBudgetExceeded from e
+        raise
 
 
 def _pdf_page_text(page: _PdfPage, keeps_text: bool) -> _PdfPageText:
