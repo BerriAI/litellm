@@ -8,6 +8,7 @@ from litellm.litellm_core_utils.core_helpers import has_attributes
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import video_access_group
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
+from litellm.proxy.video_endpoints.ownership import carry_video_ownership
 from litellm.types.videos.main import DecodedVideoId, VideoObject
 from litellm.types.videos.utils import (
     decode_video_id_with_provider,
@@ -161,7 +162,7 @@ def fallback_requested_model(requested_model: str | None, response: object, llm_
     return requested_model if creating_group in router_fallback_model_names(requested_model, llm_router) else None
 
 
-def encode_video_id_in_response(
+def _encode_video_id_in_response(
     response: object,
     fallback_provider: object,
     fallback_model_id: object,
@@ -207,3 +208,21 @@ def encode_video_id_in_response(
         requested_model=kept_requested_model,
     )
     return response.model_copy(update={"id": restamped_id})
+
+
+def encode_video_id_in_response(
+    response: object,
+    fallback_provider: object,
+    fallback_model_id: object,
+    polled_video: DecodedVideoId | None = None,
+    requested_model: str | None = None,
+    source_video_id: str | None = None,
+) -> object:
+    encoded: Final = _encode_video_id_in_response(
+        response=response,
+        fallback_provider=fallback_provider,
+        fallback_model_id=fallback_model_id,
+        polled_video=polled_video,
+        requested_model=requested_model,
+    )
+    return carry_video_ownership(source_video_id, encoded)
