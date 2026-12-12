@@ -165,18 +165,25 @@ def _forget_token_request(key: tuple[asyncio.AbstractEventLoop, object], token_r
         token_request.exception()
 
 
-async def _token_from_shared_threads(owner: object, request_token: Callable[[], str], *, threads: int) -> str:
-    """One owner's token requests hold at most `threads` worker threads. A caller that finds them all busy shares
-    the newest request, and a caller that stops waiting leaves its request running for the others. An identity that
-    fails slowly would otherwise hold one default executor thread per waiting caller, and every chat completion
-    runs on that executor too.
+async def _token_from_shared_threads(
+    owner: object, request_token: Callable[[], str], *, threads: int, waiters_share_a_failure: bool
+) -> str:
+    """One owner's token requests hold at most `threads` worker threads. A caller that finds them all busy waits
+    for the newest request and takes its token, and a caller that stops waiting leaves its request running for
+    the others. An identity that fails slowly would otherwise hold one default executor thread per waiting caller,
+    and every chat completion runs on that executor too.
+
+    When the request a caller waited for fails, the caller takes that error only if `waiters_share_a_failure`.
+    Otherwise it asks again, so each caller gets a token or the error of a request made after it asked.
 
     The credential chain gets two threads because its provider answers a second caller with the token it still
     holds while the first caller refreshes, so a slow refresh delays only the caller that started it"""
     key: Final = (asyncio.get_running_loop(), owner)
-    in_flight: Final = _TOKEN_REQUESTS_IN_FLIGHT.setdefault(key, [])
-    if len(in_flight) >= threads:
-        return await asyncio.shield(in_flight[-1])
+    while len(in_flight := _TOKEN_REQUESTS_IN_FLIGHT.setdefault(key, [])) >= threads:
+        newest = in_flight[-1]
+        await asyncio.wait((newest,))
+        if waiters_share_a_failure or not (newest.cancelled() or newest.exception()):
+            return newest.result()
     token_request: Final = asyncio.ensure_future(asyncio.to_thread(request_token))
     in_flight.append(token_request)
     token_request.add_done_callback(lambda done: _forget_token_request(key, done))
@@ -540,7 +547,7 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         if self.tenant_id is None and self.client_id is None and self.client_secret is None:
             token_provider: Final = self._build_credential_chain_token_provider()
             self.azure_auth_token = await _token_from_shared_threads(
-                token_provider, token_provider, threads=_CHAIN_TOKEN_THREADS
+                token_provider, token_provider, threads=_CHAIN_TOKEN_THREADS, waiters_share_a_failure=False
             )
             return
 
@@ -555,6 +562,7 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
                     client_secret=self.client_secret,
                 ),
                 threads=1,
+                waiters_share_a_failure=True,
             )
             # Token typically expires in 1 hour
             self.token_expiry = datetime.now() + timedelta(hours=1)

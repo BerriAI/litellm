@@ -1319,6 +1319,50 @@ async def test_storage_callers_keep_the_held_token_while_one_of_them_refreshes(w
     assert logger.azure_auth_token == "chain-token"
 
 
+class _ChainCredentialThatRecovers:
+    """Fails its first two token requests once released, and answers every request after them"""
+
+    def __init__(self) -> None:
+        self.tokens_requested = 0
+        self.first_request_started: Final = threading.Event()
+        self.release: Final = threading.Event()
+
+    def get_token_info(self, *scopes: str, options: object = None) -> "AccessTokenInfo":
+        from azure.core.credentials import AccessTokenInfo
+
+        self.tokens_requested += 1
+        asked: Final = self.tokens_requested
+        self.first_request_started.set()
+        self.release.wait(timeout=30)
+        if asked <= 2:
+            raise RuntimeError(f"identity failed request {asked}")
+        return AccessTokenInfo("chain-token", _TOKEN_CLOCK_EPOCH + 3600)
+
+
+@pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
+async def test_chain_callers_past_the_thread_limit_ask_again_after_the_request_they_waited_for_fails(
+    workload_identity_env_vars,
+):
+    """With no token held, the callers past the two threads wait for a request made before the identity
+    recovered. Each of them still gets a token from a request of its own, as when every caller had a thread."""
+    credential: Final = _ChainCredentialThatRecovers()
+    provider: Final = single_flight_bearer_token_provider(credential, "https://storage.azure.com/.default")
+    loggers: Final = [AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: provider) for _ in range(6)]
+
+    callers: Final = [asyncio.create_task(logger.set_valid_azure_ad_token()) for logger in loggers]
+    assert await asyncio.to_thread(credential.first_request_started.wait, 5)
+    credential.release.set()
+    outcomes: Final = await asyncio.gather(*callers, return_exceptions=True)
+
+    assert [str(outcome) for outcome in outcomes if outcome is not None] == [
+        "identity failed request 1",
+        "identity failed request 2",
+    ]
+    assert [logger.azure_auth_token for logger in loggers] == [None, None, *["chain-token"] * 4]
+    assert credential.tokens_requested == 3
+
+
 @pytest.mark.asyncio
 @time_machine.travel(_TOKEN_CLOCK, tick=True)
 async def test_waiting_service_principal_token_requests_share_one_worker_thread(mock_env_vars, monkeypatch):
