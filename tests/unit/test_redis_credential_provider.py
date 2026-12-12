@@ -2,6 +2,7 @@ import asyncio
 import builtins
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -400,32 +401,53 @@ def test_refreshing_password_provider_reads_once_for_connections_opened_together
     assert asked == ["CACHE_PASSWORD"]
 
 
-def test_refreshing_password_provider_does_not_hold_connections_behind_a_slow_read() -> None:
-    release, reading, read_started = threading.Event(), threading.Event(), threading.Event()
-    clock = _Clock()
+def test_refreshing_password_provider_gives_connections_opened_during_a_read_the_password_it_returns() -> None:
+    release, read_started = threading.Event(), threading.Event()
+    secret, clock = _Secret("retired"), _Clock()
 
-    def read(secret_name: str) -> str:
-        if not reading.is_set():
-            return "last-good"
-        read_started.set()
-        release.wait(timeout=5)
-        return "rotated"
+    def read(secret_name: str) -> str | None:
+        if secret.asked:
+            read_started.set()
+            release.wait(timeout=5)
+        return secret(secret_name)
 
     provider = RefreshingPasswordCredentialProvider(
-        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock, read_wait_seconds=30.0
+        secret_name="CACHE_PASSWORD", read=read, refresh_seconds=30.0, clock=clock, read_wait_seconds=5.0
     )
     provider.get_credentials()
-    clock.now += 30.0
-    reading.set()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        slow_refresh = pool.submit(provider.get_credentials)
+    secret.value = "rotated"
+    clock.now += 31.0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        first = pool.submit(provider.get_credentials)
         started = read_started.wait(timeout=5)
-        meanwhile = provider.get_credentials()
+        during_the_read = [pool.submit(provider.get_credentials) for _ in range(7)]
+        time.sleep(0.2)
         release.set()
-        refreshed = slow_refresh.result(timeout=5)
+        credentials = [connection.result(timeout=5) for connection in (first, *during_the_read)]
 
-    assert started, "the slow read never began"
-    assert (meanwhile, refreshed, provider.get_credentials()) == (("last-good",), ("rotated",), ("rotated",))
+    assert started, "the read never began"
+    assert credentials == [("rotated",)] * 8
+    assert len(secret.asked) == 2
+
+
+def test_refreshing_password_provider_reads_again_after_a_read_thread_fails_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret, clock = _Secret("retired"), _Clock()
+    provider = _refreshing_provider(secret, clock)
+    provider.get_credentials()
+    secret.value = "rotated"
+    clock.now += 31.0
+
+    def no_thread(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            provider.get_credentials()
+
+    assert (provider.get_credentials(), provider.read_credentials()) == (("rotated",), ("rotated",))
 
 
 def test_refreshing_password_provider_stops_waiting_for_a_slow_read_and_uses_the_last_password() -> None:

@@ -233,9 +233,10 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
                 self._reading = None
 
     def _started_read(self) -> Future[str]:
+        """Start a read on its own thread and publish it once the thread runs, with the lock held."""
         reading: Final = Future[str]()
-        self._reading = reading
         threading.Thread(target=self._run_read, args=(reading,), name="redis-password-refresh", daemon=True).start()
+        self._reading = reading
         return reading
 
     def _password(self) -> str:
@@ -247,8 +248,6 @@ class RefreshingPasswordCredentialProvider(CredentialProvider):
             if fresh_now is not None:
                 return fresh_now
             held: Final = self._held
-            if self._reading is not None and held is not None:
-                return held[0]
             reading: Final = self._reading or self._started_read()
         return self._waited(reading, held, self._longest_read_wait_seconds if held is None else self._read_wait_seconds)
 
