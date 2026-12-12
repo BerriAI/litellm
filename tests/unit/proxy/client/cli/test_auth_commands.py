@@ -17,6 +17,7 @@ import click
 import pytest
 import requests
 import responses
+import time_machine
 from click.testing import CliRunner
 from responses import matchers
 
@@ -1360,6 +1361,9 @@ class TestFileFallbackStorage:
         assert list(token_file.parent.glob(".tmp-*")) == []
 
 
+RELOGIN_CLOCK: Final = 1_800_000_000.0
+
+
 class TestKeychainBackedCommands:
     """End-to-end through the `lite` commands: the secret lives in the keychain, the file keeps
     only metadata, and every command still reads and writes through that split."""
@@ -1447,10 +1451,12 @@ class TestKeychainBackedCommands:
         return self.runner.invoke(print_token, obj={"base_url": "https://test.example.com", "secret_vault": vault})
 
     @pytest.mark.parametrize(
-        "earlier_stamp_offset", [-60, 3600], ids=["earlier-login-before-now", "clock-stepped-back-since-earlier-login"]
+        "earlier_stamp",
+        [RELOGIN_CLOCK - 60, RELOGIN_CLOCK + 3600],
+        ids=["earlier-login-before-now", "clock-stepped-back-since-earlier-login"],
     )
     def test_a_relogin_the_keychain_kept_succeeds_though_the_token_file_could_not_be_replaced(
-        self, isolated_home, secret_vault_factory, earlier_stamp_offset
+        self, isolated_home, secret_vault_factory, earlier_stamp
     ):
         vault = secret_vault_factory()
         save_token(
@@ -1462,12 +1468,13 @@ class TestKeychainBackedCommands:
                 "user_role": "cli",
                 "auth_header_name": "Authorization",
                 "jwt_token": "",
-                "timestamp": time.time() + earlier_stamp_offset,
+                "timestamp": earlier_stamp,
             },
             vault=vault,
         )
 
-        result = self._login_whose_token_file_cannot_be_replaced(vault)
+        with time_machine.travel(RELOGIN_CLOCK, tick=False):
+            result = self._login_whose_token_file_cannot_be_replaced(vault)
 
         assert result.exit_code == 0, result.output
         assert "Error: The new login was not fully saved" not in result.output
@@ -1519,7 +1526,7 @@ class TestKeychainBackedCommands:
         self, isolated_home, secret_vault_factory, args
     ):
         vault = secret_vault_factory()
-        save_token(_pkce_record(client_id="llm_dcrc_earlier", expires_at=time.time() - 7200), vault=vault)
+        save_token(_pkce_record(client_id="llm_dcrc_earlier", timestamp=1000.0, expires_at=0.0), vault=vault)
 
         with (
             patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
@@ -1997,6 +2004,18 @@ PKCE_TOKEN_RESPONSE = {
 }
 
 
+def _turn_the_token_directory_into_a_file(home: Path) -> None:
+    (home / ".litellm").write_text("")
+
+
+def _turn_the_token_file_into_a_directory(home: Path) -> None:
+    (home / ".litellm" / "token.json").mkdir(parents=True)
+
+
+def _leave_the_home_writable(home: Path) -> None:
+    pass
+
+
 def _pkce_record(**overrides):
     return {
         "base_url": PKCE_BASE_URL,
@@ -2258,7 +2277,7 @@ class TestPkceLoginCommand:
 
     @pytest.mark.parametrize(("returncode", "exit_code"), [(3, 3), (-9, 137)], ids=["exit-3", "killed-by-sigkill"])
     def test_terminal_login_exits_with_the_launched_tools_exit_code(
-        self, isolated_home, monkeypatch, returncode, exit_code
+        self, isolated_home, monkeypatch, secret_vault_factory, returncode, exit_code
     ):
         from litellm.proxy.client.cli.commands import antigravity_setup
         from litellm.proxy.client.cli.presentation import inquirer
@@ -2270,28 +2289,29 @@ class TestPkceLoginCommand:
         with (
             patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
             patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
-            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
             patch.object(inquirer, "select") as picker,
             patch.object(antigravity_setup.requests, "get", return_value=models_response),
             patch.object(antigravity_setup.subprocess, "run") as launch,
         ):
             picker.return_value.execute.side_effect = ["antigravity", "gateway", "0"]
             launch.return_value.returncode = returncode
-            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+            result = self.runner.invoke(
+                login, ["--pkce"], obj={"base_url": PKCE_BASE_URL, "secret_vault": secret_vault_factory()}
+            )
 
         assert launch.call_args.args == (("agy",),)
         assert result.exit_code == exit_code, result.output
         assert "Authentication failed" not in result.output
 
     @pytest.mark.parametrize(
-        ("stored", "choices", "exit_code"),
+        ("refuse_the_save", "choices", "exit_code"),
         [
-            (CredentialNotSaved("read-only ~/.litellm"), ["skip"], 1),
-            (CredentialNotRecorded(), ["skip"], 1),
-            (CredentialNotSaved("read-only ~/.litellm"), [KeyboardInterrupt()], 1),
-            (SecretStored(), ["skip"], 0),
-            (CredentialNotSaved("read-only ~/.litellm"), ["antigravity", "gateway", "0"], 0),
-            (CredentialNotSaved("read-only ~/.litellm"), ["claude"], 0),
+            (_turn_the_token_directory_into_a_file, ["skip"], 1),
+            (_turn_the_token_file_into_a_directory, ["skip"], 1),
+            (_turn_the_token_directory_into_a_file, [KeyboardInterrupt()], 1),
+            (_leave_the_home_writable, ["skip"], 0),
+            (_turn_the_token_directory_into_a_file, ["antigravity", "gateway", "0"], 0),
+            (_turn_the_token_directory_into_a_file, ["claude"], 0),
         ],
         ids=[
             "unsaved-back-to-terminal",
@@ -2303,7 +2323,7 @@ class TestPkceLoginCommand:
         ],
     )
     def test_terminal_login_fails_when_its_unsaved_key_goes_unused(
-        self, isolated_home, monkeypatch, stored, choices, exit_code
+        self, isolated_home, monkeypatch, secret_vault_factory, refuse_the_save, choices, exit_code
     ):
         from litellm.proxy.client.cli.commands import antigravity_setup
         from litellm.proxy.client.cli.presentation import inquirer
@@ -2315,7 +2335,6 @@ class TestPkceLoginCommand:
         with (
             patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
             patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
-            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=stored),
             patch.object(inquirer, "select") as picker,
             patch.object(antigravity_setup.requests, "get", return_value=models_response),
             patch.object(antigravity_setup.subprocess, "run") as launch,
@@ -2323,7 +2342,10 @@ class TestPkceLoginCommand:
         ):
             picker.return_value.execute.side_effect = choices
             launch.return_value.returncode = 0
-            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+            refuse_the_save(isolated_home)
+            result = self.runner.invoke(
+                login, ["--pkce"], obj={"base_url": PKCE_BASE_URL, "secret_vault": secret_vault_factory()}
+            )
 
         assert result.exit_code == exit_code, result.output
         assert ("Error: The new login was not fully saved" in result.output) is bool(exit_code)
