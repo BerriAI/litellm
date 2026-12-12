@@ -1959,6 +1959,7 @@
       "manage": "管理全部作品",
       "options": "资料库选项",
       "exploreHint": "浏览共享给整个网关的作品。",
+      "shareFeedback": "分享反馈",
       "storageRecommendation": "此网关将作品内容存储在 PostgreSQL 中。我们建议使用对象存储。",
       "storageSetup": "配置 S3 或 Azure Blob Storage",
       "openGallery": "打开作品库",
