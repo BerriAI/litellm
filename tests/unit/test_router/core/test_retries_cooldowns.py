@@ -798,6 +798,21 @@ def test_a_sync_attempt_that_times_out_only_once_its_total_timeout_ran_out_never
     assert set(cooled_down(core, ["a", "b"])) == (set(host.deployments_called("completion")) if cools_down else set())
 
 
+@pytest.mark.parametrize(
+    ("budget", "failures"), [({"total_timeout": 5}, 0), ({}, 1)], ids=["the_budget_ran_out", "no_budget"]
+)
+def test_a_sync_responses_attempt_that_times_out_only_once_its_total_timeout_ran_out_counts_no_failure(
+    make_core: MakeCore, host: ScriptedHost, budget: Mapping[str, float], failures: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=0)
+    host.answer("openai/a", _fails_after(host, 10, timeout))
+
+    with pytest.raises(litellm.Timeout):
+        core.responses(model="g", input="hi", **budget)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert core.fail_calls["g"] == failures  # pyright: ignore[reportAttributeAccessIssue]  # the router's live counters
+
+
 @pytest.mark.asyncio
 async def test_lone_deployment_ignores_a_retry_after_header_over_a_minute(
     make_core: MakeCore, host: ScriptedHost

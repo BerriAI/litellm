@@ -5570,6 +5570,8 @@ class _Driver:
         deployment: Mapping[str, object],
         call: "AttemptCall | None",
         error: BaseException,
+        *,
+        counts_failure: bool = True,
     ) -> Mapping[str, object]:
         # What litellm's failure logging read, before the attempt helper's `except` wrote on it.
         detail: Final = str(error)
@@ -5577,7 +5579,8 @@ class _Driver:
             _log_attempt(self._plan, call.model_name, error)
         served: Final = call.served if call is not None else {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
         stamp_error(self._plan, error, deployment, served)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
-        self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
+        if counts_failure:
+            self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
         self._last_error = error
         if isinstance(error, (UnknownPreviousResponseError, MissingResponsesMessageRoleError)):
             self._ending_error = error
@@ -6165,11 +6168,12 @@ class _Driver:
             raise
         except Exception as error:  # noqa: BLE001  # see attempt
             self.discard_pending_pod_stream_sync()
-            failed: Final = self._failed(step, deployment, call, error)
+            cut_off: Final = _cut_off_by_total_timeout(error)
+            failed: Final = self._failed(step, deployment, call, error, counts_failure=not cut_off)
             return {
                 **failed,
                 "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
-                **({"outside_deployment": True} if _cut_off_by_total_timeout(error) else {}),
+                **({"outside_deployment": True} if cut_off else {}),
             }
         return self._succeeded(call, response, "", stream)
 
