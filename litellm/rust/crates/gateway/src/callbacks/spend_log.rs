@@ -87,7 +87,8 @@ impl Default for Delivery {
 impl Delivery {
     /// The delivery that serves `asked`, or the default when the gateway has none for it:
     /// legacy accounting, which only Python carries out, buffered settings with no Redis
-    /// `buffer`, and unbuffered ones that turn the logs off.
+    /// `buffer`, and unbuffered ones that turn the logs off. [`Delivery::settings`] then differs
+    /// from `asked`, which `admit` reads.
     fn serving(asked: SpendSettings, buffer: Option<TransactionBuffer>) -> Self {
         match (asked, buffer) {
             (
@@ -102,6 +103,15 @@ impl Delivery {
                 keep_logs,
             },
             _ => Self::default(),
+        }
+    }
+
+    /// The spend settings this delivery carries out.
+    fn settings(&self) -> SpendSettings {
+        SpendSettings {
+            accounting: AccountingMode::Ledger,
+            buffered: self.park.is_some(),
+            keep_logs: self.keep_logs,
         }
     }
 }
@@ -187,6 +197,11 @@ impl SpendLog {
             budgets,
             rows,
         }
+    }
+
+    /// The spend settings the writer carries out, which a config has to ask for to be served.
+    pub(crate) fn settings(&self) -> SpendSettings {
+        self.logs.delivery.settings()
     }
 
     /// The Redis lists a buffered delivery appends to, which the request counters share.
