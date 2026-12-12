@@ -764,6 +764,7 @@ if MCP_AVAILABLE:
     # Without this, a leaked mcp-session-id could be driven (or terminated)
     # by any other authenticated proxy user.
     _stateful_session_owners: Final[dict[str, str]] = {}
+    _BEARER_FINGERPRINT_PREFIX: Final = "oauth:"
     # Per-session lock that serializes ``handle_request`` for the same
     # mcp-session-id. The stored ``MCPAuthenticatedUser`` is mutated in place
     # by ``_update_auth_context`` each request; without this lock, two
@@ -1503,6 +1504,23 @@ if MCP_AVAILABLE:
                 return header_value.decode() if isinstance(header_value, bytes) else str(header_value)
         return None
 
+    def _is_bound_to_another_bearer(session_id: str, request_owner: str) -> bool:
+        """
+        Whether the session and the caller are both identified only by a forwarded upstream bearer,
+        and the two bearers differ.
+
+        Such a bearer rotates on every refresh grant, so the session's own caller after a refresh
+        cannot be told apart from a stranger. Neither may drive the bound session, and both are
+        answered as for a session id this worker does not hold.
+        """
+        session_owner: Final = _stateful_session_owners.get(session_id)
+        return (
+            session_owner is not None
+            and session_owner != request_owner
+            and session_owner.startswith(_BEARER_FINGERPRINT_PREFIX)
+            and request_owner.startswith(_BEARER_FINGERPRINT_PREFIX)
+        )
+
     def _owner_fingerprint_for(
         user_api_key_auth: UserAPIKeyAuth | None,
         oauth2_headers: Mapping[str, str] | None = None,
@@ -1554,7 +1572,7 @@ if MCP_AVAILABLE:
             authz: Final = oauth2_headers.get("Authorization") or oauth2_headers.get("authorization")
             authz_bytes: Final = _bytes_for_hash(authz)
             if authz_bytes:
-                return f"oauth:{hashlib.sha256(authz_bytes).hexdigest()}"
+                return f"{_BEARER_FINGERPRINT_PREFIX}{hashlib.sha256(authz_bytes).hexdigest()}"
         if client_ip and isinstance(client_ip, str):
             return f"ip:{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()}"
         return "anonymous"
@@ -1834,12 +1852,17 @@ if MCP_AVAILABLE:
         receive: Receive,
         send: Send,
         mgr: "StreamableHTTPSessionManager",
+        bound_to_another_bearer: bool = False,
     ) -> bool:
         """
         Inspect the incoming ``mcp-session-id`` header **before** the
         request reaches the MCP SDK.  If the session is stale (not known
         to this worker), strip the header so the SDK creates a fresh
         stateless session instead of returning a 400.
+
+        ``bound_to_another_bearer`` answers the same way for a live session
+        the caller may not drive, and leaves that session and its tracking
+        untouched.
 
         Returns:
             True if the request was fully handled (e.g. DELETE on
@@ -1870,28 +1893,30 @@ if MCP_AVAILABLE:
         if _session_id is None:
             return False
 
-        # Check in-memory session tracking
-        known_sessions: Final = getattr(mgr, "_server_instances", None)
-        # If we cannot inspect known_sessions, let the manager handle it
-        if known_sessions is None:
-            return False
-
-        # If session exists in this worker's memory, let the manager handle it
-        try:
-            if _session_id in known_sessions:
+        if not bound_to_another_bearer:
+            # Check in-memory session tracking
+            known_sessions: Final = getattr(mgr, "_server_instances", None)
+            # If we cannot inspect known_sessions, let the manager handle it
+            if known_sessions is None:
                 return False
-        except Exception:
-            verbose_logger.debug(
-                "Unable to inspect active MCP sessions for '%s'. Deferring to session manager.",
-                _session_id,
-            )
-            return False
 
-        # --- Session not in this worker's memory ---
+            # If session exists in this worker's memory, let the manager handle it
+            try:
+                if _session_id in known_sessions:
+                    return False
+            except Exception:
+                verbose_logger.debug(
+                    "Unable to inspect active MCP sessions for '%s'. Deferring to session manager.",
+                    _session_id,
+                )
+                return False
+
+        # --- Session not in this worker's memory, or not this caller's to drive ---
         method: Final = asgi_scope_fields(scope).get("method", "").upper()
 
         if method == "DELETE":
-            _remove_stateful_session_tracking(_session_id)
+            if not bound_to_another_bearer:
+                _remove_stateful_session_tracking(_session_id)
             verbose_logger.info(
                 "DELETE request for non-existent MCP session '%s'. Returning success (idempotent DELETE).",
                 _session_id,
@@ -1903,7 +1928,7 @@ if MCP_AVAILABLE:
             await success_response(scope, receive, send)
             return True
 
-        if _is_admin_terminated_session_id(_session_id, time.monotonic()):
+        if not bound_to_another_bearer and _is_admin_terminated_session_id(_session_id, time.monotonic()):
             terminated_response: Final = JSONResponse(
                 status_code=404,
                 content={
@@ -1916,8 +1941,8 @@ if MCP_AVAILABLE:
 
         # Non-DELETE: strip stale session ID to allow new session creation
         verbose_logger.warning(
-            "MCP session ID '%s' not found in this worker's memory. "
-            "Stripping stale header to force new session creation.",
+            "MCP session ID '%s' not found in this worker's memory or bound to another upstream bearer. "
+            "Stripping the header to force new session creation.",
             _session_id,
         )
         scope["headers"] = [(k, v) for k, v in _headers if _normalize_header_name(k) != _mcp_session_header]
@@ -2769,6 +2794,9 @@ if MCP_AVAILABLE:
             # Owner-binding: a live stateful session may only be driven by the
             # caller that created it. Reject mismatches with 403 so a leaked
             # mcp-session-id cannot be hijacked by another authenticated user.
+            # Two callers known only by different forwarded upstream bearers are
+            # not rejected: ``_handle_stale_mcp_session`` serves them without the
+            # session instead, since a refresh grant rotates that bearer.
             #
             # Run before ``_handle_stale_mcp_session`` so a non-owner cannot
             # force-clean another caller's residual tracking entries via a
@@ -2776,7 +2804,11 @@ if MCP_AVAILABLE:
             if session_id:
                 expected_owner: Final = _stateful_session_owners.get(session_id)
                 request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
-                if expected_owner is not None and expected_owner != request_owner:
+                if (
+                    expected_owner is not None
+                    and expected_owner != request_owner
+                    and not _is_bound_to_another_bearer(session_id, request_owner)
+                ):
                     verbose_logger.warning(
                         "Rejecting MCP request: session '%s' owner mismatch.",
                         session_id,
@@ -2795,7 +2827,15 @@ if MCP_AVAILABLE:
             # non-DELETE requests have their session header stripped and should
             # be routed as no-session requests.
             if session_id:
-                handled: Final = await _handle_stale_mcp_session(scope, receive, send, session_manager_stateful)
+                handled: Final = await _handle_stale_mcp_session(
+                    scope,
+                    receive,
+                    send,
+                    session_manager_stateful,
+                    bound_to_another_bearer=_is_bound_to_another_bearer(
+                        session_id, _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
+                    ),
+                )
                 if handled:
                     # Request was fully handled (e.g., DELETE on non-existent session)
                     return

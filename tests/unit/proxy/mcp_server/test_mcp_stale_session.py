@@ -1886,3 +1886,98 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
     assert mock_passthrough_auth.await_count == expected_preflight_calls
     assert mock_modern_preflight.await_count == expected_modern_preflight_calls
     assert mock_handle_request.await_count == 1
+
+
+async def _drive_bound_session(method: str, bound_owner_auth, bound_owner_headers, caller_auth, caller_headers):
+    """Send one request for a live session bound to one caller while presenting another caller."""
+    from litellm.proxy.mcp_server.server import (
+        _owner_fingerprint_for,
+        _stateful_session_owners,
+        handle_streamable_http_mcp,
+        session_manager_stateful,
+        session_manager_stateless,
+    )
+
+    session_id = "bound-session"
+    bound_owner = _owner_fingerprint_for(bound_owner_auth, bound_owner_headers)
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": "/mcp",
+        "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", session_id.encode())],
+    }
+    send = AsyncMock()
+    _stateful_session_owners[session_id] = bound_owner
+    try:
+        with (
+            patch(
+                "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+                new_callable=AsyncMock,
+                return_value=(caller_auth, None, None, None, caller_headers, None),
+            ),
+            patch("litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True),
+            patch.object(session_manager_stateful, "handle_request", new_callable=AsyncMock) as stateful,
+            patch.object(session_manager_stateless, "handle_request", new_callable=AsyncMock) as stateless,
+            patch.object(session_manager_stateful, "_server_instances", {session_id: MagicMock()}) as instances,
+        ):
+            await handle_streamable_http_mcp(scope, AsyncMock(), send)
+            session_survives = session_id in instances and _stateful_session_owners.get(session_id) == bound_owner
+    finally:
+        _stateful_session_owners.pop(session_id, None)
+    statuses = [call.args[0]["status"] for call in send.await_args_list if call.args[0].get("type") == "http.response.start"]
+    return scope, stateful, stateless, statuses, session_survives
+
+
+def _bearer_headers(token_name: str):
+    return {"Authorization": "Bearer " + token_name}
+
+
+@pytest.mark.asyncio
+async def test_rotated_upstream_bearer_is_served_without_the_bound_session():
+    """A true_passthrough caller whose upstream bearer rotated must not be locked out with a 403:
+    the request is served as for an unknown session id and the bound session is left untouched."""
+    scope, stateful, stateless, statuses, session_survives = await _drive_bound_session(
+        "POST", UserAPIKeyAuth(), _bearer_headers("upstream-one"), UserAPIKeyAuth(), _bearer_headers("upstream-two")
+    )
+
+    assert statuses == []
+    assert stateful.await_count == 0
+    assert stateless.await_count == 1
+    assert all(name.lower() != b"mcp-session-id" for name, _ in scope["headers"])
+    assert session_survives
+
+
+@pytest.mark.asyncio
+async def test_delete_with_a_different_upstream_bearer_does_not_terminate_the_bound_session():
+    _, stateful, stateless, statuses, session_survives = await _drive_bound_session(
+        "DELETE", UserAPIKeyAuth(), _bearer_headers("upstream-one"), UserAPIKeyAuth(), _bearer_headers("upstream-two")
+    )
+
+    assert statuses == [200]
+    assert stateful.await_count == 0
+    assert stateless.await_count == 0
+    assert session_survives
+
+
+@pytest.mark.parametrize(
+    "bound_auth, bound_headers, caller_auth, caller_headers",
+    [
+        (UserAPIKeyAuth(user_id="owner"), None, UserAPIKeyAuth(user_id="stranger"), None),
+        (UserAPIKeyAuth(user_id="owner"), None, UserAPIKeyAuth(), _bearer_headers("upstream-two")),
+        (UserAPIKeyAuth(), _bearer_headers("upstream-one"), UserAPIKeyAuth(user_id="stranger"), None),
+    ],
+    ids=["user-vs-user", "user-session-vs-bearer", "bearer-session-vs-user"],
+)
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.asyncio
+async def test_session_bound_to_an_admitted_principal_still_rejects_other_callers(
+    method, bound_auth, bound_headers, caller_auth, caller_headers
+):
+    _, stateful, stateless, statuses, session_survives = await _drive_bound_session(
+        method, bound_auth, bound_headers, caller_auth, caller_headers
+    )
+
+    assert statuses == [403]
+    assert stateful.await_count == 0
+    assert stateless.await_count == 0
+    assert session_survives
