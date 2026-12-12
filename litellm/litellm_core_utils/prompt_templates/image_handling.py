@@ -4,12 +4,17 @@ Helper functions to handle images passed in messages
 
 import asyncio
 import base64
+import importlib
+import math
 import time
+import zlib
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial, reduce
 from itertools import chain, takewhile
-from types import MappingProxyType
-from typing import Final
+from types import MappingProxyType, ModuleType
+from typing import Final, Protocol, runtime_checkable
 
 import httpx
 from httpx import USE_CLIENT_DEFAULT, Response
@@ -17,7 +22,7 @@ from httpx import USE_CLIENT_DEFAULT, Response
 import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
 from litellm.litellm_core_utils.prompt_templates.common_utils import infer_content_type_from_url_and_content
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, safe_get
 from litellm.types.llms.openai import AllMessageValues
@@ -101,12 +106,22 @@ def _rejected_image_fetch(url: str, verdict: SSRFError) -> "litellm.ImageFetchEr
     )
 
 
+def _base64_bytes(encoded: str) -> int:
+    return len(encoded.rstrip("=")) * 3 // 4
+
+
+def _data_url_bytes(candidate: object) -> int:
+    if not isinstance(candidate, str) or not candidate.startswith("data:"):
+        return 0
+    header, _, encoded = candidate.partition(",")
+    return len(header.removeprefix("data:").removesuffix(";base64").encode()) + _base64_bytes(encoded)
+
+
 def _cached_image(url: str, max_bytes: int | None) -> str | None:
     cached: Final[object] = in_memory_cache.get_cache(url)
     if not isinstance(cached, str):
         return None
-    size: Final = len(cached.partition(",")[2].rstrip("=")) * 3 // 4
-    if max_bytes is not None and size > max_bytes:
+    if max_bytes is not None and _base64_bytes(cached.partition(",")[2]) > max_bytes:
         raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {max_bytes} bytes")
     return cached
 
@@ -134,10 +149,7 @@ async def async_convert_url_to_base64(
                 await async_safe_get(client, url, timeout=attempt_timeout)
                 if max_bytes is None
                 else await async_safe_get(
-                    _AsyncBodyPrefixReader(client.client),
-                    url,
-                    timeout=attempt_timeout,
-                    max_response_bytes=max_bytes + 1,
+                    _AsyncBodyPrefixReader(client.client, max_bytes + 1), url, timeout=attempt_timeout
                 )
             )
             return _process_image_response(response, url, max_bytes)
@@ -151,7 +163,7 @@ async def async_convert_url_to_base64(
 
 
 def convert_url_to_base64(
-    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None
+    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None, finish_by: float = math.inf
 ) -> str:
     if url.startswith("data:") and ";base64," in url:
         return url
@@ -170,7 +182,7 @@ def convert_url_to_base64(
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
             response = safe_get(
-                client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1),
+                (client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1, finish_by)),
                 url,
                 timeout=attempt_timeout,
             )
@@ -241,6 +253,18 @@ def inline_remote_image_urls(media: RemoteMedia) -> bool:
 
 
 _DECODED_BODY_HEADERS: Final = frozenset({"content-encoding", "content-length", "transfer-encoding"})
+_BOUNDED_ACCEPT_ENCODING: Final = "gzip"
+_GZIP_OR_ZLIB_WINDOW_BITS: Final = zlib.MAX_WBITS | 32
+_RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
+_COMPRESSION_HEADER_SIZE: Final = 2
+_MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
+_CODINGS_NEEDING_A_PACKAGE: Final = frozenset({"br", "zstd"})
+_LZW_CODINGS: Final = frozenset({"compress", "x-compress"})
+_LZW_MAGIC: Final = b"\x1f\x9d"
+_RFC_9659_ZSTD_WINDOW_LOG_MAX: Final = 23
+_MAX_ZSTD_FRAMES: Final = 1024
+# A 4-byte zstd RLE block decodes to a whole 128 KiB block, the most output any input byte can give
+_MAX_ZSTD_BYTES_OUT_PER_BYTE_IN: Final = 1 << 15
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -253,9 +277,305 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
 
 
 @dataclass(frozen=True, slots=True)
+class _Decoded:
+    data: bytes
+    finished: bool
+
+
+def _identity_prefix(chunk: bytes, limit: int) -> _Decoded:
+    return _Decoded(chunk[:limit], finished=False)
+
+
+def _invalid_body(error: Exception) -> httpx.DecodingError:
+    return httpx.DecodingError(f"Error: The compressed media body is invalid: {error}")
+
+
+class _Decompressor(Protocol):
+    @property
+    def eof(self) -> bool: ...
+
+    @property
+    def unused_data(self) -> bytes: ...
+
+    def decompress(self, data: bytes, max_length: int, /) -> bytes: ...
+
+
+def _decompress_within(decompressor: _Decompressor, invalid: type[Exception], chunk: bytes, limit: int) -> bytes:
+    try:
+        return decompressor.decompress(chunk, limit)
+    except invalid as e:
+        raise _invalid_body(e) from e
+
+
+def _inflated_within(decompressor: _Decompressor, chunk: bytes, limit: int) -> _Decoded:
+    data: Final = _decompress_within(decompressor, zlib.error, chunk, limit)
+    return _Decoded(data, finished=decompressor.eof)
+
+
+def _deflate_window_bits(first_chunk: bytes) -> int:
+    try:
+        zlib.decompressobj(_GZIP_OR_ZLIB_WINDOW_BITS).decompress(first_chunk, 1)
+    except zlib.error:
+        return _RAW_DEFLATE_WINDOW_BITS
+    return _GZIP_OR_ZLIB_WINDOW_BITS
+
+
+def _inflater(window_bits: int) -> Callable[[bytes, int], _Decoded]:
+    return partial(_inflated_within, zlib.decompressobj(window_bits))
+
+
+def _gunzipper(_first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
+    return _inflater(_GZIP_OR_ZLIB_WINDOW_BITS)
+
+
+def _deflater(first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
+    return _inflater(_deflate_window_bits(first_chunk))
+
+
+class _BrotliDecompressor(Protocol):
+    def is_finished(self) -> bool: ...
+
+    def process(self, data: bytes, /, output_buffer_limit: int = -1) -> bytes: ...
+
+
+@runtime_checkable
+class _Brotli(Protocol):
+    error: type[Exception]
+
+    def Decompressor(self) -> _BrotliDecompressor: ...
+
+
+def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> _Decoded:
+    try:
+        data: Final = decompressor.process(chunk, output_buffer_limit=limit)[:limit]
+    except invalid as e:
+        raise _invalid_body(e) from e
+    return _Decoded(data, finished=decompressor.is_finished())
+
+
+def _limits_brotli_output(brotli: _Brotli) -> bool:
+    try:
+        brotli.Decompressor().process(b"", output_buffer_limit=1)
+    except TypeError:
+        return False
+    return True
+
+
+def _brotli_layer(brotli: _Brotli) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
+    return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error)
+
+
+def _imported(name: str) -> ModuleType | None:
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
+    modules: Final = (_imported(name) for name in ("brotli", "brotlicffi"))
+    brotli: Final = next(
+        (module for module in modules if isinstance(module, _Brotli) and _limits_brotli_output(module)), None
+    )
+    return None if brotli is None else _brotli_layer(brotli)
+
+
+def _zstd_input_slice(limit: int) -> int:
+    return max(1, limit // _MAX_ZSTD_BYTES_OUT_PER_BYTE_IN)
+
+
+@dataclass(slots=True)
+class _ZstdFrames:
+    start: Callable[[], _Decompressor]
+    invalid: type[Exception]
+    frame: _Decompressor
+    frames: int = 1
+
+    def _start_next_frame(self) -> None:
+        if self.frames >= _MAX_ZSTD_FRAMES:
+            raise litellm.ImageFetchError(f"Error: The zstd media body has more than {_MAX_ZSTD_FRAMES} frames")
+        self.frames += 1
+        self.frame = self.start()
+
+    def _decode_slice(self, piece: bytes, limit: int) -> tuple[bytes, int]:
+        data: Final = _decompress_within(self.frame, self.invalid, piece, limit)
+        return data, len(piece) - (len(self.frame.unused_data) if self.frame.eof else 0)
+
+    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+        decoded: Final = bytearray()
+        offset = 0  # rebind-ok: moves past each slice the decoder took
+        while offset < len(chunk) and len(decoded) < limit:
+            if self.frame.eof:
+                self._start_next_frame()
+            data, taken = self._decode_slice(
+                chunk[offset : offset + _zstd_input_slice(limit - len(decoded))], limit - len(decoded)
+            )
+            decoded.extend(data)
+            offset += taken
+        return _Decoded(bytes(decoded), finished=False)
+
+
+class _UnlimitedDecompressor(Protocol):
+    @property
+    def eof(self) -> bool: ...
+
+    @property
+    def unused_data(self) -> bytes: ...
+
+    def decompress(self, data: bytes, /) -> bytes: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _WithoutOutputLimit:
+    decompressor: _UnlimitedDecompressor
+
+    @property
+    def eof(self) -> bool:
+        return self.decompressor.eof
+
+    @property
+    def unused_data(self) -> bytes:
+        return self.decompressor.unused_data
+
+    def decompress(self, data: bytes, _max_length: int, /) -> bytes:
+        return self.decompressor.decompress(data)
+
+
+class _ZstandardDecompressor(Protocol):
+    def decompressobj(self) -> _UnlimitedDecompressor: ...
+
+
+@runtime_checkable
+class _Zstandard(Protocol):
+    ZstdError: type[Exception]
+
+    def ZstdDecompressor(self, *, max_window_size: int) -> _ZstandardDecompressor: ...
+
+
+def _zstandard_frame(zstandard: _Zstandard) -> _Decompressor:
+    return _WithoutOutputLimit(
+        zstandard.ZstdDecompressor(max_window_size=1 << _RFC_9659_ZSTD_WINDOW_LOG_MAX).decompressobj()
+    )
+
+
+def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
+    zstandard: Final = _imported("zstandard")
+    if not isinstance(zstandard, _Zstandard):
+        return None
+    start: Final = partial(_zstandard_frame, zstandard)
+    return lambda _first_chunk: _ZstdFrames(start, zstandard.ZstdError, start())
+
+
+def _layer_decoders() -> MappingProxyType[str, Callable[[bytes], Callable[[bytes, int], _Decoded]]]:
+    return MappingProxyType(
+        {
+            coding: decoders
+            for coding, decoders in (
+                ("gzip", _gunzipper),
+                ("x-gzip", _gunzipper),
+                ("deflate", _deflater),
+                ("br", _brotli_decoders()),
+                ("zstd", _zstd_decoders()),
+            )
+            if decoders is not None
+        }
+    )
+
+
+_LAYER_DECODERS: Final = _layer_decoders()
+
+
+def _undecodable_coding(codings: tuple[str, ...], first_chunk: bytes) -> str | None:
+    if codings and codings[-1] in _LZW_CODINGS and first_chunk.startswith(_LZW_MAGIC):
+        return codings[-1]
+    return next(
+        (coding for coding in codings if coding in _CODINGS_NEEDING_A_PACKAGE and coding not in _LAYER_DECODERS), None
+    )
+
+
+def _content_codings(response: Response, first_chunk: bytes) -> tuple[str, ...]:
+    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
+    codings: Final = tuple(label.lower() for label in labels)
+    undecodable: Final = _undecodable_coding(codings, first_chunk)
+    if undecodable is not None:
+        raise litellm.ImageFetchError(
+            f"Error: The media body is {undecodable}-encoded, "
+            f"and no {undecodable} decoder that limits its output is installed"
+        )
+    return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
+
+
+@dataclass(slots=True)
+class _WireLimited:
+    decode: Callable[[bytes, int], _Decoded]
+    max_wire_bytes: int
+    wire_bytes: int = 0
+
+    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+        if self.wire_bytes > self.max_wire_bytes:
+            raise litellm.ImageFetchError(
+                f"Error: The compressed media body is larger than {self.max_wire_bytes} bytes"
+            )
+        self.wire_bytes += len(chunk)
+        return self.decode(chunk, limit)
+
+
+def _streaming_decoder(
+    codings: tuple[str, ...], first_chunk: bytes, max_bytes: int
+) -> Callable[[bytes, int], _Decoded]:
+    match codings:
+        case (coding,):
+            return _WireLimited(_LAYER_DECODERS[coding](first_chunk), _MAX_WIRE_BYTES_PER_LIMIT_BYTE * max_bytes)
+        case _:
+            return _identity_prefix
+
+
+def _decoded_layer(data: bytes, coding: str, max_bytes: int) -> bytes:
+    return data if len(data) >= max_bytes else _LAYER_DECODERS[coding](data)(data, max_bytes).data
+
+
+def _decoded_layers(codings: tuple[str, ...], body: bytes, max_bytes: int) -> bytes:
+    if len(codings) < 2:
+        return body
+    return reduce(lambda data, coding: _decoded_layer(data, coding, max_bytes), reversed(codings), body)
+
+
+def _deadline_after(timeout: float | httpx.Timeout | None) -> float:
+    return math.inf if timeout is None or isinstance(timeout, httpx.Timeout) else time.monotonic() + timeout
+
+
+def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
+    for chunk in chunks:
+        if time.monotonic() >= deadline:
+            raise litellm.ImageFetchError("Error: The media download did not finish within the request timeout")
+        yield chunk
+
+
+def _leading_bytes(chunks: Iterator[bytes]) -> bytes:
+    first: Final = next(chunks, b"")
+    return first + next(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
+
+
+def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
+    if response.is_stream_consumed:
+        return response.content[:max_bytes]
+    chunks: Final = _chunks_before(response.iter_raw(), deadline)
+    first: Final = _leading_bytes(chunks)
+    codings: Final = _content_codings(response, first)
+    decode: Final = _streaming_decoder(codings, first, max_bytes)
+    body: Final = bytearray()
+    for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chain((first,), chunks)):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
+            break
+    return _decoded_layers(codings, bytes(body), max_bytes)
+
+
+@dataclass(frozen=True, slots=True)
 class _ImageBodyReader:
     client: httpx.Client
     max_bytes: int
+    deadline: float
 
     def get(
         self,
@@ -268,18 +588,41 @@ class _ImageBodyReader:
         with self.client.stream(
             "GET",
             url,
-            headers={**(headers or {}), "Accept-Encoding": "identity"},
+            headers={**(headers or {}), "Accept-Encoding": _BOUNDED_ACCEPT_ENCODING},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            if (response.headers.get("content-encoding") or "identity").lower() != "identity":
-                raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
-            return _with_body_prefix(response, next(response.iter_bytes(self.max_bytes), b""))
+            return _with_body_prefix(response, _body_within(response, self.max_bytes, self.deadline))
+
+
+async def _starting_with(first: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    yield first
+    async for chunk in rest:
+        yield chunk
+
+
+async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
+    first: Final = await anext(chunks, b"")
+    return first + await anext(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
+
+
+async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
+    chunks: Final = response.aiter_raw()
+    first: Final = await _async_leading_bytes(chunks)
+    codings: Final = _content_codings(response, first)
+    decode: Final = _streaming_decoder(codings, first, max_bytes)
+    body: Final = bytearray()
+    async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):
+        body.extend(decoded.data)
+        if decoded.finished or len(body) >= max_bytes:
+            break
+    return _decoded_layers(codings, bytes(body), max_bytes)
 
 
 @dataclass(frozen=True, slots=True)
 class _AsyncBodyPrefixReader:
     client: httpx.AsyncClient
+    max_bytes: int
 
     async def get(
         self,
@@ -293,11 +636,16 @@ class _AsyncBodyPrefixReader:
         async with self.client.stream(
             "GET",
             url,
-            headers=headers,
+            headers={**(headers or {}), "Accept-Encoding": _BOUNDED_ACCEPT_ENCODING},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
+            prefix: Final = (
+                response.content[: self.max_bytes]
+                if response.is_stream_consumed
+                else await _async_decoded_prefix(response, self.max_bytes)
+            )
+            return _with_body_prefix(response, prefix)
 
 
 def _parse_remote_image(fields: Mapping[str, object]) -> _RemoteImage | None:
@@ -383,15 +731,37 @@ def _inline_part(part: object, data_urls: Mapping[str, str], should_inline: Call
     return _inline(remote, data_url) if data_url is not None else part
 
 
-def _inline_message(
-    message: AllMessageValues, data_urls: Mapping[str, str], should_inline: Callable[[RemoteMedia], bool]
-) -> AllMessageValues:
+def _with_parts(message: AllMessageValues, rewrite: Callable[[object], object]) -> AllMessageValues:
     parts: Final = _content_parts(message)
     if not parts:
         return message
-    inlined_parts: Final = [_inline_part(part, data_urls, should_inline) for part in parts]
-    inlined_message: Final = {**message, "content": inlined_parts}
-    return inlined_message  # pyright: ignore[reportReturnType]  # the same message with its remote parts inlined
+    rewritten: Final = {**message, "content": [rewrite(part) for part in parts]}
+    return rewritten  # pyright: ignore[reportReturnType]  # the same message with some of its parts rewritten
+
+
+def _inline_message(
+    message: AllMessageValues, data_urls: Mapping[str, str], should_inline: Callable[[RemoteMedia], bool]
+) -> AllMessageValues:
+    return _with_parts(message, partial(_inline_part, data_urls=data_urls, should_inline=should_inline))
+
+
+def _typed_link_part(part: object, link_type: Callable[[RemoteMedia], str | None]) -> object:
+    remote: Final = _parse_remote_part(part)
+    media_type: Final = link_type(_remote_media(remote)) if remote is not None else None
+    match remote:
+        case _RemoteImage(fields, image_url, url) if media_type is not None:
+            image_url_fields: Final = image_url if image_url is not None else _NO_FIELDS
+            return {**fields, "image_url": {**image_url_fields, "url": url, "format": media_type}}
+        case _RemoteFile(fields, file, _) if media_type is not None:
+            return {**fields, "file": {**file, "format": media_type}}
+        case _:
+            return part
+
+
+def with_link_media_types(
+    messages: Sequence[AllMessageValues], link_type: Callable[[RemoteMedia], str | None]
+) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
+    return [_with_parts(message, partial(_typed_link_part, link_type=link_type)) for message in messages]
 
 
 async def _fetch_data_url(url: str, in_flight: asyncio.Semaphore, timeout: float | httpx.Timeout | None) -> str:
@@ -436,15 +806,21 @@ async def async_fetch_urls_to_base64(
     return MappingProxyType(dict(zip(remote_urls[: len(outcomes)], outcomes, strict=True)))
 
 
-def _remote_urls_to_inline(
+def _remote_url_references(
     messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
 ) -> tuple[str, ...]:
     parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
     remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
-    return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
+    return tuple(remote.url for remote in remotes if should_inline(_remote_media(remote)))
 
 
-def has_remote_media(messages: Sequence[AllMessageValues]) -> bool:
+def _remote_urls_to_inline(
+    messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(_remote_url_references(messages, should_inline)))
+
+
+def has_any_remote_media(messages: Sequence[AllMessageValues]) -> bool:
     return bool(_remote_urls_to_inline(messages, inline_every_remote_url)) or any(
         map(_has_remote_file_data, _message_parts(messages))
     )
@@ -490,15 +866,84 @@ def file_id_urls_before_an_unreadable_part(
     return tuple(dict.fromkeys(url for part in readable_parts if (url := _file_id_url(part, url_starts)) is not None))
 
 
+_DATA_URL_FIELDS: Final = frozenset(("url", "image_url", "video_url", "file_data"))
+
+
+def _is_base64_data_url(value: str) -> bool:
+    return value.startswith("data:") and ";base64," in value
+
+
+def _field_bytes(field: object, value: object, depth: int) -> int:
+    match value:
+        case str() if field in _DATA_URL_FIELDS and _is_base64_data_url(value):
+            return _data_url_bytes(value)
+        case _:
+            return content_bytes(value, depth)
+
+
+def content_bytes(content: object, depth: int = 0) -> int:
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return 0
+    match content:
+        case str():
+            return len(content.encode())
+        case {"type": "base64", "data": str(data)} | {"type": "input_audio", "input_audio": {"data": str(data)}}:
+            return _base64_bytes(data)
+        case Mapping():
+            return sum(_field_bytes(field, value, depth + 1) for field, value in content.items())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # values are measured one by one
+        case list() | tuple():
+            return sum(content_bytes(item, depth + 1) for item in content)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # items are measured one by one
+        case _:
+            return 0
+
+
+def _budget_left(available: int, copies: int, data_url: str) -> int:
+    left: Final = available - copies * _data_url_bytes(data_url)
+    if left < 0:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {available} bytes")
+    return left
+
+
+def _data_urls_within(
+    references: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
+) -> tuple[str, ...]:
+    finish_by: Final = _deadline_after(timeout)
+    state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
+    for url, copies in Counter(references).items():
+        available, data_urls = state
+        data_url = convert_url_to_base64(url, timeout, max_bytes=available // copies, finish_by=finish_by)
+        state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
+    return state[1]
+
+
+async def _async_data_urls_within(
+    references: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
+) -> tuple[str, ...]:
+    state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
+    for url, copies in Counter(references).items():
+        available, data_urls = state
+        data_url = await async_convert_url_to_base64(url, timeout, max_bytes=available // copies)
+        state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
+    return state[1]
+
+
 def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+    max_total_bytes: int | None = None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
-    remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
+    references: Final = _remote_url_references(messages, should_inline)
+    remote_urls: Final = tuple(dict.fromkeys(references))
     if not remote_urls:
         return messages
-    data_urls: Final = MappingProxyType({url: convert_url_to_base64(url) for url in remote_urls})
-    return [_inline_message(message, data_urls, should_inline) for message in messages]
+    data_urls: Final = (
+        tuple(convert_url_to_base64(url, timeout=timeout) for url in remote_urls)
+        if max_total_bytes is None
+        else _data_urls_within(references, max_total_bytes, timeout)
+    )
+    inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
+    return [_inline_message(message, inlined, should_inline) for message in messages]
 
 
 def _with_file_data_placeholder(part: object) -> object:
@@ -517,21 +962,39 @@ def _with_file_data_placeholders(message: AllMessageValues) -> AllMessageValues:
     return swapped  # pyright: ignore[reportReturnType]  # the same message with its remote file_data swapped
 
 
-def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def with_inlined_media_placeholders(
+    messages: Sequence[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> tuple[AllMessageValues, ...]:
     placeholders: Final = MappingProxyType(
-        dict.fromkeys(_remote_urls_to_inline(messages, inline_every_remote_url), _REMOTE_MEDIA_PLACEHOLDER)
+        dict.fromkeys(_remote_urls_to_inline(messages, should_inline), _REMOTE_MEDIA_PLACEHOLDER)
     )
-    inlined: Final = (_inline_message(message, placeholders, inline_every_remote_url) for message in messages)
+    return tuple(_inline_message(message, placeholders, should_inline) for message in messages)
+
+
+def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    inlined: Final = with_inlined_media_placeholders(messages, inline_every_remote_url)
     return tuple(_with_file_data_placeholders(message) for message in inlined)
+
+
+def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[RemoteMedia], bool]) -> bool:
+    remotes: Final = (remote for part in _message_parts(messages) if (remote := _parse_remote_part(part)) is not None)
+    return any(matches(_remote_media(remote)) for remote in remotes)
 
 
 async def async_inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+    max_total_bytes: int | None = None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
-    remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
+    references: Final = _remote_url_references(messages, should_inline)
+    remote_urls: Final = tuple(dict.fromkeys(references))
     if not remote_urls:
         return messages
-    data_urls: Final = await async_convert_urls_to_base64(remote_urls)
+    data_urls: Final = (
+        await async_convert_urls_to_base64(remote_urls, timeout)
+        if max_total_bytes is None
+        else await _async_data_urls_within(references, max_total_bytes, timeout)
+    )
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]
