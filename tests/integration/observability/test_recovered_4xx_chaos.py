@@ -6,7 +6,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -53,13 +53,22 @@ class _FaultySink:
         self._lock = threading.Lock()
         self.mode = "ok"
         self.release = threading.Event()
-        self.held_count = 0
+        self._held_count = 0
+        self._failed_count = 0
 
     def set_mode(self, mode: str) -> None:
         with self._lock:
             self.mode = mode
         if mode != "hold":
             self.release.set()
+
+    def stalled_count(self) -> int:
+        with self._lock:
+            return self._held_count
+
+    def failed_count(self) -> int:
+        with self._lock:
+            return self._failed_count
 
     def __call__(self, request: Request) -> Reply:
         try:
@@ -72,11 +81,13 @@ class _FaultySink:
             mode = self.mode
         if mode == "hold":
             with self._lock:
-                self.held_count += 1
+                self._held_count += 1
             self.release.wait(timeout=3.0)
             with self._lock:
                 mode = self.mode
         if mode == "fail":
+            with self._lock:
+                self._failed_count += 1
             return Reply(status=503, body=b'{"error":"sink unavailable"}')
         return Reply(status=200)
 
@@ -142,10 +153,6 @@ def _build_burst(rounds: int) -> tuple[_ChaosCall, ...]:
     )
 
 
-def _done_count(futures: tuple[Future[_ChaosOutcome], ...]) -> int:
-    return sum(future.done() for future in futures)
-
-
 def test_sink_stalling_and_503_mid_burst_recovers_without_deadlock_or_duplicates(
     tmp_path: Path,
     record_property: RecordProperty,
@@ -172,19 +179,32 @@ def test_sink_stalling_and_503_mid_burst_recovers_without_deadlock_or_duplicates
             workers=2,
         ) as proxy:
             collector: Final = ProbeCollector(probe_sink)
-            calls: Final = _build_burst(4)
+            wave_one: Final = _build_burst(2)
+            wave_two: Final = _build_burst(2)
+            calls: Final = wave_one + wave_two
             probe_fault.set_mode("hold")
             generic_fault.set_mode("fail")
-            with ThreadPoolExecutor(max_workers=len(calls)) as pool:
-                futures: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in calls)
-                eventually(lambda: _done_count(futures), lambda done: done >= 4, seconds=60)
-                liveliness_while_stalled: Final = proxy.client.get("/health/liveliness").status_code
-                probe_fault.set_mode("fail")
-                eventually(lambda: _done_count(futures), lambda done: done >= 12, seconds=60)
+            try:
+                with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+                    futures_one: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in wave_one)
+                    eventually(probe_fault.stalled_count, lambda count: count >= 1, seconds=60)
+                    eventually(generic_fault.failed_count, lambda count: count >= 1, seconds=60)
+                    liveliness_while_stalled: Final = proxy.client.get("/health/liveliness").status_code
+                    probe_fault.set_mode("fail")
+                    futures_two: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in wave_two)
+                    eventually(probe_fault.failed_count, lambda count: count >= 1, seconds=60)
+                    probe_fault.set_mode("ok")
+                    generic_fault.set_mode("ok")
+                    outcomes: Final = tuple(
+                        future.result(timeout=180) for future in futures_one + futures_two
+                    )
+            finally:
                 probe_fault.set_mode("ok")
                 generic_fault.set_mode("ok")
-                outcomes: Final = tuple(future.result(timeout=180) for future in futures)
 
+            assert probe_fault.stalled_count() >= 1, probe_fault.stalled_count()
+            assert probe_fault.failed_count() >= 1, probe_fault.failed_count()
+            assert generic_fault.failed_count() >= 1, generic_fault.failed_count()
             assert liveliness_while_stalled == 200, liveliness_while_stalled
             failed: Final = [item for item in outcomes if item.status != 200]
             assert failed == [], failed
@@ -251,34 +271,40 @@ def test_worker_killed_mid_burst_keeps_serving_recovered_422_and_respawns(
             proxy: Final = owned.gateway
             collector: Final = ProbeCollector(probe_sink)
             victim: Final = min(eventually(owned.worker_pids, lambda found: len(found) == 2, seconds=60))
+            upstream.hold_requests("c2-hold-")
             calls: Final = tuple(
                 _ChaosCall(
                     "/v1/chat/completions",
                     OPENAI_DROP_MODEL if idx % 2 == 0 else AZURE_AI_DROP_MODEL,
                     False,
-                    f"c2-kill-{idx}-{uuid.uuid4().hex}",
+                    f"{'c2-hold' if idx < 10 else 'c2-kill'}-{idx}-{uuid.uuid4().hex}",
                 )
                 for idx in range(20)
             )
-            with ThreadPoolExecutor(max_workers=len(calls)) as pool:
-                futures: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in calls)
-                eventually(lambda: _done_count(futures), lambda done: done >= 1, seconds=60)
-                with owned.replacing_worker(victim) as kill:
-                    kill()
-                    survived: Final = eventually(
-                        lambda: _send_chaos_call(
-                            proxy,
-                            _ChaosCall(
-                                "/v1/chat/completions",
-                                OPENAI_DROP_MODEL,
-                                False,
-                                f"c2-survived-{uuid.uuid4().hex}",
+            try:
+                with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+                    futures: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in calls)
+                    eventually(upstream.held_count, lambda count: count >= 2, seconds=60)
+                    with owned.replacing_worker(victim) as kill:
+                        kill()
+                        upstream.release_held()
+                        survived: Final = eventually(
+                            lambda: _send_chaos_call(
+                                proxy,
+                                _ChaosCall(
+                                    "/v1/chat/completions",
+                                    OPENAI_DROP_MODEL,
+                                    False,
+                                    f"c2-survived-{uuid.uuid4().hex}",
+                                ),
                             ),
-                        ),
-                        lambda outcome: outcome.status == 200 and outcome.recovered_header == "1",
-                        seconds=30,
-                    )
-                outcomes: Final = tuple(future.result(timeout=180) for future in futures)
+                            lambda outcome: outcome.status == 200 and outcome.recovered_header == "1",
+                            seconds=30,
+                        )
+                    outcomes: Final = tuple(future.result(timeout=180) for future in futures)
+            finally:
+                upstream.release_held()
+            assert upstream.held_count() >= 2, upstream.held_count()
 
             assert survived.status == 200 and survived.recovered_header == "1", survived
             assert survived.call_id is not None

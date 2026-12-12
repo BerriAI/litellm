@@ -35,14 +35,20 @@ class _ControllableSink:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._status = 200
+        self._served: list[tuple[int, str]] = []
 
     def set_status(self, status: int) -> None:
         with self._lock:
             self._status = status
 
+    def statuses_for(self, needle: str) -> list[int]:
+        with self._lock:
+            return [status for status, body in self._served if needle in body]
+
     def __call__(self, request: Request) -> Reply:
         with self._lock:
             status: Final = self._status
+            self._served.append((status, request.body.decode("utf-8", errors="replace")))
         if status >= 400:
             return Reply(status=status, body=f'{{"error":"sink-{status}"}}'.encode())
         return Reply(status=200)
@@ -221,6 +227,13 @@ def test_callback_sink_403_and_404_do_not_break_caller_or_recovered_header(
         assert response.status_code == 200, response.text
         assert response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(response.headers)
         assert f"ok:{marker}" in response.text, response.text
+        call_id: Final = response.headers["x-litellm-call-id"]
+        served_statuses: Final = eventually(
+            lambda: sad_edge_rig.generic_controller.statuses_for(call_id),
+            lambda statuses: sink_status in statuses,
+            seconds=30.0,
+        )
+        assert sink_status in served_statuses, served_statuses
 
         unrelated_marker: Final = f"s5-unrelated-{sink_status}-{uuid.uuid4().hex}"
         unrelated: Final = sad_edge_rig.proxy.request(
@@ -233,6 +246,13 @@ def test_callback_sink_403_and_404_do_not_break_caller_or_recovered_header(
         )
         assert unrelated.status_code == 200, unrelated.text
         assert "x-litellm-recovered-provider-errors" not in unrelated.headers, dict(unrelated.headers)
+        unrelated_call_id: Final = unrelated.headers["x-litellm-call-id"]
+        unrelated_statuses: Final = eventually(
+            lambda: sad_edge_rig.generic_controller.statuses_for(unrelated_call_id),
+            lambda statuses: sink_status in statuses,
+            seconds=30.0,
+        )
+        assert sink_status in unrelated_statuses, unrelated_statuses
     finally:
         sad_edge_rig.generic_controller.set_status(200)
 
@@ -276,6 +296,21 @@ def test_malformed_non_json_and_oversized_422_bodies_record_bounded_recovered_er
     assert isinstance(oversized_records, list) and len(oversized_records) == 1, oversized_records
     error_message: Final = oversized_records[0].get("error_message")
     assert isinstance(error_message, str) and 0 < len(error_message) <= 1000, len(str(error_message))
+
+    raw_non_json_marker: Final = f"s6-raw-non-json-422-{uuid.uuid4().hex}"
+    raw_non_json_resp: Final = sad_edge_rig.proxy.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": OPENAI_DROP_MODEL,
+            "messages": [{"role": "user", "content": raw_non_json_marker}],
+            "seed": 42,
+        },
+    )
+    assert raw_non_json_resp.status_code == 422, raw_non_json_resp.text
+    assert "plain-text non-json 422 error body without json envelope" in raw_non_json_resp.text, raw_non_json_resp.text
+    assert len(sad_edge_rig.upstream.requests_for(raw_non_json_marker)) >= 1
+    assert sad_edge_rig.proxy.client.get("/health/liveliness").status_code == 200
 
 
 @pytest.mark.parametrize("model", [OPENAI_DROP_MODEL, AZURE_AI_DROP_MODEL], ids=["openai", "azure_ai"])

@@ -71,6 +71,19 @@ def _assert_single_recovered(records: object, *, status_code: int, trigger: str)
 @pytest.fixture
 def sync_probe(monkeypatch: pytest.MonkeyPatch) -> _InMemorySyncProbe:
     probe: Final = _InMemorySyncProbe()
+    for attr in (
+        "callbacks",
+        "success_callback",
+        "failure_callback",
+        "input_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+        "_async_input_callback",
+        "service_callback",
+    ):
+        existing = getattr(litellm, attr, None)
+        if isinstance(existing, list):
+            monkeypatch.setattr(litellm, attr, list(existing))
     monkeypatch.setattr(litellm, "callbacks", [*list(litellm.callbacks), probe])
     monkeypatch.setattr(litellm, "success_callback", [*list(litellm.success_callback), probe])
     return probe

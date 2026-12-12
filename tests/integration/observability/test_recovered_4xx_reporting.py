@@ -67,6 +67,40 @@ def recovered_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Recover
             )
 
 
+@pytest.fixture(scope="module")
+def strict_recovered_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_RecoveredRig]:
+    tmp_path: Final = tmp_path_factory.mktemp("recovered-4xx-reporting-strict")
+    upstream: Final = Recovered4xxUpstream()
+    with (
+        wire_server(upstream) as provider,
+        wire_server(lambda request: Reply()) as probe_sink,
+        wire_server(lambda request: Reply()) as generic_sink,
+        gateway_from_environment() as rig,
+    ):
+        config: Final = write_recovered_4xx_config(
+            tmp_path / "recovered-4xx-strict.yaml",
+            provider.url,
+            drop_params=False,
+        )
+        with owned_proxy(
+            rig,
+            tmp_path,
+            {
+                "RECOVERED_4XX_PROBE_URL": probe_sink.url,
+                "GENERIC_LOGGER_ENDPOINT": generic_sink.url,
+                "STORE_MODEL_IN_DB": "False",
+            },
+            config=config,
+            workers=2,
+        ) as proxy:
+            yield _RecoveredRig(
+                proxy=proxy,
+                upstream=upstream,
+                probe=ProbeCollector(probe_sink),
+                generic=GenericApiCollector(generic_sink),
+            )
+
+
 def _assert_recovered_record(
     records: object,
     *,
@@ -275,10 +309,10 @@ def test_azure_ai_422_param_drop_recovery_reports_header_callback_and_original_r
 
 
 def test_azure_ai_tool_extra_fields_drop_recovery_without_drop_params(
-    recovered_rig: _RecoveredRig,
+    strict_recovered_rig: _RecoveredRig,
 ) -> None:
     marker: Final = f"h7-azure-tool-extra-{uuid.uuid4().hex}"
-    response: Final = recovered_rig.proxy.request(
+    response: Final = strict_recovered_rig.proxy.request(
         "POST",
         "/v1/chat/completions",
         {
@@ -297,14 +331,14 @@ def test_azure_ai_tool_extra_fields_drop_recovery_without_drop_params(
     assert response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(response.headers)
     call_id: Final = response.headers["x-litellm-call-id"]
 
-    attempts: Final = recovered_rig.upstream.requests_for(marker)
+    attempts: Final = strict_recovered_rig.upstream.requests_for(marker)
     assert len(attempts) == 2, attempts
     tools_first: Final = attempts[0].get("tools")
     tools_second: Final = attempts[1].get("tools")
     assert isinstance(tools_first, list) and "cache_control" in tools_first[0], tools_first
     assert isinstance(tools_second, list) and "cache_control" not in tools_second[0], tools_second
 
-    probe_event: Final = recovered_rig.probe.wait_for_event(call_id, "async_success")
+    probe_event: Final = strict_recovered_rig.probe.wait_for_event(call_id, "async_success")
     _assert_recovered_record(
         probe_event["standard_recovered"],
         expected_status=422,
@@ -317,10 +351,10 @@ def test_azure_ai_tool_extra_fields_drop_recovery_without_drop_params(
 
 
 def test_azure_ai_extra_params_drop_recovery_without_drop_params(
-    recovered_rig: _RecoveredRig,
+    strict_recovered_rig: _RecoveredRig,
 ) -> None:
     marker: Final = f"h8-azure-extra-params-{uuid.uuid4().hex}"
-    response: Final = recovered_rig.proxy.request(
+    response: Final = strict_recovered_rig.proxy.request(
         "POST",
         "/v1/chat/completions",
         {
@@ -333,12 +367,12 @@ def test_azure_ai_extra_params_drop_recovery_without_drop_params(
     assert response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(response.headers)
     call_id: Final = response.headers["x-litellm-call-id"]
 
-    attempts: Final = recovered_rig.upstream.requests_for(marker)
+    attempts: Final = strict_recovered_rig.upstream.requests_for(marker)
     assert len(attempts) == 2, attempts
     assert attempts[0].get("frequency_penalty") == 0.5, attempts[0]
     assert "frequency_penalty" not in attempts[1], attempts[1]
 
-    probe_event: Final = recovered_rig.probe.wait_for_event(call_id, "async_success")
+    probe_event: Final = strict_recovered_rig.probe.wait_for_event(call_id, "async_success")
     _assert_recovered_record(
         probe_event["standard_recovered"],
         expected_status=422,
@@ -347,10 +381,10 @@ def test_azure_ai_extra_params_drop_recovery_without_drop_params(
 
 
 def test_azure_ai_tool_call_index_strip_recovery(
-    recovered_rig: _RecoveredRig,
+    strict_recovered_rig: _RecoveredRig,
 ) -> None:
     marker: Final = f"h9-azure-tool-index-{uuid.uuid4().hex}"
-    response: Final = recovered_rig.proxy.request(
+    response: Final = strict_recovered_rig.proxy.request(
         "POST",
         "/v1/chat/completions",
         {
@@ -378,9 +412,9 @@ def test_azure_ai_tool_call_index_strip_recovery(
     assert response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(response.headers)
     call_id: Final = response.headers["x-litellm-call-id"]
 
-    attempts: Final = recovered_rig.upstream.requests_for(marker)
+    attempts: Final = strict_recovered_rig.upstream.requests_for(marker)
     assert len(attempts) == 2, attempts
-    probe_event: Final = recovered_rig.probe.wait_for_event(call_id, "async_success")
+    probe_event: Final = strict_recovered_rig.probe.wait_for_event(call_id, "async_success")
     _assert_recovered_record(
         probe_event["standard_recovered"],
         expected_status=422,

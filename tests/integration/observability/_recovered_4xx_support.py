@@ -215,6 +215,25 @@ class Recovered4xxUpstream:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._requests: list[tuple[str, dict[str, object]]] = []
+        self._hold_prefix: str | None = None
+        self._hold_release = threading.Event()
+        self._hold_release.set()
+        self._held_count = 0
+
+    def hold_requests(self, prefix: str) -> None:
+        with self._lock:
+            self._hold_prefix = prefix
+            self._held_count = 0
+            self._hold_release.clear()
+
+    def release_held(self) -> None:
+        with self._lock:
+            self._hold_prefix = None
+        self._hold_release.set()
+
+    def held_count(self) -> int:
+        with self._lock:
+            return self._held_count
 
     def requests_for(self, marker: str) -> list[dict[str, object]]:
         with self._lock:
@@ -227,6 +246,11 @@ class Recovered4xxUpstream:
         marker: Final = _marker_from_body(body)
         with self._lock:
             self._requests.append((marker, body))
+            should_hold: Final = self._hold_prefix is not None and self._hold_prefix in marker
+            if should_hold:
+                self._held_count += 1
+        if should_hold:
+            self._hold_release.wait(timeout=15.0)
 
         if "fail-401" in marker:
             return Reply(
@@ -250,6 +274,13 @@ class Recovered4xxUpstream:
 
         if "double-422" in marker:
             return Reply(status=422, body=_param_drop_422_body("seed"))
+
+        if "raw-non-json-422" in marker and "seed" in body:
+            return Reply(
+                status=422,
+                content_type="text/plain",
+                body=b"plain-text non-json 422 error body without json envelope",
+            )
 
         if "malformed-422" in marker and "seed" in body:
             return Reply(
