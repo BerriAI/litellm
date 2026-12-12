@@ -182,7 +182,9 @@ def _invalid_credentials_message(general_settings: Mapping[str, object]) -> str:
     return INVALID_UI_CREDENTIALS_MESSAGE
 
 
-def is_env_credential_login_enabled(general_settings: Mapping[str, object]) -> bool:
+def is_env_credential_login_enabled(
+    general_settings: Mapping[str, object], *, allow_secret_manager: bool = True
+) -> bool:
     """Whether a login with UI_USERNAME/UI_PASSWORD (or the master-key fallback) can succeed.
 
     Two settings can turn it off: `disable_env_credential_login` unconditionally, and
@@ -193,7 +195,9 @@ def is_env_credential_login_enabled(general_settings: Mapping[str, object]) -> b
     """
     if general_settings.get("disable_env_credential_login") is True:
         return False
-    if general_settings.get("disable_password_login_when_sso_enabled") is True and is_sso_provider_fully_configured():
+    if general_settings.get("disable_password_login_when_sso_enabled") is True and is_sso_provider_fully_configured(
+        allow_secret_manager=allow_secret_manager
+    ):
         return False
     return True
 
