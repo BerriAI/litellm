@@ -297,12 +297,21 @@ async def _quota_error_array_after_keepalive(request: httpx.Request) -> httpx.Re
     return httpx.Response(429, content=json.dumps([_GOOGLE_QUOTA_ERROR], indent=2).encode(), request=request)
 
 
+async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(503, json={"error": {"message": "Overloaded", "type": "overloaded"}}, request=request)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "upstream_failure, expected_error",
     [
         (_reset_connection_after_keepalive, {"code": 500, "status": "INTERNAL"}),
         (_quota_error_array_after_keepalive, _GOOGLE_QUOTA_ERROR["error"]),
+        (
+            _error_without_a_numeric_code_after_keepalive,
+            {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded", "type": "overloaded"},
+        ),
     ],
 )
 async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with_one_bare_google_error_chunk(

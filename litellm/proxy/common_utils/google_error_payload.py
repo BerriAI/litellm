@@ -26,11 +26,14 @@ _GOOGLE_RPC_STATUS: Final = MappingProxyType(
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
 
-def google_error_body(status_code: int, message: str) -> Mapping[str, object]:
-    rpc_status: Final = _GOOGLE_RPC_STATUS.get(
+def _rpc_status(status_code: int) -> str:
+    return _GOOGLE_RPC_STATUS.get(
         status_code, "INTERNAL" if status_code >= HTTPStatus.INTERNAL_SERVER_ERROR else "FAILED_PRECONDITION"
     )
-    return {"error": {"code": status_code, "message": message, "status": rpc_status}}
+
+
+def google_error_body(status_code: int, message: str) -> Mapping[str, object]:
+    return {"error": {"code": status_code, "message": message, "status": _rpc_status(status_code)}}
 
 
 def _upstream_error_envelope(body: bytes) -> Mapping[str, JsonValue] | None:
@@ -48,7 +51,18 @@ def google_late_error_chunk(error: Mapping[str, object]) -> bytes:
     return json.dumps(error).encode() + b"\n\n"
 
 
-def google_late_error_chunk_from_body(status_code: int, body: bytes) -> bytes:
-    return google_late_error_chunk(
-        _upstream_error_envelope(body) or google_error_body(status_code, body.decode(errors="replace"))
-    )
+def _with_numeric_code(envelope: Mapping[str, JsonValue], status_code: int) -> Mapping[str, object]:
+    error: Final = envelope["error"]
+    if not isinstance(error, dict) or type(error.get("code")) is int:
+        return envelope
+    code: Final = status_code if status_code >= HTTPStatus.BAD_REQUEST else int(HTTPStatus.BAD_REQUEST)
+    return {**envelope, "error": {**error, "code": code, "status": _rpc_status(code)}}
+
+
+def google_late_body_chunk(status_code: int, body: bytes) -> bytes:
+    envelope: Final = _upstream_error_envelope(body)
+    if envelope is not None:
+        return google_late_error_chunk(_with_numeric_code(envelope, status_code))
+    if status_code < HTTPStatus.BAD_REQUEST:
+        return b"data: " + (body or b"{}") + b"\n\n"
+    return google_late_error_chunk(google_error_body(status_code, body.decode(errors="replace")))
