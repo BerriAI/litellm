@@ -1,4 +1,5 @@
 import ast
+import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -7,13 +8,14 @@ from typing import Final
 
 import pytest
 
-from litellm.integrations.otel.model.payloads import ServiceSpanData
 from litellm.integrations.otel.model import spans as spans_mod
+from litellm.integrations.otel.model.payloads import ServiceSpanData
 from litellm.integrations.otel.model.spans import (
     _POSTGRES_OPERATION_BY_CALL_TYPE,
     PRISMA_RELATIONS,
     service_span_name,
 )
+from litellm.proxy.db.db_span import db_event_metadata
 from litellm.proxy.db.prisma_query_span import UNKNOWN_PRISMA_QUERY, parse_prisma_query, sql_operation
 
 _REPO: Final = Path(__file__).resolve().parents[4]
@@ -96,6 +98,41 @@ def test_a_payload_the_parser_does_not_know_stays_the_legacy_function_named_span
     assert parse_prisma_query('{"query": "mutation { result: somethingNew(x: 1) }"}') is UNKNOWN_PRISMA_QUERY
     rendered = service_span_name(ServiceSpanData(service_name="postgres", call_type=UNKNOWN_PRISMA_QUERY.call_type))
     assert rendered == "postgres prisma_query"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            'UPDATE "LiteLLM_ChangeRequest" SET status = $1 WHERE request_id = $2',
+            "postgres.update LiteLLM_ChangeRequest",
+        ),
+        (
+            'INSERT INTO "LiteLLM_ChangeRequestRevision" (request_id) VALUES ($1)',
+            "postgres.insert LiteLLM_ChangeRequestRevision",
+        ),
+        (
+            'SELECT event_id FROM "LiteLLM_ChangeRequestOutbox" WHERE request_id = $1',
+            "postgres.select LiteLLM_ChangeRequestOutbox",
+        ),
+        ('SELECT event_id FROM "LiteLLM_ChangeRequestOutboxUnexpected" WHERE request_id = $1', "postgres query_raw"),
+    ],
+)
+def test_raw_change_request_spans_use_only_bounded_staged_table_names(sql: str, expected: str) -> None:
+    payload: Final = json.dumps(
+        {"query": f'mutation {{ result: queryRaw(query: {json.dumps(sql)}, parameters: "[]") }}'}
+    )
+    query: Final = parse_prisma_query(payload)
+    assert (
+        service_span_name(
+            ServiceSpanData(
+                service_name="postgres",
+                call_type=query.call_type,
+                event_metadata=db_event_metadata(query.table, query.operation),
+            )
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

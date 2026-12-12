@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from prisma.errors import PrismaError
 
 from litellm._service_logger import ServiceTypes
 from litellm.proxy.db.db_span import db_span
@@ -45,6 +44,8 @@ async def test_a_completed_write_emits_one_db_event_named_for_the_call_and_table
 async def test_a_prisma_error_inside_the_write_emits_a_db_failure_event_and_propagates(
     service_hooks: tuple[AsyncMock, AsyncMock],
 ) -> None:
+    from prisma.errors import PrismaError
+
     success, failure = service_hooks
 
     with pytest.raises(PrismaError):
@@ -60,6 +61,37 @@ async def test_a_prisma_error_inside_the_write_emits_a_db_failure_event_and_prop
         "connection reset",
     )
     assert success.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "table",
+    ("LiteLLM_ChangeRequest", "LiteLLM_ChangeRequestRevision", "LiteLLM_ChangeRequestOutbox"),
+)
+async def test_a_failed_change_request_query_reports_failure_without_row_details(
+    service_hooks: tuple[AsyncMock, AsyncMock], table: str
+) -> None:
+    from prisma.errors import PrismaError
+
+    success, failure = service_hooks
+    original: Final = PrismaError("check constraint failed: Failing row contains (private-workflow-value)")
+
+    with pytest.raises(PrismaError) as raised:
+        async with db_span("execute_raw", table, "insert"):
+            raise original
+
+    assert raised.value is original
+    assert failure.await_count == 1
+    assert success.await_count == 0
+    observed: Final = failure.await_args
+    assert observed is not None
+    event: Final = observed.kwargs
+    assert (event["service"], event["call_type"], event["event_metadata"], event["error"]) == (
+        ServiceTypes.DB,
+        "execute_raw",
+        {"table_name": table, "db_operation": "insert"},
+        "change request database operation failed",
+    )
 
 
 @pytest.mark.asyncio
@@ -100,6 +132,8 @@ async def test_a_non_database_error_inside_the_write_emits_no_db_event(
 async def test_a_raising_failure_hook_never_replaces_the_prisma_error(
     service_hooks: tuple[AsyncMock, AsyncMock],
 ) -> None:
+    from prisma.errors import PrismaError
+
     success, failure = service_hooks
     failure.side_effect = RuntimeError("exporter down")
 
