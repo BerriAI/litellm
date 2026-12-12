@@ -251,19 +251,19 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         Returns:
             Dictionary of filtered and formatted query parameters
         """
-        query_params: Final[dict[str, str]] = {}
+        openai_params: Final = self.get_supported_openai_params(model)
+        forwarded_openai_params: Final = {
+            key: optional_params[key] for key in openai_params if optional_params.get(key) is not None
+        }
         provider_specific_params: Final = self.get_provider_specific_params(
             optional_params=optional_params,
             model=model,
-            openai_params=self.get_supported_openai_params(model),
+            openai_params=openai_params,
         )
-
-        for key, value in provider_specific_params.items():
-            # Format and add the parameter
-            formatted_value = self._format_param_value(value)
-            query_params[key] = formatted_value
-
-        return query_params
+        return {
+            key: self._format_param_value(value)
+            for key, value in {**forwarded_openai_params, **provider_specific_params}.items()
+        }
 
     def validate_environment(
         self,
