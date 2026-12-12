@@ -23,6 +23,7 @@ MANAGEMENT_PREFIXES: Final = (
     "/model_group/",
     "/model_access_group/",
     "/access_group/",
+    "/v1/access_group/",
     "/credentials",
     "/credential",
     "/guardrails/",

@@ -14,6 +14,8 @@ from litellm.proxy.control_plane.proxy.allowlist import Allowed, Denied, decide
         "/user/info",
         "/model/info",
         "/v1/model/info",
+        "/v1/access_group",
+        "/v1/access_group/example",
         "/model_group/info",
         "/management/v1/keys",
         "/audit",
