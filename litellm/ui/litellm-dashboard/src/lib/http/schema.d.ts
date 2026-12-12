@@ -23580,6 +23580,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/server/{server_id}/disabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Mcp Server Disabled State
+         * @description Disable or re-enable an MCP server without changing its configuration.
+         */
+        put: operations["set_mcp_server_disabled_state_v1_mcp_server__server_id__disabled_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/server/{server_id}/oauth-user-credential": {
         parameters: {
             query?: never;
@@ -39723,6 +39743,11 @@ export interface components {
             byok_description?: string[];
             /** Command */
             command?: string | null;
+            /**
+             * Config Availability Editable
+             * @description Whether this YAML server supports database-backed availability overrides.
+             */
+            config_availability_editable?: boolean | null;
             /** Connected App Reachable */
             connected_app_reachable?: boolean | null;
             /** Created At */
@@ -43102,6 +43127,11 @@ export interface components {
             values: {
                 [key: string]: unknown;
             };
+        };
+        /** MCPServerDisabledRequest */
+        MCPServerDisabledRequest: {
+            /** Disabled */
+            disabled: boolean;
         };
         /** MCPServerEventsConfig */
         MCPServerEventsConfig: {
@@ -93765,6 +93795,41 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiteLLM_MCPServerTable"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_mcp_server_disabled_state_v1_mcp_server__server_id__disabled_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPServerDisabledRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

@@ -44,6 +44,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
+    MCPServerDisabledError,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -770,12 +771,14 @@ if MCP_AVAILABLE:
                 },
             )
 
-        # Build allowed_mcp_servers list (only include allowed servers)
-        allowed_mcp_servers: Final[list[MCPServer]] = []
-        for allowed_server_id in allowed_server_ids_set:
-            server = global_mcp_server_manager.get_mcp_server_by_id(allowed_server_id)
-            if server is not None:
-                allowed_mcp_servers.append(server)
+        allowed_mcp_servers: Final = [
+            server
+            for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids_set)
+            if server is not None and not server.disabled
+        ]
+        target: Final = global_mcp_server_manager.get_mcp_server_by_id(canonical_server_id)
+        if target is not None and target.disabled:
+            raise MCPServerDisabledError()
 
         return allowed_mcp_servers, canonical_server_id
 
@@ -995,8 +998,9 @@ if MCP_AVAILABLE:
                 "error": "server_not_found",
                 "message": f"Server with id {server_id} not found",
             }
+        if registered_server.disabled:
+            raise MCPServerDisabledError()
         server: Final = await resolve_usable_server(registered_server, user_api_key_dict, preflight_token=False)
-
         server_auth_header: Final = _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header)
         user_oauth_extra_headers: Final = await _get_user_oauth_extra_headers(server, user_api_key_dict)
 
@@ -1243,7 +1247,7 @@ if MCP_AVAILABLE:
                 registered_servers: Final = tuple(
                     server
                     for server in map(global_mcp_server_manager.get_mcp_server_by_id, allowed_server_ids)
-                    if server is not None
+                    if server is not None and not server.disabled
                 )
                 resolutions: Final = await resolve_effective_servers(
                     registered_servers, user_api_key_dict, preflight_token=False

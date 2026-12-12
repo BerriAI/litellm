@@ -292,6 +292,7 @@ async def test_call_tool_threads_logging_obj_into_both_hooks():
     mgr._create_during_hook_task = _fake_during_hook_task
     mgr._resolve_mcp_server_for_tool_call = lambda server_name, name: mock.MagicMock(
         spec_path=None,
+        disabled=False,
         uses_auth_profile=False,
         auth_profile_id=None,
         additional_auth=None,

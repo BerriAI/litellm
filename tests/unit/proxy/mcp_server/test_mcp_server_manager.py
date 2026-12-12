@@ -11555,6 +11555,7 @@ class TestApprovalStatusGate:
             description="demo",
             input_schema={"type": "object"},
             handler=_noop_handler,
+            server_id=server.server_id,
         )
         manager.tool_name_to_mcp_server_name_mapping["demo_tool"] = prefix
         manager.tool_name_to_mcp_server_name_mapping[prefixed] = prefix
@@ -19422,6 +19423,29 @@ async def test_server_response_identifies_read_only_config(in_config, in_db, exp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "database_connected, supported_objects, expected",
+    [(True, ["mcp"], True), (True, ["models"], False), (False, ["mcp"], False)],
+    ids=["enabled", "mcp-excluded", "no-database"],
+)
+async def test_config_server_list_reports_whether_availability_is_editable(
+    monkeypatch: pytest.MonkeyPatch, database_connected: bool, supported_objects: list[str], expected: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace() if database_connected else None)
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": supported_objects})
+    manager: Final = MCPServerManager()
+    configured: Final = MCPServer(server_id="config-server", name="configured", transport=MCPTransport.http)
+    manager.config_mcp_servers = {configured.server_id: configured}
+
+    servers: Final = await manager.get_all_mcp_servers_unfiltered()
+    (server,) = (entry for entry in servers if entry.server_id == configured.server_id)
+
+    assert (server.is_config, server.config_availability_editable) == (True, expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_caller,legacy_factory", [(True, False), (False, False), (True, True)])
 async def test_client_sampling_does_not_fill_explicit_context_from_another_ambient_caller(with_caller, legacy_factory):
     from mcp.server.auth.middleware.auth_context import auth_context_var
@@ -20335,7 +20359,7 @@ async def test_catalog_failed_openapi_row_does_not_publish_partial_handlers(monk
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
 
     async def broken_registration(server: MCPServer, **kwargs: object) -> None:
-        registry.register_tool("broken-partial", "partial", {}, lambda: "must not run")
+        registry.register_tool("broken-partial", "partial", {}, lambda: "must not run", server_id=server.server_id)
         manager.tool_name_to_mcp_server_name_mapping["broken-partial"] = "broken"
         raise ValueError("invalid remaining operation")
 
@@ -20668,10 +20692,10 @@ async def test_catalog_cancelled_registration_does_not_publish_partial_handlers(
     assert manager.registry == {}
 
 
-def _revision_row(revision):
+def _revision_row(revision, *, overrides=None):
     from types import SimpleNamespace
 
-    return SimpleNamespace(reload_revision=revision)
+    return SimpleNamespace(reload_revision=revision, param_value=overrides)
 
 
 @pytest.mark.asyncio
@@ -20730,6 +20754,136 @@ async def test_scheduled_catalog_fetches_when_revision_changes_or_is_missing(mon
 
     assert manager.registry["catalog-server"].name == "updated"
     assert read_rows.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_disabling_config_openapi_server_preserves_tools_of_longer_alias(monkeypatch, tmp_path):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    revisions = AsyncMock(return_value=_revision_row(7))
+    _catalog_database(monkeypatch, AsyncMock(return_value=[]), revisions)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/list": {"get": {"operationId": "list"}}}}))
+    manager = MCPServerManager()
+    await manager.load_servers_from_config(
+        {
+            "billing": {
+                "server_id": "billing",
+                "alias": "billing",
+                "url": "https://example.com",
+                "spec_path": str(spec),
+            },
+            "admin": {
+                "server_id": "admin",
+                "alias": "billing-admin",
+                "url": "https://example.com",
+                "spec_path": str(spec),
+            },
+        }
+    )
+    assert {tool.name for tool in registry.list_tools()} == {"billing-list", "billing-admin-list"}
+
+    revisions.return_value = _revision_row(8, overrides={"billing": True})
+    assert (await manager.catalog.list())["billing"].disabled
+    assert {tool.name for tool in registry.list_tools()} == {"billing-admin-list"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local_delete", [True, False], ids=["deleting-worker", "peer-worker"])
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled-yaml", "disabled-yaml"])
+async def test_catalog_restores_yaml_openapi_after_db_removal(monkeypatch, tmp_path, local_delete, disabled):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/list": {"get": {"operationId": "list"}}}}))
+    row = _catalog_row("database").model_copy(update={"spec_path": str(spec)})
+    read_rows = AsyncMock(return_value=[row])
+    revisions = AsyncMock(return_value=_revision_row(7))
+    _catalog_database(monkeypatch, read_rows, revisions)
+    manager = MCPServerManager()
+    await manager.load_servers_from_config(
+        {"configured": {"server_id": row.server_id, "url": "https://example.com", "spec_path": str(spec)}}
+    )
+    assert (await manager.catalog.list())[row.server_id].name == "database"
+    revisions.return_value = _revision_row(8, overrides={row.server_id: disabled})
+    assert not (await manager.catalog.list())[row.server_id].disabled
+    shadowed_tools = {tool.name for tool in registry.list_tools()}
+
+    read_rows.return_value = []
+    revisions.return_value = _revision_row(9, overrides={row.server_id: disabled})
+    if local_delete:
+        manager.remove_server(row)
+        await manager.reload_servers_from_database()
+
+    fallback = (await manager.catalog.list())[row.server_id]
+    assert (fallback.name, fallback.disabled) == ("configured", disabled)
+    assert {tool.name for tool in registry.list_tools()} == (set() if disabled else {"configured-list"})
+    assert shadowed_tools == {"database-list"}
+
+
+@pytest.mark.asyncio
+async def test_catalog_failed_db_takeover_preserves_visible_yaml_tools(monkeypatch, tmp_path):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry: Final = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    configured_spec: Final = tmp_path / "configured.json"
+    configured_spec.write_text(json.dumps({"paths": {"/list": {"get": {"operationId": "list"}}}}))
+    database_spec: Final = tmp_path / "database.json"
+    database_spec.write_text(json.dumps({"paths": {"/list": {"get": {"operationId": "list"}}, "/broken": None}}))
+    row: Final = _catalog_row("database").model_copy(update={"spec_path": str(database_spec)})
+    _catalog_database(monkeypatch, AsyncMock(return_value=[row]), AsyncMock(return_value=_revision_row(7)))
+    manager: Final = MCPServerManager()
+    await manager.load_servers_from_config(
+        {"configured": {"server_id": row.server_id, "url": "https://example.com", "spec_path": str(configured_spec)}}
+    )
+    original_tool: Final = registry.get_tool("configured-list")
+    assert original_tool is not None
+
+    await manager.reload_servers_from_database()
+    await manager.reload_servers_from_database(skip_unchanged=True)
+
+    assert not manager.registry
+    assert tuple(tool.name for tool in registry.list_tools()) == ("configured-list",)
+    assert registry.get_tool("configured-list") is original_tool
+    assert manager.tool_name_to_mcp_server_name_mapping["configured-list"] == "configured"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initially_disabled", [True, False], ids=["reenable", "restart"])
+async def test_missing_config_openapi_spec_does_not_block_catalog_and_retries(
+    monkeypatch, tmp_path, initially_disabled
+):
+    from litellm.proxy.mcp_server import tool_registry
+
+    registry = tool_registry.MCPToolRegistry()
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    revisions = AsyncMock(return_value=_revision_row(7, overrides={"recovering": initially_disabled}))
+    _catalog_database(monkeypatch, AsyncMock(return_value=[_catalog_row()]), revisions)
+    spec = tmp_path / "not-yet-available.json"
+    config = {
+        "recovering": {
+            "server_id": "recovering",
+            "url": "https://example.com",
+            "spec_path": str(spec),
+            "client_id": "configured-client",
+        }
+    }
+    manager = MCPServerManager()
+    await manager.load_servers_from_config(config, disabled_overrides={"recovering": initially_disabled})
+
+    revisions.return_value = _revision_row(8, overrides={"recovering": False})
+    assert (await manager.catalog.resolve("catalog-server")).name == "initial"
+    assert not (await manager.catalog.list())["recovering"].disabled
+    assert not registry.list_tools()
+
+    spec.write_text(json.dumps({"openapi": "3.0.0", "paths": {"/list": {"get": {"operationId": "list"}}}}))
+    await manager.reload_servers_from_database(skip_unchanged=True)
+    assert {tool.name for tool in registry.list_tools()} == {"recovering-list"}
 
 
 @pytest.mark.asyncio

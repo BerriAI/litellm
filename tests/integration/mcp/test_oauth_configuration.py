@@ -441,6 +441,20 @@ def test_saving_a_pass_through_server_refetches_its_upstream_oauth_metadata(gate
         )
 
 
+def test_disabled_pass_through_server_does_not_fetch_protected_resource_metadata(gateway: Gateway) -> None:
+    moved: Final = threading.Event()
+    with wire_server(_idp_upstream(lambda: wire.url, moved)) as wire, gateway.scenario() as scenario:
+        alias: Final = "pt" + uuid.uuid4().hex[:8]
+        identity: Final = _register_pass_through(scenario, wire, alias)
+        assert _advertised_authorization_servers(gateway, alias) == (wire.url + "/idp-before",)
+        disabled: Final = gateway.request("PUT", f"/v1/mcp/server/{identity}/disabled", {"disabled": True})
+        assert disabled.status_code == 200, disabled.text
+        wire.drain()
+        discovery: Final = gateway.client.get(f"/.well-known/oauth-protected-resource/{alias}/mcp")
+        assert discovery.status_code == 400 and "mcp_server_disabled" in discovery.text, discovery.text
+        assert wire.drain() == ()
+
+
 def test_peer_worker_stops_advertising_the_old_idp_after_a_save_on_another_worker(
     gateway: Gateway, peer: Gateway
 ) -> None:
