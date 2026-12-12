@@ -9,14 +9,19 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
     UNWRITTEN_GRANTS,
+    GrantCarrier,
     GrantRefuser,
     refuse_auth_profile_grants,
     refuse_unwritten_grants,
+    requested_grants,
     strip_default_team_grants,
 )
 from litellm.types.agents import AgentConfig
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkNewUserRequest, BulkUpdateUserRequest
 from litellm.types.proxy.management_endpoints.key_management_endpoints import BulkUpdateKeyRequest
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, UpdateKeyRequest
 from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
 
 _SENT_VALUES: Final = ({"tickets": "Reader"}, {}, "x", [], 7)
@@ -119,3 +124,96 @@ def test_team_defaults_ignore_inherited_grants_and_keep_ordinary_fields() -> Non
     }
     assert strip_default_team_grants(defaults) == {"rpm_limit": 25, "object_permission": {"mcp_servers": ["tickets"]}}
     assert defaults["object_permission"] == {"mcp_auth_profiles": {}, "mcp_servers": ["tickets"]}
+
+
+_GRANTS: Final = {"tickets": "Reader", "wiki": "default"}
+_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+_NON_ADMINS: Final = (
+    UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER),
+    UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY),
+    UserAPIKeyAuth(user_role=LitellmUserRoles.ORG_ADMIN),
+)
+
+
+def _key_permission(grants: object) -> LiteLLM_ObjectPermissionBase | None:
+    return UpdateKeyRequest.model_validate(
+        {"key": "k", "object_permission": {"mcp_auth_profiles": grants}}
+    ).object_permission
+
+
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        (None, None),
+        (LiteLLM_ObjectPermissionBase(mcp_servers=["tickets"]), None),
+        (LiteLLM_ObjectPermissionBase.model_validate({"mcp_auth_profiles": None}), None),
+        (LiteLLM_ObjectPermissionBase.model_validate({"mcp_auth_profiles": {}}), {}),
+        (LiteLLM_ObjectPermissionBase.model_validate({"mcp_auth_profiles": _GRANTS}), _GRANTS),
+        (_key_permission(None), None),
+        (_key_permission({}), {}),
+        (_key_permission(_GRANTS), _GRANTS),
+        ({"mcp_servers": ["tickets"]}, None),
+        ({"mcp_auth_profiles": None}, None),
+        ({"mcp_auth_profiles": {}}, {}),
+        ({"mcp_auth_profiles": _GRANTS}, _GRANTS),
+    ],
+)
+def test_an_admin_request_reads_omitted_and_null_as_keep_empty_as_clear_and_a_map_as_set(
+    permission: GrantCarrier, expected: object
+) -> None:
+    assert requested_grants(permission, _ADMIN) == expected
+
+
+@pytest.mark.parametrize("caller", _NON_ADMINS)
+@pytest.mark.parametrize("permission", [None, {}, {"mcp_auth_profiles": None}, _key_permission(None)])
+def test_a_non_admin_may_leave_grants_unspecified(permission: GrantCarrier, caller: UserAPIKeyAuth) -> None:
+    assert requested_grants(permission, caller) is None
+
+
+@pytest.mark.parametrize("caller", _NON_ADMINS)
+@pytest.mark.parametrize("grants", [{}, _GRANTS, ["tickets"], {"tickets": 7}])
+def test_a_non_admin_is_refused_any_grant_value_before_it_is_parsed(grants: object, caller: UserAPIKeyAuth) -> None:
+    carriers: Final[tuple[GrantCarrier, ...]] = (_key_permission(grants), {"mcp_auth_profiles": grants})
+    for permission in carriers:
+        with pytest.raises(HTTPException) as refused:
+            requested_grants(permission, caller)
+
+        assert (refused.value.status_code, refused.value.detail) == (
+            403,
+            {"error": "Only a proxy admin can set mcp_auth_profiles."},
+        )
+
+
+@pytest.mark.parametrize("grants", ["tickets", ["tickets"], {"tickets": 7}, {"tickets": ["Reader"]}, {"tickets": None}])
+def test_a_grant_value_that_is_not_a_map_of_strings_is_a_400_that_does_not_echo_it(grants: object) -> None:
+    carriers: Final[tuple[GrantCarrier, ...]] = (_key_permission(grants), {"mcp_auth_profiles": grants})
+    for permission in carriers:
+        with pytest.raises(HTTPException) as refused:
+            requested_grants(permission, _ADMIN)
+
+        assert (refused.value.status_code, refused.value.detail) == (
+            400,
+            {"error": "mcp_auth_profiles must map each MCP server id to an auth profile id."},
+        )
+
+
+def test_a_grant_map_may_name_at_most_256_servers() -> None:
+    largest: Final = {f"server-{i}": "Reader" for i in range(256)}
+
+    assert requested_grants(_key_permission(largest), _ADMIN) == largest
+    with pytest.raises(HTTPException) as refused:
+        requested_grants(_key_permission({**largest, "server-256": "Reader"}), _ADMIN)
+    assert (refused.value.status_code, refused.value.detail) == (
+        400,
+        {"error": "mcp_auth_profiles can name at most 256 MCP servers."},
+    )
+
+
+@given(st.dictionaries(st.text(max_size=24), st.text(max_size=24), max_size=8))
+def test_key_creation_keeps_grant_ids_verbatim_and_out_of_ordinary_permissions(grants: dict[str, str]) -> None:
+    request: Final = GenerateKeyRequest.model_validate(
+        {"object_permission": {"mcp_servers": list(grants), "mcp_auth_profiles": grants}}
+    )
+
+    assert requested_grants(request.object_permission, _ADMIN) == grants
+    assert request.model_dump(exclude_unset=True)["object_permission"] == {"mcp_servers": list(grants)}

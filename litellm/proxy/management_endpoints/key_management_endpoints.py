@@ -186,6 +186,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     team_admin_member_key_creation_verdict,
 )
 from litellm.proxy.management_helpers.access_group_key_sync import (
+    invalidate_key_groups,
     sync_key_access_group_membership,
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
@@ -195,6 +196,11 @@ from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_wi
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
+    GrantedKeyWriter,
+    granted_key_writer,
+    requested_new_key_grants,
+)
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -1774,12 +1780,32 @@ def customer_key_actor(value: object) -> UserAPIKeyAuth | None:
     return value if isinstance(value, UserAPIKeyAuth) else None
 
 
+async def _new_key_budget(
+    data: GenerateKeyRequest, prisma_client: PrismaClient | None, actor: str, *, defer: bool
+) -> tuple[str | None, Mapping[str, object] | None]:
+    """Return the key's budget ID and any row the key writer must insert in its transaction."""
+    if prisma_client is None or data.soft_budget is None:
+        return data.budget_id, None
+    budget: Final = LiteLLM_BudgetTable(soft_budget=data.soft_budget, model_max_budget=data.model_max_budget or {})
+    row: Final = {
+        **prisma_client.jsonify_object(budget.json(exclude_none=True)),
+        "created_by": actor,
+        "updated_by": actor,
+    }
+    if defer:
+        budget_id: Final = str(uuid.uuid4())
+        return budget_id, {**row, "budget_id": budget_id}
+    created: Final = await BudgetRepository(prisma_client).table.create(data=row)
+    return created.budget_id, None
+
+
 async def _common_key_generation_helper(
     data: GenerateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None,
     team_table: LiteLLM_TeamTableCachedObj | None,
     key_writer: KeyWriter | None = None,
+    grants: Mapping[str, str] | None = None,
 ) -> GenerateKeyResponse:
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import (
@@ -1946,27 +1972,11 @@ async def _common_key_generation_helper(
         ),
     )
 
-    # TODO: @ishaan-jaff: Migrate all budget tracking to use LiteLLM_BudgetTable
-    _budget_id = data.budget_id
-    if prisma_client is not None and data.soft_budget is not None:
-        # create the Budget Row for the LiteLLM Verification Token
-        budget_row: Final = LiteLLM_BudgetTable(
-            soft_budget=data.soft_budget,
-            model_max_budget=data.model_max_budget or {},
-        )
-        new_budget: Final = prisma_client.jsonify_object(budget_row.json(exclude_none=True))
-
-        _budget: Final[prisma_models.LiteLLM_BudgetTable] = await BudgetRepository(prisma_client).table.create(
-            data={
-                **new_budget,
-                "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-                "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
-            }
-        )
-        _budget_id = getattr(_budget, "budget_id", None)
-
-    created_budget_id: Final[str | None] = (
-        _budget_id if prisma_client is not None and data.soft_budget is not None else None
+    budget_id, deferred_budget = await _new_key_budget(
+        data, prisma_client, user_api_key_dict.user_id or litellm_proxy_admin_name, defer=grants is not None
+    )
+    created_budget_id: Final = (
+        budget_id if prisma_client is not None and data.soft_budget is not None and grants is None else None
     )
 
     # ADD METADATA FIELDS
@@ -2013,8 +2023,8 @@ async def _common_key_generation_helper(
     # if we get max_budget passed to /key/generate, then use it as key_max_budget. Since generate_key_helper_fn is used to make new users
     if "max_budget" in data_json:
         data_json["key_max_budget"] = data_json.pop("max_budget", None)
-    if _budget_id is not None:
-        data_json["budget_id"] = _budget_id
+    if budget_id is not None:
+        data_json["budget_id"] = budget_id
 
     # Only set budget_duration on key when explicitly provided. Keys with budget_id
     # but no explicit budget_duration follow their linked budget tier's schedule;
@@ -2080,6 +2090,21 @@ async def _common_key_generation_helper(
             for _op_field, _op_default_value in _default_object_permission.items():
                 _caller_object_permission.setdefault(_op_field, _op_default_value)
 
+    grants_writer: Final = (
+        await granted_key_writer(
+            prisma_client,
+            grants,
+            cast("object", data_json.pop("object_permission", None)),  # cast-ok: the values of data_json are Any
+            team_id=data.team_id,
+            org_id=data.organization_id,
+            user_id=data.user_id,
+            agent_id=data.agent_id,
+            access_group_ids=data.access_group_ids or (),
+            budget=deferred_budget,
+        )
+        if grants is not None
+        else None
+    )
     should_create_object_permission: Final = prisma_client is not None and isinstance(
         data_json.get("object_permission"), dict
     )
@@ -2167,7 +2192,7 @@ async def _common_key_generation_helper(
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
-            key_writer=key_writer,
+            key_writer=grants_writer or key_writer,
         )
     except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
         if prisma_client is not None:
@@ -2905,7 +2930,7 @@ async def generate_key_fn(
             )
 
         verbose_proxy_logger.debug("entered /key/generate")
-        refuse_unwritten_grants(data.object_permission)
+        grants: Final = requested_new_key_grants(data, user_api_key_dict)
 
         await check_org_admin_can_generate_keys(user_api_key_dict=user_api_key_dict)
 
@@ -3002,6 +3027,7 @@ async def generate_key_fn(
             litellm_changed_by=litellm_changed_by,
             team_table=team_table,
             key_writer=key_writer,
+            grants=grants,
         )
 
     except Exception as e:
@@ -3093,7 +3119,7 @@ async def generate_service_account_key_fn(
     - user_id: (str) Unique user id - used for tracking spend across multiple keys for same user id.
 
     """
-    refuse_unwritten_grants(data.object_permission)
+    grants: Final = requested_new_key_grants(data, user_api_key_dict)
     from litellm.proxy import proxy_server
     from litellm.proxy._types import CommonProxyErrors
     from litellm.proxy.proxy_server import (
@@ -3181,6 +3207,7 @@ async def generate_service_account_key_fn(
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,
         team_table=team_table,
+        grants=grants,
     )
 
 
@@ -6518,7 +6545,9 @@ async def generate_key_helper_fn(
 
             key_data["token_id"] = getattr(create_key_response, "token", None)
             created_token_hash: Final = getattr(create_key_response, "token", None)
-            if isinstance(created_token_hash, str):
+            if isinstance(key_writer, GrantedKeyWriter):
+                await invalidate_key_groups(access_group_ids or ())
+            elif isinstance(created_token_hash, str):
                 await sync_key_access_group_membership(
                     prisma_client=prisma_client,
                     key_token=created_token_hash,

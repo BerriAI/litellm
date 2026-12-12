@@ -33,11 +33,15 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     mcp_tool_search_embedding_model: MCPToolSearchEmbeddingModel | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
-    _sends_auth_profile_grants: bool = PrivateAttr(default=False)
+    _auth_profile_grant_fields: Mapping[str, object] = PrivateAttr(default_factory=dict)
 
     @property
     def sends_auth_profile_grants(self) -> bool:
-        return self._sends_auth_profile_grants
+        return carries_auth_profile_grants(self._auth_profile_grant_fields)
+
+    @property
+    def auth_profile_grant_fields(self) -> Mapping[str, object]:
+        return self._auth_profile_grant_fields
 
     @model_validator(mode="wrap")
     @classmethod
@@ -46,7 +50,7 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
         if fields is None or MCP_AUTH_PROFILES_FIELD not in fields:
             return handler(data)
         permission: typing.Final = handler({k: v for k, v in fields.items() if k != MCP_AUTH_PROFILES_FIELD})
-        permission._sends_auth_profile_grants = carries_auth_profile_grants(fields)
+        permission._auth_profile_grant_fields = {MCP_AUTH_PROFILES_FIELD: fields[MCP_AUTH_PROFILES_FIELD]}
         return permission
 
 
