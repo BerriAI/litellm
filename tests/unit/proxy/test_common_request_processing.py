@@ -19555,6 +19555,26 @@ def test_a_request_rejected_before_setup_logs_the_route_call_type(
 
 
 @pytest.mark.parametrize(
+    ("path", "content", "call_type"),
+    [
+        ("/v1/embeddings", b'{"model": "tts-1", "input": [[]]}', "aembedding"),
+        ("/v1/completions", b'{"model": "tts-1", "prompt": "hi", "metadata": []}', "atext_completion"),
+    ],
+)
+def test_a_request_that_breaks_before_setup_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    content: bytes,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, content=content, headers={"Content-Type": "application/json"})
+
+    assert response.status_code == 500, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
     ("path", "body", "call_type"),
     [
         ("/v1/responses", {"model": "tts-1", "input": "hi", "stream": True, "total_timeout": 30}, "aresponses"),
