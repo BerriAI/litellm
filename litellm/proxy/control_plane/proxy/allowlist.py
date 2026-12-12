@@ -1,8 +1,12 @@
 """Which dataplane routes the passthrough may carry. Management only, never auth bootstrap or inference."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 from urllib.parse import unquote
+
+from litellm.proxy.control_plane.dataplanes.client import Method
 
 MANAGEMENT_PREFIXES: Final = (
     "/key/",
@@ -45,6 +49,39 @@ MANAGEMENT_PREFIXES: Final = (
 )
 
 HEALTH_READ_ROUTES: Final = frozenset({"/health/readiness", "/health/liveliness", "/health/liveness", "/health/latest"})
+MODEL_CATALOG_READ_ROUTES: Final = frozenset(
+    {
+        "/public/providers/fields",
+        "/public/litellm_model_cost_map",
+        "/public/autorouter_presets",
+        "/public/complexity_router/scorer_defaults",
+        "/public/agents/fields",
+    }
+)
+_DASHBOARD_METHODS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "/auto_router/availability": frozenset({"POST"}),
+        "/auto_router/validate_complexity_router_config": frozenset({"POST"}),
+        "/get/default_team_settings": frozenset({"GET", "HEAD"}),
+        "/project/list": frozenset({"GET", "HEAD"}),
+        "/project/info": frozenset({"GET", "HEAD"}),
+        "/project/new": frozenset({"POST"}),
+        "/project/update": frozenset({"POST"}),
+        "/v1/agents": frozenset({"GET", "HEAD", "POST"}),
+        "/v1/agents/make_public": frozenset(),
+        "/v1/agents/identity/providers": frozenset({"GET", "HEAD"}),
+        "/v1/agents/identity/providers/okta": frozenset({"GET", "HEAD"}),
+        "/v1/mcp/access_groups": frozenset({"GET", "HEAD"}),
+        "/v1/mcp/toolset": frozenset({"GET", "HEAD"}),
+        "/v1/access_group": frozenset({"GET", "HEAD", "POST"}),
+    }
+)
+_DASHBOARD_RESOURCE_METHODS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "/v1/agents": frozenset({"GET", "HEAD", "PATCH", "DELETE"}),
+        "/v1/access_group": frozenset({"GET", "HEAD", "PUT", "DELETE"}),
+    }
+)
 
 DENIED_PREFIXES: Final = (
     "/health/drain",
@@ -91,7 +128,21 @@ def _normalize(raw_path: str) -> str | None:
     return path[:-1] if path != "/" and path.endswith("/") and not path.endswith("//") else path
 
 
-def decide(raw_path: str) -> Allowed | Denied:
+def _dashboard_route_allows(path: str, method: Method) -> bool:
+    if path in _DASHBOARD_METHODS:
+        return method in _DASHBOARD_METHODS[path]
+    parent, _, name = path.rpartition("/")
+    if parent in _DASHBOARD_RESOURCE_METHODS and name:
+        return method in _DASHBOARD_RESOURCE_METHODS[parent]
+    collection, _, agent_id = parent.rpartition("/")
+    return (
+        collection == "/v1/agents"
+        and bool(agent_id)
+        and ((name == "kill_switch" and method == "POST") or (name == "identity" and method in {"GET", "HEAD"}))
+    )
+
+
+def decide(raw_path: str, *, is_read: bool = False, method: Method | None = None) -> Allowed | Denied:
     path: Final = _normalize(raw_path)
     if path is None:
         return Denied("/" + raw_path.lstrip("/"), "encoded or reserved path characters are not allowed")
@@ -108,6 +159,10 @@ def decide(raw_path: str) -> Allowed | Denied:
     if _matches(unversioned, "/mcp/server") and any(segment.lower().startswith("oauth") for segment in segments):
         return Denied(path, "OAuth routes never go through the control plane")
     if path in HEALTH_READ_ROUTES:
+        return Allowed(path)
+    if is_read and path in MODEL_CATALOG_READ_ROUTES:
+        return Allowed(path)
+    if method is not None and _dashboard_route_allows(path, method):
         return Allowed(path)
     if not any(_matches(path, prefix) for prefix in MANAGEMENT_PREFIXES):
         return Denied(path, "only management routes are proxied, inference goes straight to the dataplane")
