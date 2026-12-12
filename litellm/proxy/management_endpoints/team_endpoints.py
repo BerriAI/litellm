@@ -1401,9 +1401,20 @@ async def _check_org_team_limits(
         # If organization has 'all-proxy-models', skip validation as it allows all models
         if SpecialModelNames.all_proxy_models.value in org_table.models:
             pass
+        elif len(data.models) == 0:
+            # An empty model list gives the team every model of the proxy, which an
+            # organization with a restricted model list must not hand out (same rule as
+            # moving such a team into the organization)
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": f"Team models can't be empty in an organization with restricted models: an empty list allows all proxy models. Set models to a subset of the organization's allowed models, or to ['{SpecialModelNames.no_default_models.value}'] for none. Organization allowed models={org_table.models}. Organization: {org_table.organization_id}"
+                },
+            )
         else:
             for m in data.models:
-                if m not in org_table.models:
+                # no-default-models grants no model: always within the organization's
+                if m != SpecialModelNames.no_default_models.value and m not in org_table.models:
                     raise HTTPException(
                         status_code=400,
                         detail={

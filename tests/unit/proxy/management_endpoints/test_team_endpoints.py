@@ -7314,6 +7314,103 @@ async def test_new_team_org_scoped_models_not_in_org_models():
 
 
 @pytest.mark.asyncio
+async def test_new_team_without_models_in_restricted_org_is_rejected():
+    """
+    /team/new in an organization with restricted models, without models: the default
+    empty list would give the team every model of the proxy, so it is rejected.
+    """
+    org_admin_user = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        user_id="org-admin-empty-models-test",
+        models=[],
+    )
+    # models omitted: the API default, an empty list
+    team_request = NewTeamRequest(
+        team_alias="org-team-no-models",
+        organization_id="test-org-empty-models",
+    )
+    org = LiteLLM_OrganizationTable(
+        organization_id="test-org-empty-models",
+        budget_id="budget-1",
+        models=["gpt-4", "gpt-3.5-turbo"],
+        created_by="admin",
+        updated_by="admin",
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server.user_api_key_cache"),
+        patch("litellm.proxy.proxy_server._license_check") as mock_license,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.proxy_server.create_audit_log_for_update", new=AsyncMock()),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.get_org_object",
+            new=AsyncMock(return_value=org),
+        ),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
+        mock_license.is_team_count_over_limit.return_value = False
+        mock_prisma.get_data = AsyncMock(return_value=None)
+        mock_prisma.insert_data = AsyncMock()
+
+        with pytest.raises(ProxyException) as exc_info:
+            await new_team(
+                data=team_request,
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=org_admin_user,
+            )
+
+        assert exc_info.value.code == "400"
+        assert "can't be empty" in str(exc_info.value.message)
+        mock_prisma.insert_data.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("org_models", "team_request", "allowed"),
+    [
+        # an empty list means all proxy models: not within a restricted organization
+        (["gpt-4"], NewTeamRequest(team_alias="t"), False),
+        (["gpt-4"], UpdateTeamRequest(team_id="t", models=[]), False),
+        # models untouched by the update
+        (["gpt-4"], UpdateTeamRequest(team_id="t"), True),
+        (["gpt-4"], NewTeamRequest(team_alias="t", models=["gpt-4"]), True),
+        (["gpt-4"], NewTeamRequest(team_alias="t", models=["gpt-4", "claude-3-opus"]), False),
+        # no-default-models grants no model (the UI default for a team without models)
+        (["gpt-4"], NewTeamRequest(team_alias="t", models=["no-default-models"]), True),
+        (["no-default-models"], NewTeamRequest(team_alias="t", models=["no-default-models"]), True),
+        (["no-default-models"], NewTeamRequest(team_alias="t", models=["gpt-4"]), False),
+        (["no-default-models"], NewTeamRequest(team_alias="t"), False),
+        # unrestricted organizations
+        (["all-proxy-models"], NewTeamRequest(team_alias="t"), True),
+        ([], NewTeamRequest(team_alias="t"), True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_org_team_limits_team_models_within_org_models(
+    org_models: list[str], team_request: NewTeamRequest | UpdateTeamRequest, allowed: bool
+):
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+    from litellm.proxy.utils import PrismaClient
+
+    org = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=org_models,
+        created_by="admin",
+        updated_by="admin",
+    )
+    # the database is only read for guaranteed throughput limits, not set here
+    database = MagicMock(spec=PrismaClient)
+
+    if allowed:
+        await _check_org_team_limits(org_table=org, data=team_request, prisma_client=database)
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            await _check_org_team_limits(org_table=org, data=team_request, prisma_client=database)
+        assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_update_team_standalone_budget_raise_blocked_for_team_admin():
     """
     Test that /team/update for a standalone team blocks a non-proxy-admin
