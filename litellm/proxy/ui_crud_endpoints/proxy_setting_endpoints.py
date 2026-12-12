@@ -2454,8 +2454,7 @@ def _ui_theme_asset_upload_response(outcome: StoredThemeAsset | ThemeAssetReject
                 detail={
                     "error": (
                         "The image was stored but could not be read back from the S3 logging bucket, so it was "
-                        "not applied. Reads need 's3_region_name' set in 's3_callback_params' and credentials "
-                        "that allow s3:GetObject."
+                        "not applied. Reads need credentials that allow s3:GetObject."
                     )
                 },
             )

@@ -5236,8 +5236,6 @@
   "response_cost": 0.000123,
   "startTime": 1794560707.000042
  },
- "test_cold_storage_reads_without_a_region_send_nothing_like_python::object": null,
- "test_cold_storage_reads_without_a_region_send_nothing_like_python::received": [],
  "test_excluded_payload_fields_are_left_out_like_python[False]::live-puts": [
   {
    "body_json": {

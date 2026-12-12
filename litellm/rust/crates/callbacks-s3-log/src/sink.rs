@@ -168,6 +168,7 @@ impl S3Log {
                 clock: parts.clock,
                 backoff: parts.backoff,
                 retries: Default::default(),
+                bucket_region: Default::default(),
             },
             limiter,
             host: parts.host,
