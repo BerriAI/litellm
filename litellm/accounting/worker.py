@@ -169,9 +169,10 @@ async def _report(
         if storage.batch_count >= int(
             os.environ.get("LITELLM_ACCOUNTING_BATCH_DELIVERY_ALERT_COUNT", "1000000")
         ) or storage.table_bytes >= int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ALERT_BYTES", "1073741824")):
-            await _alert(
-                proxy_logging_obj,
+            await proxy_logging_obj.alerting_handler(
                 message=f"Accounting delivery storage requires review. Retained batches={storage.batch_count}, table bytes={storage.table_bytes}.",
+                level="Low",
+                alert_type=AlertType.spend_storage_warnings,
             )
     if backlog.oldest_pending_seconds > 300 and writer.accounting_delay_alerts.due(interval):
         await _alert(
