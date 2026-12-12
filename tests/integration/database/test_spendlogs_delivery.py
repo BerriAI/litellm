@@ -1507,7 +1507,7 @@ async def test_a_failed_batch_of_retries_is_halved_until_the_bad_delivery_parks_
 
 
 @pytest.mark.asyncio
-async def test_a_batch_of_retries_that_meets_an_unreachable_database_waits_whole_without_an_attempt(
+async def test_a_batch_of_retries_that_meets_an_unreachable_database_retries_one_delivery_alone_and_stops(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
     from prisma.errors import DataError
@@ -1523,14 +1523,14 @@ async def test_a_batch_of_retries_that_meets_an_unreachable_database_waits_whole
         unreachable, retry_only=True, retry_batch_size=4
     )
 
-    assert (result.applied, result.failed, result.deferred, result.parked) == (0, 0, 4, ())
-    assert [batches.get_nowait() for _ in range(batches.qsize())] == [("r1", "r2", "r3", "r4")], (
-        "an unreachable database says nothing about the deliveries, so the batch is not halved"
+    assert (result.applied, result.failed, result.deferred, result.parked) == (0, 1, 3, ())
+    assert [batches.get_nowait() for _ in range(batches.qsize())] == [("r1", "r2", "r3", "r4"), ("r1",)], (
+        "one delivery failing alone the same way shows the database is down, so the batch is not halved"
     )
     assert delivery_database.execute(
         """SELECT state::text, attempts, next_attempt_at > (NOW() AT TIME ZONE 'UTC'), COUNT(*)
-        FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2, 3"""
-    ).fetchall() == [("pending", 1, True, 4)]
+        FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2, 3 ORDER BY 2"""
+    ).fetchall() == [("pending", 1, False, 3), ("pending", 2, True, 1)]
 
 
 @pytest.mark.asyncio
