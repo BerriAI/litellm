@@ -6,19 +6,23 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 import litellm
 from litellm import verbose_logger
+from litellm.constants import DEFAULT_MODEL_COST_MAP_URL
+from litellm.cost.search.providers.exa_ai import exa_ai_list_price, exa_ai_reported_cost, exa_ai_requested_results
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
-from litellm.cost.shared.model_resolution import configured_search_cost_per_query
+from litellm.cost.shared.model_resolution import configured_search_cost_per_query, raw_cost_map_entry
 from litellm.cost.shared.response_costs import adjusted_stored_cost, model_is_none_error
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
-from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, get_model_cost_map_source_info
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.utils import get_model_info
+from litellm.utils import get_bundled_model_cost_map, get_model_info
 
 if TYPE_CHECKING:
     from litellm.cost.shared.cost_request import CostRequest
@@ -29,7 +33,7 @@ PROVIDER_USAGE_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = T
 )
 EMPTY_OPTIONAL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 SEARCH_MODE_PARAM_BY_PROVIDER: Final[Mapping[str, str]] = MappingProxyType(
-    {"tavily": "search_depth", "linkup": "depth", "seltz": "tier"}
+    {"exa_ai": "type", "tavily": "search_depth", "linkup": "depth", "seltz": "tier"}
 )
 
 
@@ -45,13 +49,37 @@ def _provider_usage(
         return None
 
 
-def _registered_at_runtime(entry: str) -> bool:
-    """Whether `entry`'s live price differs from the catalog as loaded, i.e. `register_model` changed it."""
-    live: Final[object] = litellm.model_cost.get(entry)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # registry is dynamically typed
-    return live != GetModelCostMap.loaded_model_cost_map().get(entry)  # pyright: ignore[reportUnknownVariableType]  # `live` comes from the untyped registry
+class _QueryTier(TypedDict):
+    max_results_range: tuple[int, int]
+    input_cost_per_query: float
 
 
-def _tavily_auto_depth(response: SearchResponse | None) -> str | None:
+class _QueryPrice(TypedDict, total=False):
+    input_cost_per_query: float | None
+    tiered_pricing: list[_QueryTier] | None
+
+
+_QUERY_PRICE: Final = TypeAdapter(_QueryPrice)
+_PRICE_FIELDS: Final = frozenset({"input_cost_per_query", "tiered_pricing"})
+
+
+def _operator_price_fields(model: str) -> frozenset[str]:
+    live: Final = raw_cost_map_entry(model)
+    if not live:
+        return frozenset()
+    if isinstance(live, AliasedCostEntry) and (registered := live.registered_fields & _PRICE_FIELDS):
+        return registered
+    source: Final = get_model_cost_map_source_info()
+    baseline: Final = (
+        get_bundled_model_cost_map()
+        if source["source"] == "remote" and source["url"] != DEFAULT_MODEL_COST_MAP_URL
+        else GetModelCostMap.loaded_model_cost_map()
+    )
+    reference: Final = baseline.get(model, {})
+    return frozenset(name for name in _PRICE_FIELDS if live.get(name) is not None and live[name] != reference.get(name))
+
+
+def _tavily_auto_depth(response: object) -> str | None:
     metadata: Final = as_str_mapping(attribute_or_none(response, "provider_metadata"))
     auto_parameters: Final = as_str_mapping(metadata.get("auto_parameters")) if metadata is not None else None
     depth: Final = auto_parameters.get("search_depth") if auto_parameters is not None else None
@@ -59,7 +87,8 @@ def _tavily_auto_depth(response: SearchResponse | None) -> str | None:
 
 
 def _priced_search_mode(provider: str | None, mode: object) -> object:
-    """Seltz matches a tier name without case or surrounding whitespace, and that name selects the price."""
+    if provider == "exa_ai" and mode is None:
+        return "auto"
     if provider == "seltz" and isinstance(mode, str):
         return mode.strip().lower()
     return mode
@@ -69,7 +98,7 @@ def _pricing_model(
     model: str,
     custom_llm_provider: str | None,
     optional_params: Mapping[str, object] | None,
-    search_response: SearchResponse | None,
+    search_response: object,
 ) -> str:
     """Use the priced mode entry for a generic search model. For Tavily, fall back to the reported depth when
     no depth was requested. A price registered at runtime on the generic entry keeps applying until the mode
@@ -88,9 +117,11 @@ def _pricing_model(
         else requested_mode
     )
     mode_model: Final = f"{custom_llm_provider}/search-{mode}"
-    priced: Final = mode_model in litellm.model_cost  # pyright: ignore[reportUnknownMemberType]  # registry is dynamically typed
-    if not priced or (_registered_at_runtime(generic_model) and not _registered_at_runtime(mode_model)):
-        return model
+    priced: Final = raw_cost_map_entry(mode_model) is not None or (
+        custom_llm_provider == "exa_ai" and mode_model in get_bundled_model_cost_map()
+    )
+    if not priced or (_operator_price_fields(generic_model) and not _operator_price_fields(mode_model)):
+        return generic_model if custom_llm_provider == "exa_ai" else model
     return mode_model
 
 
@@ -100,7 +131,7 @@ def search_provider_cost_per_query(
     number_of_queries: int = 1,
     optional_params: Mapping[str, object] | None = None,
     *,
-    search_response: SearchResponse | None = None,
+    search_response: object = None,
 ) -> tuple[float, float]:
     """
     Calculate cost for search-only providers.
@@ -136,16 +167,36 @@ def search_provider_cost_per_query(
 
         return (litellm_proxy_search_cost(optional_params), 0.0)
 
-    model_info: Final = get_model_info(
-        model=_pricing_model(model, custom_llm_provider, optional_params, search_response),
-        custom_llm_provider=custom_llm_provider,
-    )
+    params: Final = optional_params or EMPTY_OPTIONAL_PARAMS
+    pricing_model: Final = _pricing_model(model, custom_llm_provider, params, search_response)
+    price_fields: Final = _operator_price_fields(pricing_model)
+    is_exa: Final = custom_llm_provider == "exa_ai"
+    if is_exa and not price_fields:
+        reported: Final = exa_ai_reported_cost(search_response)
+        if reported is not None:
+            return (reported, 0.0)
+        row: Final = raw_cost_map_entry(pricing_model) or EMPTY_OPTIONAL_PARAMS
+        base_price: Final = row.get("input_cost_per_query")
+        if isinstance(base_price, (int, float)):
+            return (exa_ai_list_price(base_price, params), 0.0)
+        # An older remote catalog can have only the legacy tiers.
+        bundled: Final = get_bundled_model_cost_map()
+        mode_row: Final = bundled.get(pricing_model, bundled["exa_ai/search"])
+        shipped: Final = _QUERY_PRICE.validate_python(mode_row)
+        return (exa_ai_list_price(shipped.get("input_cost_per_query") or 0.0, params), 0.0)
 
+    live_price: Final = raw_cost_map_entry(pricing_model) if price_fields else None
+    model_info: Final = (
+        _QUERY_PRICE.validate_python(live_price)
+        if live_price is not None
+        else get_model_info(model=pricing_model, custom_llm_provider=custom_llm_provider)
+    )
     # Check for tiered pricing (e.g., Exa AI based on max_results)
     tiered_pricing: Final = model_info.get("tiered_pricing")
-    if tiered_pricing and isinstance(tiered_pricing, list):
-        max_results: Final = (optional_params or {}).get("max_results", 10)  # default 10 results
-        cost_per_query = 0.0
+    if tiered_pricing and price_fields != frozenset({"input_cost_per_query"}):
+        max_results: Final = exa_ai_requested_results(params) if is_exa else params.get("max_results", 10)
+        if not isinstance(max_results, (int, float)):
+            raise TypeError("max_results must be numeric for tiered search pricing")
 
         for tier in tiered_pricing:
             range_min, range_max = tier["max_results_range"]
@@ -159,13 +210,13 @@ def search_provider_cost_per_query(
         # Simple flat rate
         cost_per_query = float(model_info.get("input_cost_per_query") or 0.0)
 
-    total_cost: Final = number_of_queries * cost_per_query
+    total_cost: Final = (1 if is_exa else number_of_queries) * cost_per_query
     return (total_cost, 0.0)  # (input_cost, output_cost)
 
 
 def _number_of_queries(optional_params: Mapping[str, object] | None) -> int:
     query: Final = optional_params.get("query") if optional_params is not None else None
-    return len(query) if isinstance(query, list) else 1
+    return len(cast("list[object]", query)) if isinstance(query, list) else 1
 
 
 def _hidden_region_name(hidden_params: object, region_name: str | None) -> str | None:
@@ -196,7 +247,7 @@ def _priced_search_cost(
     data_residency: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
 ) -> float:
-    number_of_queries: Final = _number_of_queries(optional_params)
+    number_of_queries: Final = 1 if custom_llm_provider == "exa_ai" else _number_of_queries(optional_params)
     search_model: Final = f"{custom_llm_provider}/search" if custom_llm_provider and "/" not in model else model
     query_cost, output_cost = (
         (number_of_queries * configured_cost_per_query, 0.0)
@@ -205,8 +256,12 @@ def _priced_search_cost(
             model=search_model,
             custom_llm_provider=custom_llm_provider,
             number_of_queries=number_of_queries,
-            optional_params=optional_params,
-            search_response=completion_response if isinstance(completion_response, SearchResponse) else None,
+            optional_params=(
+                {**completion_response.hidden_params, **(optional_params or {})}
+                if custom_llm_provider == "exa_ai" and isinstance(completion_response, SearchResponse)
+                else optional_params
+            ),
+            search_response=completion_response,
         )
     )
     return adjusted_stored_cost(

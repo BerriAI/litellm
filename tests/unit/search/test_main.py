@@ -15,6 +15,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 EXA_SEARCH_URL: Final = "https://api.exa.ai/search"
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
 LINKUP_SEARCH_URL: Final = "https://api.linkup.so/v1/search"
+EXA_REPORTED_COST: Final = 0.123456
+EXA_REPLY_WITH_COST: Final = {
+    "results": [{"title": "t", "url": "https://example.com"}],
+    "costDollars": {"total": EXA_REPORTED_COST},
+}
 SEARCH_MODE_PRICES: Final = {
     "tavily/search": 0.002,
     "tavily/search-advanced": 0.007,
@@ -70,8 +75,13 @@ def test_webiq_search_reports_the_catalog_query_cost(respx_mock: respx.MockRoute
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
-def test_search_bills_search_tool_input_cost_per_query(respx_mock: respx.MockRouter) -> None:
-    respx_mock.post(EXA_SEARCH_URL).respond(json={"results": [{"title": "t", "url": "https://example.com"}]})
+@pytest.mark.parametrize("reported_cost", (None, EXA_REPORTED_COST))
+def test_search_bills_search_tool_input_cost_per_query(
+    respx_mock: respx.MockRouter, reported_cost: float | None
+) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(
+        json={"results": [], **({"costDollars": {"total": reported_cost}} if reported_cost is not None else {})}
+    )
     map_price, _ = search_provider_cost_per_query(model="exa_ai/search", custom_llm_provider="exa_ai")
     configured_price: Final = 0.05
     assert map_price not in (0.0, configured_price)
@@ -90,19 +100,29 @@ def test_search_bills_search_tool_input_cost_per_query(respx_mock: respx.MockRou
         litellm_logging_obj=_proxy_style_logging_obj(),
     )
 
-    assert map_priced._hidden_params["response_cost"] == pytest.approx(map_price)
+    assert map_priced._hidden_params["response_cost"] == pytest.approx(
+        map_price if reported_cost is None else reported_cost
+    )
     assert tool_priced._hidden_params["response_cost"] == pytest.approx(configured_price)
     assert respx_mock.calls.last.request.content.find(b"input_cost_per_query") == -1
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize("reported_cost", (None, EXA_REPORTED_COST))
 def test_unpriced_fallback_search_tool_is_billed_at_its_own_price_not_the_failed_primarys(
     respx_mock: respx.MockRouter,
+    reported_cost: float | None,
 ) -> None:
     respx_mock.post(EXA_SEARCH_URL).mock(
         side_effect=(
             httpx.Response(500, json={"error": "primary down"}),
-            httpx.Response(200, json={"results": [{"title": "t", "url": "https://example.com"}]}),
+            httpx.Response(
+                200,
+                json={
+                    "results": [],
+                    **({"costDollars": {"total": reported_cost}} if reported_cost is not None else {}),
+                },
+            ),
         )
     )
     map_price, _ = search_provider_cost_per_query(model="exa_ai/search", custom_llm_provider="exa_ai")
@@ -125,7 +145,134 @@ def test_unpriced_fallback_search_tool_is_billed_at_its_own_price_not_the_failed
         litellm_logging_obj=shared_by_every_fallback_attempt,
     )
 
-    assert fallback._hidden_params["response_cost"] == pytest.approx(map_price)
+    assert fallback._hidden_params["response_cost"] == pytest.approx(
+        map_price if reported_cost is None else reported_cost
+    )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize("registered", (False, True))
+@pytest.mark.parametrize("price_field", ("input_cost_per_query", "tiered_pricing"))
+@pytest.mark.parametrize(
+    "exa_reply", [EXA_REPLY_WITH_COST, {"results": []}], ids=["exa-reports-a-cost", "exa-reports-no-cost"]
+)
+def test_an_exa_price_someone_set_overrides_the_cost_exa_reports_and_litellms_tiers(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    registered: bool,
+    price_field: str,
+    exa_reply: Mapping[str, object],
+) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json=exa_reply)
+    tier_price, _ = search_provider_cost_per_query(
+        model="exa_ai/search", custom_llm_provider="exa_ai", optional_params={"max_results": 25}
+    )
+    set_price: Final = 0.003
+    assert set_price not in (tier_price, EXA_REPORTED_COST)
+    price: Final = (
+        set_price
+        if price_field == "input_cost_per_query"
+        else [{"input_cost_per_query": set_price, "max_results_range": [0, 100]}]
+    )
+    if registered:
+        litellm.register_model(
+            {"exa_ai/search": {price_field: price, "litellm_provider": "exa_ai", "mode": "search"}},
+            persist_across_reloads=False,
+        )
+    else:
+        monkeypatch.setitem(
+            litellm.model_cost, "exa_ai/search", {**litellm.model_cost["exa_ai/search"], price_field: price}
+        )
+
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="exa_ai", api_key="test-exa-key", max_results=25
+    )
+
+    assert response.hidden_params["response_cost"] == pytest.approx(set_price)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_registering_litellms_own_exa_tiers_still_overrides_the_cost_exa_reports(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json=EXA_REPLY_WITH_COST)
+    tier_price: Final = litellm.model_cost["exa_ai/search"]["tiered_pricing"][0]["input_cost_per_query"]
+    assert tier_price != EXA_REPORTED_COST
+    litellm.register_model(
+        {
+            "exa_ai/search": {
+                "tiered_pricing": litellm.model_cost["exa_ai/search"]["tiered_pricing"],
+                "litellm_provider": "exa_ai",
+                "mode": "search",
+            }
+        }
+    )
+
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="exa_ai", api_key="test-exa-key", max_results=25
+    )
+
+    assert response.hidden_params["response_cost"] == pytest.approx(tier_price)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize(("search_type", "expected_cost"), [("lite", 0.002), ("auto", EXA_REPORTED_COST)])
+def test_a_price_set_for_one_exa_search_type_applies_only_to_that_type(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, search_type: str, expected_cost: float
+) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json=EXA_REPLY_WITH_COST)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "exa_ai/search-lite",
+        {"input_cost_per_query": 0.002, "litellm_provider": "exa_ai", "mode": "search"},
+    )
+
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="exa_ai", api_key="test-exa-key", type=search_type
+    )
+
+    assert json.loads(respx_mock.calls.last.request.content)["type"] == search_type
+    assert response.hidden_params["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_a_flat_price_registered_on_a_tiered_search_entry_beats_its_tiers() -> None:
+    tier_price, _ = search_provider_cost_per_query(
+        model="firecrawl/search", custom_llm_provider="firecrawl", optional_params={"max_results": 15}
+    )
+    registered_price: Final = 0.002
+    assert tier_price != registered_price
+    litellm.register_model(
+        {
+            "firecrawl/search": {
+                "input_cost_per_query": registered_price,
+                "litellm_provider": "firecrawl",
+                "mode": "search",
+            }
+        },
+        persist_across_reloads=False,
+    )
+
+    assert search_provider_cost_per_query(
+        model="firecrawl/search", custom_llm_provider="firecrawl", optional_params={"max_results": 15}
+    ) == pytest.approx((registered_price, 0.0))
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize("mode", ("auto", "deep"))
+def test_the_cost_exa_reports_is_billed_when_the_cost_map_has_no_exa_entry(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json=EXA_REPLY_WITH_COST)
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {key: value for key, value in litellm.model_cost.items() if not key.startswith("exa_ai/")},
+    )
+
+    response: Final = litellm.search(
+        query="litellm release notes", search_provider="exa_ai", api_key="test-exa-key", type=mode
+    )
+
+    assert response.hidden_params["response_cost"] == pytest.approx(EXA_REPORTED_COST)
 
 
 @pytest.mark.usefixtures("_search_mode_prices")
@@ -413,3 +560,108 @@ def test_search_tool_name_is_not_sent_to_a_provider_api(respx_mock: respx.MockRo
     litellm.search(query="q", search_provider="tavily", api_key="test-tavily-key", search_tool_name="web-search")
 
     assert "search_tool_name" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize(
+    "params", ({"type": "deep"}, {}, {"type": None}), ids=("explicit-mode", "default-mode", "null-mode")
+)
+def test_exa_pricing_apis_keep_the_requested_mode(respx_mock: respx.MockRouter, params: Mapping[str, object]) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json=EXA_REPLY_WITH_COST)
+    mode: Final = params.get("type") or "auto"
+    price: Final = 0.321
+    litellm.register_model(
+        {f"exa_ai/search-{mode}": {"input_cost_per_query": price, "litellm_provider": "exa_ai", "mode": "search"}},
+        persist_across_reloads=False,
+    )
+    response: Final = litellm.search(query="mode", search_provider="exa_ai", api_key="test-key", **params)
+
+    assert response.hidden_params["response_cost"] == pytest.approx(price)
+    assert sum(
+        litellm.cost_per_token(
+            model="exa_ai/search", custom_llm_provider="exa_ai", call_type="search", response=response
+        )
+    ) == pytest.approx(price)
+    assert litellm.completion_cost(
+        completion_response=response, model="exa_ai/search", custom_llm_provider="exa_ai", call_type="search"
+    ) == pytest.approx(price)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_exa_native_result_count_bills_the_same_operator_tier(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(EXA_SEARCH_URL).respond(json=EXA_REPLY_WITH_COST)
+    price: Final = 0.456
+    litellm.register_model(
+        {
+            "exa_ai/search": {
+                "tiered_pricing": [
+                    {"input_cost_per_query": 0.123, "max_results_range": [0, 10]},
+                    {"input_cost_per_query": price, "max_results_range": [11, 100]},
+                ]
+            }
+        },
+        persist_across_reloads=False,
+    )
+    for params in ({"max_results": 50}, {"numResults": 50}, {"max_results": None, "numResults": 50}):
+        response: Final = litellm.search(query="count", search_provider="exa_ai", api_key="test-key", **params)
+        assert json.loads(route.calls.last.request.content)["numResults"] == 50
+        assert response.hidden_params["response_cost"] == pytest.approx(price)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize("flat_first", [True, False])
+def test_latest_exa_price_survives_a_metadata_registration(flat_first: bool) -> None:
+    flat: Final = {"input_cost_per_query": litellm.model_cost["exa_ai/search"]["input_cost_per_query"]}
+    tiers: Final = {"tiered_pricing": [{"input_cost_per_query": 0.456, "max_results_range": [0, 100]}]}
+    for price in (flat, tiers) if flat_first else (tiers, flat):
+        litellm.register_model({"exa_ai/search": price}, persist_across_reloads=False)
+    litellm.register_model({"exa_ai/search": {"metadata": {"notes": "operator note"}}}, persist_across_reloads=False)
+    assert search_provider_cost_per_query(
+        "exa_ai/search",
+        "exa_ai",
+        optional_params={"max_results": 50},
+        search_response={"provider_metadata": {"costDollars": {"total": 1}}},
+    ) == (0.456 if flat_first else flat["input_cost_per_query"], 0.0)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize(
+    ("mode", "price_row", "summaries"),
+    [
+        ("auto", "exa_ai/search", 12),
+        ("fast", "exa_ai/search", 12),
+        ("instant", "exa_ai/search-instant", 12),
+        ("lite", "exa_ai/search-lite", 0),
+        ("deep-lite", "exa_ai/search-deep-lite", 12),
+        ("deep", "exa_ai/search-deep", 12),
+        ("deep-reasoning", "exa_ai/search-deep-reasoning", 12),
+    ],
+)
+def test_missing_receipt_prices_one_joined_query_with_extra_results_and_summaries(
+    mode: str, price_row: str, summaries: int
+) -> None:
+    base: Final = litellm.model_cost[price_row]["input_cost_per_query"]
+    params: Final = {"type": mode, "max_results": 12, "numResults": 50, "contents": {"summary": {}}}
+    # https://exa.ai/docs/admin/pricing (2026-12-11): $0.001 per extra result and per summarized page.
+    assert search_provider_cost_per_query(
+        "exa_ai/search", "exa_ai", number_of_queries=3, optional_params=params
+    ) == pytest.approx((base + (2 + summaries) * 0.001, 0))
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize("generic_has_flat_price", [False, True])
+def test_catalog_missing_an_exa_mode_uses_the_shipped_mode_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+    generic_has_flat_price: bool,
+) -> None:
+    mode_price: Final = litellm.model_cost["exa_ai/search-deep"]["input_cost_per_query"]
+    generic: Final = litellm.model_cost["exa_ai/search"]
+    monkeypatch.delitem(litellm.model_cost, "exa_ai/search-deep")
+    if not generic_has_flat_price:
+        monkeypatch.setitem(
+            litellm.model_cost, "exa_ai/search", {k: v for k, v in generic.items() if k != "input_cost_per_query"}
+        )
+    assert search_provider_cost_per_query("exa_ai/search", "exa_ai", optional_params={"type": "deep"}) == (
+        mode_price,
+        0.0,
+    )
