@@ -230,13 +230,11 @@ def test_failed_assistants_call_answers_and_logs_under_the_callers_call_id(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_assistants: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
     method: str,
     path: str,
     router_method: str,
 ) -> None:
-    failure_hook: Final = AsyncMock(return_value=None)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
     getattr(patched_assistants, router_method).side_effect = litellm.NotFoundError(
         message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
     )
@@ -247,14 +245,11 @@ def test_failed_assistants_call_answers_and_logs_under_the_callers_call_id(
             json={"model": "gpt-5.4-mini"} if method == "POST" else None,
             headers={"x-litellm-call-id": "caller-call-id"},
         )
-    assert failure_hook.await_args is not None
-    logged: Final = failure_hook.await_args.kwargs
-    assert (
-        response.status_code,
-        response.headers["x-litellm-call-id"],
-        logged["request_data"]["litellm_call_id"],
-        logged["dispatched_call_type"],
-    ) == (404, "caller-call-id", "caller-call-id", router_method)
+    assert (response.status_code, response.headers["x-litellm-call-id"], failure_spend_rows()) == (
+        404,
+        "caller-call-id",
+        (("caller-call-id", router_method),),
+    )
 
 
 @pytest.mark.parametrize(("method", "path", "router_method"), FAILING_ASSISTANTS_CALLS)
@@ -262,13 +257,11 @@ def test_failed_assistants_calls_without_a_call_id_each_answer_and_log_under_the
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_assistants: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
     method: str,
     path: str,
     router_method: str,
 ) -> None:
-    failure_hook: Final = AsyncMock(return_value=None)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
     getattr(patched_assistants, router_method).side_effect = litellm.NotFoundError(
         message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
     )
@@ -279,5 +272,7 @@ def test_failed_assistants_calls_without_a_call_id_each_answer_and_log_under_the
             ]
             for _ in range(2)
         )
-    logged_ids: Final = tuple(call.kwargs["request_data"]["litellm_call_id"] for call in failure_hook.await_args_list)
-    assert (logged_ids, len(set(answered_ids))) == (answered_ids, 2)
+    assert (failure_spend_rows(), len(set(answered_ids))) == (
+        tuple((call_id, router_method) for call_id in answered_ids),
+        2,
+    )

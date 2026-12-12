@@ -21,7 +21,9 @@ from typing import Callable, Final, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.types import Message, Receive, Scope, Send
 
 import litellm
 from litellm.proxy import proxy_server
@@ -343,25 +345,20 @@ def test_failed_threads_call_answers_and_logs_under_the_callers_call_id(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_threads: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
     method: str,
     path: str,
     router_method: str,
     payload: dict[str, object] | None,
 ) -> None:
-    failure_hook: Final = AsyncMock(return_value=None)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
     _fail_threads_call(patched_threads, router_method, payload)
     with auth_as():
         response: Final = client.request(method, path, json=payload, headers={"x-litellm-call-id": "caller-call-id"})
-    assert failure_hook.await_args is not None
-    logged: Final = failure_hook.await_args.kwargs
-    assert (
-        response.status_code,
-        response.headers["x-litellm-call-id"],
-        logged["request_data"]["litellm_call_id"],
-        logged["dispatched_call_type"],
-    ) == (404, "caller-call-id", "caller-call-id", router_method)
+    assert (response.status_code, response.headers["x-litellm-call-id"], failure_spend_rows()) == (
+        404,
+        "caller-call-id",
+        (("caller-call-id", router_method),),
+    )
 
 
 @pytest.mark.parametrize(("method", "path", "router_method", "payload"), FAILING_THREADS_CALLS)
@@ -369,51 +366,56 @@ def test_failed_threads_calls_without_a_call_id_each_answer_and_log_under_their_
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_threads: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
     method: str,
     path: str,
     router_method: str,
     payload: dict[str, object] | None,
 ) -> None:
-    failure_hook: Final = AsyncMock(return_value=None)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
     _fail_threads_call(patched_threads, router_method, payload)
     with auth_as():
         answered_ids: Final = tuple(
             client.request(method, path, json=payload).headers["x-litellm-call-id"] for _ in range(2)
         )
-    logged_ids: Final = tuple(call.kwargs["request_data"]["litellm_call_id"] for call in failure_hook.await_args_list)
-    assert (logged_ids, len(set(answered_ids))) == (answered_ids, 2)
+    assert (failure_spend_rows(), len(set(answered_ids))) == (
+        tuple((call_id, router_method) for call_id in answered_ids),
+        2,
+    )
 
 
 def test_a_streamed_run_that_fails_after_its_keepalive_logs_under_the_callers_call_id(
-    client: TestClient,
+    app: FastAPI,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_threads: MagicMock,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    failure_hook: Final = AsyncMock(return_value=None)
-    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
-    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.01)
+    pinged: Final = asyncio.Event()
 
-    async def fail_after_a_keepalive(**_: object) -> NoReturn:
-        await asyncio.sleep(0.3)
+    async def app_that_reports_its_first_ping(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_then_report_a_ping(message: Message) -> None:
+            await send(message)
+            if message["type"] == "http.response.body" and message.get("body", b"").startswith(b": ping"):
+                pinged.set()
+
+        await app(scope, receive, send_then_report_a_ping)
+
+    async def fail_once_a_ping_went_out(**_: object) -> NoReturn:
+        await pinged.wait()
         raise litellm.NotFoundError(
             message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
         )
 
-    patched_threads.arun_thread.side_effect = fail_after_a_keepalive
+    patched_threads.arun_thread.side_effect = fail_once_a_ping_went_out
     with auth_as():
-        response: Final = client.post(
+        response: Final = TestClient(app_that_reports_its_first_ping).post(
             "/v1/threads/thr_1/runs",
             json={"assistant_id": "asst_1", "stream": True},
             headers={"x-litellm-call-id": "caller-call-id"},
         )
-    assert failure_hook.await_args is not None
-    logged: Final = failure_hook.await_args.kwargs
-    assert (
-        response.status_code,
-        response.content.startswith(b": ping"),
-        logged["request_data"]["litellm_call_id"],
-        logged["dispatched_call_type"],
-    ) == (200, True, "caller-call-id", "arun_thread")
+    assert (response.status_code, response.content.startswith(b": ping"), failure_spend_rows()) == (
+        200,
+        True,
+        (("caller-call-id", "arun_thread"),),
+    )

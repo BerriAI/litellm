@@ -1535,11 +1535,13 @@ async def test_failed_requests_without_a_call_id_each_get_their_own_spend_log_ro
             route="/v1/threads/thread_does_not_exist",
         )
 
-    now: Final = datetime.now()
     request_ids: Final = [
-        get_logging_payload(kwargs=call.kwargs["kwargs"], response_obj=failure, start_time=now, end_time=now)[
-            "request_id"
-        ]
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=failure,
+            start_time=call.kwargs["start_time"],
+            end_time=call.kwargs["end_time"],
+        )["request_id"]
         for call in spend_writer.update_database.call_args_list
     ]
     assert len(request_ids) == 2
