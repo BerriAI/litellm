@@ -794,3 +794,117 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         ],
     },
 )
+
+
+GPT_6_3_ASTRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "openai/gpt-6.3-astra"},
+    expected_provider_endpoint="/responses",
+    expected_provider_headers={"content-type": "application/json", "authorization": "Bearer synthetic-openai-key"},
+    expected_provider_request={**OPENAI_RESPONSES_REQUEST_FROM_MESSAGES, "model": "gpt-6.3-astra"},
+    mock_provider_response={
+        **OPENAI_RESPONSES_RESPONSE,
+        "access_programs": {"cyber": "standard"},
+        "completed_at": 1797087628,
+        "created_at": 1797087627,
+        "id": "resp_0877d854978ee480006b1d618b5b9887d1a1835101ba1ef4c4",
+        "image": {"context_compression": "disabled"},
+        "input_transformations": [],
+        "instructions": None,
+        "model": "gpt-6.3-astra",
+        "output": [
+            {
+                "content": [
+                    {
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative "
+                        "values, and non-integers.",
+                        "type": "output_text",
+                    }
+                ],
+                "id": "msg_0877d854978ee480006b1d618c3dfc87d18c48ff563ea6e43d",
+                "phase": "commentary",
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            },
+            {
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":100}',
+                "call_id": "call_00ced05d975143e7ab0deba85346fb4e",
+                "id": "fc_0877d854978ee480006b1d618c95e087d18894077ff29b9974",
+                "name": "read_file",
+                "status": "completed",
+                "type": "function_call",
+            },
+        ],
+        "reasoning": {"context": "all_turns", "effort": "high", "mode": "standard", "summary": "detailed"},
+        "tools": [
+            {
+                "description": "Search source and test files for a literal term.",
+                "name": "search_files",
+                "output_schema": None,
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "paths": {"items": {"type": "string"}, "type": "array"},
+                        "query": {"type": "string"},
+                    },
+                    "required": ["query", "paths"],
+                    "type": "object",
+                },
+                "strict": False,
+                "type": "function",
+            },
+            {
+                "description": "Read a range of lines from a project file.",
+                "name": "read_file",
+                "output_schema": None,
+                "parameters": {
+                    "additionalProperties": False,
+                    "properties": {
+                        "end_line": {"minimum": 1, "type": "integer"},
+                        "path": {"type": "string"},
+                        "start_line": {"minimum": 1, "type": "integer"},
+                    },
+                    "required": ["path", "start_line", "end_line"],
+                    "type": "object",
+                },
+                "strict": False,
+                "type": "function",
+            },
+        ],
+        "top_p": 1.0,
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 0},
+                "cached_tokens": 0,
+            },
+            "output_tokens": 64,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 373,
+        },
+    },
+    expected_litellm_response={
+        **MESSAGES_BRIDGE_RESPONSE,
+        "id": "resp_bGl0ZWxsbTpjdXN0b21fbGxtX3Byb3ZpZGVyOm9wZW5haTttb2RlbF9pZDoyNzhjZWZmMDExZmNlOGNiMjdlNjU0ZTBlNmI0ZGRjNTJkZjVkYWRkNWI0MDRlOTI5YzM1NzYxYTNmMWFlOTQ3O3Jlc3BvbnNlX2lkOnJlc3BfMDg3N2Q4NTQ5NzhlZTQ4MDAwNmIxZDYxOGI1Yjk4ODdkMWExODM1MTAxYmExZWY0YzQ=",
+        "model": "openai/gpt-6.3-astra",
+        "usage": {"input_tokens": 309, "output_tokens": 64},
+        "content": [
+            {
+                "type": "text",
+                "text": "I’ll read `shop/validation.py` first to see how it handles zero, negative values, and "
+                "non-integers.",
+            },
+            {
+                "type": "tool_use",
+                "id": "call_00ced05d975143e7ab0deba85346fb4e",
+                "name": "read_file",
+                "input": {"path": "shop/validation.py", "start_line": 1, "end_line": 100},
+            },
+        ],
+    },
+)
