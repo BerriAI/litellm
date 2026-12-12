@@ -2,7 +2,7 @@ import asyncio
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -126,6 +126,20 @@ class BatchAccountingOutcome:
         return self.failed and not self.write_started
 
 
+class _LocalChargeFlag:
+    __slots__ = ("charged",)
+
+    def __init__(self) -> None:
+        self.charged: bool = False
+
+
+def _record_local_cost_charged() -> None:
+    charge_flag: Final = _LOCAL_COST_CHARGED.get()
+    if charge_flag is not None:
+        charge_flag.charged = True
+
+
+_LOCAL_COST_CHARGED: Final[ContextVar[_LocalChargeFlag | None]] = ContextVar("local_cost_charged", default=None)
 _BATCH_ACCOUNTING: Final[ContextVar[BatchAccountingOutcome | None]] = ContextVar("batch_accounting", default=None)
 _BATCH_CALLBACK_FIELDS: Final = TypeAdapter(dict[str, object])
 
@@ -688,24 +702,43 @@ class _ProxyDBLogger(CustomLogger):
         self._failure_counter_wait_seconds: Final = failure_counter_wait_seconds
         self._pending_increments: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tasks leave when done
 
+    @staticmethod
+    def _mark_local_cost_tracked(kwargs: ObjectMapping) -> None:
+        litellm_params: Final = kwargs.get("litellm_params")
+        if isinstance(litellm_params, Mapping):
+            params_map: Final = cast(ObjectMapping, litellm_params)  # cast-ok: isinstance(Mapping)
+            metadata: Final = params_map.get("metadata")
+            if isinstance(metadata, dict):
+                meta_map: Final = cast(MutableMapping[str, object], metadata)  # cast-ok: isinstance(dict)
+                meta_map["_litellm_cost_tracked_in_process"] = True
+
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
-        if self.spend_event_producer is None or not is_offloadable_success(response_obj, kwargs):
-            await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
-            return
-        event: Final = build_spend_event(
-            kwargs,
-            response_obj,
-            start_time,
-            end_time,
-            store_bodies=should_store_prompts_for_call(kwargs),
-        )
-        if isinstance(event, SpendEventBuildError):
-            verbose_proxy_logger.warning("collector: tracking cost in-process, event not buildable: %s", event.reason)
-            await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
-            return
-        await self.spend_event_producer.publish(event)
+        charge_flag: Final = _LocalChargeFlag()
+        token: Final = _LOCAL_COST_CHARGED.set(charge_flag)
+        try:
+            if self.spend_event_producer is None or not is_offloadable_success(response_obj, kwargs):
+                await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
+            else:
+                event: Final = build_spend_event(
+                    kwargs,
+                    response_obj,
+                    start_time,
+                    end_time,
+                    store_bodies=should_store_prompts_for_call(kwargs),
+                )
+                if isinstance(event, SpendEventBuildError):
+                    verbose_proxy_logger.warning(
+                        "collector: tracking cost in-process, event not buildable: %s", event.reason
+                    )
+                    await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
+                else:
+                    await self.spend_event_producer.publish(event)
+        finally:
+            _LOCAL_COST_CHARGED.reset(token)
+        if charge_flag.charged:
+            self._mark_local_cost_tracked(kwargs)
 
     async def run_spend_event(self, line: bytes) -> None:
         """Run the unchanged cost pipeline on a serialized spend event (sidecar consumer and in-process fallback)."""
@@ -1186,6 +1219,7 @@ class _ProxyDBLogger(CustomLogger):
                     )
                     if charged_cost is None:
                         return
+                    _record_local_cost_charged()
 
                     # update cache (fire-and-forget for backward compat:
                     # cached object fields, soft budget alerts, etc.)
