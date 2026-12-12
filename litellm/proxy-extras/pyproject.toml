@@ -5,6 +5,7 @@ description = "Additional files for the LiteLLM Proxy. Reduces the size of the m
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
+    "cryptography>=49.0.0,<51.0",
     "psycopg>=3.2,<4.0",
     "psycopg-binary>=3.2,<4.0",
 ]
