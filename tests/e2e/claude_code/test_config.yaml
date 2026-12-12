@@ -117,7 +117,6 @@ model_list:
       use_in_pass_through: true
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
-  # CountTokens only. Messages returns 429 "Quota exceeded for aiplatform.googleapis.com/global_online_prediction_requests_per_base_model with base model: anthropic-claude-fable."
   - model_name: claude-fable-5-2-vertex
     litellm_params:
       model: vertex_ai/claude-fable-5-2
@@ -208,7 +207,6 @@ model_list:
     litellm_params:
       model: bedrock_mantle/openai.gpt-6-luna
       aws_region_name: us-east-1
-  # GPT-6.3 Astra returns 401: "Your subscription to the model could not be established" (aws-marketplace:Subscribe).
   - model_name: gpt-6-2-astra-bedrock-mantle
     litellm_params:
       model: bedrock_mantle/openai.gpt-6.2-astra
