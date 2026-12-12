@@ -109017,13 +109017,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.0035, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; all five tiers measured on image-to-video against the usage API on 2026-12-10, and 720p on reference-to-video; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second with a 30% promotion it says ended 2026-11-30; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.005, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; unit counts measured on 2026-12-11 on all five tiers of image-to-video, and on 720p and 2K of reference-to-video; the pricing API unit price was $0.0035 (a 30% promotion) until 2026-12-10 and is $0.005 on 2026-12-11; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second, which is more than the unit counts bill at 720p and above; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.056,
-        "output_cost_per_second_1080p": 0.056,
-        "output_cost_per_second_2k": 0.112,
-        "output_cost_per_second_4k": 0.224,
-        "output_cost_per_second_720p": 0.056,
+        "output_cost_per_second": 0.08,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_2k": 0.16,
+        "output_cost_per_second_4k": 0.32,
+        "output_cost_per_second_720p": 0.08,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -109038,13 +109038,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.0035, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; all five tiers measured on image-to-video against the usage API on 2026-12-10, and 720p on reference-to-video; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second with a 30% promotion it says ended 2026-11-30; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.005, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; unit counts measured on 2026-12-11 on all five tiers of image-to-video, and on 720p and 2K of reference-to-video; the pricing API unit price was $0.0035 (a 30% promotion) until 2026-12-10 and is $0.005 on 2026-12-11; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second, which is more than the unit counts bill at 720p and above; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.056,
-        "output_cost_per_second_1080p": 0.056,
-        "output_cost_per_second_2k": 0.112,
-        "output_cost_per_second_4k": 0.224,
-        "output_cost_per_second_720p": 0.056,
+        "output_cost_per_second": 0.08,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_2k": 0.16,
+        "output_cost_per_second_4k": 0.32,
+        "output_cost_per_second_720p": 0.08,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
