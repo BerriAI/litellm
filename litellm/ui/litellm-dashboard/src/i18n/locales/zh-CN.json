@@ -3579,7 +3579,8 @@
         }
       },
       "maxSpend": "预算上限（USD）",
-      "addWindow": "+ 添加预算周期"
+      "addWindow": "+ 添加预算周期",
+      "incompleteError": "请为每个预算周期填写预算上限，或删除未填写完整的行。"
     },
     "endUserBudgetSelect": {
       "hint": "此密钥通过 `user` 或 x-litellm-end-user-id 创建的新客户（终端用户）都将使用该可复用预算。此设置覆盖代理全局的 max_end_user_budget_id；已有独立预算的客户保持不变。",

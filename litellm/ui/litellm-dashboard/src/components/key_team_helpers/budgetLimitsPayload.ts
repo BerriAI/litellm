@@ -24,6 +24,9 @@ const isValidWindow = (w: {
 }): w is { budget_duration: string; max_budget: number } =>
   Boolean(w.budget_duration) && typeof w.max_budget === "number" && Number.isFinite(w.max_budget);
 
+export const hasIncompleteBudgetLimits = (entries: readonly BudgetWindowEntry[]): boolean =>
+  entries.some((entry) => !isValidWindow(entry));
+
 export const validBudgetLimits = (entries: readonly BudgetWindowEntry[]): BudgetLimitPayloadEntry[] =>
   entries.filter(isValidWindow).map(({ budget_duration, max_budget }) => ({ budget_duration, max_budget }));
 
@@ -45,15 +48,12 @@ export const budgetLimitsUpdate = (
   edited: readonly BudgetWindowEntry[],
   stored: readonly StoredBudgetLimit[] | null | undefined,
 ): BudgetLimitPayloadEntry[] | undefined => {
+  if (hasIncompleteBudgetLimits(edited)) {
+    return undefined;
+  }
   const valid = validBudgetLimits(edited);
   if (windowSignature(stored) === windowSignature(valid)) {
     return undefined;
   }
-  if (valid.length > 0) {
-    return valid;
-  }
-  if (edited.length === 0) {
-    return [];
-  }
-  return undefined;
+  return valid;
 };

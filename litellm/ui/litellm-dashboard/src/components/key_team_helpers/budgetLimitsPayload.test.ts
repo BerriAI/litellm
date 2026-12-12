@@ -3,6 +3,7 @@ import {
   budgetLimitsCreate,
   budgetLimitsToEntries,
   budgetLimitsUpdate,
+  hasIncompleteBudgetLimits,
   validBudgetLimits,
 } from "./budgetLimitsPayload";
 
@@ -70,5 +71,19 @@ describe("budgetLimitsPayload", () => {
     expect(
       budgetLimitsUpdate([{ budget_duration: "30d", max_budget: null }], [{ budget_duration: "30d", max_budget: 100 }]),
     ).toBeUndefined();
+  });
+
+  it("budgetLimitsUpdate refuses to drop an existing limit when one row has a blank cap alongside complete rows", () => {
+    const edited = [
+      { budget_duration: "24h", max_budget: null },
+      { budget_duration: "30d", max_budget: 100 },
+    ];
+    const stored = [
+      { budget_duration: "24h", max_budget: 25 },
+      { budget_duration: "30d", max_budget: 100 },
+    ];
+    expect(hasIncompleteBudgetLimits(edited)).toBe(true);
+    expect(hasIncompleteBudgetLimits(stored)).toBe(false);
+    expect(budgetLimitsUpdate(edited, stored)).toBeUndefined();
   });
 });

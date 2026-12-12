@@ -78,6 +78,7 @@ import {
   StoredBudgetLimit,
   budgetLimitsToEntries,
   budgetLimitsUpdate,
+  hasIncompleteBudgetLimits,
 } from "../key_team_helpers/budgetLimitsPayload";
 import {
   ModelBudgetUsage,
@@ -1376,6 +1377,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       const previousModelAliases = info.litellm_model_table?.model_aliases ?? {};
       if (Object.keys(teamModelAliases).length > 0 || Object.keys(previousModelAliases).length > 0) {
         updateData.model_aliases = teamModelAliases;
+      }
+
+      if (hasIncompleteBudgetLimits(teamBudgetLimits)) {
+        toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+        return;
       }
 
       const budgetLimitsPayload = budgetLimitsUpdate(teamBudgetLimits, info.budget_limits);

@@ -1063,6 +1063,31 @@ describe("UserEditView", () => {
         expect(onSubmit.mock.calls[0][0].budget_limits).toEqual([]);
       });
 
+      it("should block saving when one budget window cap is cleared while another remains complete", async () => {
+        const user = userEvent.setup();
+        const onSubmit = vi.fn();
+        const withTwoWindows = {
+          ...MOCK_USER_DATA,
+          user_info: {
+            ...MOCK_USER_DATA.user_info,
+            budget_limits: [
+              { budget_duration: "24h", max_budget: 20 },
+              { budget_duration: "30d", max_budget: 100 },
+            ],
+          },
+        };
+        renderWithProviders(<UserEditView {...defaultProps} userData={withTwoWindows} onSubmit={onSubmit} />);
+
+        const inputs = await screen.findAllByPlaceholderText("Max Budget");
+        fireEvent.change(inputs[0], { target: { value: "" } });
+        await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+        expect(
+          await screen.findByText("Enter a max budget for each budget window or remove incomplete rows."),
+        ).toBeInTheDocument();
+        expect(onSubmit).not.toHaveBeenCalled();
+      });
+
       it("does not offer budget_limits editor in bulk edit", async () => {
         renderWithProviders(<UserEditView {...defaultProps} isBulkEdit={true} userData={withStoredWindows} />);
 

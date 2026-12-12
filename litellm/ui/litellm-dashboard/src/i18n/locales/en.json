@@ -3614,7 +3614,8 @@
         }
       },
       "maxSpend": "Max Budget",
-      "addWindow": "+ Add Budget Window"
+      "addWindow": "+ Add Budget Window",
+      "incompleteError": "Enter a max budget for each budget window or remove incomplete rows."
     },
     "endUserBudgetSelect": {
       "hint": "Reusable budget applied to every new customer (end user) this key creates via `user` or x-litellm-end-user-id. Overrides the proxy-wide max_end_user_budget_id; customers that already have their own budget keep it.",
