@@ -231,9 +231,10 @@ def keeps_original_output(original: object, served: object) -> bool:
 
 
 def _changed_message_texts(message: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, str]:
+    served_refusal: Final = served.refusal if message.get("refusal") is not None else None
     return {
         field: text
-        for field, text in (("content", served.content), ("refusal", served.refusal))
+        for field, text in (("content", served.content), ("refusal", served_refusal))
         if text is not None and (message.get(field) or "") != text
     }
 

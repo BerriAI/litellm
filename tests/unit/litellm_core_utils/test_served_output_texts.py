@@ -281,3 +281,28 @@ def test_an_unchanged_refusal_beside_empty_served_content_leaves_the_logged_choi
         ],
     }
     assert overlay_served_output_texts(logged, (ServedChoiceText("", RAW),)) == logged
+
+
+def test_a_served_anthropic_refusal_stream_fills_the_logged_content_without_adding_a_refusal():
+    refusal = "I'm sorry, but I can't help with that."
+    sse = (
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant",'
+        '"content":[],"model":"x","usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{refusal}"}}}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":'
+        f'{{"type":"refusal","explanation":"{refusal}"}}}},"usage":{{"output_tokens":9}}}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    )
+    logged: Final = {
+        "id": "x",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "", "refusal": None}}],
+    }
+
+    overlaid: Final = overlay_served_output_texts(
+        logged, served_stream_output_texts(tuple(chunk.encode() for chunk in sse))
+    )
+
+    assert isinstance(overlaid, dict)
+    assert overlaid["choices"][0]["message"] == {"role": "assistant", "content": refusal, "refusal": None}
