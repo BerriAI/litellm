@@ -179,11 +179,12 @@ class BudgetChecks:
     ) -> None:
         """The max budget alert, the max budget on LLM routes, the soft budget, then the per-model budgets. An
         over-budget key that opted into throttling is throttled on `key` instead of refused."""
-        await virtual_key_max_budget_alert_check(
-            valid_token=key, proxy_logging_obj=self.proxy_logging_obj, user_obj=owner
-        )
         if runs_inference_checks:
             await virtual_key_max_budget_check(
+                valid_token=key, proxy_logging_obj=self.proxy_logging_obj, user_obj=owner
+            )
+        else:
+            await virtual_key_max_budget_alert_check(
                 valid_token=key, proxy_logging_obj=self.proxy_logging_obj, user_obj=owner
             )
         await virtual_key_soft_budget_check(valid_token=key, proxy_logging_obj=self.proxy_logging_obj, user_obj=owner)

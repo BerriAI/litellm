@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, group_members, refused_by_provider, retry_deployment_count,
+    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
+    retry_deployment_count,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -165,20 +166,18 @@ impl StreamOrigin {
     }
 
     /// `fallback_lookup_groups`: the served group, then the group the request was for.
-    fn lookup<'a>(&'a self, request: &'a RouterRequest) -> Vec<&'a str> {
-        let mut lookup: Vec<&str> = Vec::new();
-        for group in self
-            .target
-            .routed
-            .as_deref()
-            .into_iter()
-            .chain([self.target.group.as_str(), request.model.as_str()])
-        {
-            if !lookup.contains(&group) {
-                lookup.push(group);
-            }
-        }
-        lookup
+    fn lookup<'a>(
+        &'a self,
+        snapshot: &'a RouterStateSnapshot,
+        request: &'a RouterRequest,
+    ) -> Vec<&'a str> {
+        fallback_lookup(
+            snapshot,
+            self.target.routed.as_deref(),
+            None,
+            &self.target,
+            request,
+        )
     }
 
     /// `has_unattempted_fallback_target`. The first attempt carries no attempted targets, so any
@@ -434,7 +433,7 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
-        let lookup = origin.lookup(request);
+        let lookup = origin.lookup(snapshot, request);
         let mut newest = origin.to_failed(failure);
         let mut committed_budget = origin.committed_budget;
         for attempt in origin.attempted_retries.. {
@@ -697,7 +696,7 @@ fn stream_can_fall_back(
         }
     }
     let lists = Lists::of(snapshot, request);
-    let lookup = origin.lookup(request);
+    let lookup = origin.lookup(snapshot, request);
     if let Some(chain) = content_policy_targets(&lists, &lookup)
         && origin.has_unattempted(request, chain)
     {
@@ -724,7 +723,7 @@ fn context_window_fallback_available(
         return false;
     }
     let lists = Lists::of(snapshot, request);
-    let lookup = origin.lookup(request);
+    let lookup = origin.lookup(snapshot, request);
     lists.context_window.is_some_and(|list| {
         origin.has_unattempted(request, names(list.lookup_groups(&lookup, lists.keys)))
     })
@@ -739,7 +738,7 @@ fn refusal_fallback_available(
         return false;
     }
     let lists = Lists::of(snapshot, request);
-    let lookup = origin.lookup(request);
+    let lookup = origin.lookup(snapshot, request);
     if let Some(chain) = content_policy_targets(&lists, &lookup) {
         return origin.has_unattempted(request, chain);
     }

@@ -826,3 +826,89 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "https://gateway.example.com/moonshot/v1/chat/completions"
     )
+
+
+_K3_MODELS: Final = ("kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
+_WEATHER_TOOL: Final = {"type": "function", "function": {"name": "get_weather"}}
+_TIME_TOOL: Final = {"type": "function", "function": {"name": "get_time"}}
+_NAMED_WEATHER: Final = {"type": "function", "function": {"name": "get_weather"}}
+
+
+def _k3_request(model: str, **optional_params: object) -> dict:
+    return MoonshotChatConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "What's the weather?"}],
+        optional_params={"tools": [_TIME_TOOL, _WEATHER_TOOL], **optional_params},
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize("model", _K3_MODELS)
+def test_kimi_k3_gets_tool_choice_required_without_an_added_user_message(model: str):
+    request = _k3_request(model, tool_choice="required")
+
+    assert request["tool_choice"] == "required"
+    assert request["tools"] == [_TIME_TOOL, _WEATHER_TOOL]
+    assert request["messages"] == [{"role": "user", "content": "What's the weather?"}]
+
+
+@pytest.mark.parametrize("model", _K3_MODELS)
+def test_kimi_k3_named_tool_choice_is_forced_as_required_with_only_that_tool(model: str):
+    """Moonshot answers a named tool_choice on K3 with 400 "tool_choice 'specified' is incompatible with
+    thinking enabled" (observed live 2026-12-04), so the body must not carry the named shape."""
+    request = _k3_request(model, tool_choice=_NAMED_WEATHER)
+
+    assert request["tool_choice"] == "required"
+    assert request["tools"] == [_WEATHER_TOOL]
+    assert request["messages"] == [{"role": "user", "content": "What's the weather?"}]
+
+
+@pytest.mark.parametrize(
+    "thinking_off",
+    [
+        {"reasoning_effort": "none"},
+        {"thinking": {"type": "disabled"}},
+        {"extra_body": {"thinking": {"type": "disabled"}}},
+    ],
+)
+def test_kimi_k3_named_tool_choice_is_sent_as_is_when_the_caller_turned_thinking_off(thinking_off: dict):
+    request = _k3_request("kimi-k3", tool_choice=_NAMED_WEATHER, **thinking_off)
+
+    assert request["tool_choice"] == _NAMED_WEATHER
+    assert request["tools"] == [_TIME_TOOL, _WEATHER_TOOL]
+
+
+def test_kimi_k3_named_tool_choice_for_a_tool_that_was_not_offered_is_sent_as_is():
+    missing: Final = {"type": "function", "function": {"name": "not_offered"}}
+    request = _k3_request("kimi-k3", tool_choice=missing)
+
+    assert request["tool_choice"] == missing
+    assert request["tools"] == [_TIME_TOOL, _WEATHER_TOOL]
+
+
+def test_kimi_k3_transform_request_leaves_the_caller_optional_params_untouched():
+    optional_params: Final = {"tools": [_TIME_TOOL, _WEATHER_TOOL], "tool_choice": _NAMED_WEATHER}
+    MoonshotChatConfig().transform_request(
+        model="kimi-k3",
+        messages=[{"role": "user", "content": "What's the weather?"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert optional_params == {"tools": [_TIME_TOOL, _WEATHER_TOOL], "tool_choice": _NAMED_WEATHER}
+
+
+@pytest.mark.parametrize("model", ["kimi-k2.6", "kimi-k2.7-code", "moonshot-v1-8k"])
+def test_models_before_kimi_k3_keep_their_tool_choice_handling(model: str):
+    named: Final = _k3_request(model, tool_choice=_NAMED_WEATHER)
+    required: Final = _k3_request(model, tool_choice="required")
+
+    assert named["tool_choice"] == _NAMED_WEATHER
+    assert named["tools"] == [_TIME_TOOL, _WEATHER_TOOL]
+    assert "tool_choice" not in required
+    assert [message["content"] for message in required["messages"]] == [
+        "What's the weather?",
+        "Please select a tool to handle the current issue.",
+    ]

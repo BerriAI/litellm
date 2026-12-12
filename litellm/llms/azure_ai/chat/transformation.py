@@ -493,7 +493,9 @@ class AzureAIStudioConfig(OpenAIConfig):
             litellm_params_obj: Final = with_foundry_project_scope(
                 GenericLiteLLMParams(**(litellm_params if isinstance(litellm_params, dict) else {})), api_base
             )
-            headers = BaseAzureLLM.base_validate_azure_environment(headers=headers, litellm_params=litellm_params_obj)
+            headers = BaseAzureLLM.base_validate_azure_environment(
+                headers=headers, litellm_params=litellm_params_obj, prefer_deployment_entra=True
+            )
 
         headers["Content-Type"] = "application/json"
 
@@ -681,9 +683,14 @@ class AzureAIStudioConfig(OpenAIConfig):
         api_base: str | None,
         api_key: str | None,
         custom_llm_provider: str,
+        *,
+        chat_has_explicit_entra: bool = False,
     ) -> tuple[str | None, str | None, str]:
         api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        dynamic_api_key: Final = api_key or get_secret_str("AZURE_AI_API_KEY")
+        skip_ambient_key: Final = (
+            chat_has_explicit_entra and AzureFoundryModelInfo.get_azure_ai_route(model) != "agents"
+        )
+        dynamic_api_key: Final = api_key or (None if skip_ambient_key else get_secret_str("AZURE_AI_API_KEY"))
 
         if self._is_azure_openai_model(model=model, api_base=api_base):
             verbose_logger.debug("Model=%s is Azure OpenAI model. Setting custom_llm_provider='azure'.", model)
@@ -696,8 +703,12 @@ class AzureAIStudioConfig(OpenAIConfig):
         api_base: str | None,
         api_key: str | None,
         custom_llm_provider: str,
+        *,
+        chat_has_explicit_entra: bool = False,
     ) -> tuple[str | None, str | None, str]:
-        return self._get_openai_compatible_provider_info(model, api_base, api_key, custom_llm_provider)
+        return self._get_openai_compatible_provider_info(
+            model, api_base, api_key, custom_llm_provider, chat_has_explicit_entra=chat_has_explicit_entra
+        )
 
     def transform_request(
         self,

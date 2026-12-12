@@ -1,13 +1,21 @@
+import datetime
 import socketserver
+import ssl
+import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
 from typing import Final
 
 import pytest
 from click.testing import CliRunner
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from filelock import FileLock, Timeout
 
 from litellm.cli.main import UPGRADE_LOCK
@@ -21,6 +29,7 @@ from litellm.proxy.client.cli.commands.update import (
     notify_and_schedule_update,
     package_manager_env,
     read_state,
+    schedule_update_check,
     spawn_background_update,
     upgrade_command,
     write_state,
@@ -29,6 +38,8 @@ from litellm.proxy.client.cli.commands.update import (
 NOW: Final = 1_800_000_000.0
 UNPINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"] }]\n'
 PINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = "==1.110.0" }]\n'
+GIT: Final = '[tool]\nrequirements = [{ name = "litellm", git = "https://github.com/BerriAI/litellm.git?rev=main" }]\n'
+EDITABLE: Final = '[tool]\nrequirements = [{ name = "litellm", editable = "/src/litellm" }]\n'
 UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
 
@@ -89,8 +100,8 @@ def _background(tmp_path: Path, *, receipt: str | None = UNPINNED, latest: str |
         None,
         "not = [toml",
         PINNED,
-        '[tool]\nrequirements = [{ name = "litellm", git = "https://github.com/BerriAI/litellm.git?rev=main" }]\n',
-        '[tool]\nrequirements = [{ name = "litellm", editable = "/src/litellm" }]\n',
+        GIT,
+        EDITABLE,
         '[tool]\nrequirements = [{ name = "ruff" }]\n',
         '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n',
         '[tool]\nrequirements = [{ name = "litellm", extras = ["cli", "proxy"] }]\n',
@@ -203,19 +214,29 @@ def _proxy_refusing_every_host(hosts: list[str]) -> type[socketserver.StreamRequ
     return RefusingProxy
 
 
-@pytest.fixture
-def contacted_hosts(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    hosts: Final[list[str]] = []
-    server: Final = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _proxy_refusing_every_host(hosts))
+@contextmanager
+def _every_request_through(
+    handler: type[socketserver.StreamRequestHandler], monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    server: Final = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     proxy_url: Final = f"http://127.0.0.1:{server.server_address[1]}"
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.setenv(name, proxy_url)
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
-    yield hosts
-    server.shutdown()
-    server.server_close()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture
+def contacted_hosts(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    hosts: Final[list[str]] = []
+    with _every_request_through(_proxy_refusing_every_host(hosts), monkeypatch):
+        yield hosts
 
 
 def _spawn_from(tmp_path: Path, working_dir: Path, monkeypatch: pytest.MonkeyPatch) -> int:
@@ -244,6 +265,100 @@ def test_the_background_updater_only_asks_pypi_for_the_latest_release(
     assert contacted_hosts == ["pypi.org"]
 
 
+def _name(common_name: str) -> x509.Name:
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+
+
+def _certificate(
+    subject: str, issuer: str, signer: ec.EllipticCurvePrivateKey, key: ec.EllipticCurvePrivateKey, *, ca: bool
+) -> bytes:
+    now: Final = datetime.datetime.now(datetime.timezone.utc)
+    usage: Final = x509.KeyUsage(
+        digital_signature=not ca,
+        content_commitment=False,
+        key_encipherment=False,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=ca,
+        crl_sign=ca,
+        encipher_only=False,
+        decipher_only=False,
+    )
+    builder: Final = (
+        x509.CertificateBuilder()
+        .subject_name(_name(subject))
+        .issuer_name(_name(issuer))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+        .add_extension(usage, critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signer.public_key()), critical=False)
+    )
+    leaf_or_root: Final = (
+        builder
+        if ca
+        else builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(subject)]), critical=False).add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+        )
+    )
+    return leaf_or_root.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+
+def _pypi_signed_by_a_root_only_this_file_holds(tmp_path: Path) -> tuple[Path, ssl.SSLContext]:
+    root_key: Final = ec.generate_private_key(ec.SECP256R1())
+    pypi_key: Final = ec.generate_private_key(ec.SECP256R1())
+    root_file: Final = tmp_path / "corporate_root.pem"
+    root_file.write_bytes(_certificate("lite test root", "lite test root", root_key, root_key, ca=True))
+    chain_file: Final = tmp_path / "pypi.pem"
+    chain_file.write_bytes(_certificate("pypi.org", "lite test root", root_key, pypi_key, ca=False))
+    key_file: Final = tmp_path / "pypi.key"
+    key_file.write_bytes(
+        pypi_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+    server_context: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(chain_file, key_file)
+    return root_file, server_context
+
+
+def _proxy_answering_for_pypi(server_context: ssl.SSLContext, latest: str) -> type[socketserver.StreamRequestHandler]:
+    body: Final = f'{{"info": {{"version": "{latest}", "yanked": false}}}}'.encode()
+
+    class InterceptingProxy(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+            self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            try:
+                with server_context.wrap_socket(self.connection, server_side=True) as tls:
+                    request: Final = tls.makefile("rb")
+                    while request.readline() not in (b"\r\n", b""):
+                        pass
+                    headers: Final = f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                    tls.sendall(f"HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n".encode() + body)
+            except OSError:
+                return
+
+    return InterceptingProxy
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SSL_CERT_FILE sets the system store only for OpenSSL on Linux")
+def test_the_background_updater_trusts_the_system_certificate_store_like_lite_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root_file, server_context = _pypi_signed_by_a_root_only_this_file_holds(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(root_file))
+    for name in ("SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+    with _every_request_through(_proxy_answering_for_pypi(server_context, "99.0.0"), monkeypatch):
+        assert _spawn_from(tmp_path, tmp_path, monkeypatch) == 0
+    assert read_state(tmp_path / "home" / ".litellm" / "update_check.json").latest_version == "99.0.0"
+
+
 def test_a_known_newer_release_is_announced_on_every_interactive_launch(tmp_path: Path):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(checked_at=NOW, latest_version="1.111.0"))
@@ -252,10 +367,11 @@ def test_a_known_newer_release_is_announced_on_every_interactive_launch(tmp_path
     assert notices == ["lite 1.111.0 is available (you have 1.110.0). Run `lite update` to upgrade."]
 
 
-def test_an_install_lite_update_cannot_upgrade_is_told_how_to_upgrade_instead(tmp_path: Path):
+@pytest.mark.parametrize("receipt", [None, '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n'])
+def test_an_install_lite_update_cannot_upgrade_is_told_how_to_upgrade_instead(tmp_path: Path, receipt: str | None):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(checked_at=NOW, latest_version="1.111.0"))
-    notices: Final = _launch(state_path, receipt=PINNED)[1]
+    notices: Final = _launch(state_path, receipt=receipt)[1]
     assert notices == [f"lite 1.111.0 is available (you have 1.110.0). {MANUAL_UPGRADE_HINT}."]
     assert "lite update" not in notices[0]
 
@@ -270,13 +386,54 @@ def test_offline_mode_gets_no_notice_and_no_check(tmp_path: Path, monkeypatch: p
 
 @pytest.mark.parametrize(
     "quiet",
-    [{"interactive": False}, {"ci": True}, {"subcommand": "update"}],
+    [
+        {"interactive": False},
+        {"ci": True},
+        {"subcommand": "update"},
+        {"receipt": PINNED},
+        {"receipt": GIT},
+        {"receipt": EDITABLE},
+        {"receipt": '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = ">=1.100" }]\n'},
+    ],
 )
-def test_scripts_ci_and_lite_update_itself_get_no_notice_and_no_check(tmp_path: Path, quiet: dict[str, bool | str]):
+def test_scripts_ci_lite_update_itself_and_installs_pinned_by_their_user_get_no_notice_and_no_check(
+    tmp_path: Path, quiet: dict[str, bool | str]
+):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(latest_version="1.111.0"))
     assert _launch(state_path, **quiet) == (0, [])
     assert read_state(state_path).checked_at == 0
+
+
+@pytest.mark.parametrize(
+    ("environ", "receipt", "expected"), [({}, UNPINNED, 1), ({"CI": "1"}, UNPINNED, 0), ({}, PINNED, 0)]
+)
+def test_a_launch_no_one_watches_starts_the_daily_check_unless_ci_or_pinned(
+    tmp_path: Path, environ: dict[str, str], receipt: str, expected: int
+):
+    state_path: Final = tmp_path / "update_check.json"
+    spawned: Final[list[Path]] = []
+    for _ in range(2):
+        schedule_update_check(
+            environ=environ,
+            now=NOW,
+            state_path=state_path,
+            prefix=_tool_env(tmp_path, receipt),
+            spawn=spawned.append,
+        )
+    assert len(spawned) == expected
+
+
+def test_claude_codes_key_helper_starts_the_daily_check_and_prints_no_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contacted_hosts: list[str]
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CI", raising=False)
+    state_path: Final = tmp_path / ".litellm" / "update_check.json"
+    write_state(state_path, UpdateState(latest_version="999.0.0"))
+    result: Final = CliRunner().invoke(cli, ["auth", "print-token"])
+    assert "available" not in result.output
+    assert read_state(state_path).checked_at > 0
 
 
 @pytest.mark.parametrize(

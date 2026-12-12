@@ -49,6 +49,18 @@ lite config unset hidden_commands   # list everything again
 
 Hidden commands drop out of both `lite --help` and the interactive shell's "Available commands" block, and stay runnable so existing scripts keep working
 
+### Updates
+
+`lite update` upgrades lite to the latest release when it was installed as an unpinned `litellm[cli]` uv tool, which is how the install script installs it. Any other install is told how to upgrade instead
+
+Once a day, the first `lite` launch from a terminal, or the first `lite auth print-token` call Claude Code makes as its key helper, asks pypi.org for the latest release in the background and upgrades such an install when a newer one is out. A launch from a terminal also says when a newer release is available. To keep the notice but stop the background upgrade:
+
+```bash
+lite config set auto_update false
+```
+
+Launches with `CI` set or `LITELLM_OFFLINE_MODE=true`, and uv installs pinned to a version, git, url or path, never check and never show the notice
+
 ## Global Options
 
 - `--version`, `-v`: Print the LiteLLM Proxy client and server version and exit.

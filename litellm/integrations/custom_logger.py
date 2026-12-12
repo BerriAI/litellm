@@ -66,6 +66,8 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
     re.MULTILINE,
 )
 
+_TEXT_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text", "input_text", "output_text"})
+
 
 class _TruncatedPayloadFields(TypedDict, total=False):
     error_str: ReadOnly[str]
@@ -700,7 +702,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     # AGENTIC LOOP HOOKS (for litellm.messages + future completion support)
     #########################################################
 
-    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str) -> bool:
+    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
         return False
 
     async def async_should_run_agentic_loop(
@@ -1001,6 +1003,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     def redacts_messages_itself(self) -> bool:
         return False
 
+    def reads_messages_before_masking(self, call_type: str) -> bool:
+        return False
+
     def exempt_from_message_redaction(self) -> bool:
         """Router pre-call checks that key routing off the request and never log it return True, so
         `turn_off_message_logging` leaves the success event they receive unredacted."""
@@ -1192,7 +1197,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         if "file" in content:
             return False
         ctype: Final = content.get("type")
-        return not (isinstance(ctype, str) and ctype != "text")
+        return not (isinstance(ctype, str) and ctype not in _TEXT_CONTENT_TYPES)
 
     def _process_messages(
         self,

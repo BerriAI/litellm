@@ -1,0 +1,286 @@
+"""JSON routes for artifacts. The dashboard's Artifacts tab and its viewer page are the only clients: a browser
+never loads an artifact's HTML from the gateway as a document."""
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from pydantic import BaseModel, ConfigDict
+
+from litellm._logging import verbose_proxy_logger
+from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.artifacts import limits, service
+from litellm.proxy.artifacts.limits import Audience, StoredLimit
+from litellm.proxy.artifacts.service import (
+    ARTIFACT_NOT_FOUND,
+    Artifact,
+    ArtifactSettings,
+    ArtifactSharingUpdate,
+    EffectiveLimit,
+    OpenedArtifact,
+    Refused,
+    Viewer,
+)
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+if TYPE_CHECKING:
+    from litellm.proxy.utils import PrismaClient
+
+router: Final = APIRouter()
+
+
+class ArtifactListResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    artifacts: tuple[Artifact, ...]
+    has_more: bool
+    next_offset: int | None = None
+    allow_public_links: bool
+    allow_sharing_with_everyone: bool
+    recommend_object_storage: bool = False
+
+
+async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
+    from litellm.proxy import proxy_server
+
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
+        raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
+    settings: Final = await service.resolve_artifact_settings(prisma_client, proxy_server.current_general_settings())
+    if isinstance(settings, service.ArtifactSettingsError):
+        if settings is service.ArtifactSettingsError.UNAVAILABLE:
+            raise HTTPException(status_code=503, detail=settings.message)
+        detail: Final = (
+            settings.value if library and settings is not service.ArtifactSettingsError.INVALID else ARTIFACT_NOT_FOUND
+        )
+        raise HTTPException(status_code=404, detail=detail)
+    return prisma_client, settings
+
+
+async def _viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
+    viewer: Final = await service.viewer_for(prisma_client, key)
+    if viewer is None:
+        raise HTTPException(status_code=403, detail=service.NO_USER)
+    return viewer
+
+
+def _uncached(response: Response) -> None:
+    """Who may open a page changes at any time, so no browser or CDN may keep a copy of an answer."""
+    response.headers["Cache-Control"] = "private, no-store"  # rebind-ok: how FastAPI takes a header from a dependency
+
+
+_UNCACHED: Final = [Depends(_uncached)]
+
+
+def _raise_public(refused: Refused) -> NoReturn:
+    if refused == service.MANAGE_REQUIRES_ADMIN:
+        raise HTTPException(status_code=403, detail=refused.reason)
+    if refused == service.STALE_ARTIFACT:
+        raise HTTPException(status_code=409, detail=refused.reason)
+    raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
+
+
+async def _opened(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer | None, artifact_id: str
+) -> OpenedArtifact:
+    try:
+        artifact: Final = await service.opened(prisma_client, settings, viewer, artifact_id)
+    except Exception as error:  # noqa: BLE001  # whatever the storage raised may name buckets or accounts
+        verbose_proxy_logger.exception("Could not read the stored page of artifact %r: %s", artifact_id, error)
+        raise HTTPException(status_code=502, detail="The stored page could not be read") from error
+    if artifact is None:
+        raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
+    return artifact
+
+
+@router.get("/artifact/list", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_artifacts(
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
+    offset: Annotated[int, Query(ge=0)] = 0,
+    search: str = "",
+    scope: service.ArtifactBrowseScope = "accessible",
+) -> ArtifactListResponse:
+    """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
+    ``next_offset`` is the ``offset`` to ask for it with."""
+    prisma_client, settings = await _enabled(library=True)
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    sharing: Final = await service.sharing_for(prisma_client, settings)
+    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
+    if isinstance(page, Refused):
+        _raise_public(page)
+    return ArtifactListResponse(
+        artifacts=page.artifacts,
+        has_more=page.has_more,
+        next_offset=page.next_offset,
+        allow_public_links=sharing.public_links,
+        allow_sharing_with_everyone=sharing.everyone,
+        recommend_object_storage=viewer.is_admin and settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME,
+    )
+
+
+@router.get("/public/artifact", tags=["artifacts"], dependencies=_UNCACHED)
+async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
+    """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
+    artifact, and for all of them unless the admin set ``allow_public_links``."""
+    prisma_client, settings = await _enabled()
+    if not settings.allow_public_links:
+        raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
+    return await _opened(prisma_client, settings, None, artifact_id)
+
+
+@router.get("/artifact/{artifact_id}", tags=["artifacts"], dependencies=_UNCACHED)
+async def open_artifact(
+    artifact_id: str,
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
+) -> OpenedArtifact:
+    """An artifact with its page. One that does not exist and one the caller may not open answer the same 404."""
+    prisma_client, settings = await _enabled()
+    return await _opened(prisma_client, settings, await _viewer(prisma_client, user_api_key_dict), artifact_id)
+
+
+@router.patch("/artifact/{artifact_id}", tags=["artifacts"])
+async def share_artifact(
+    artifact_id: str,
+    data: ArtifactSharingUpdate,
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
+) -> Artifact:
+    """Change who can open an artifact. Only its owner or a proxy admin may."""
+    prisma_client, settings = await _enabled()
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    updated: Final = await service.update_sharing(prisma_client, settings, viewer, artifact_id, data)
+    if isinstance(updated, Refused):
+        _raise_public(updated)
+    return updated
+
+
+@router.delete("/artifact/{artifact_id}", tags=["artifacts"])
+async def delete_artifact(
+    artifact_id: str,
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
+) -> Mapping[str, str]:
+    """Delete an artifact and its page. Only its owner or a proxy admin may."""
+    prisma_client, settings = await _enabled()
+    viewer: Final = await _viewer(prisma_client, user_api_key_dict)
+    refused: Final = await service.delete(prisma_client, settings, viewer, artifact_id)
+    if refused is not None:
+        _raise_public(refused)
+    return {"artifact_id": artifact_id}
+
+
+class SharingLimitUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_audience: Audience
+
+
+class SharingLimitList(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    limits: tuple[StoredLimit, ...]
+    has_more: bool
+
+
+_ONLY_ADMINS: Final = "Only a proxy admin can read or change artifact sharing limits"
+_UNSAVED_STATUS: Final = {limits.NOT_SET: 404, limits.TOO_MANY_LIMITS: 400}
+_STORABLE_ID: Final = r"^[^\x00]+$"
+_TargetId: TypeAlias = Annotated[str, Path(max_length=256, pattern=_STORABLE_ID)]
+_OptionalId: TypeAlias = Annotated[str | None, Query(max_length=256, pattern=_STORABLE_ID)]
+_Caller: TypeAlias = Annotated[
+    UserAPIKeyAuth,
+    Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+]
+
+
+async def _for_admin(key: UserAPIKeyAuth) -> "PrismaClient":
+    prisma_client, _ = await _enabled()
+    if key.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail=_ONLY_ADMINS)
+    return prisma_client
+
+
+async def _set(
+    level: limits.LimitLevel, target_id: str | None, data: SharingLimitUpdate, key: UserAPIKeyAuth
+) -> StoredLimit:
+    stored: Final = await limits.set_limit(await _for_admin(key), level, target_id, data.max_audience, key.user_id)
+    if isinstance(stored, limits.NoSuchTarget):
+        raise HTTPException(status_code=404, detail=f"No {stored.level} with the id {stored.target_id!r}")
+    if isinstance(stored, limits.Unsaved):
+        raise HTTPException(status_code=_UNSAVED_STATUS[stored], detail=stored.reason)
+    return stored
+
+
+async def _cleared(level: limits.LimitLevel, target_id: str | None, key: UserAPIKeyAuth) -> Mapping[str, str]:
+    unsaved: Final = await limits.clear_limit(await _for_admin(key), level, target_id)
+    if unsaved is not None:
+        raise HTTPException(status_code=_UNSAVED_STATUS[unsaved], detail=unsaved.reason)
+    return {"level": level, "target_id": target_id or limits.GATEWAY_LIMIT_ID}
+
+
+@router.get("/artifact/sharing_limit/list", tags=["artifacts"], dependencies=_UNCACHED)
+async def list_sharing_limits(user_api_key_dict: _Caller, offset: Annotated[int, Query(ge=0)] = 0) -> SharingLimitList:
+    """A page of the sharing limits admins set, the most recently changed first. Proxy admins only."""
+    page, has_more = await limits.list_limits(await _for_admin(user_api_key_dict), offset=offset)
+    return SharingLimitList(limits=page, has_more=has_more)
+
+
+@router.get("/artifact/sharing_limit/effective", tags=["artifacts"], dependencies=_UNCACHED)
+async def effective_sharing_limit(
+    user_api_key_dict: _Caller,
+    artifact_id: _OptionalId = None,
+    user_id: _OptionalId = None,
+    team_id: _OptionalId = None,
+) -> EffectiveLimit:
+    """The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
+    and the level it comes from. Proxy admins only."""
+    effective: Final = await service.effective_limit(
+        await _for_admin(user_api_key_dict), artifact_id=artifact_id, user_id=user_id, team_id=team_id
+    )
+    if isinstance(effective, Refused):
+        _raise_public(effective)
+    return effective
+
+
+@router.put("/artifact/sharing_limit/gateway", tags=["artifacts"])
+async def set_gateway_sharing_limit(data: SharingLimitUpdate, user_api_key_dict: _Caller) -> StoredLimit:
+    """Set the widest audience artifact pages may be shared with on this gateway. Proxy admins only."""
+    return await _set("gateway", None, data, user_api_key_dict)
+
+
+@router.delete("/artifact/sharing_limit/gateway", tags=["artifacts"])
+async def clear_gateway_sharing_limit(user_api_key_dict: _Caller) -> Mapping[str, str]:
+    """Remove the gateway's sharing limit. Proxy admins only."""
+    return await _cleared("gateway", None, user_api_key_dict)
+
+
+@router.put("/artifact/sharing_limit/{level}/{target_id:path}", tags=["artifacts"])
+async def set_sharing_limit(
+    level: Literal["organization", "team", "user", "artifact"],
+    target_id: _TargetId,
+    data: SharingLimitUpdate,
+    user_api_key_dict: _Caller,
+) -> StoredLimit:
+    """Set an exception to the inherited sharing limit for one organization, team, user, or artifact. It can
+    widen or narrow what that scope would inherit. Proxy admins only."""
+    return await _set(level, target_id, data, user_api_key_dict)
+
+
+@router.delete("/artifact/sharing_limit/{level}/{target_id:path}", tags=["artifacts"])
+async def clear_sharing_limit(
+    level: Literal["organization", "team", "user", "artifact"], target_id: _TargetId, user_api_key_dict: _Caller
+) -> Mapping[str, str]:
+    """Remove an exception, so the organization, team, user, or artifact inherits its limit again. Proxy admins
+    only."""
+    return await _cleared(level, target_id, user_api_key_dict)

@@ -13,6 +13,7 @@ import { teamMemberBudgetQueryKey } from "@/app/(dashboard)/hooks/teams/useTeamM
 import { useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import UserSearchModal from "@/components/common_components/user_search_modal";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import {
   getPoliciesList,
   getPolicyInfoWithGuardrails,
@@ -152,6 +153,7 @@ import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
@@ -686,7 +688,8 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const [copiedStates, setCopiedStates] = useState<Record<string, boolean>>({});
   const { data: guardrailsData, isLoading: isGuardrailsLoading } = useGuardrails();
   const globalGuardrailNames = guardrailsData?.globalGuardrailNames ?? new Set<string>();
-  const canViewPolicies = useCan("viewPolicies");
+  const controlPlane = useControlPlane();
+  const canViewPolicies = useCan("viewPolicies") && !controlPlane;
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const storedTeamPolicies: unknown = teamData?.team_info?.metadata?.policies;
   const legacyTeamPolicies = teamData?.team_info?.policies;
@@ -752,6 +755,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const teamEditAccess = useMemo(() => parseTeamEditAccess(teamData?.team_info?.caller_edit_access), [teamData]);
   const canEditTeam = is_team_admin || is_proxy_admin || teamEditAccess.kind !== "none";
+  const canCreateMemberKeys =
+    is_team_admin ||
+    canEditAsProxyAdmin ||
+    teamEditAccess.kind === "team_admin" ||
+    teamEditAccess.kind === "team_admin_disabled";
   const visibleTabs = useMemo(() => getTeamInfoVisibleTabs(canEditTeam), [canEditTeam]);
   const defaultTabKey = useMemo(() => getTeamInfoDefaultTab(editTeam, canEditTeam), [editTeam, canEditTeam]);
   const [activeTab, setActiveTab] = useUrlTab(
@@ -882,7 +890,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   // Fetch resolved guardrails for all policies
   useEffect(() => {
     const fetchPolicyGuardrails = async () => {
-      if (!accessToken || teamPolicies.length === 0) {
+      if (controlPlane || !accessToken || teamPolicies.length === 0) {
         return;
       }
 
@@ -910,7 +918,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     };
 
     fetchPolicyGuardrails();
-  }, [accessToken, teamPolicies]);
+  }, [accessToken, controlPlane, teamPolicies]);
 
   const handleMemberCreate = async (values: any) => {
     try {
@@ -1142,6 +1150,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   };
 
   const handleTeamUpdate = async (values: any) => {
+    const isSameSession = captureProxySession();
     try {
       if (!accessToken) return;
       setIsTeamSaving(true);
@@ -1305,6 +1314,10 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         mcpLookupFailure !== null
           ? { kind: "unresolvable", reason: mcpLookupFailure }
           : await grantedMcpServerIds(mcpGrantInput);
+      if (!isSameSession()) {
+        toast.fromError(t("controlPlane.dataplaneChanged"));
+        return;
+      }
       if (mcpResolution.kind === "unresolvable" && Object.keys(submittedToolPermissions).length > 0) {
         toast.fromError(mcpUnresolvableSaveError(t, mcpResolution.reason));
         return;
@@ -1940,6 +1953,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       children: (
         <LensControls
           kind="team"
+          entityId={canEditAsProxyAdmin ? teamId : undefined}
           policy={readLensPolicy(info.metadata)}
           canEdit={canEditAsProxyAdmin}
           href={lensEntityHref({ kind: "team", teamId })}
@@ -1962,6 +1976,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           teamAlias={info.team_alias}
           organization={organization}
           initialOwnerFilter={keyOwnerFilter}
+          canManageKeys={canCreateMemberKeys}
         />
       ),
     },
@@ -1972,9 +1987,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canCreateMemberKeys}
           handleMemberDelete={handleMemberDelete}
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
+          onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}

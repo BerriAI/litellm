@@ -18,6 +18,7 @@ litellm/proxy/mcp_server/
   mcp_server_manager.py      # upstream server registry, clients, tool routing  [PR7: _create_mcp_client swaps resolve_mcp_auth -> resolve_credentials]
   auth/
     user_api_key_auth_mcp.py # LiteLLM admission auth and MCP request headers
+    auth_profile_grants.py   # the caller's per-server auth profile grants (agent, key, team)
     token_exchange.py        # OAuth token exchange handling                    [unchanged, V1TokenExchangeAdapter delegates here]
     litellm_auth_handler.py  # authenticated-user adapter for MCP sessions
   client_allowlist.py        # gateway-level client application allowlist (mcp_allowed_clients), a leaf module with no litellm.proxy imports
@@ -44,6 +45,7 @@ litellm/proxy/mcp_server/
   elicitation_handler.py     # MCP elicitation relay flow
   semantic_tool_filter.py    # semantic filtering of available MCP tools
   tool_search.py             # opt-in virtual tools (mcp_tool_search + mcp_tool_call) for large catalogs
+  artifact_tools.py          # gateway-native tools that publish, list and delete artifact pages (litellm/proxy/artifacts)
   guardrail_translation/
     handler.py               # MCP guardrail result translation
   sse_transport.py           # SSE transport implementation

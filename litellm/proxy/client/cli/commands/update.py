@@ -28,6 +28,7 @@ PYPI_URL: Final = "https://pypi.org/pypi/litellm/json"
 UPGRADE_TIMEOUT_SECONDS: Final = 600
 BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
 UPGRADE_LOCK_NAME: Final = "upgrade.lock"
+UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
 MANUAL_UPGRADE_HINT: Final = (
     "Upgrade it the way you installed it, for example `uv tool install --force 'litellm[cli]'`, "
     "`brew upgrade lite` or `pip install --upgrade 'litellm[cli]'`"
@@ -99,13 +100,34 @@ def newer_version(installed: str, latest: str | None) -> str | None:
         return None
 
 
-def is_unpinned_uv_tool(receipt: str) -> bool:
-    """Whether a uv tool receipt installs `litellm[cli]` from the index with no version, git, url or path pin"""
+def uv_receipt(prefix: Path) -> str:
+    """The receipt uv keeps in a tool's environment, empty for any other install"""
+    try:
+        return (prefix / "uv-receipt.toml").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _litellm_requirements(receipt: str) -> tuple[Mapping[str, object], ...]:
     try:
         parsed: Final = _Receipt.model_validate(_OBJECT.validate_python(tomlkit.parse(receipt).unwrap()))
     except (TOMLKitError, ValidationError):
-        return False
-    return any(dict(requirement) == {"name": "litellm", "extras": ["cli"]} for requirement in parsed.tool.requirements)
+        return ()
+    return tuple(requirement for requirement in parsed.tool.requirements if requirement.get("name") == "litellm")
+
+
+def is_unpinned_uv_tool(receipt: str) -> bool:
+    """Whether a uv tool receipt installs `litellm[cli]` from the index with no version, git, url or path pin"""
+    return any(
+        dict(requirement) == {"name": "litellm", "extras": ["cli"]} for requirement in _litellm_requirements(receipt)
+    )
+
+
+def is_pinned_uv_tool(receipt: str) -> bool:
+    """Whether a uv tool receipt holds litellm to a version, git, url or path the user chose"""
+    return any(
+        not frozenset(requirement) <= UNPINNED_REQUIREMENT_KEYS for requirement in _litellm_requirements(receipt)
+    )
 
 
 def upgrade_command(
@@ -113,14 +135,10 @@ def upgrade_command(
 ) -> tuple[str, ...] | None:
     """The uv command that upgrades this install, or None when it is not ours to change. Windows cannot replace
     files a running lite holds open, so it is never upgraded from inside lite"""
-    if platform == "win32":
-        return None
-    try:
-        receipt: Final = (prefix / "uv-receipt.toml").read_text(encoding="utf-8")
-    except OSError:
+    if platform == "win32" or not is_unpinned_uv_tool(uv_receipt(prefix)):
         return None
     uv: Final = which("uv") or which(str(Path.home() / ".local" / "bin" / "uv"))
-    return (uv, "tool", "upgrade", "litellm") if uv is not None and is_unpinned_uv_tool(receipt) else None
+    return None if uv is None else (uv, "tool", "upgrade", "litellm")
 
 
 def latest_stable_version(project: object) -> str | None:
@@ -183,6 +201,20 @@ def claim_daily_check(state_path: Path, now: float) -> bool:
         return False
 
 
+def _never_checks(environ: Mapping[str, str], prefix: Path) -> bool:
+    return any((environ.get("CI"), is_offline_mode(), is_pinned_uv_tool(uv_receipt(prefix))))
+
+
+def _start_daily_check(state: UpdateState, state_path: Path, now: float, spawn: Callable[[Path], object]) -> None:
+    if now - state.checked_at < CHECK_INTERVAL_SECONDS:
+        return
+    try:
+        if claim_daily_check(state_path, now):
+            spawn(state_path.parent)
+    except OSError:
+        return
+
+
 def notify_and_schedule_update(
     invoked_subcommand: str | None,
     *,
@@ -196,8 +228,8 @@ def notify_and_schedule_update(
     spawn: Callable[[Path], object] = spawn_background_update,
     notify: Callable[[str], None] = lambda message: click.secho(message, fg="yellow", err=True),
 ) -> None:
-    """On an interactive launch, say when a newer `lite` exists and start at most one background check a day"""
-    if invoked_subcommand == "update" or not interactive or environ.get("CI") or is_offline_mode():
+    """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day"""
+    if invoked_subcommand == "update" or not interactive or _never_checks(environ, prefix):
         return
     state: Final = read_state(state_path)
     newer: Final = newer_version(installed, state.latest_version)
@@ -206,13 +238,21 @@ def notify_and_schedule_update(
             "Run `lite update` to upgrade" if upgrade_command(prefix, which) is not None else MANUAL_UPGRADE_HINT
         )
         notify(f"lite {newer} is available (you have {installed}). {how}.")
-    if now - state.checked_at < CHECK_INTERVAL_SECONDS:
+    _start_daily_check(state, state_path, now, spawn)
+
+
+def schedule_update_check(
+    *,
+    environ: Mapping[str, str],
+    now: float,
+    state_path: Path,
+    prefix: Path,
+    spawn: Callable[[Path], object] = spawn_background_update,
+) -> None:
+    """Start at most one background check a day from a launch no one watches, such as Claude Code's key helper"""
+    if _never_checks(environ, prefix):
         return
-    try:
-        if claim_daily_check(state_path, now):
-            spawn(state_path.parent)
-    except OSError:
-        return
+    _start_daily_check(read_state(state_path), state_path, now, spawn)
 
 
 def background_update(
@@ -265,5 +305,12 @@ def launch_hook(invoked_subcommand: str | None) -> None:
     )
 
 
+def key_helper_hook() -> None:
+    schedule_update_check(environ=os.environ, now=time.time(), state_path=update_state_path(), prefix=Path(sys.prefix))
+
+
 if __name__ == "__main__":
+    from litellm.cli.main import trust_system_certificates
+
+    trust_system_certificates()
     background_update(state_path=update_state_path(), prefix=Path(sys.prefix), auto_update=auto_update_enabled())

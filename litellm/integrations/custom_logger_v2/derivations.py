@@ -492,7 +492,7 @@ def _response_usage(result: object) -> object:
         member(reported, "output_tokens"),
     ):
         return reported
-    from litellm.cost_calculator import get_usage_object
+    from litellm.cost.shared.response_usage import get_usage_object
 
     converted: Final = get_usage_object(result)
     return reported if converted is None else converted
@@ -554,7 +554,7 @@ def _failure_guardrail_information(request: Mapping[str, object]) -> object:
 
 
 def _failure_row_response_cost(request: Mapping[str, object]) -> float:
-    from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
+    from litellm.cost.shared.guardrail_cost import guardrail_information_cost
     from litellm.types.utils import Usage as LoggedUsage
 
     stashed: Final = request.get("response_cost")

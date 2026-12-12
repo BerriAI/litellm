@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import respx
 from httpx import Response
+from requests_mock import Mocker
 
 import litellm
 from litellm import Router
@@ -602,6 +603,128 @@ def test_azure_ai_completion_mints_the_service_principal_token_for_the_base_scop
         tenant_id="tenant", client_id="client", client_secret="secret", scope=expected_scope
     )
     assert route.calls.last.request.headers["Authorization"] == "Bearer foundry-sp-token"
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("provider", ("azure", "azure_ai"))
+@pytest.mark.parametrize("ambient_env", ("AZURE_AI_API_KEY", "AZURE_API_KEY"))
+def test_azure_chat_service_principal_wins_over_the_process_api_key(
+    respx_mock: respx.MockRouter,
+    requests_mock: Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    ambient_env: str,
+) -> None:
+    monkeypatch.setenv(ambient_env, "ambient-key")
+    monkeypatch.delenv("AZURE_AUTHORITY_HOST", raising=False)
+    tenant_id: Final = "5b3e1c7a-2f4d-4e8b-9a61-0c2d7f8e9b14"
+    authority: Final = f"https://login.microsoftonline.com/{tenant_id}"
+    token_url: Final = f"{authority}/oauth2/v2.0/token"
+    requests_mock.get(
+        f"{authority}/v2.0/.well-known/openid-configuration",
+        json={
+            "token_endpoint": token_url,
+            "authorization_endpoint": f"{authority}/oauth2/v2.0/authorize",
+            "issuer": f"{authority}/v2.0",
+        },
+    )
+    token_route: Final = requests_mock.post(
+        token_url, json={"access_token": "sp-token", "expires_in": 3600, "token_type": "Bearer"}
+    )
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com", path="/openai/v1/chat/completions").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+
+    litellm.completion(
+        model=f"{provider}/gpt-4.1-mini",
+        api_base=f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        tenant_id=tenant_id,
+        client_id=f"{provider}-{ambient_env}",
+        client_secret="secret",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get("Authorization"), sent.get("api-key")) == ("Bearer sp-token", None)
+    assert token_route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "api_version", "expected_api_key", "expected_authorization"),
+    (
+        ("azure", "2025-01-01-preview", "deployment-key", "Bearer deployment-key"),
+        ("azure", None, None, "Bearer deployment-key"),
+        ("azure_ai", None, "deployment-key", None),
+    ),
+)
+def test_azure_chat_uses_deployment_api_key_before_explicit_entra_token(
+    respx_mock: respx.MockRouter,
+    provider: str,
+    api_version: str | None,
+    expected_api_key: str | None,
+    expected_authorization: str | None,
+) -> None:
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    litellm.completion(
+        model=f"{provider}/gpt-4.1-mini",
+        api_base=FOUNDRY_RESOURCE_BASE if api_version else f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        api_version=api_version,
+        api_key="deployment-key",
+        azure_ad_token="deployment-token",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get("Authorization"), sent.get("api-key")) == (expected_authorization, expected_api_key)
+
+
+def test_azure_chat_consumes_extra_body_token_without_changing_the_callers_body(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    extra_body: Final = {"azure_ad_token": "request-token", "metadata": {"purpose": "test"}}
+    litellm.completion(
+        model="azure/gpt-4.1-mini",
+        api_base=f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        api_key="deployment-key",
+        extra_body=extra_body,
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer deployment-key"
+    assert "azure_ad_token" not in json.loads(request.content)
+    assert json.loads(request.content)["metadata"] == {"purpose": "test"}
+    assert extra_body == {"azure_ad_token": "request-token", "metadata": {"purpose": "test"}}
+
+
+@pytest.mark.parametrize(
+    ("provider", "ambient_env", "expected_api_key", "expected_authorization"),
+    (
+        ("azure", "AZURE_API_KEY", None, "Bearer ambient-key"),
+        ("azure_ai", "AZURE_AI_API_KEY", "ambient-key", None),
+    ),
+)
+def test_azure_chat_keeps_process_key_for_key_only_deployments(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    ambient_env: str,
+    expected_api_key: str | None,
+    expected_authorization: str | None,
+) -> None:
+    monkeypatch.setenv(ambient_env, "ambient-key")
+    route: Final = respx_mock.post(host="example-resource.services.ai.azure.com", path="/openai/v1/chat/completions").mock(
+        return_value=Response(200, json=CHAT_COMPLETION_PAYLOAD)
+    )
+    litellm.completion(
+        model=f"{provider}/gpt-4.1-mini",
+        api_base=f"{FOUNDRY_RESOURCE_BASE}/openai/v1",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+    )
+    sent: Final = route.calls.last.request.headers
+    assert (sent.get("Authorization"), sent.get("api-key")) == (expected_authorization, expected_api_key)
 
 
 @pytest.mark.respx(assert_all_called=True)
