@@ -79,12 +79,14 @@ export function AgentMark({ agent }: { agent: Pick<AgentRow, "id" | "label" | "l
 function AgentItem({
   agent,
   rank,
+  metric,
   share,
   color,
   onOpen,
 }: {
   agent: AgentRow;
   rank: number;
+  metric: UsageMetric;
   share: number;
   color: string | undefined;
   onOpen?: (agent: AgentRow) => void;
@@ -118,7 +120,9 @@ function AgentItem({
       </span>
       <span className="text-right">
         <span className="block text-sm tabular-nums text-foreground">
-          {t("usage.topAgents.tokens", { tokens: formatCompact(agent.tokens) })}
+          {metric === "requests"
+            ? t("usage.topAgents.requests", { count: agent.requests, requests: formatCompact(agent.requests) })
+            : t("usage.topAgents.tokens", { tokens: formatCompact(agent.tokens) })}
         </span>
         <span className="block text-xs tabular-nums text-muted-foreground">
           {formatCompactUsd(agent.spend)} · {share.toFixed(1)}%
@@ -158,8 +162,7 @@ function TopAgentsBody({ loading, empty, children }: { loading: boolean; empty: 
 
 /**
  * The agents and clients driving traffic, read from the proxy's `User-Agent:` tags: a daily stacked
- * chart (like Top models) over a ranked list. Named agents lead the list; SDKs and scripts follow,
- * so agents are not buried under raw HTTP clients that can outspend them. Each row opens User Agent
+ * chart (like Top models) over a list ranked by the selected metric. Each row opens User Agent
  * Activity filtered to that agent's tags.
  */
 export default function TopAgents({
@@ -180,14 +183,7 @@ export default function TopAgents({
   const { t, i18n } = useTranslation();
   const [metric, setMetric] = useState<UsageMetric>("tokens");
   const allAgents = useMemo(() => topAgents(rows ?? [], metric), [rows, metric]);
-  const agents = useMemo(
-    () =>
-      [
-        ...allAgents.filter((agent) => agent.kind === "agent"),
-        ...allAgents.filter((agent) => agent.kind === "sdk"),
-      ].slice(0, ROWS),
-    [allAgents],
-  );
+  const agents = allAgents.slice(0, ROWS);
   const otherLabel = t("usage.overview.otherSeries");
   const series = useMemo(
     () => seriesBy(agentDailyData(daily), "models", metric, { top: CHART_SERIES, otherLabel, language: i18n.language }),
@@ -246,6 +242,7 @@ export default function TopAgents({
                   key={agent.id}
                   agent={agent}
                   rank={columnIndex * half + index + 1}
+                  metric={metric}
                   share={totalShare > 0 ? (agent[metric] / totalShare) * 100 : 0}
                   color={colorOf(agent.label)}
                   onOpen={onOpenAgent}

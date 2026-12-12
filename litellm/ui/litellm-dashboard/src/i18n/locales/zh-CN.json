@@ -16487,6 +16487,7 @@
       },
       "viewActivity": "查看活动",
       "tokens": "{{tokens}} Token",
+      "requests_other": "{{requests}} 个请求",
       "viewAgentUsage": "查看 {{agent}} 的用量",
       "empty": "此时间范围内没有智能体流量",
       "subtitleLowCoverage": "按智能体统计的每日用量。{{percent}}% 的 Token 附带了用户代理，其余无法归属",

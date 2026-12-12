@@ -84,4 +84,24 @@ describe("TopAgents row navigation", () => {
       expect.stringMatching(/Claude Code.*33\.3%/),
     ]);
   });
+
+  it("should rank an unrecognized client by the selected metric instead of below every named agent", async () => {
+    const user = userEvent.setup();
+    const harness = { ...row("User-Agent: deepseek-harness/1.0", 9000), total_requests: 3 };
+    render(<TopAgents rows={[...rows, harness]} daily={[]} loading={false} totalTokens={9600} onOpenAgent={vi.fn()} />);
+    const listed = () => screen.getAllByRole("listitem").map((item) => item.textContent);
+
+    expect(listed()).toEqual([
+      expect.stringMatching(/^1\..*deepseek-harness.*9K tokens/),
+      expect.stringMatching(/^2\..*Claude Desktop/),
+      expect.stringMatching(/^3\..*Claude Code/),
+    ]);
+
+    await user.click(screen.getByRole("radio", { name: "Requests" }));
+    expect(listed()).toEqual([
+      expect.stringMatching(/^1\..*deepseek-harness.*3 requests.*60\.0%/),
+      expect.stringMatching(/^2\..*Claude Desktop.*1 request\$.*20\.0%/),
+      expect.stringMatching(/^3\..*Claude Code.*1 request\$.*20\.0%/),
+    ]);
+  });
 });

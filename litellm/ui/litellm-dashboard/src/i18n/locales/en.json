@@ -16867,6 +16867,8 @@
       },
       "viewActivity": "View activity",
       "tokens": "{{tokens}} tokens",
+      "requests_one": "{{requests}} request",
+      "requests_other": "{{requests}} requests",
       "viewAgentUsage": "View {{agent}} usage",
       "empty": "No agent traffic in this range",
       "subtitleLowCoverage": "Daily usage by agent. {{percent}}% of tokens came with a User-Agent; the rest is unattributed",
