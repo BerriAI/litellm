@@ -259,8 +259,8 @@ def _classify_openai_block(block: Mapping[str, object]) -> _Classified:
 def _classify_invoke_block(block: Mapping[str, object]) -> _Classified:
     if block.get("type") != "search_result":
         return _classify_anthropic_block(block)
-    parts = (block.get("source"), block.get("title"), *(part.get("text") for part in _mappings(block.get("content"))))
-    text = "\n".join(part for part in parts if isinstance(part, str) and part)
+    parts: Final = (block.get("source"), block.get("title"), *(part.get("text") for part in _mappings(block.get("content"))))
+    text: Final = "\n".join(part for part in parts if isinstance(part, str) and part)
     return _DocumentText(text) if text else None
 
 

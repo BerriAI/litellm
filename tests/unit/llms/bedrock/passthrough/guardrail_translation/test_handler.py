@@ -4098,12 +4098,24 @@ async def test_bedrock_translates_the_question_and_preserves_the_scanned_attachm
     body = {"anthropic_version": "bedrock-2023-05-31", "messages": messages}
     data = {"endpoint": f"model/claude/{action}", "custom_llm_provider": "bedrock", "data": body}
     original = copy.deepcopy(body)
-    guardrail = BedrockGuardrail(
-        guardrail_name="pdf", guardrailIdentifier="test", guardrailVersion="1", skip_unscannable_attachments=True
-    )
-    with patch.object(guardrail, "apply_guardrail", new_callable=AsyncMock, return_value={"texts": [question]}) as scan:
-        result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+    scanned = []
 
-    scan.assert_awaited_once()
-    assert scan.await_args.kwargs["inputs"]["texts"] == [question]
+    def record(request: httpx.Request) -> httpx.Response:
+        scanned.extend(item["text"]["text"] for item in json.loads(request.content)["content"])
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+
+    guardrail = BedrockGuardrail(
+        guardrail_name="pdf",
+        guardrailIdentifier="test",
+        guardrailVersion="1",
+        skip_unscannable_attachments=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(record)),
+    )
+    await guardrail.async_scan_request_attachments(data=data, call_type="allm_passthrough_route")
+    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    assert scanned == ["catalog\nWeather\nCalm", question]
     assert result["data"] == original
