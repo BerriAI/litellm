@@ -74,6 +74,7 @@ import {
   type GatewayActivity,
 } from "./gatewayActivity";
 import ErrorsTab from "./errors/ErrorsTab";
+import { TpmAllocationTab } from "./tpm-allocation/TpmAllocationTab";
 import type { RequestErrorActivity } from "./errors/errorsData";
 import EndpointUsage from "./EndpointUsage/EndpointUsage";
 import EntityUsage, { EntityList } from "./EntityUsage/EntityUsage";
@@ -591,6 +592,11 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         </ControlPlaneActionTooltip>
                       )}
                       {isAdmin && (
+                        <TabsTrigger value="tpm-allocation" className="flex-none px-3">
+                          {t("usage.pageView.tabs.tpmAllocation")}
+                        </TabsTrigger>
+                      )}
+                      {isAdmin && (
                         <TabsTrigger value="reconciliation" className="flex-none px-3">
                           {t("usage.pageView.tabs.providerCostReconciliation")}
                         </TabsTrigger>
@@ -822,6 +828,14 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         loading={requestErrorActivity === null && !requestErrorsFailed}
                         failed={requestErrorsFailed}
                         userScoped={effectiveUserId !== null}
+                      />
+                    </TabsContent>
+                  )}
+                  {isAdmin && (
+                    <TabsContent value="tpm-allocation">
+                      <TpmAllocationTab
+                        startDate={startTime ? startTime.toISOString().slice(0, 10) : undefined}
+                        endDate={endTime ? endTime.toISOString().slice(0, 10) : undefined}
                       />
                     </TabsContent>
                   )}
