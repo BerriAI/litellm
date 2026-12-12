@@ -1,5 +1,7 @@
 import anthropicLogo from "../../../../../../../public/assets/logos/anthropic.svg";
 import claudeLogo from "../../../../../../../public/assets/logos/claude.svg";
+import codebuddyLogo from "../../../../../../../public/assets/logos/codebuddy.svg";
+import workbuddyLogo from "../../../../../../../public/assets/logos/workbuddy.svg";
 import cursorLogo from "../../../../../../../public/assets/logos/cursor.svg";
 import copilotLogo from "../../../../../../../public/assets/logos/github_copilot.svg";
 import githubLogo from "../../../../../../../public/assets/logos/github.svg";
@@ -85,6 +87,30 @@ const FAMILIES: readonly AgentFamily[] = [
     kind: "agent",
     logo: claudeLogo.src,
     match: /^claude-cli\b/i,
+  },
+  {
+    id: "codebuddy-code",
+    label: "CodeBuddy CLI",
+    description: "usage.agentCatalog.descriptions.codebuddyCode",
+    kind: "agent",
+    logo: codebuddyLogo.src,
+    match: /^(?:cli\b.*codebuddy(?:[/_\s-]|$)|codebuddy(?:[/_\s-]|$).*\bcli\b)/i,
+  },
+  {
+    id: "codebuddy-ide",
+    label: "CodeBuddy IDE",
+    description: "usage.agentCatalog.descriptions.codebuddyIde",
+    kind: "agent",
+    logo: codebuddyLogo.src,
+    match: /^(?:codebuddy[-_ ]?ide\b|codebuddy(?:[/_\s-]|$))/i,
+  },
+  {
+    id: "workbuddy",
+    label: "WorkBuddy",
+    description: "usage.agentCatalog.descriptions.workbuddy",
+    kind: "agent",
+    logo: workbuddyLogo.src,
+    match: /^workbuddy\b|^cli\b.*workbuddy(?:[/_\s-]|$)/i,
   },
   {
     id: "codex",
@@ -276,8 +302,11 @@ const contributingRows = (product: string, rows: readonly TagSummaryRow[]): read
   return bare ? [bare] : rows;
 };
 
-const agentFor = (product: string, rows: readonly TagSummaryRow[]): AgentRow => {
-  const family = familyFor(product);
+const agentFor = (
+  product: string,
+  rows: readonly TagSummaryRow[],
+  family: AgentFamily | null = familyFor(product),
+): AgentRow => {
   return {
     id: family?.id ?? `ua:${product.toLowerCase()}`,
     label: family?.label ?? product,
@@ -302,14 +331,20 @@ const mergeAgents = (a: AgentRow, b: AgentRow): AgentRow => ({
   tags: a.tags.length && b.tags.length ? [...a.tags, ...b.tags] : [],
 });
 
+const rawUserAgent = (tag: string): string => tag.trim().replace(USER_AGENT_PREFIX, "");
+
+/** A rollup stands for its versions, so split only when a version names a different family than the rollup does. */
 const agentsForProduct = (product: string, rows: readonly TagSummaryRow[]): AgentRow[] => {
-  if (product.toLowerCase() !== "claude-cli") return [agentFor(product, contributingRows(product, rows))];
   const bare = rows.find((row) => isBareTag(row, product));
   const versions = rows.filter((row) => !isBareTag(row, product));
-  const versionAgents = versions.map((row) => agentFor(row.tag.trim().replace(USER_AGENT_PREFIX, ""), [row]));
+  const productFamily = familyFor(product);
+  const versionFamilies = versions.map((row) => familyFor(rawUserAgent(row.tag)));
+  if (!versionFamilies.some((family) => family?.id !== productFamily?.id)) {
+    return [agentFor(product, contributingRows(product, rows))];
+  }
+  const versionAgents = versions.map((row, index) => agentFor(product, [row], versionFamilies[index] ?? productFamily));
   if (!bare) return versionAgents;
   const rollup = agentFor(product, [bare]);
-  if (!versions.length) return [rollup];
   const emptyTotals = { spend: 0, tokens: 0, requests: 0, users: 0 };
   const totals = versionAgents.reduce(
     (sum, agent) => ({
