@@ -49,7 +49,7 @@ from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
 from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
-from litellm.caching.caching import DualCache
+from litellm.caching.caching import Cache, DualCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -70,6 +70,7 @@ from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.host import V2Outcome, get_dispatcher
 from litellm.integrations.custom_logger_v2.offpath import InProcessSink
 from litellm.integrations.custom_logger_v2.selection import RequestSelection, Selection
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
@@ -99,6 +100,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3_native import ParallelReque
 from litellm.proxy.mcp_server.operations import fire_mcp_tool_call_failure_logging
 from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.utils import InternalUsageCache
+from litellm.types.caching import LiteLLMCacheType
 from litellm.types.integrations.custom_logger_v2 import LoggedKeyIdentity as V2LoggedKeyIdentity
 from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2MetadataKind
 from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
@@ -5176,6 +5178,361 @@ async def test_a_logging_only_guardrail_that_does_not_mask_keeps_vllm_prompt_fie
     assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is asked
     assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is asked
     assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+async def _log_a_vllm_cache_hit(
+    monkeypatch: pytest.MonkeyPatch,
+    cache: Cache,
+    prompts: tuple[str, str],
+    request_params: Mapping[str, object],
+    prompt_managers: tuple[CustomLogger, ...] = (),
+    hit_params: Mapping[str, object] | None = None,
+) -> tuple[str, ModelResponse]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self,
+            kwargs: Mapping[str, object],
+            response_obj: object,
+            start_time: datetime.datetime,
+            end_time: datetime.datetime,
+        ) -> None:
+            logged.append(kwargs)
+
+    class PhoneMaskingGuardrail(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            masks: Final = _VLLM_PHONE in json.dumps(kwargs.get("messages"), default=str)
+            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else kwargs), result
+
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            *prompt_managers,
+            PhoneMaskingGuardrail(guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+
+    async def logged_at_least(count: int) -> None:
+        while len(logged) < count:
+            await asyncio.sleep(0.01)
+
+    async def call(prompt: str, logged_after: int, params: Mapping[str, object]) -> ModelResponse:
+        response: Final = await litellm.acompletion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B",
+            messages=[{"role": "user", "content": prompt}],
+            mock_response=ModelResponse(
+                choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}],
+                prompt_token_ids=[151644, 872],
+                prompt_text=f"<|im_start|>user\n{prompt}",
+            ),
+            caching=True,
+            extra_body={"return_token_ids": True},
+            **params,
+        )
+        await asyncio.wait_for(logged_at_least(logged_after), timeout=10.0)
+        assert isinstance(response, ModelResponse)
+        return response
+
+    await call(prompts[0], 1, request_params)
+    client_hit: Final = await call(prompts[1], 2, request_params if hit_params is None else hit_params)
+
+    assert [kwargs.get("cache_hit") for kwargs in logged] == [None, True]
+    standard_logging_object: Final = logged[1]["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    return json.dumps(standard_logging_object["response"], default=str), client_hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [f"My phone is {_VLLM_PHONE}", "Name one primary color"])
+@pytest.mark.parametrize(
+    "request_params",
+    [lambda: {}, lambda: {"litellm_params": {}}],
+    ids=["no-litellm-params", "caller-litellm-params"],
+)
+async def test_an_exact_cache_hit_keeps_vllm_prompt_fields_only_when_the_logging_only_guardrail_masks_nothing(
+    monkeypatch: pytest.MonkeyPatch, prompt: str, request_params: Callable[[], Mapping[str, object]]
+) -> None:
+    logged_hit, client_hit = await _log_a_vllm_cache_hit(
+        monkeypatch, Cache(type=LiteLLMCacheType.LOCAL), (prompt, prompt), request_params()
+    )
+
+    masked: Final = _VLLM_PHONE in prompt
+    assert ("prompt_token_ids" in logged_hit) is not masked
+    assert _VLLM_PHONE not in logged_hit
+    assert getattr(client_hit, "prompt_token_ids") == [151644, 872]
+
+
+def test_a_sync_streamed_exact_cache_hit_keeps_vllm_prompt_fields_when_the_logging_only_guardrail_masks_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    def sse(choice: Mapping[str, object], **top_level: object) -> str:
+        return "data: " + json.dumps(
+            {"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "m", "choices": [choice], **top_level}
+        )
+
+    vllm_stream: Final = "\n\n".join(
+        (
+            sse(
+                {"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None},
+                prompt_token_ids=[151644, 872],
+            ),
+            sse({"index": 0, "delta": {"content": "ok"}, "finish_reason": None}),
+            sse({"index": 0, "delta": {"content": ""}, "finish_reason": "stop"}),
+            "data: [DONE]",
+        )
+    ).encode()
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(
+            self,
+            kwargs: Mapping[str, object],
+            response_obj: object,
+            start_time: datetime.datetime,
+            end_time: datetime.datetime,
+        ) -> None:
+            logged.append(kwargs)
+
+    class InertGuardrail(CustomGuardrail):
+        def logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            return kwargs, result
+
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            InertGuardrail(guardrail_name="inert", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=httpx.ByteStream(vllm_stream)))
+        )
+    )
+
+    for logged_after in (1, 2):
+        for _ in litellm.completion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B",
+            messages=[{"role": "user", "content": "Name one primary color"}],
+            api_base="http://vllm.test/v1",
+            stream=True,
+            caching=True,
+            extra_body={"return_token_ids": True},
+            client=client,
+        ):
+            pass
+        deadline: Final = time.monotonic() + 10.0
+        while len(logged) < logged_after and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    assert [kwargs.get("cache_hit") is True for kwargs in logged] == [False, True]
+    standard_logging_object: Final = logged[1]["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    assert "prompt_token_ids" in json.dumps(standard_logging_object["response"], default=str)
+
+
+class _PhoneTemplate(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: object = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        filled: Final[AllMessageValues] = {
+            "role": "user",
+            "content": f"My phone is {(prompt_variables or {})['phone']}",
+        }
+        return model, [filled, *messages], non_default_params
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: object = None,
+        prompt_spec: object = None,
+        tools: object = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return self.get_chat_completion_prompt(
+            model, messages, non_default_params, prompt_id, prompt_variables, dynamic_callback_params
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_drops_vllm_prompt_fields_when_a_prompt_template_fills_in_the_prompt_after_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_hit, _ = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        ("Thanks.", "Thanks."),
+        {"prompt_id": "phone-note", "prompt_variables": {"phone": _VLLM_PHONE}},
+        (_PhoneTemplate(),),
+    )
+
+    assert "prompt_token_ids" not in logged_hit
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_keeps_vllm_prompt_fields_when_the_prompt_template_was_filled_in_before_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED
+
+    logged_hit, _ = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        ("Thanks.", "Thanks."),
+        {"prompt_id": "phone-note", "prompt_variables": {"phone": _VLLM_PHONE}, **PROMPT_MANAGEMENT_APPLIED},
+        (_PhoneTemplate(),),
+    )
+
+    assert "prompt_token_ids" in logged_hit
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_with_unreadable_tools_drops_vllm_prompt_fields_when_a_prompt_template_may_fill_in_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_hit, _ = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        ("Thanks.", "Thanks."),
+        {"prompt_id": "phone-note", "prompt_variables": {"phone": _VLLM_PHONE}, "tools": ["get_weather"]},
+        (_PhoneTemplate(),),
+    )
+
+    assert "prompt_token_ids" not in logged_hit
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_drops_vllm_prompt_fields_when_a_system_prompt_is_added_after_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_hit, _ = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        ("Thanks.", "Thanks."),
+        {"litellm_system_prompt": f"My phone is {_VLLM_PHONE}"},
+    )
+
+    assert "prompt_token_ids" not in logged_hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer_params",
+    [
+        {"prompt_id": "phone-note", "prompt_variables": {"phone": _VLLM_PHONE}},
+        {"litellm_system_prompt": f"My phone is {_VLLM_PHONE}"},
+    ],
+    ids=["prompt-template", "system-prompt"],
+)
+async def test_a_plain_cache_hit_drops_vllm_prompt_fields_stored_by_a_request_whose_prompt_was_filled_in_after_the_cache(
+    monkeypatch: pytest.MonkeyPatch, writer_params: Mapping[str, object]
+) -> None:
+    logged_hit, client_hit = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        ("Thanks.", "Thanks."),
+        writer_params,
+        (_PhoneTemplate(),),
+        hit_params={},
+    )
+
+    assert getattr(client_hit, "prompt_token_ids") == [151644, 872]
+    assert "prompt_token_ids" not in logged_hit
+
+
+def _cache_keyed_by_a_custom_function() -> tuple[Cache, Mapping[str, object]]:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.get_cache_key = lambda **_: "shared"
+    return cache, {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keyed_cache",
+    [
+        lambda: (Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": "shared"}),
+        lambda: (Cache(type=LiteLLMCacheType.LOCAL), {"litellm_params": {"preset_cache_key": "shared"}}),
+        lambda: (Cache(type=LiteLLMCacheType.LOCAL), {"litellm_params": {}}),
+        _cache_keyed_by_a_custom_function,
+    ],
+    ids=["caller-cache-key", "caller-preset-cache-key", "reused-litellm-params", "custom-get-cache-key"],
+)
+async def test_a_cache_hit_under_a_key_not_hashed_from_the_prompt_drops_another_prompts_vllm_prompt_fields(
+    monkeypatch: pytest.MonkeyPatch, keyed_cache: Callable[[], tuple[Cache, Mapping[str, object]]]
+) -> None:
+    cache, request_params = keyed_cache()
+
+    logged_hit, client_hit = await _log_a_vllm_cache_hit(
+        monkeypatch, cache, (f"My phone is {_VLLM_PHONE}", "Name one primary color"), request_params
+    )
+
+    assert _VLLM_PHONE in str(getattr(client_hit, "prompt_text"))
+    assert _VLLM_PHONE not in logged_hit
+    assert "prompt_token_ids" not in logged_hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writer_params",
+    [lambda key: {"cache_key": key}, lambda key: {"litellm_params": {"preset_cache_key": key}}],
+    ids=["caller-cache-key", "caller-preset-cache-key"],
+)
+async def test_a_plain_cache_hit_drops_vllm_prompt_fields_another_prompt_stored_under_its_hashed_key(
+    monkeypatch: pytest.MonkeyPatch, writer_params: Callable[[str], Mapping[str, object]]
+) -> None:
+    reader_prompt: Final = "Name one primary color"
+    reader_key: Final = Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(
+        model="hosted_vllm/Qwen/Qwen3-0.6B",
+        messages=[{"role": "user", "content": reader_prompt}],
+        extra_body={"return_token_ids": True},
+    )
+
+    logged_hit, _ = await _log_a_vllm_cache_hit(
+        monkeypatch,
+        Cache(type=LiteLLMCacheType.LOCAL),
+        (f"My phone is {_VLLM_PHONE}", reader_prompt),
+        writer_params(reader_key),
+        hit_params={},
+    )
+
+    assert _VLLM_PHONE not in logged_hit
+    assert "prompt_token_ids" not in logged_hit
 
 
 @pytest.mark.asyncio
@@ -12390,6 +12747,15 @@ def test_set_cost_breakdown_stores_vertex_location():
         cost_for_built_in_tools_cost_usd_dollar=0.0,
     )
     assert no_location.cost_breakdown.get("vertex_location") is None
+
+
+def test_prompt_hooks_run_without_a_prompt_id_only_for_a_model_behind_the_agent_routing_prefix(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "vector_store_registry", None)
+
+    assert logging_obj.should_run_prompt_management_hooks(non_default_params={"model": "litellm_agent/openai/gpt"})
+    assert not logging_obj.should_run_prompt_management_hooks(non_default_params={"model": "openai/gpt"})
 
 
 def test_prompt_hooks_skip_prompt_managers_when_no_prompt_id(logging_obj, tmp_path, monkeypatch):
