@@ -285,11 +285,11 @@ def _encrypted_content_affinity_checks(callbacks: list[object] | None) -> list[E
 
 @pytest.mark.parametrize("synced_checks", [[], ["responses_api_deployment_check"]])
 def test_update_settings_reuses_the_per_group_encrypted_content_affinity_check_across_syncs(synced_checks: list[str]):
-    router = litellm.Router(
+    router: Final = litellm.Router(
         model_list=[
             {
                 "model_name": "test-model",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-fake", "api_base": "http://localhost:9999"},
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>", "api_base": "http://localhost:9999"},
             }
         ],
         optional_pre_call_checks=synced_checks,
