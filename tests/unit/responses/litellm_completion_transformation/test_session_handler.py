@@ -1381,6 +1381,7 @@ class _SqliteBackedPrismaDB:
             'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
             [(*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows],
         )
+        self.reads: list[tuple[object, ...]] = []
 
     async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
         sqlite_query: Final = (
@@ -1389,7 +1390,9 @@ class _SqliteBackedPrismaDB:
             .replace("IS NOT DISTINCT FROM", "IS")
         )
         sqlite_args: Final = tuple(json.dumps(arg) if isinstance(arg, list) else arg for arg in args)
-        return [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        rows: Final = [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        self.reads.append(tuple(row["request_id"] for row in rows))
+        return rows
 
 
 @pytest.mark.asyncio
@@ -1515,6 +1518,176 @@ async def test_the_replayed_turns_become_the_next_turns_path_to_the_root():
         )
 
     assert session["previous_response_ids"] == ("root", "b2")
+
+
+async def _path_stored_by_a_turn_whose_lookup_missed(
+    previous_response_id: str, client_response_ids: tuple[str, ...] = ()
+) -> Mapping[str, object]:
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB([])
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            previous_response_id, client_response_ids=client_response_ids
+        )
+    assert session["messages"] == []
+    return _stored_path(*session["previous_response_ids"])
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_of_turns_whose_lookups_missed_still_replay_every_ancestor_and_no_other_branch(
+    instant_session_lookup_retries: None,
+):
+    """Each miss turn was sent before the turn it continues was logged, the first naming it by its client's id."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
+            ("logged", "key", "first-session", "2026-01-01T00:00:02", "", ""),
+            ("missed-once", "key", "second-session", "2026-01-01T00:00:03", "", ""),
+            ("missed-twice", "key", "third-session", "2026-01-01T00:00:04", "", ""),
+            ("other-branch", "key", "third-session", "2026-01-01T00:00:05", "", ""),
+        ],
+        metadata={
+            "root": _stored_path(),
+            "logged": _stored_path("root"),
+            "missed-once": await _path_stored_by_a_turn_whose_lookup_missed("logged-as-routed", ("logged",)),
+            "missed-twice": await _path_stored_by_a_turn_whose_lookup_missed("missed-once"),
+            "other-branch": _stored_path("missed-twice"),
+        },
+    )
+
+    assert await _history_request_ids(sqlite_db, "missed-twice") == ["root", "logged", "missed-once", "missed-twice"]
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_of_missed_lookups_reads_each_turn_once_after_retention_deleted_the_root(
+    instant_session_lookup_retries: None,
+):
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("kept", "key", "session", "2026-01-01T00:00:02", "", ""),
+            ("missed-1", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ("missed-2", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ("missed-3", "key", "session", "2026-01-01T00:00:05", "", ""),
+        ],
+        metadata={
+            "kept": _stored_path("deleted-root"),
+            "missed-1": await _path_stored_by_a_turn_whose_lookup_missed("kept"),
+            "missed-2": await _path_stored_by_a_turn_whose_lookup_missed("missed-1"),
+            "missed-3": await _path_stored_by_a_turn_whose_lookup_missed("missed-2"),
+        },
+    )
+
+    replayed: Final = await _history_request_ids(sqlite_db, "missed-3")
+
+    assert replayed == ["kept", "missed-1", "missed-2", "missed-3"]
+    assert len(sqlite_db.reads) <= len(replayed) + 1
+    assert sum(map(len, sqlite_db.reads)) <= len(replayed) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "metadata", "previous_response_id", "replayed"),
+    [
+        pytest.param(
+            [
+                ("root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("other-branch", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {"root": _stored_path(), "child": _stored_path("never-logged"), "other-branch": _stored_path("root")},
+            "child",
+            ["child"],
+            id="the turn a missed lookup continued was never logged",
+        ),
+        pytest.param(
+            [
+                ("other-chat", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("blue", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("red", "key", "session", "2026-01-01T00:00:04", "", ""),
+                ("red-2", "key", "session", "2026-01-01T00:00:05", "", ""),
+            ],
+            {
+                "other-chat": _stored_path(),
+                "blue": _stored_path("deleted-root"),
+                "red": _stored_path("deleted-root"),
+                "red-2": _stored_path("deleted-root", "red"),
+            },
+            "red-2",
+            ["red", "red-2"],
+            id="retention deleted the first turn of a forked chat",
+        ),
+        pytest.param(
+            [
+                ("old-1", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("old-2", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:03", "", ""),
+            ],
+            {"child": _stored_path("old-2")},
+            "child",
+            ["old-1", "old-2", "child"],
+            id="the turn a missed lookup continued was logged before paths existed",
+        ),
+        pytest.param(
+            [
+                ("old-1", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("old-2", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("old-other-branch", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {"child": _stored_path("old-2")},
+            "child",
+            ["old-1", "old-2", "child"],
+            id="a turn logged before paths existed and its later sibling",
+        ),
+        pytest.param(
+            [
+                ("earlier-root", "key", "session", "2026-01-01T00:00:01", "", ""),
+                ("earlier-reply", "key", "session", "2026-01-01T00:00:02", "", ""),
+                ("root", "key", "session", "2026-01-01T00:00:03", "", ""),
+                ("child", "key", "session", "2026-01-01T00:00:04", "", ""),
+            ],
+            {
+                "earlier-root": _stored_path(),
+                "earlier-reply": _stored_path("earlier-root"),
+                "root": _stored_path(),
+                "child": _stored_path("root"),
+            },
+            "child",
+            ["root", "child"],
+            id="a new conversation reusing the session",
+        ),
+    ],
+)
+async def test_a_gap_in_a_stored_path_reads_the_session_only_before_a_turn_logged_before_paths_existed(
+    rows: list[tuple[str, str, str, str, str | None, str | None]],
+    metadata: Mapping[str, Mapping[str, object]],
+    previous_response_id: str,
+    replayed: list[str],
+):
+    """The session is the only record of the turns before one logged before paths existed, and anywhere else it would
+    bring in other branches and chats."""
+    assert await _history_request_ids(_SqliteBackedPrismaDB(rows, metadata), previous_response_id) == replayed
+
+
+@pytest.mark.asyncio
+async def test_a_turn_continued_along_a_stored_path_takes_the_session_of_the_turn_it_continues():
+    """The root of the path may belong to another session, and a follow-up without its own stays in its parent's."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
+            ("child", "key", "second-session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"root": _stored_path(), "child": _stored_path("root")},
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "child"
+        )
+
+    assert session["previous_response_ids"] == ("root", "child")
+    assert session["litellm_session_id"] == "second-session"
 
 
 @pytest.mark.asyncio
