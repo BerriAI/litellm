@@ -181,10 +181,14 @@ func buildProjectData(d *schema.ResourceData) map[string]interface{} {
 
 	for _, key := range []string{"project_alias", "description", "models", "metadata", "tags",
 		"max_budget", "soft_budget", "budget_duration", "budget_id", "tpm_limit", "rpm_limit",
-		"max_parallel_requests", "model_max_budget", "model_rpm_limit", "model_tpm_limit", "blocked"} {
+		"max_parallel_requests", "model_max_budget", "model_rpm_limit", "model_tpm_limit"} {
 		if v, ok := d.GetOk(key); ok {
 			projectData[key] = v
 		}
+	}
+
+	if blocked, ok := configuredBool(d, "blocked"); ok {
+		projectData["blocked"] = blocked
 	}
 
 	return projectData
