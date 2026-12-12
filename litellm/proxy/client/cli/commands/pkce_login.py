@@ -17,13 +17,14 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 import requests
 from filelock import Timeout
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
 from litellm.litellm_core_utils.cli_token_utils import CLI_TOKEN_FRESHNESS_BUFFER_SECONDS, cli_token_lock
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
@@ -47,6 +48,7 @@ class CliAuthContract(LiteLLMBaseModel):
     registration_endpoint: str
     revocation_endpoint: str
     resource: str
+    inference_resource: str | None = None
     code_challenge_methods_supported: tuple[str, ...]
 
 
@@ -69,6 +71,11 @@ class _TokenResponse(LiteLLMBaseModel):
 @dataclass(frozen=True, slots=True)
 class PkceFailure:
     reason: str
+    oauth_error: str | None = None
+
+
+class RefreshGrantRejected(Exception):
+    """The gateway rejected the refresh grant and no unexpired access key remains."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,12 +241,12 @@ def _origin(url: str) -> str | None:
     """``scheme://host:port`` with the default port made explicit, so the same server spelled
     two ways (``https://llm.example.com`` and ``https://LLM.example.com:443/``) compares equal
     and two different servers never do."""
-    parsed: Final = urlparse(url)
     try:
+        parsed: Final = urlparse(url)
         port: Final = parsed.port
     except ValueError:
         return None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0:
         return None
     host: Final = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     return f"{parsed.scheme}://{host}:{port or (443 if parsed.scheme == 'https' else 80)}"
@@ -250,6 +257,40 @@ def _canonical_url(url: str) -> str | None:
     identity check, so a document can only ever be accepted for the proxy it was fetched from."""
     origin: Final = _origin(url)
     return None if origin is None else f"{origin}{urlparse(url).path.rstrip('/')}"
+
+
+def gateway_url_identity(url: object) -> str | None:
+    if not isinstance(url, str) or any(character in url for character in ("?", "#", "\\")):
+        return None
+    if any(character.isspace() or ord(character) < 32 for character in url):
+        return None
+    origin: Final = _origin(url)
+    if origin is None:
+        return None
+    parsed: Final = urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    return f"{origin}{parsed.path.rstrip('/')}"
+
+
+def gateway_urls_match(actual: object, expected: str) -> bool:
+    identity: Final = gateway_url_identity(actual)
+    return identity is not None and identity == gateway_url_identity(expected)
+
+
+def _inference_login_contract(contract: CliAuthContract, base_url: str) -> CliAuthContract | PkceFailure:
+    base: Final = base_url.rstrip("/")
+    if not gateway_urls_match(contract.inference_resource, f"{base}{CLI_LOCAL_PROXY_RESOURCE_PATH}"):
+        return PkceFailure("the gateway has not enabled local proxy sign-in")
+    endpoints: Final = (
+        (contract.authorization_endpoint, "/authorize"),
+        (contract.registration_endpoint, "/register"),
+        (contract.token_endpoint, "/token"),
+        (contract.revocation_endpoint, "/revoke"),
+    )
+    if not all(not url.endswith("/") and gateway_urls_match(url, base + path) for url, path in endpoints):
+        return PkceFailure("the gateway advertised unexpected local proxy sign-in endpoints")
+    return contract.model_copy(update={"resource": contract.inference_resource})
 
 
 class _ClientRegistration(TypedDict):
@@ -385,7 +426,11 @@ def _token_request(
     if redirected is not None:
         return redirected
     if response.status_code != 200:
-        return PkceFailure(f"token request failed with {response.status_code}: {_error_detail(response)}")
+        error, detail = _oauth_error(response)
+        return PkceFailure(
+            f"token request failed with {response.status_code}: {detail}",
+            oauth_error=error if response.status_code == 400 else None,
+        )
     try:
         token: Final = _TokenResponse.model_validate(response.json())
     except (ValueError, ValidationError) as exc:
@@ -428,12 +473,18 @@ def revoke_credential(
 _ERROR_BODY: Final = TypeAdapter(Mapping[str, object])
 
 
-def _error_detail(response: requests.Response) -> str:
+def _oauth_error(response: requests.Response) -> tuple[str | None, str]:
     try:
         body: Final = _ERROR_BODY.validate_json(response.content)
     except ValidationError:
-        return response.text[:200]
-    return str(body.get("error_description") or body.get("error") or body.get("detail") or body)[:200]
+        return None, response.text[:200]
+    error: Final = body.get("error")
+    detail: Final = str(body.get("error_description") or error or body.get("detail") or body)[:200]
+    return error if isinstance(error, str) else None, detail
+
+
+def _error_detail(response: requests.Response) -> str:
+    return _oauth_error(response)[1]
 
 
 def run_pkce_login(
@@ -442,8 +493,13 @@ def run_pkce_login(
     open_browser: Callable[[str], object] = webbrowser.open,
     echo: Callable[[str], None] = print,
     timeout_seconds: float = LOGIN_TIMEOUT_SECONDS,
+    *,
+    inference_only: bool = False,
 ) -> PkceCredential | PkceFailure:
-    contract: Final = discover_cli_auth(base_url, http)
+    discovered: Final = discover_cli_auth(base_url, http)
+    if isinstance(discovered, PkceFailure):
+        return discovered
+    contract: Final = _inference_login_contract(discovered, base_url) if inference_only else discovered
     if isinstance(contract, PkceFailure):
         return contract
     state: Final = secrets.token_urlsafe(32)
@@ -513,7 +569,7 @@ def fresh_api_key(
         or checked_at < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS
         or _refresh_inputs(token_data) is None
     ):
-        return _fresh_api_key(token_data, save, http, reload=reload, now=lambda: checked_at, warn=warn)
+        return fresh_api_key_with_lock_held(token_data, save, http, reload=reload, now=lambda: checked_at, warn=warn)
     key: Final = token_data.get("key")
     try:
         lock: Final = cli_token_lock()
@@ -533,20 +589,23 @@ def fresh_api_key(
             return still_valid
         if not isinstance(current.get("expires_at"), (int, float)):
             return still_valid
-        return _fresh_api_key(current, save, http, reload=reload, now=now, warn=warn) or still_valid
+        renewed: Final = fresh_api_key_with_lock_held(current, save, http, reload=reload, now=now, warn=warn)
+        return renewed if renewed is not None else (still_valid if now() < expires_at else None)
     finally:
         lock.release()
 
 
-def _fresh_api_key(
+def fresh_api_key_with_lock_held(
     token_data: Mapping[str, object],
     save: Callable[[CliTokenData], None],
     http: Http,
     *,
     reload: Callable[[], Mapping[str, object] | None],
     now: Callable[[], float],
-    warn: Callable[[str], None],
+    warn: Callable[[str], None] = _ignore_warning,
+    raise_on_invalid_grant: bool = False,
 ) -> str | None:
+    """Read the current key and renew it if needed, with the caller holding its store's lock for renewal."""
     key: Final = token_data.get("key")
     if not isinstance(key, str) or not key:
         return None
@@ -555,16 +614,18 @@ def _fresh_api_key(
         return key
     if now() < expires_at - CLI_TOKEN_FRESHNESS_BUFFER_SECONDS:
         return key
-    still_valid: Final = key if now() < expires_at else None
     refresh_inputs: Final = _refresh_inputs(token_data)
     if refresh_inputs is None:
-        return still_valid
+        return key if now() < expires_at else None
     refreshed: Final = refresh_credential(*refresh_inputs, http=http, now=now)
     if isinstance(refreshed, PkceFailure):
         sibling_key: Final = _key_rotated_by_a_sibling(reload(), token_data, now())
         if sibling_key is None:
             warn(f"Could not renew the key: {refreshed.reason}")
-        return sibling_key or still_valid
+        usable_key: Final = sibling_key or (key if now() < expires_at else None)
+        if usable_key is None and raise_on_invalid_grant and refreshed.oauth_error == "invalid_grant":
+            raise RefreshGrantRejected
+        return usable_key
     base_url: Final = token_data.get("base_url")
     save(pkce_token_record(base_url if isinstance(base_url, str) else "", refreshed))
     return refreshed.access_token

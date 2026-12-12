@@ -15,7 +15,9 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 import pytest
+import time_machine
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -38,6 +40,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     JWT_BEARER_GRANT_TYPE,
     MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS,
     MAX_CLIENT_ID_LENGTH,
+    PROXY_INFERENCE_AUDIENCE,
     SUBJECT_TOKEN_TYPES,
     TOKEN_EXCHANGE_GRANT_TYPE,
     AssertionIdentity,
@@ -53,6 +56,8 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _GatewayAuthCode,
     _oauth_error,
     _open_sealed,
+    _refresh_claim_key,
+    _refresh_family_key,
     _seal,
     aggregate_authorize,
     aggregate_token,
@@ -66,6 +71,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     open_gateway_dcr_client,
     register_aggregate_client,
     require_dpop_proof,
+    require_unrevoked_refresh_family,
     revoke_refresh_token,
     supported_grant_types,
 )
@@ -79,6 +85,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
 from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     SESSION_ISSUER,
     SESSION_REFRESH_PREFIX,
+    SESSION_REFRESH_TTL_SECONDS,
     SessionPrincipal,
     mint_session_refresh_token,
     mint_session_token,
@@ -1805,6 +1812,7 @@ class _Minter:
         self.allowed_routes: Final[list[Sequence[str] | None]] = []
         self.server_held: Final[list[tuple[int | None, str | None]]] = []
         self.agents: Final[list[AgentStamp | None]] = []
+        self.refresh_families: Final[list[str | None]] = []
         self.result: Final = result
 
     async def __call__(
@@ -1815,11 +1823,13 @@ class _Minter:
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        refresh_family: str | None = None,
     ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
         self.server_held.append((expires_in, dpop_jkt))
         self.agents.append(agent)
+        self.refresh_families.append(refresh_family)
         if self.result is not None:
             return self.result
         return MintedProxyCredential(
@@ -2165,6 +2175,62 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
 
 
 MOYAI_CALLBACK = "https://moyai.example/auth/litellm/callback"
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_grants_and_revocation_require_shared_redis(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    cache, minter = DualCache(), _Minter()
+    consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    issued = await _redeem_native(_code_from(approved), client_id, minter, cache=cache, resource=resource)
+    assert issued.status_code == 503
+    assert json.loads(issued.body)["error"] == "temporarily_unavailable"
+    assert minter.calls == []
+
+    principal = SessionPrincipal(user_id="u1", client_id=client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    keys = session_keys_from_master_key(MASTER_KEY)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with time_machine.travel(now, tick=False):
+        credential = mint_session_refresh_token(principal, keys, now).token.get_secret_value()
+        revoked = await revoke_refresh_token(credential, client_id, MASTER_KEY, cache)
+        refreshed = await _refresh_native(credential, client_id, minter, DualCache(), resource=resource)
+        assert (revoked.status_code, json.loads(revoked.body)["error"]) == (503, "temporarily_unavailable")
+        assert (refreshed.status_code, json.loads(refreshed.body)["error"]) == (503, "temporarily_unavailable")
+        status, body = await _introspect(credential, cache=cache)
+        assert (status, body["error"]) == (503, "temporarily_unavailable")
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_grant_keeps_inference_scope_during_refresh(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request("/.well-known/litellm-cli-auth"), False)["inference_resource"]
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    redis = _SharedRedis()
+    cache, minter = _redis_that(redis.async_increment, redis.get), _Minter()
+    consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    code = _code_from(approved)
+    wrong_target = await _redeem_native(code, client_id, minter, cache=cache)
+    assert json.loads(wrong_target.body)["error"] == "invalid_target"
+    redeemed = await _redeem_native(code, client_id, minter, cache=cache, resource=resource)
+    assert redeemed.status_code == 200
+    renewal = json.loads(redeemed.body)["refresh_token"]
+    refreshed = await _refresh_native(renewal, client_id, minter, cache, resource=resource)
+    assert refreshed.status_code == 200
+    assert minter.calls == [("u1", "team-b")] * 2
+    assert minter.allowed_routes == [("cli_local_proxy_inference",)] * 2
+    assert minter.server_held == [(600, None)] * 2
+
+    monkeypatch.delenv("LITELLM_ENABLE_CLI_LOCAL_PROXY")
+    assert "inference_resource" not in native_client_auth_contract(_request(), False)
+    refused = await _refresh_native(
+        json.loads(refreshed.body)["refresh_token"], client_id, minter, cache, resource=resource
+    )
+    assert json.loads(refused.body)["error"] == "invalid_grant"
+    assert len(minter.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -2738,29 +2804,105 @@ async def test_revoke_answers_503_while_the_shared_record_cannot_be_written_then
     assert already_burned.status_code == 200
 
 
-class _RedisThatFaultsOnTheSecondWrite:
-    """A shared Redis double whose first increment lands and whose second raises, the fault between
-    revoke's two writes; its raw client reads back exactly the keys that landed, and later writes land."""
+class _SharedRedis:
+    """Redis test store shared across worker caches, with an optional write fault."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fault_on_write: int | None = None) -> None:
         self.landed: tuple[str, ...] = ()
         self.writes = 0
-
-    def check_and_fix_namespace(self, key: str) -> str:
-        return key
-
-    def init_async_client(self) -> "_RedisThatFaultsOnTheSecondWrite":
-        return self
+        self.fault_on_write = fault_on_write
 
     async def async_increment(self, key: str, value: int, **kwargs: object) -> int:
         self.writes += 1
-        if self.writes == 2:
+        if self.writes == self.fault_on_write:
             raise ConnectionError("redis down")
         self.landed = (*self.landed, key)
         return self.landed.count(key)
 
     async def get(self, key: str) -> int | None:
         return self.landed.count(key) or None
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_detected_reuse_retries_family_revocation_in_shared_redis(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    keys = session_keys_from_master_key(MASTER_KEY)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    redis = _SharedRedis(fault_on_write=3)
+    cache = _redis_that(redis.async_increment, redis.get)
+    with time_machine.travel(now, tick=False):
+        client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+        principal = SessionPrincipal(user_id="u1", client_id=client_id, audience=PROXY_INFERENCE_AUDIENCE)
+        family = "relay-test-family"
+        credential = mint_session_refresh_token(principal, keys, now, family=family).token.get_secret_value()
+        opened = open_session_refresh_bearer(credential, keys, now, expected_client_id=client_id)
+        assert isinstance(opened, SessionRefreshOpened)
+        await redis.async_increment(_refresh_claim_key(opened.jti), 1)
+
+        unavailable = await _refresh_native(credential, client_id, _Minter(), cache, resource=resource)
+        assert (unavailable.status_code, json.loads(unavailable.body)["error"]) == (503, "temporarily_unavailable")
+        assert await redis.get(_refresh_family_key(family)) is None
+
+        detected = await _refresh_native(credential, client_id, _Minter(), cache, resource=resource)
+        assert (detected.status_code, json.loads(detected.body)["error"]) == (400, "invalid_grant")
+        assert await redis.get(_refresh_family_key(family)) == 1
+        current = mint_session_refresh_token(principal, keys, now, family=family).token.get_secret_value()
+        other_worker = _redis_that(redis.async_increment, redis.get)
+        assert await _introspect(current, cache=other_worker) == (200, {"active": False})
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_logout_ends_the_gateway_credentials_already_issued(monkeypatch):
+    """Revoking the relay's refresh token must refuse every gateway credential minted along that
+    rotation chain on its next request, instead of leaving each one usable for its ten minutes."""
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    redis = _SharedRedis()
+    cache, minter = _redis_that(redis.async_increment, redis.get), _Minter()
+    consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
+    redeemed = await _redeem_native(_code_from(approved), client_id, minter, cache=cache, resource=resource)
+    renewed = await _refresh_native(
+        json.loads(redeemed.body)["refresh_token"], client_id, minter, cache, resource=resource
+    )
+    second_consent = await _native_authorize(client_id, audience=PROXY_INFERENCE_AUDIENCE)
+    second_sign_in = await _complete_consent(second_consent, cache=cache, decision="approve", team_id="team-b")
+    other_chain = await _redeem_native(_code_from(second_sign_in), client_id, minter, cache=cache, resource=resource)
+    assert (redeemed.status_code, renewed.status_code, other_chain.status_code) == (200, 200, 200)
+    first_family, renewed_family, other_family = minter.refresh_families
+    assert first_family is not None and first_family == renewed_family != other_family
+    for family in minter.refresh_families:
+        await require_unrevoked_refresh_family(family, cache)
+
+    revoked = await revoke_refresh_token(
+        token=json.loads(renewed.body)["refresh_token"], client_id=client_id, master_key=MASTER_KEY, cache=cache
+    )
+    assert revoked.status_code == 200
+    for family in (first_family, renewed_family):
+        with pytest.raises(HTTPException) as refused:
+            await require_unrevoked_refresh_family(family, cache)
+        assert refused.value.status_code == 401
+    await require_unrevoked_refresh_family(other_family, cache)
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_credential_is_refused_when_its_sign_in_cannot_be_checked():
+    from unittest.mock import AsyncMock
+
+    redis = _SharedRedis()
+    with pytest.raises(HTTPException) as unbound:
+        await require_unrevoked_refresh_family(None, _redis_that(redis.async_increment, redis.get))
+    assert unbound.value.status_code == 401
+    with pytest.raises(HTTPException) as no_redis:
+        await require_unrevoked_refresh_family("family", DualCache())
+    assert no_redis.value.status_code == 503
+    with pytest.raises(HTTPException) as redis_down:
+        await require_unrevoked_refresh_family(
+            "family", _redis_that(redis.async_increment, AsyncMock(side_effect=ConnectionError("redis down")))
+        )
+    assert redis_down.value.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -2776,8 +2918,8 @@ async def test_revoke_ends_the_chain_first_so_a_fault_before_the_jti_burn_leaves
     copied_and_rotated = json.loads(
         (await _refresh_native(payload["refresh_token"], client_id, _Minter(), issued)).body
     )
-    redis: Final = _RedisThatFaultsOnTheSecondWrite()
-    shared: Final = DualCache(redis_cache=redis)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    redis: Final = _SharedRedis(fault_on_write=2)
+    shared: Final = _redis_that(redis.async_increment, redis.get)
 
     half_written = await revoke_refresh_token(
         token=payload["refresh_token"], client_id=client_id, master_key=MASTER_KEY, cache=shared
@@ -2898,6 +3040,48 @@ async def test_revoke_of_an_already_rotated_token_ends_its_chain():
     assert refused.status_code == 400
     assert json.loads(refused.body)["error"] == "invalid_grant"
     assert "revoked" in json.loads(refused.body)["error_description"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_rotations", [0, 2])
+async def test_local_proxy_logout_revokes_the_rotation_family_after_the_saved_refresh_expires(
+    monkeypatch, later_rotations
+):
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    redis = _SharedRedis()
+    cache, minter = _redis_that(redis.async_increment, redis.get), _Minter()
+    keys = session_keys_from_master_key(MASTER_KEY)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with time_machine.travel(now, tick=False) as clock:
+        client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+        other_client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+        principal = SessionPrincipal(user_id="u1", client_id=client_id, audience=PROXY_INFERENCE_AUDIENCE)
+        root = mint_session_refresh_token(principal, keys, now - timedelta(seconds=SESSION_REFRESH_TTL_SECONDS - 60))
+        saved = root.token.get_secret_value()
+        refreshed = await _refresh_native(saved, client_id, minter, cache, resource=resource)
+        assert refreshed.status_code == 200
+        rotated = json.loads(refreshed.body)["refresh_token"]
+        for _ in range(later_rotations):
+            clock.shift(timedelta(seconds=SESSION_REFRESH_TTL_SECONDS - 60))
+            refreshed = await _refresh_native(rotated, client_id, minter, cache, resource=resource)
+            assert refreshed.status_code == 200
+            rotated = json.loads(refreshed.body)["refresh_token"]
+        clock.shift(timedelta(seconds=120))
+        assert (await _refresh_native(saved, client_id, minter, cache, resource=resource)).status_code == 400
+        assert await _introspect(saved, cache=cache) == (200, {"active": False})
+        foreign = await revoke_refresh_token(token=saved, client_id=other_client_id, master_key=MASTER_KEY, cache=cache)
+        assert foreign.status_code == 200
+        status, body = await _introspect(rotated, cache=cache)
+        assert (status, body["active"]) == (200, True)
+
+        revoked = await revoke_refresh_token(token=saved, client_id=client_id, master_key=MASTER_KEY, cache=cache)
+        assert revoked.status_code == 200
+        other_worker = _redis_that(redis.async_increment, redis.get)
+        assert await _introspect(rotated, cache=other_worker) == (200, {"active": False})
+        refused = await _refresh_native(rotated, client_id, minter, other_worker, resource=resource)
+        assert refused.status_code == 400
+        assert "revoked" in json.loads(refused.body)["error_description"]
 
 
 @pytest.mark.asyncio

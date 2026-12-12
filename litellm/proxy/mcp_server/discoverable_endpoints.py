@@ -86,6 +86,8 @@ from litellm.proxy.mcp_server.faults import (
 )
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     JWT_BEARER_GRANT_TYPE,
+    PROXY_API_AUDIENCE,
+    PROXY_INFERENCE_AUDIENCE,
     VendorCredentialState,
     aggregate_authorize,
     aggregate_token,
@@ -94,6 +96,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     introspect_gateway_token,
     is_gateway_dcr_client_id,
     is_proxy_api_resource,
+    is_proxy_inference_resource,
     native_client_auth_contract,
     native_client_authorize,
     register_aggregate_client,
@@ -2733,7 +2736,8 @@ async def authorize(
 ):
     # Redirect to real OAuth provider with PKCE support
     if mcp_server_name is None and client_id and is_gateway_dcr_client_id(client_id):
-        if is_proxy_api_resource(request, resource):
+        inference_only: Final = is_proxy_inference_resource(request, resource)
+        if inference_only or is_proxy_api_resource(request, resource):
             return await native_client_authorize(
                 request=request,
                 client_id=client_id,
@@ -2746,6 +2750,7 @@ async def authorize(
                 lookup_consent_teams=lookup_consent_teams,
                 lookup_teams_from_database=lookup_consent_teams_from_database,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
+                audience=PROXY_INFERENCE_AUDIENCE if inference_only else PROXY_API_AUDIENCE,
             )
         return aggregate_authorize(
             request=request,

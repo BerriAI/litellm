@@ -2054,6 +2054,22 @@ CP_RETURN_TO_COOKIE_PREFIX: Final = "return_to.v1."
 CLI_SSO_SESSION_CACHE_KEY_PREFIX: Final = "cli_sso_session"
 CLI_SSO_SESSION_TTL_SECONDS: Final = 600
 CLI_SESSION_KEY_PREFIX: Final = "cli-session"
+CLI_LOCAL_PROXY_RESOURCE_PATH: Final = "/v1/inference"
+CLI_LOCAL_PROXY_TOKEN_TTL: Final = 600
+CLI_LOCAL_PROXY_ROUTE_GRANT: Final = "cli_local_proxy_inference"
+CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY: Final = "cli_local_proxy_refresh_family"
+CLI_LOCAL_PROXY_ROUTE_METHODS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "/v1/chat/completions": "POST",
+        "/v1/responses": "POST",
+        "/v1/messages": "POST",
+        "/v1/models": "GET",
+        "/v1/embeddings": "POST",
+    }
+)
+CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS: Final = frozenset(
+    ("client_version", "fallback_type", "healthy_only", "include_metadata", "return_wildcard_routes")
+)
 # Support both CLI_JWT_EXPIRATION_HOURS and LITELLM_CLI_JWT_EXPIRATION_HOURS for backwards compatibility
 CLI_JWT_EXPIRATION_HOURS: Final = get_env_int(
     "CLI_JWT_EXPIRATION_HOURS", get_env_int("LITELLM_CLI_JWT_EXPIRATION_HOURS", 24)

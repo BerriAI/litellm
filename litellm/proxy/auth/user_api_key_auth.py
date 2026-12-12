@@ -34,6 +34,7 @@ from litellm._service_logger import ServiceLogging
 from litellm.constants import (
     BODY_READ_AHEAD_NS,
     CALLER_SESSION_ID_METADATA_KEY,
+    CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
@@ -170,7 +171,7 @@ from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
-from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.route_checks import RouteChecks, is_cli_inference_session
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -3667,6 +3668,16 @@ def _resolve_request_principal(request: Request, valid_token: UserAPIKeyAuth) ->
     )
 
 
+async def _require_live_cli_inference_sign_in(key_metadata: Mapping[str, object] | None) -> None:
+    from litellm.proxy.mcp_server.gateway_dcr_flow import require_unrevoked_refresh_family
+    from litellm.proxy.proxy_server import mcp_state_cache
+
+    await require_unrevoked_refresh_family(
+        key_metadata.get(CLI_LOCAL_PROXY_REFRESH_FAMILY_METADATA_KEY) if key_metadata is not None else None,
+        mcp_state_cache,
+    )
+
+
 async def _authorize_authenticated_request(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,
@@ -3682,7 +3693,9 @@ async def _authorize_authenticated_request(
     otherwise ``None``.
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
-    RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    RouteChecks.should_call_route(
+        route=route, valid_token=user_api_key_auth_obj, request=request, request_data=request_data
+    )
     key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata"))
     dpop_jkt: Final = key_metadata.get(DPOP_JKT_METADATA_KEY) if key_metadata is not None else None
     if dpop_jkt is not None:
@@ -3690,6 +3703,8 @@ async def _authorize_authenticated_request(
         from litellm.proxy.proxy_server import mcp_state_cache
 
         await require_dpop_proof(request, route, get_bearer_token(api_key), dpop_jkt, mcp_state_cache)
+    if is_cli_inference_session(user_api_key_auth_obj):
+        await _require_live_cli_inference_sign_in(key_metadata)
     await normalize_model_for_auth(request_data, user_api_key_auth_obj, request, route)
 
     from litellm.proxy.auth.auth_checks import dashboard_model_billing_auth

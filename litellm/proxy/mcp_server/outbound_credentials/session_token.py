@@ -94,7 +94,7 @@ SessionTokenKind = Literal["session", "session_refresh"]
 on open, so a signature-valid token of one kind cannot be replayed as the other even if its
 wire prefix is swapped (the prefix is not part of the signed payload; this claim is)."""
 
-SessionAudience = Literal["proxy_api"]
+SessionAudience: TypeAlias = Literal["proxy_api", "proxy_inference"]
 """The non-MCP audience a session REFRESH token can be minted for. ``None`` (the default and
 the only value ever on an MCP wire) means the aggregate MCP gateway; ``"proxy_api"`` means the
 refresh grant re-mints the proxy-API CLI credential instead of an MCP session pair. The audience
@@ -398,6 +398,8 @@ def open_session_refresh_token(
     candidate: str,
     keys: SessionSigningKeys,
     now: datetime,
+    *,
+    for_revocation: bool = False,
 ) -> OpenedSessionToken | SessionTokenOpenError:
     """Validate a session REFRESH ``candidate`` and recover the principal.
 
@@ -405,7 +407,14 @@ def open_session_refresh_token(
     ``kind="session_refresh"`` claim is required, so an access token re-prefixed as a
     refresh one is rejected as ``SessionMalformed``.
     """
-    return _open(candidate, prefix=SESSION_REFRESH_PREFIX, expected_kind="session_refresh", keys=keys, now=now)
+    return _open(
+        candidate,
+        prefix=SESSION_REFRESH_PREFIX,
+        expected_kind="session_refresh",
+        keys=keys,
+        now=now,
+        for_revocation=for_revocation,
+    )
 
 
 def _mint(
@@ -470,6 +479,8 @@ def _open(
     expected_kind: SessionTokenKind,
     keys: SessionSigningKeys,
     now: datetime,
+    *,
+    for_revocation: bool = False,
 ) -> OpenedSessionToken | SessionTokenOpenError:
     """Prefix-route, size-bound, signature-verify, kind-check, and expiry-check an
     attacker-controlled candidate, shared by both openers so the security gate is identical
@@ -490,7 +501,12 @@ def _open(
         return SessionMalformed()
     if claims.resource_server_id is not None and claims.resource_server_ids is not None:
         return SessionMalformed()
-    if now.timestamp() >= claims.exp:
+    clock: Final = now.timestamp()
+    # Each rotation extends the family. A signed ancestor must remain usable to revoke
+    # that family, even after its own expiration. Redemption still enforces expiration.
+    if clock >= claims.exp and not (
+        for_revocation and expected_kind == "session_refresh" and claims.audience == "proxy_inference"
+    ):
         return SessionExpired()
     return OpenedSessionToken(
         principal=SessionPrincipal(
