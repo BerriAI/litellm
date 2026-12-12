@@ -148,6 +148,18 @@ def _tenant(
     return org
 
 
+def is_unchanged_active_identity(
+    identity: EntraIdentityConfig | OktaIdentityConfig, existing: AgentResponse | None
+) -> bool:
+    fields: Final[Mapping[str, object]] = identity.model_dump()
+    return bool(
+        existing
+        and existing.identity
+        and existing.identity.active
+        and all(getattr(existing.identity, name) == value for name, value in fields.items())
+    )
+
+
 def _identity_write(
     identity: EntraIdentityConfig | OktaIdentityConfig | None,
     existing: AgentResponse | None,
@@ -163,18 +175,14 @@ def _identity_write(
             **({"identity_managed": True, "enabled": False} if existing and existing.identity_managed else {}),
         }
         return unbind
+    unchanged_fields: Final = is_unchanged_active_identity(identity, existing)
     tenant: Final = _tenant(identity, okta_orgs)
     if isinstance(tenant, AgentIdentityFailure):
+        if unchanged_fields:
+            unchanged_removed: Final[ManagedWriteFields] = {}
+            return unchanged_removed
         return tenant
-    if (
-        existing
-        and existing.identity
-        and existing.identity.active
-        and all(
-            getattr(existing.identity, name) == value
-            for name, value in {**identity.model_dump(), "tenant_id": tenant}.items()
-        )
-    ):
+    if unchanged_fields and existing and existing.identity and existing.identity.tenant_id == tenant:
         unchanged: Final[ManagedWriteFields] = {}
         return unchanged
     entra: Final = identity if isinstance(identity, EntraIdentityConfig) else None
