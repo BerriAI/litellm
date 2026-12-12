@@ -1916,6 +1916,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def preserving_original_request_for_retry(self) -> AbstractContextManager[None]:
         return _RetryRequestContext(self._enter_retry_request, self._exit_retry_request)
+
     def update_environment_variables(
         self,
         litellm_params: dict,
