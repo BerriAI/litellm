@@ -416,6 +416,8 @@ class OptionalChecks:
         for listed in tuple(_callbacks(self._host)):
             if type(listed) is EncryptedContentAffinityCheck and not any(listed is cb for cb in owned):
                 self._host.callbacks.remove_callback_from_all_lists(listed)
+        if not self._outcome_callbacks_listed:
+            return
         for callback in owned:
             self._host.callbacks.add_litellm_callback(callback)
 

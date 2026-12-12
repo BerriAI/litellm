@@ -583,3 +583,27 @@ def test_update_settings_lists_only_the_owned_encrypted_content_affinity_check_o
     (listed,) = _encrypted_content_affinity_checks(litellm.callbacks)
     assert listed is owned
     assert owned.enable_global_affinity is False
+
+
+def test_update_settings_keeps_the_encrypted_content_affinity_check_off_the_global_list_once_request_scoped():
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    (built_at_startup,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+    router.observe(request_scoped=True)
+
+    router.update_settings(optional_pre_call_checks=[])
+
+    (owned_after_sync,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+    assert owned_after_sync is built_at_startup
+    assert _encrypted_content_affinity_checks(litellm.callbacks) == []
