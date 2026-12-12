@@ -3377,7 +3377,7 @@ def _entry_whose_merge_adds_about_6_kb() -> dict[str, JsonValue]:
     return {
         "type": ["object", "null"],
         "properties": copy.deepcopy(_ENTRY_PROPERTIES),
-        "anyOf": [{"properties": {"kind": {"const": f"kind_{i}"}}} for i in range(8)],
+        "anyOf": [{"description": f"kind {i}", "properties": {"kind": {"const": f"kind_{i}"}}} for i in range(8)],
     }
 
 
@@ -3475,8 +3475,7 @@ def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
 
     declarations: Final = mapped[0]["function_declarations"]
     branches: Final = declarations[0]["parameters"]["properties"]["field"]["items"]["anyOf"]
-    assert len(branches) == 16
-    assert all(branch["properties"]["name"] == {"type": "string"} for branch in branches)
+    assert branches == [{"type": "object", "properties": {"name": {"type": "string"}}, "nullable": True}]
     assert declarations[2]["parameters"]["properties"] == {
         "mode": {"type": "string"},
         "version": {"type": "string"},
@@ -3497,12 +3496,20 @@ def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
         ),
         (
             {"type": ["object", "string"], "anyOf": [{"const": "a"}, {"properties": {"x": {"type": "string"}}}]},
-            [{"type": "string"}, {"type": "object", "properties": {"x": {"type": "string"}}}, {"type": "string"}],
+            [{"type": "string"}, {"type": "object", "properties": {"x": {"type": "string"}}}],
+        ),
+        (
+            {"type": ["string", "integer"], "anyOf": [{"const": "a"}, {"const": "b"}, {"const": 7}]},
+            [{"type": "string"}, {"type": "integer"}],
+        ),
+        (
+            {"type": ["string", "null"], "anyOf": [{"const": "a"}, {"const": "b"}]},
+            [{"type": "string"}],
         ),
     ],
-    ids=["string_integer", "number_boolean", "object_string"],
+    ids=["string_integer", "number_boolean", "object_string", "same_type_consts", "string_null"],
 )
-def test_build_vertex_schema_merges_an_unpinned_const_branch_only_into_the_listed_type_its_value_has(
+def test_build_vertex_schema_sends_each_listed_type_once_for_unpinned_const_options(
     field: JsonValue, expected_branches: list[JsonValue]
 ):
     built: Final = build_vertex_schema({"type": "object", "properties": {"field": field}}, pin_consts=False)

@@ -1528,11 +1528,15 @@ def filter_schema_fields(
         elif key == "items" and isinstance(value, dict):
             result[key] = filter_schema_fields(value, valid_fields, processed)
         elif key == "anyOf" and isinstance(value, list):
-            result[key] = [filter_schema_fields(item, valid_fields, processed) for item in value]
+            result[key] = _distinct_branches(filter_schema_fields(item, valid_fields, processed) for item in value)
         else:
             result[key] = value
 
     return result
+
+
+def _distinct_branches(branches: Iterable[object]) -> Sequence[object]:
+    return list({json.dumps(branch, skipkeys=True, default=str): branch for branch in branches}.values())
 
 
 def convert_anyof_null_to_nullable(schema, depth: int = 0):
