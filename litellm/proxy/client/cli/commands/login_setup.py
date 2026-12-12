@@ -29,7 +29,7 @@ _TOOL_DESCRIPTIONS: Final = {
 }
 
 
-def guide_login(base_url: str, api_key: str, *, stored: bool, key_provider: Callable[[], str | None] | None) -> None:
+def guide_login(base_url: str, api_key: str, *, stored: bool, key_provider: Callable[[], str | None] | None) -> bool:
     show_banner("Tool setup")
     hidden: Final = hidden_command_names()
     options: Final = tuple(
@@ -45,10 +45,9 @@ def guide_login(base_url: str, api_key: str, *, stored: bool, key_provider: Call
             proxy_url=base_url,
         )
         if tool != "antigravity":
-            _launch_tool(tool, base_url, api_key, stored=stored)
-            return
+            return _launch_tool(tool, base_url, api_key, stored=stored)
         if _guide_antigravity(base_url, api_key, stored=stored, key_provider=key_provider):
-            return
+            return True
 
 
 def _guide_antigravity(
@@ -73,10 +72,11 @@ def _guide_antigravity(
             return True
 
 
-def _launch_tool(tool: str, base_url: str, api_key: str, *, stored: bool) -> None:
+def _launch_tool(tool: str, base_url: str, api_key: str, *, stored: bool) -> bool:
     if tool == "skip":
-        return
+        return False
     try:
         run_agent(base_url, api_key, (tool,), subscription=subscription_default(tool), key_from_stored_login=stored)
     except AgentRunError as error:
         raise click.ClickException(str(error)) from error
+    return True
