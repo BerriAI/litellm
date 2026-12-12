@@ -5067,18 +5067,19 @@ class ProxyLogging:
         )
 
     def _alert_charged_failure_spend(self, user_api_key_dict: UserAPIKeyAuth, charged_costs: Sequence[float]) -> None:
-        for charged_cost in charged_costs:
-            _ = spawn_logging_task(
-                asyncio.get_running_loop(),
-                self.slack_alerting_instance.customer_spend_alert(
-                    token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
-                    key_alias=user_api_key_dict.key_alias,
-                    end_user_id=_charged_end_user(user_api_key_dict),
-                    response_cost=charged_cost,
-                    max_budget=user_api_key_dict.end_user_max_budget,
-                ),
-                task_name="customer spend alert",
-            )
+        if not charged_costs:
+            return
+        _ = spawn_logging_task(
+            asyncio.get_running_loop(),
+            self.slack_alerting_instance.customer_spend_alert(
+                token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                key_alias=user_api_key_dict.key_alias,
+                end_user_id=_charged_end_user(user_api_key_dict),
+                response_cost=sum(charged_costs),
+                max_budget=user_api_key_dict.end_user_max_budget,
+            ),
+            task_name="customer spend alert",
+        )
 
     async def _post_call_failure_one(
         self,

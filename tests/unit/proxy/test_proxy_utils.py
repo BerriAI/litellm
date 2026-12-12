@@ -2694,33 +2694,51 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("end_user_id", "charged_cost", "end_user_cost_tracking_disabled", "spend_updates_disabled", "expected_alerts"),
+    (
+        "end_user_id",
+        "charged_cost",
+        "earlier_attempt_costs",
+        "end_user_cost_tracking_disabled",
+        "spend_updates_disabled",
+        "expected_alerts",
+    ),
     (
         pytest.param(
             "end-user-1",
             0.4,
+            (),
             False,
             False,
             [("hashed-key", "end-user-1", 0.4, "spend_tracked", "key-alias")],
             id="charged",
         ),
-        pytest.param(None, 0.4, False, False, [], id="no_end_user"),
-        pytest.param("end-user-1", 0.0, False, False, [], id="charged_nothing"),
-        pytest.param("end-user-1", 0.4, True, False, [], id="end_user_cost_tracking_disabled"),
-        pytest.param("end-user-1", 0.4, False, True, [], id="spend_updates_disabled"),
+        pytest.param(
+            "end-user-1",
+            0.5,
+            (0.25,),
+            False,
+            False,
+            [("hashed-key", "end-user-1", 0.75, "spend_tracked", "key-alias")],
+            id="charged_across_attempts",
+        ),
+        pytest.param(None, 0.4, (), False, False, [], id="no_end_user"),
+        pytest.param("end-user-1", 0.0, (), False, False, [], id="charged_nothing"),
+        pytest.param("end-user-1", 0.4, (), True, False, [], id="end_user_cost_tracking_disabled"),
+        pytest.param("end-user-1", 0.4, (), False, True, [], id="spend_updates_disabled"),
     ),
 )
 async def test_a_charged_failure_sends_one_spend_tracked_alert_for_its_end_user(
     monkeypatch: pytest.MonkeyPatch,
     end_user_id: str | None,
     charged_cost: float,
+    earlier_attempt_costs: tuple[float, ...],
     end_user_cost_tracking_disabled: bool,
     spend_updates_disabled: bool,
     expected_alerts: list[tuple[str, str, float, str, str]],
 ) -> None:
     from litellm.caching.caching import DualCache
     from litellm.proxy import proxy_server
-    from litellm.proxy.utils import ProxyLogging
+    from litellm.proxy.utils import BilledFailedAttempt, ProxyLogging
     from litellm.responses.streaming_iterator import drain_logging_tasks
 
     monkeypatch.setattr(litellm, "callbacks", [])
@@ -2753,7 +2771,21 @@ async def test_a_charged_failure_sends_one_spend_tracked_alert_for_its_end_user(
     }
 
     await proxy_logging.post_call_failure_hook(
-        request_data={"litellm_logging_obj": logging_obj, "model": "chat-group", "metadata": {}},
+        request_data={
+            "litellm_logging_obj": logging_obj,
+            "model": "chat-group",
+            "metadata": {},
+            "billed_failed_attempts": tuple(
+                BilledFailedAttempt(
+                    attempted_retries=0,
+                    deployment_id="dep-timed-out",
+                    usage=litellm.Usage(prompt_tokens=10, completion_tokens=0, total_tokens=10),
+                    response_cost=cost,
+                )
+                for cost in earlier_attempt_costs
+            )
+            or None,
+        },
         original_exception=GuardrailRaisedException(guardrail_name="output-check", message="blocked the answer"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", key_alias="key-alias", end_user_id=end_user_id),
     )
