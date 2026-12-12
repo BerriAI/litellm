@@ -1667,6 +1667,35 @@ def test_azure_ai_claude_rows_priced_for_web_search_say_they_support_it(path: Pa
 
 
 @pytest.mark.parametrize(
+    ("provider", "mode"),
+    (
+        ("nebius", "chat"),
+        ("nebius", "embedding"),
+        ("nebius-chat-models", "chat"),
+        ("nebius-embedding-models", "embedding"),
+    ),
+)
+def test_nebius_catalog_models_reach_provider_discovery(
+    provider: str, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm._ProviderModelSources,
+        "added",
+        MappingProxyType({listing: set(names) for listing, names in litellm._ProviderModelSources.added.items()}),
+    )
+    monkeypatch.setattr(litellm, "nebius_models", set())
+    monkeypatch.setattr(litellm, "nebius_embedding_models", set())
+    monkeypatch.setattr(litellm, "models_by_provider", {})
+    model: Final = "nebius/catalog-model"
+
+    litellm.add_known_models({model: {"litellm_provider": provider, "mode": mode}})
+
+    assert litellm.nebius_models == ({model} if mode == "chat" else set())
+    assert litellm.nebius_embedding_models == ({model} if mode == "embedding" else set())
+    assert litellm.models_by_provider["nebius"] == {model}
+
+
+@pytest.mark.parametrize(
     ("model", "supports_vision", "supports_video_input", "supports_audio_input"),
     (
         ("deepinfra/zai-org/GLM-5.3-Flash", True, True, False),

@@ -1010,10 +1010,22 @@ def _is_a_model_of(listing: str, key: str, value: Mapping[str, object]) -> bool:
             return True
 
 
-def _provider_model(key: str, value: Mapping[str, object]) -> _ProviderModel | None:
+def _provider_listing(value: Mapping[str, object]) -> str | None:
     provider: Final = value.get("litellm_provider")
-    listing: Final = _AI21_CHAT_MODELS if provider == "ai21" and value.get("mode") == "chat" else provider
-    if not isinstance(listing, str) or listing not in _PROVIDER_MODEL_LISTINGS:
+    match provider:
+        case "ai21" if value.get("mode") == "chat":
+            return _AI21_CHAT_MODELS
+        case "nebius":
+            return "nebius-embedding-models" if value.get("mode") == "embedding" else "nebius-chat-models"
+        case str():
+            return provider
+        case _:
+            return None
+
+
+def _provider_model(key: str, value: Mapping[str, object]) -> _ProviderModel | None:
+    listing: Final = _provider_listing(value)
+    if listing is None or listing not in _PROVIDER_MODEL_LISTINGS:
         return None
     retired: Final = is_hidden_as_retired(value)
     if not retired and not _is_a_model_of(listing, key, value):
