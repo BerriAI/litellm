@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.service_tier_utils import (
 )
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params, tool_calls_with_server_tool_calls
 from litellm.secret_managers.main import get_secret_bool, str_to_bool
+from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.integrations.otel_span_attributes import SpanAttributes
 from litellm.types.services import ServiceLoggerPayload
 from litellm.types.utils import (
@@ -177,9 +178,8 @@ class _SupportsGetWithDefault(Protocol):
 
 
 def _response_field(response_obj: object, key: str) -> object:
-    if not response_obj:
-        return None
-    return require_attributes(response_obj, _SupportsGet, "get").get(key)
+    view: Final = _response_view(response_obj) if response_obj else None
+    return view.get(key) if view is not None else None
 
 
 def _a2a_task_state(call_type: object, response_obj: object) -> str | None:
@@ -194,6 +194,8 @@ def _a2a_task_state(call_type: object, response_obj: object) -> str | None:
 def _response_view(response_obj: object) -> _SupportsGet | None:
     if response_obj is None:
         return None
+    if isinstance(response_obj, LiteLLMSendMessageResponse):
+        return response_obj.model_dump()
     return require_attributes(response_obj, _SupportsGet, "get")
 
 
