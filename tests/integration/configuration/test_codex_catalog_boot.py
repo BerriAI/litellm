@@ -410,6 +410,41 @@ def test_lite_codex_writes_the_shared_catalog(gateway: Gateway, tmp_path: Path) 
         assert served[fallback]["service_tiers"] == [_generic_tier("priority")], served[fallback]
 
 
+def test_lite_codex_takes_the_window_a_deployment_sets_for_a_model_codex_knows(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    """`lite codex` gives a model Codex knows the window its deployment's `model_info.max_input_tokens` sets, up to
+    Codex's `max_context_window` for it, and keeps Codex's own window for a model with no limit, though
+    `/v1/model/info` reports the cost map's limit for both."""
+    limited: Final = _bundled_stock_entry("gpt-5.6-terra")
+    unlimited: Final = _bundled_stock_entry("gpt-5.6-sol")
+    limited_slug: Final = string_value(limited["slug"])
+    unlimited_slug: Final = string_value(unlimited["slug"])
+    limit: Final = 922000
+    _, environment = _install_shim(tmp_path, {"models": [limited, unlimited]})
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        _new_model(scenario, limited_slug, {"team_id": team, "max_input_tokens": limit})
+        _new_model(scenario, unlimited_slug, {"team_id": team})
+        key: Final = scenario.key(team_id=team, models=[limited_slug, unlimited_slug])
+
+        def file_windows() -> dict[str, JsonValue]:
+            completed: Final = _run_lite_codex(gateway, key, environment)
+            assert completed.returncode == 0, (completed.stdout, completed.stderr)
+            written: Final = JSON_OBJECT.validate_json(
+                (Path(environment["CODEX_HOME"]) / CATALOG_FILENAME).read_bytes()
+            )
+            models: Final = written["models"]
+            assert isinstance(models, list), written
+            entries: Final = _by_slug([object_value(entry) for entry in models])
+            return {slug: entries.get(slug, {}).get("context_window") for slug in (limited_slug, unlimited_slug)}
+
+        ceiling: Final = limited["max_context_window"]
+        assert isinstance(ceiling, int), limited
+        expected: Final = {limited_slug: min(limit, ceiling), unlimited_slug: unlimited["context_window"]}
+        assert eventually(file_windows, lambda value: value == expected, seconds=CONVERGENCE_SECONDS) == expected
+
+
 def test_lite_codex_writes_the_tiers_each_key_routes_to_on_a_name_a_team_also_deploys(
     gateway: Gateway, tmp_path: Path
 ) -> None:

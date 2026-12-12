@@ -809,6 +809,11 @@ def _reasoning_efforts(model_id: str, groups: Mapping[str, ModelLimits]) -> tupl
     return group.supported_reasoning_efforts if group is not None else None
 
 
+def _configured_limits(model_id: str, groups: Mapping[str, ModelLimits]) -> tuple[int | None, ...]:
+    group: Final = groups.get(model_id)
+    return group.configured_max_input_tokens if group is not None else ()
+
+
 def _opencode_model_entry(model: ListedModel, groups: Mapping[str, ModelLimits]) -> _OpenCodeModel:
     """One OpenCode model entry, with the model group's reasoning efforts as its variants when known.
 
@@ -900,6 +905,7 @@ def _codex_row(
         display_name=configured.display_name,
         service_tiers=configured.service_tiers,
         supported_reasoning_efforts=_reasoning_efforts(model.id, groups),
+        configured_max_input_tokens=_configured_limits(model.id, groups),
     )
 
 
@@ -927,10 +933,10 @@ def codex_model_catalog(
     entry, with the same base instructions Codex itself uses so the agent never
     runs without a system prompt, and offers the reasoning efforts `groups` gives its model group
     that the installed Codex, at `client_version`, can parse. Every entry takes the display name
-    and service tiers `configured` holds for its id, so apart from aliases, and the window the
-    deployments' `model_info.max_input_tokens` gives a model Codex knows, the catalog is the one
-    `/v1/models?client_version=...` serves, built from the installed Codex's own entries instead of
-    the proxy's vendored ones.
+    and service tiers `configured` holds for its id, and a model Codex knows takes the window the
+    `model_info.max_input_tokens` its deployments set themselves, per `groups`, give it, so apart
+    from aliases the catalog is the one `/v1/models?client_version=...` serves, built from the
+    installed Codex's own entries instead of the proxy's vendored ones.
     """
     rows: Final = tuple(_codex_row(m, upstreams.get(m.id), configured.get(m.id, _UNCONFIGURED), groups) for m in models)
     body: Final = codex_models_response_json(
@@ -1055,7 +1061,10 @@ def codex_model_sync_args(
     decide it, and a tier the proxy could only name generically takes the installed
     Codex's name for it. A listed name with no deployment (a key's or team's alias)
     takes both fields from that catalog too, since only the proxy can resolve its
-    target, even one the key cannot see on /v1/model/info. It then
+    target, even one the key cannot see on /v1/model/info. A name whose deployments
+    set `max_input_tokens` in their own model_info, which /model_group/info lists
+    apart from the cost map's limit, gives a model Codex knows the window those
+    limits give it, no larger than the installed Codex's `max_context_window`. It then
     reads the file back once before it is handed over. The key never lands in
     the file. A failed fetch, read, listing, write or read-back is reported
     rather than raised: Codex still launches with its built-in catalog and takes

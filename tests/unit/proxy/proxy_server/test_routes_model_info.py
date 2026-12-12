@@ -2008,6 +2008,63 @@ def test_model_group_info_lists_batch_only_to_the_team_that_owns_the_batch_deplo
     assert ("/v1/batch" in (groups["gpt-mixed"]["supported_endpoints"] or ())) is lists_batch
 
 
+@pytest.mark.parametrize(
+    ("team_id", "expected"),
+    [
+        (None, {"terra": [922000, None], "terra-alias": [922000, None], "plain": [None]}),
+        ("team-a", {"terra": [922000, None, 400000], "terra-alias": [922000, None, 400000], "plain": [None]}),
+    ],
+    ids=["no_team", "team_deployment_included"],
+)
+def test_model_group_info_lists_the_max_input_tokens_each_routable_deployment_sets_itself(
+    client, auth_as, monkeypatch, team_id: str | None, expected: dict[str, list[int | None]]
+):
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.agent_endpoints import model_list_helpers
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "terra",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-0"},
+                "model_info": {"max_input_tokens": 922000},
+            },
+            {"model_name": "terra", "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-1"}},
+            {
+                "model_name": "terra",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-2"},
+                "model_info": {"max_input_tokens": 400000, "team_id": "team-a"},
+            },
+            {
+                "model_name": "plain",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-3"},
+                "model_info": {"key": "gpt-4o", "max_input_tokens": litellm.model_cost["gpt-4o"]["max_input_tokens"]},
+            },
+        ],
+        model_group_alias={"terra-alias": "terra"},
+    )
+
+    async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
+        return model_groups
+
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(
+        model_list_helpers, "append_agents_to_model_group", AsyncMock(side_effect=append_agents_to_model_group)
+    )
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN, team_id=team_id):
+        response: Final = client.get("/model_group/info")
+
+    assert response.status_code == 200
+    groups: Final = {group["model_group"]: group for group in response.json()["data"]}
+    assert {name: groups[name]["configured_max_input_tokens"] for name in expected} == expected
+    assert groups["plain"]["max_input_tokens"] == litellm.model_cost["gpt-4o"]["max_input_tokens"]
+
+
 @pytest.mark.parametrize(("team_id", "efforts"), [(_BYOK_TEAM_ID, ["low", "high", "max"]), ("team-other", None)])
 def test_model_group_info_describes_a_team_model_under_the_public_name_its_team_calls(
     client, auth_as, monkeypatch, team_id: str, efforts: list[str] | None

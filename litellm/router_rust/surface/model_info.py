@@ -17,8 +17,8 @@ and takes what router-core's merge assigned.
 
 Still the Python router core's rules here: the model group alias a group-info query resolves
 first (the alias map is the registry's live Python objects), the cache of discovered limits, the
-configured ``max_input_tokens`` read (a value echoed from the loaded cost map is skipped), and the
-response headers.
+configured ``max_input_tokens`` read (a value a saved ``/model/info`` response copied from the cost map
+is skipped), and the response headers.
 """
 
 import builtins
@@ -69,7 +69,7 @@ from litellm.types.router import (
     LiteLLM_Params,
     ModelGroupInfo,
 )
-from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
+from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo
 from litellm.types.utils import ModelInfo as ModelMapInfo
 from litellm.utils import get_utc_datetime, is_generalized_model_info
 
@@ -169,15 +169,18 @@ def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> in
 
 def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
     """``_operator_max_input_tokens``: the deployment's own limit, skipping one a saved
-    ``/model/info`` response copied from the cost map."""
+    ``/model/info`` response copied from the cost map, which is never above the cost map's
+    limit unless the cost map has lowered it since the copy was saved."""
     model_info: Final = _configured_model_info(deployment)
+    limit: Final = coerce_token_limit(model_info.get("max_input_tokens"))
     catalog_key: Final = model_info.get(COST_MAP_LOOKUP_KEY)
     catalog_entry: Final = (
         GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
     )
-    if catalog_entry is not None and "max_input_tokens" in echoed_cost_map_fields(model_info, catalog_entry):
+    catalog_limit: Final = coerce_token_limit(catalog_entry.get("max_input_tokens")) if catalog_entry else None
+    if limit is not None and catalog_limit is not None and limit >= catalog_limit:
         return None
-    return coerce_token_limit(model_info.get("max_input_tokens"))
+    return limit
 
 
 # The ModelGroupInfo fields router-core's group merge compares against, as the model validated them.
