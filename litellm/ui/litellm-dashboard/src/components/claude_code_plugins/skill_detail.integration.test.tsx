@@ -349,3 +349,80 @@ it("offers the indexed public skill name and discards its availability when reop
   refreshedIndex.resolve(Response.json({ skills: [] }));
   expect(screen.getByLabelText("Install command")).toHaveTextContent("LiteLLM API key");
 });
+
+it("refreshes a cached skill from its stored import source via the refresh dialog", async () => {
+  const onRefreshed = vi.fn();
+  const hubSkill: SkillHubSkill = {
+    ...skill,
+    version: "1.0.0",
+    updated_at: "2026-12-11T10:00:00Z",
+    security_scan_passed: false,
+    visibility: "public",
+    download_url: "/skill-hub/skills/my-skill/archive",
+    content_url: "/skill-hub/skills/my-skill/content",
+    import_source: {
+      url: "https://gitlab.local/team/skills",
+      ref: "main",
+      path: "skills/my-skill",
+      skill: null,
+      git_host: "gitlab",
+    },
+  };
+  renderWithProviders(
+    <SkillDetail
+      skill={skillHubDetail(hubSkill)}
+      onBack={vi.fn()}
+      accessToken="dashboard-token"
+      isAdmin
+      canRefresh
+      onRefreshed={onRefreshed}
+    />,
+  );
+  expect(screen.getByText("https://gitlab.local/team/skills")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh from source" }));
+  fireEvent.change(screen.getByLabelText("Git ref (optional)"), { target: { value: "v2.0.0" } });
+  const testToken = "unit-test-" + "refresh-token";
+  fireEvent.change(screen.getByLabelText("Access token (optional)"), { target: { value: testToken } });
+
+  const updatedSkill: SkillHubSkill = {
+    ...hubSkill,
+    version: "1.0.1",
+    updated_at: "2026-12-11T11:00:00Z",
+  };
+  skillRequestMock.mockResolvedValueOnce(Response.json(updatedSkill));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+  await waitFor(() => expect(onRefreshed).toHaveBeenCalledWith(updatedSkill));
+  expect(skillRequestMock).toHaveBeenCalledWith(
+    `${getProxyBaseUrl()}/skill-hub/skills/my-skill/refresh`,
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({
+        ref: "v2.0.0",
+        access_token: testToken,
+        expected_updated_at: "2026-12-11T10:00:00Z",
+      }),
+    }),
+  );
+});
+
+it("hides refresh from source for skills without a stored import source", () => {
+  const manualSkill: SkillHubSkill = {
+    ...skill,
+    security_scan_passed: false,
+    visibility: "public",
+    download_url: "/skill-hub/skills/my-skill/archive",
+    content_url: "/skill-hub/skills/my-skill/content",
+    import_source: null,
+  };
+  renderWithProviders(
+    <SkillDetail
+      skill={skillHubDetail(manualSkill)}
+      onBack={vi.fn()}
+      accessToken="dashboard-token"
+      isAdmin
+      canRefresh
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Refresh from source" })).not.toBeInTheDocument();
+});
