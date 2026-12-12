@@ -262,6 +262,18 @@ def test_a_row_stored_as_a_list_or_scalar_is_fetched_by_id_with_the_stored_value
     assert response.json()[field] == stored
 
 
+@pytest.mark.parametrize("field", ["before_value", "updated_values"])
+def test_a_row_stored_as_json_list_text_is_returned_as_the_list(mock_prisma_client: MagicMock, field: str) -> None:
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = _StoredAuditRow.model_validate(
+        {field: json.dumps(WARNING_IGNORE_ENTRIES)}
+    )
+
+    response: Final = client.get("/audit/old-row-1")
+
+    assert response.status_code == 200, response.text
+    assert response.json()[field] == WARNING_IGNORE_ENTRIES
+
+
 def _audit_client(role: str | None) -> TestClient:
     role_app: Final = FastAPI()
     role_app.include_router(audit_router)
