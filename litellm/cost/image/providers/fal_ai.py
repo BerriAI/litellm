@@ -7,7 +7,8 @@ from typing import Final
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.cost.shared.utils import deployment_pricing, resolve_image_model_info
+from litellm.cost.shared.image_token_cost import resolve_image_model_info
+from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.video.pricing import video_clip_cost
 from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo

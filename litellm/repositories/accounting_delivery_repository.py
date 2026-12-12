@@ -104,10 +104,13 @@ _TRY_DRAIN_SLOT: Final = """SELECT 1 AS acquired WHERE CASE
     WHEN pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1) THEN TRUE
     ELSE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 2)
 END"""
-_CLAIM: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
+_CLAIM_RETRY: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
-WHERE state = 'pending' AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
-  AND (attempts > 0) = $2::boolean
+WHERE state = 'pending' AND attempts > 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
+ORDER BY next_attempt_at, delivery_id LIMIT $1::integer FOR UPDATE SKIP LOCKED"""
+_CLAIM_FRESH: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
+FROM "LiteLLM_SpendLogDelivery"
+WHERE state = 'pending' AND attempts <= 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
 ORDER BY next_attempt_at, delivery_id LIMIT $1::integer FOR UPDATE SKIP LOCKED"""
 _APPLIED: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'applied', applied_at = (NOW() AT TIME ZONE 'UTC'), last_error = NULL
@@ -310,12 +313,12 @@ class AccountingDeliveryRepository:
 
         async def claim(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
             retries: Final = (
-                _CLAIMED.validate_python(await transaction.query_raw(_CLAIM, retry_batch_size, True))
+                _CLAIMED.validate_python(await transaction.query_raw(_CLAIM_RETRY, retry_batch_size))
                 if retry_only is not False
                 else ()
             )
             rows: Final = retries or (
-                _CLAIMED.validate_python(await transaction.query_raw(_CLAIM, batch_size, False))
+                _CLAIMED.validate_python(await transaction.query_raw(_CLAIM_FRESH, batch_size))
                 if retry_only is not True
                 else ()
             )

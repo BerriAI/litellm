@@ -20,9 +20,10 @@ import random
 import sys
 import time
 import traceback
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -36,6 +37,7 @@ from litellm._uuid import uuid
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
+import anyio
 import dotenv
 import httpx
 import openai
@@ -49,6 +51,7 @@ import litellm
 
 # client must be imported from litellm as it's a decorator used at function definition time
 from litellm import client
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCloser, SupportsAclose, SupportsClose
 from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
@@ -1173,24 +1176,149 @@ async def _awaited_stream(pending: Awaitable[object]) -> object:
     return await pending
 
 
-async def _async_streaming(
+class _AsyncTextCompletionStream:
+    def __init__(
+        self,
+        response: object,
+        model: object,
+        custom_llm_provider: object,
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        self._response: object | None = response
+        self._startup_task: asyncio.Task[object] | None = None
+        self._resolved: object | None = None
+        self._iterator: AsyncIterator[object] | None = None
+        self._model: Final = model
+        self._custom_llm_provider: Final = custom_llm_provider
+        self._litellm_params: Final = litellm_params
+        self._closer: Final = AsyncStreamCloser()
+        self._closed = False
+
+    def __aiter__(self) -> "_AsyncTextCompletionStream":
+        return self
+
+    async def _resolve_source(self, source: object) -> object:
+        if not asyncio.iscoroutine(source):
+            return source
+        startup: Final[asyncio.Task[object]] = asyncio.create_task(_awaited_stream(source))
+        self._startup_task = startup
+        resolved: Final[object] = await startup
+        if self._startup_task is startup:
+            self._startup_task = None
+        return resolved
+
+    @staticmethod
+    async def _cancel_startup(startup: asyncio.Task[object] | None) -> object | None:
+        if startup is None:
+            return None
+        startup.cancel()
+        with suppress(BaseException):
+            return await startup
+        return None
+
+    @staticmethod
+    def _is_task_cancelling(task: asyncio.Task[object] | None) -> bool:
+        if task is None:
+            return False
+        cancelling: Final[object] = getattr(task, "cancelling", None)
+        return callable(cancelling) and bool(cancelling())
+
+    async def __anext__(self) -> object:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._iterator is None:
+                source: Final = self._response
+                self._response = None
+                print_verbose(f"received response in _async_streaming: {source}")
+                resolved: Final = await self._resolve_source(source)
+                if self._closed:
+                    raise StopAsyncIteration
+                self._resolved = resolved
+                iterator: Final[AsyncIterator[object]] = aiter(
+                    cast("AsyncIterable[object]", resolved)  # cast-ok: untyped provider stream
+                )
+                self._iterator = iterator
+            active_iterator: Final = self._iterator
+            assert active_iterator is not None
+            line: Final[object] = await anext(active_iterator)
+            print_verbose(f"line in async streaming: {line}")
+            return line
+        except StopAsyncIteration:
+            with suppress(Exception):
+                await self.aclose()
+            raise
+        except Exception as e:
+            with suppress(Exception):
+                await self.aclose()
+            raise mapped_stream_exception(
+                e,
+                self._model if isinstance(self._model, str) else "",
+                (
+                    self._custom_llm_provider
+                    if isinstance(self._custom_llm_provider, str) and self._custom_llm_provider
+                    else "openai"
+                ),
+                self._litellm_params,
+            )
+        except asyncio.CancelledError:
+            if self._closed and not self._is_task_cancelling(asyncio.current_task()):
+                raise StopAsyncIteration from None
+            with anyio.CancelScope(shield=True), suppress(BaseException):
+                await self.aclose()
+            raise
+        except BaseException:
+            with anyio.CancelScope(shield=True), suppress(BaseException):
+                await self.aclose()
+            raise
+
+    @staticmethod
+    async def _close_target(target: object) -> None:
+        if target is None:
+            return
+        if isinstance(target, SupportsAclose):
+            await target.aclose()
+            return
+        if isinstance(target, SupportsClose):
+            result: Final[object] = target.close()
+            if inspect.isawaitable(result):
+                await result
+
+    async def aclose(self) -> None:
+        await self._closer.aclose(self._close_targets)
+
+    async def _close_targets(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        startup: Final = self._startup_task
+        self._startup_task = None
+        startup_resolved: Final = await self._cancel_startup(startup)
+        iterator: Final = self._iterator
+        resolved: Final = self._resolved
+        pending: Final = self._response
+        self._iterator = None
+        self._resolved = None
+        self._response = None
+        try:
+            if iterator is not None and iterator is not resolved:
+                await self._close_target(iterator)
+        finally:
+            try:
+                await self._close_target(resolved)
+            finally:
+                try:
+                    if startup_resolved is not None and startup_resolved is not resolved:
+                        await self._close_target(startup_resolved)
+                finally:
+                    if pending is not None and pending is not resolved:
+                        await self._close_target(pending)
+
+
+def _async_streaming(
     response: object, model: object, custom_llm_provider: object, litellm_params: Mapping[str, object]
 ) -> AsyncIterator[object]:
-    try:
-        print_verbose(f"received response in _async_streaming: {response}")
-        resolved: Final = await _awaited_stream(response) if asyncio.iscoroutine(response) else response
-        async for line in (  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # untyped stream
-            resolved
-        ):
-            print_verbose(f"line in async streaming: {line}")
-            yield line
-    except Exception as e:
-        raise mapped_stream_exception(
-            e,
-            model if isinstance(model, str) else "",
-            custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else "openai",
-            litellm_params,
-        )
+    return _AsyncTextCompletionStream(response, model, custom_llm_provider, litellm_params)
 
 
 def _handle_mock_potential_exceptions(
@@ -4939,6 +5067,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if converse_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
         response = call_with_unresolved_arn_thinking_hint(
             converse_model, litellm_params.get("base_model"), converse_call
@@ -5004,6 +5133,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if invoke_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
 
     return response
@@ -9975,7 +10105,7 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
@@ -9998,7 +10128,7 @@ def speech(
                 stream=stream_audio,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider == "gradium":
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":

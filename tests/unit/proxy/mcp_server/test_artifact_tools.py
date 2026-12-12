@@ -23,7 +23,7 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example")
     return database
 
@@ -109,7 +109,7 @@ async def test_a_markdown_page_that_exceeds_the_utf8_byte_limit_is_refused(prism
 
 
 @pytest.mark.asyncio
-async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(prisma, monkeypatch):
+async def test_tools_keep_the_same_schemas_and_require_activation_to_access_artifacts(prisma, monkeypatch):
     definitions = await artifact_tool_definitions(OWNER_KEY)
     assert all("litellm_tool_target" in tool.input_schema["required"] for tool in definitions)
     assert all(
@@ -123,19 +123,17 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
         "litellm_share_artifact",
     ]
 
-    monkeypatch.setattr(
-        proxy_server,
-        "general_settings",
-        {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
-    )
-    assert await artifact_tool_definitions(OWNER_KEY) == ()
-    assert (
-        await _call_gateway_tool(
-            "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "Report"}, OWNER_KEY
-        )
-    ).is_error
-
+    published = await _publish()
     monkeypatch.setattr(proxy_server, "general_settings", {})
+    assert await artifact_tool_definitions(OWNER_KEY) == definitions
+    for tool in definitions:
+        result = await _call_gateway_tool(tool.name, {"artifact_id": published["artifact_id"]}, OWNER_KEY)
+        assert result.is_error
+        assert _text(result) == "Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on."
+    assert stored_pages(prisma) == ["<p>v1</p>"]
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
+    assert published["artifact_id"] in _text(await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY))
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     assert await artifact_tool_definitions(OWNER_KEY) == ()
     assert (
@@ -143,6 +141,22 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
             "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "Report"}, OWNER_KEY
         )
     ).is_error
+
+
+@pytest.mark.asyncio
+async def test_calls_follow_the_saved_switch_even_when_the_workers_cached_value_disagrees(prisma, monkeypatch):
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    settings = SettingsStore("general_settings")
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    saved = prisma.writer_db.litellm_uisettings.ui_settings
+    for enabled in (True, False):
+        settings.apply_db_row("ui_settings", {"artifacts_enabled": not enabled})
+        saved["artifacts_enabled"] = enabled
+        result = await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
+        assert result.is_error is not enabled
+        if not enabled:
+            assert "Ask your gateway admin to turn them on" in _text(result)
 
 
 @pytest.mark.asyncio
@@ -576,6 +590,8 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
         "shared_with": [{"user_id": "guest", "user_email": "Guest@Example.com"}],
         "updated_at": published["updated_at"],
         "can_edit": True,
+        "shared_via": None,
+        "in_explore": False,
         "max_audience": None,
         "organization_id": None,
         "url": f"https://gateway.example/ui/artifact?id={published['artifact_id']}",
@@ -626,6 +642,28 @@ async def test_list_returns_only_what_the_caller_published_with_links(prisma):
     assert [item["title"] for item in for_other["artifacts"]] == ["shared by someone else"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["mine", "shared"])
+async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma, monkeypatch, scope):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c", "d")]
+    published_minutes_apart(prisma, *[page["artifact_id"] for page in pages])
+    await limits.set_limit(prisma, "artifact", pages[2]["artifact_id"], "none", "root")
+
+    caller = OWNER_KEY if scope == "mine" else GUEST_KEY
+    first = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {"scope": scope}, caller)))
+    second = json.loads(
+        _text(
+            await _call_gateway_tool("litellm_list_artifacts", {"scope": scope, "offset": first["next_offset"]}, caller)
+        )
+    )
+
+    assert [item["title"] for item in first["artifacts"]] == (["d", "c"] if scope == "mine" else ["d", "b"])
+    assert first["next_offset"] == 2
+    assert [item["title"] for item in second["artifacts"]] == (["b", "a"] if scope == "mine" else ["a"])
+    assert second["next_offset"] is None
+
+
 async def _found(key: UserAPIKeyAuth, **arguments: object) -> dict[str, object]:
     result = await _call_gateway_tool("litellm_find_artifacts", arguments, key)
     assert result.is_error is False, _text(result)
@@ -646,6 +684,8 @@ async def test_find_returns_a_page_shared_with_the_caller_with_its_owner_and_lin
             {
                 "artifact_id": shared["artifact_id"],
                 "title": "Q4 dashboard",
+                "shared_via": {"kind": "direct"},
+                "in_explore": False,
                 "owner_user_id": "owner",
                 "owner_user_email": "owner@example.com",
                 "updated_at": shared["updated_at"],
@@ -674,7 +714,7 @@ async def test_find_narrows_by_title_and_owner_without_regard_to_case(prisma):
     await _publish(GUEST_KEY, title="Q4 notes", visibility="everyone")
 
     async def titles(**arguments: object) -> list[str]:
-        return sorted(item["title"] for item in (await _found(OTHER_KEY, **arguments))["artifacts"])
+        return sorted(item["title"] for item in (await _found(OTHER_KEY, scope="accessible", **arguments))["artifacts"])
 
     assert [
         await titles(),
@@ -710,9 +750,9 @@ async def test_find_pages_through_results_with_the_offset_it_returns(prisma, mon
     published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c", "d", "e")]
     published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
 
-    first = await _found(OTHER_KEY)
-    second = await _found(OTHER_KEY, offset=first["next_offset"])
-    third = await _found(OTHER_KEY, offset=second["next_offset"])
+    first = await _found(OTHER_KEY, scope="accessible")
+    second = await _found(OTHER_KEY, scope="accessible", offset=first["next_offset"])
+    third = await _found(OTHER_KEY, scope="accessible", offset=second["next_offset"])
 
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
@@ -797,10 +837,25 @@ async def test_only_the_owners_own_key_can_share_and_everyone_else_is_told_the_p
 
 
 @pytest.mark.asyncio
-async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(prisma):
-    published = await _publish(share_with=["guest"])
+@pytest.mark.parametrize(
+    ("key", "settings"),
+    [
+        (OWNER_KEY, {}),
+        (
+            OWNER_KEY.model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN}),
+            {"admin_only_routes": ["/user/filter/ui"]},
+        ),
+    ],
+    ids=["default", "admin-with-directory-access"],
+)
+async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(
+    prisma, monkeypatch, key, settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", {**settings, "artifacts_enabled": True})
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    published = await _publish(key, share_with=["guest"])
 
-    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["@example.com"], visibility="team")
+    result = await _share(key, published["artifact_id"], add_users=["@example.com"], visibility="team")
 
     assert (result.is_error, _text(result)) == (
         True,
@@ -810,6 +865,38 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
     )
     row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
     assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "settings"),
+    [
+        (UserAPIKeyAuth(user_id="owner", allowed_routes=["llm_api_routes"]), {}),
+        (OWNER_KEY, {"allowed_routes": ["/mcp"]}),
+        (OWNER_KEY, {"admin_only_routes": ["/user/filter/ui"]}),
+    ],
+    ids=["key", "proxy", "admin-only"],
+)
+async def test_sharing_with_a_directory_restriction_requires_a_unique_exact_recipient(
+    prisma, monkeypatch, key, settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", {**settings, "artifacts_enabled": True})
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    published = await _publish(key)
+    artifact_id = published["artifact_id"]
+    prisma.users["other-mate"] = {"user_email": "mate@example.com"}
+
+    for name in ("mat", "unknown", "mate@example.com"):
+        refused = await _share(key, artifact_id, add_users=[name])
+        assert (refused.is_error, _text(refused)) == (
+            True,
+            f"Nothing was changed. '{name}' requires an exact email address or user ID. "
+            "If the email does not identify one person, use the user ID.",
+        )
+    assert _invited(prisma, artifact_id) == []
+
+    shared = await _share(key, artifact_id, add_users=["mate", "guest@example.com"])
+    assert not shared.is_error and _invited(prisma, artifact_id) == ["guest", "mate"]
 
 
 @pytest.mark.asyncio
@@ -1007,7 +1094,7 @@ async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_builtin_artifacts_server_registers_when_enabled_and_hides_when_disabled(prisma, monkeypatch):
+async def test_builtin_artifacts_server_is_discoverable_with_a_database_regardless_of_activation(prisma, monkeypatch):
     from litellm.proxy.mcp_server.artifact_tools import (
         ARTIFACTS_MCP_ID,
         ARTIFACTS_MCP_NAME,
@@ -1022,7 +1109,7 @@ async def test_builtin_artifacts_server_registers_when_enabled_and_hides_when_di
     assert registered.url is None
 
     monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
-    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) == registered
 
     monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
@@ -1323,19 +1410,19 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
 
 @pytest.mark.asyncio
-async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, monkeypatch):
+async def test_find_pages_through_visible_results(prisma, monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
-    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c")]
+    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c", "d")]
     published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
     await limits.set_limit(prisma, "artifact", published[1]["artifact_id"], "users", "root")
 
-    first = await _found(OTHER_KEY)
-    second = await _found(OTHER_KEY, offset=first["next_offset"])
+    first = await _found(OTHER_KEY, scope="accessible")
+    second = await _found(OTHER_KEY, scope="accessible", offset=first["next_offset"])
 
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
         for page in (first, second)
-    ] == [(["c"], True, 2), (["a"], False, None)]
+    ] == [(["d", "c"], True, 2), (["a"], False, None)]
 
 
 @pytest.mark.asyncio
@@ -1366,4 +1453,38 @@ async def test_list_shows_the_owner_the_limit_on_each_of_their_pages(prisma):
     assert [(artifact["title"], artifact["max_audience"]) for artifact in listed["artifacts"]] == [
         ("limited", "users"),
         ("unlimited", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_listing_shared_and_finding_gateway_pages_explain_both_ways_to_open_the_same_artifact(prisma):
+    await _publish(title="Studio radio", visibility="everyone")
+    await _publish(title="Studio guide", visibility="everyone", share_with=["guest"])
+    await _publish(title="Invitation", share_with=["guest"])
+
+    shared = await _call_gateway_tool("litellm_list_artifacts", {"scope": "shared"}, GUEST_KEY)
+    assert not shared.is_error
+    assert {
+        (item["title"], item["shared_via"]["kind"], item["in_explore"])
+        for item in json.loads(_text(shared))["artifacts"]
+    } == {("Studio guide", "direct", True), ("Invitation", "direct", False)}
+    picked = await _found(GUEST_KEY, title="Studio")
+    assert {item["title"] for item in picked["artifacts"]} == {"Studio radio", "Studio guide"}
+    assert {item["title"] for item in (await _found(GUEST_KEY, scope="shared"))["artifacts"]} == {
+        "Studio guide",
+        "Invitation",
+    }
+
+
+@pytest.mark.asyncio
+async def test_only_an_explicit_admin_search_lists_other_peoples_private_work(prisma):
+    await _publish(title="Private sketch")
+    await _publish(title="Broadcast", visibility="everyone")
+    assert [a["title"] for a in (await _found(ADMIN_KEY, scope="explore"))["artifacts"]] == ["Broadcast"]
+    assert not (await _found(ADMIN_KEY, scope="shared"))["artifacts"]
+    assert not (await _found(ADMIN_KEY, title="Private sketch"))["artifacts"]
+    denied = await _call_gateway_tool("litellm_find_artifacts", {"scope": "manage"}, GUEST_KEY)
+    assert denied.is_error
+    assert [a["title"] for a in (await _found(ADMIN_KEY, scope="manage", title="Private sketch"))["artifacts"]] == [
+        "Private sketch"
     ]
