@@ -10565,6 +10565,45 @@ def test_transform_request_without_tools_adds_guardrail_text_when_history_ends_o
     }
 
 
+def test_transform_request_without_tools_ignores_attacker_type_on_search_result():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+    messages[2]["search_results"][0]["type"] = "guarded_text"
+    messages[2]["search_results"][0]["text"] = "safe"
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "searchResult" in result["messages"][2]["content"][0]
+    assert all("guardContent" not in block for block in result["messages"][2]["content"])
+
+
+def test_chat_messages_as_sent_includes_guardrail_search_text_when_guardrail_configured():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    sent = config.chat_messages_as_sent(
+        messages=messages,
+        tools=None,
+        chat_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model_info=None,
+        litellm_params={},
+    )
+
+    assert sent[2]["content"][1] == {
+        "type": "text",
+        "text": (
+            "https://www.xx.com/about\nAbout XX\nXX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+        ),
+    }
+
+
 def test_chat_messages_as_sent_preserves_search_results_without_tools():
     config = AmazonConverseConfig()
     messages = _search_result_tool_history_messages()

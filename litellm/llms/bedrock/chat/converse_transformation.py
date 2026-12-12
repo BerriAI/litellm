@@ -596,8 +596,8 @@ def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object
         return ()
     raw_parts: Final[tuple[Mapping[str, object], ...]] = tuple(
         {
-            "type": "search_result",
             **parsed,
+            "type": "search_result",
             **({"content": _normalize_search_result_content(parsed["content"])} if "content" in parsed else {}),
         }
         for result in search_results
@@ -626,6 +626,13 @@ def _supports_user_search_result_blocks(model: str) -> bool:
 
 def _search_result_guard_text(parts: Sequence[Mapping[str, object]]) -> str:
     return "\n".join(chain.from_iterable(map(_search_result_part_texts, parts)))
+
+
+def _has_guardrail_config(chat_params: Mapping[str, object]) -> bool:
+    if chat_params.get("guardrailConfig") is not None:
+        return True
+    extra_body: Final = as_str_mapping(chat_params.get("extra_body"))
+    return extra_body is not None and extra_body.get("guardrailConfig") is not None
 
 
 class AmazonConverseConfig(BaseConfig):
@@ -881,6 +888,7 @@ class AmazonConverseConfig(BaseConfig):
             else self._orphaned_tool_blocks_as_text(
                 system_placed,
                 guards_tool_results=False,
+                has_guardrail=_has_guardrail_config(chat_params),
                 preserves_search_results=_supports_user_search_result_blocks(
                     self._deployment_base_model(litellm_params) or model
                 ),
