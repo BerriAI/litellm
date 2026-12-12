@@ -182,6 +182,7 @@ def _build_dispatch_context() -> CompletionDispatchContext:
         optional_params_for_model_info=lambda model_info: {},
         organization=None,
         provider_config=None,
+        raw_config_defaults={},
         request_params={},
         shared_session=None,
         stream=None,
