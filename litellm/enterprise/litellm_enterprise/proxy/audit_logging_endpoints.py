@@ -41,7 +41,7 @@ def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
 
 
 def _stored_value(value: object) -> object:
-    if not isinstance(value, str) or not value.lstrip().startswith(("{", "[")):
+    if isinstance(value, str) and not value.lstrip().startswith(("{", "[")):
         return value
     return masked_audit_log_value(value)
 
