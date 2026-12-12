@@ -299,7 +299,7 @@ async def _quota_error_array_after_keepalive(request: httpx.Request) -> httpx.Re
 
 async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) -> httpx.Response:
     await asyncio.sleep(0.25)
-    return httpx.Response(503, json={"error": {"message": "Overloaded", "type": "overloaded"}}, request=request)
+    return httpx.Response(503, json={"error": {"message": "Overloaded", "status": "OVERLOADED"}}, request=request)
 
 
 @pytest.mark.asyncio
@@ -310,7 +310,7 @@ async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) 
         (_quota_error_array_after_keepalive, _GOOGLE_QUOTA_ERROR["error"]),
         (
             _error_without_a_numeric_code_after_keepalive,
-            {"code": 503, "status": "UNAVAILABLE", "message": "Overloaded", "type": "overloaded"},
+            {"code": 503, "status": "OVERLOADED", "message": "Overloaded"},
         ),
     ],
 )
@@ -331,7 +331,9 @@ async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with
         side_effect=upstream_failure
     )
 
-    response: Final = await _call_gemini_pass_through("POST", endpoint, body=b'{"contents": []}')
+    response: Final = await _call_gemini_pass_through(
+        "POST", endpoint, body=b'{"contents": []}', query_string=b"alt=sse"
+    )
     collected: Final = [chunk async for chunk in response.body_iterator]
 
     after_pings: Final = [chunk for chunk in collected if chunk != b": ping\n\n"]
@@ -356,7 +358,11 @@ class _DenyingFileAccessGuard:
 
 
 async def _call_gemini_pass_through(
-    method: str, endpoint: str, override_header: str | None = None, body: bytes | None = None
+    method: str,
+    endpoint: str,
+    override_header: str | None = None,
+    body: bytes | None = None,
+    query_string: bytes = b"key=sk-9876",
 ) -> object:
     from fastapi import Request, Response
 
@@ -370,7 +376,7 @@ async def _call_gemini_pass_through(
         "path": f"/gemini/{endpoint}",
         "raw_path": f"/gemini/{endpoint}".encode(),
         "root_path": "",
-        "query_string": b"key=sk-9876",
+        "query_string": query_string,
         "headers": [
             (b"content-type", b"application/json"),
             *([(override_header.encode(), b"DELETE")] if override_header else []),

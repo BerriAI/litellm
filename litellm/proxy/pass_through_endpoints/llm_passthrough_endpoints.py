@@ -786,7 +786,9 @@ async def gemini_proxy_route(
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
-        late_sse_framing=GOOGLE_LATE_SSE_FRAMING,
+        late_sse_framing=(
+            GOOGLE_LATE_SSE_FRAMING if request.query_params.get("alt") == "sse" else OPENAI_LATE_SSE_FRAMING
+        ),
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,

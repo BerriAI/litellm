@@ -56,7 +56,7 @@ def _with_numeric_code(envelope: Mapping[str, JsonValue], status_code: int) -> M
     if not isinstance(error, dict) or type(error.get("code")) is int:
         return envelope
     code: Final = status_code if status_code >= HTTPStatus.BAD_REQUEST else int(HTTPStatus.BAD_REQUEST)
-    return {**envelope, "error": {**error, "code": code, "status": _rpc_status(code)}}
+    return {**envelope, "error": {"status": _rpc_status(code), **error, "code": code}}
 
 
 def google_late_body_chunk(status_code: int, body: bytes) -> bytes:
