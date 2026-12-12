@@ -695,7 +695,9 @@ async def test_retries_under_a_held_team_lock_are_halved_once_the_other_teams_ba
             lock_waits.put_nowait(tuple(str(item.row["request_id"]) for item in deliveries))
             raise
 
-    async def charge_without_waiting(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
+    async def charge_without_waiting(
+        transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
+    ) -> None:
         tried_together.put_nowait(tuple(str(item.row["request_id"]) for item in deliveries))
         await _lock_teams_then_charge_keys(transaction, deliveries)
 

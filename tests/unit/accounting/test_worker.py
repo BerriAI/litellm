@@ -623,7 +623,9 @@ async def test_retries_whose_halves_expire_past_the_time_limit_retry_only_the_fi
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_one_batch_that_waits_on_no_lock() -> None:
+async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_one_batch_that_waits_on_no_lock() -> (
+    None
+):
     ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "b-1", "c-1", retried=8)
     database: Final = _LockedKeyRows(5.0)
     repository: Final = AccountingDeliveryRepository(
