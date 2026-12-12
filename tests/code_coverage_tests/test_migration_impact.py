@@ -966,7 +966,7 @@ def test_unique_index_reads_the_column_before_a_quoted_collation() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    ('lower("key_name")', '(lower("key_name"))', "coalesce(\"team_id\", ''), lower(key_name)", '"key_name", (1)'),
+    ('lower("key_name")', '(lower("key_name"))', "coalesce(\"team_id\", ''), lower(key_name)", '"key_name", (abs(1))'),
 )
 def test_unique_expression_index_on_a_column_the_old_client_writes_can_reject_duplicates(key: str) -> None:
     finding = _classify(f'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"({key})', schema=_base_schema())
