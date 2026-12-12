@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import keyword_arguments
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments
 from litellm.llms.openai.completion.transformation import OpenAITextCompletionConfig
 from litellm.types.llms.databricks import GenericStreamingChunk
 
@@ -15,6 +15,16 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 class _StreamChunkFields(TypedDict, total=False, extra_items=object):
     pass
+
+
+def _with_usage(chunk: GenericStreamingChunk, usage_fields: Mapping[str, object] | None) -> GenericStreamingChunk:
+    if usage_fields is None:
+        return chunk
+    with_usage: Final[GenericStreamingChunk] = {
+        **chunk,
+        "usage": litellm.Usage(**_StreamChunkFields(**keyword_arguments(usage_fields, litellm.Usage))),
+    }
+    return with_usage
 
 
 class CodestralTextCompletionConfig(OpenAITextCompletionConfig):
@@ -111,18 +121,22 @@ class CodestralTextCompletionConfig(OpenAITextCompletionConfig):
                 "finish_reason": finish_reason,
             }
 
+        decoded_chunk: Final = _DECODED_JSON.validate_python(chunk_data_dict)
         original_chunk: Final = litellm.ModelResponseStream(
-            **_StreamChunkFields(
-                **keyword_arguments(_DECODED_JSON.validate_python(chunk_data_dict), litellm.ModelResponseStream)
-            )
+            **_StreamChunkFields(**keyword_arguments(decoded_chunk, litellm.ModelResponseStream))
         )
+        payload: Final = as_str_mapping(decoded_chunk)
+        usage_fields: Final = None if payload is None else as_str_mapping(payload.get("usage"))
         _choices: Final = chunk_data_dict.get("choices", []) or []
         if len(_choices) == 0:
-            return {
-                "text": "",
-                "is_finished": is_finished,
-                "finish_reason": finish_reason,
-            }
+            return _with_usage(
+                {
+                    "text": "",
+                    "is_finished": is_finished,
+                    "finish_reason": finish_reason,
+                },
+                usage_fields,
+            )
         _choice: Final = _choices[0]
         text = _choice.get("delta", {}).get("content", "")
 
@@ -131,12 +145,15 @@ class CodestralTextCompletionConfig(OpenAITextCompletionConfig):
             finish_reason = _choice.get("finish_reason")
             logprobs = _choice.get("logprobs")
 
-        return GenericStreamingChunk(
-            text=text,
-            original_chunk=original_chunk,
-            is_finished=is_finished,
-            finish_reason=finish_reason,
-            logprobs=logprobs,
+        return _with_usage(
+            GenericStreamingChunk(
+                text=text,
+                original_chunk=original_chunk,
+                is_finished=is_finished,
+                finish_reason=finish_reason,
+                logprobs=logprobs,
+            ),
+            usage_fields,
         )
 
     def chunk_parser(
