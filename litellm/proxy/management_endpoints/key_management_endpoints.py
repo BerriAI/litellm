@@ -265,7 +265,13 @@ from litellm.router import Router
 from litellm.secret_managers.base_secret_manager import raise_if_unsafe_secret_name
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits, RegionalFleetKey, RegionalFleetKeySelector
+from litellm.types.proxy.control_plane.fleet_keys import (
+    FleetKeyLimits,
+    RegionalFleetKey,
+    RegionalFleetKeyPage,
+    RegionalFleetKeyRef,
+    RegionalFleetKeySelector,
+)
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     BULK_GENERATE_TEAM_ID_PLACEHOLDER,
     BULK_GENERATE_USER_ID_PLACEHOLDER,
@@ -4580,6 +4586,35 @@ async def _validate_update_key_data(
         )
         if normalized_object_permission is not None:
             data.object_permission = LiteLLM_ObjectPermissionBase(**normalized_object_permission)
+
+
+FLEET_KEY_PAGE_SIZE: Final = 500
+
+
+@router.get("/key/fleet/list", include_in_schema=False, tags=["key management"])
+async def fleet_key_list(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    after: str | None = None,
+) -> RegionalFleetKeyPage:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can list fleet keys.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    rows: Final = await _writer_verification_token_table(prisma_client).find_many(
+        where={"key_id": {"not": None, **({"gt": after} if after is not None else {})}},
+        order={"key_id": "asc"},
+        take=FLEET_KEY_PAGE_SIZE + 1,
+    )
+    page: Final = tuple(
+        RegionalFleetKeyRef(key_id=row.key_id, key_alias=row.key_alias)
+        for row in rows[:FLEET_KEY_PAGE_SIZE]
+        if row.key_id is not None
+    )
+    return RegionalFleetKeyPage(
+        keys=page, next_after=page[-1].key_id if len(rows) > FLEET_KEY_PAGE_SIZE and page else None
+    )
 
 
 @router.get("/key/fleet/info", include_in_schema=False, tags=["key management"])
