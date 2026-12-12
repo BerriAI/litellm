@@ -249,29 +249,24 @@ mod tests {
     use crate::test_support::database_pool;
 
     #[rstest]
-    #[case::a_model_operation_without_a_url_schema(None, DefaultSchema::Public, Some("public"))]
-    #[case::a_model_operation_under_an_explicit_public(
-        Some("public"),
-        DefaultSchema::Public,
-        Some("public")
-    )]
+    #[case::a_model_operation_under_public(Schema::Public, DefaultSchema::Public, Some("public"))]
     #[case::a_model_operation_under_a_custom_schema(
-        Some("foo"),
+        Schema::Custom("foo".to_owned()),
         DefaultSchema::Public,
         Some("foo")
     )]
-    #[case::a_raw_query_without_a_url_schema(None, DefaultSchema::SearchPath, None)]
-    #[case::a_raw_query_under_an_explicit_public(Some("public"), DefaultSchema::SearchPath, None)]
-    #[case::a_raw_query_under_a_custom_schema(Some("foo"), DefaultSchema::SearchPath, Some("foo"))]
+    #[case::a_raw_query_under_public(Schema::Public, DefaultSchema::SearchPath, None)]
+    #[case::a_raw_query_under_a_custom_schema(
+        Schema::Custom("foo".to_owned()),
+        DefaultSchema::SearchPath,
+        Some("foo")
+    )]
     fn a_transaction_sets_the_search_path_the_url_schema_and_the_operation_call_for(
-        #[case] url_schema: Option<&str>,
+        #[case] schema: Schema,
         #[case] default: DefaultSchema,
         #[case] search_path: Option<&str>,
     ) {
-        assert_eq!(
-            default.search_path(&Schema::from_url(url_schema)),
-            search_path
-        );
+        assert_eq!(default.search_path(&schema), search_path);
     }
 
     #[rstest]

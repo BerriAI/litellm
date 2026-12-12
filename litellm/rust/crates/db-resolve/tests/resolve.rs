@@ -565,6 +565,10 @@ fn budgeted_endpoint() -> ConnectOptions {
     "postgresql://u@db/proxy?sslmode=require&sslcert=/certs/root.pem&schema=public",
     ConnectOptions { ssl_mode: SslMode::Require, ..budgeted_endpoint() }
 )]
+#[case::a_schema_differing_from_public_only_in_case_is_custom(
+    "postgresql://u@db/proxy?schema=Public",
+    ConnectOptions { schema: Schema::Custom("Public".to_owned()), ..budgeted_endpoint() }
+)]
 #[case::disable_wins_over_strict(
     "postgresql://u@db/proxy?sslmode=disable&sslaccept=strict",
     ConnectOptions { ssl_mode: SslMode::Disable, ..budgeted_endpoint() }

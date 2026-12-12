@@ -154,7 +154,7 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
-        schema: Schema::from_url(query.get(Key::Schema)),
+        schema: schema(query.get(Key::Schema)),
         options,
         statement_cache_capacity,
         pool: PoolLimits {
@@ -174,6 +174,13 @@ pub(crate) fn endpoint(
         },
     };
     Ok((endpoint, ignored))
+}
+
+fn schema(parameter: Option<&str>) -> Schema {
+    match parameter {
+        None | Some(Schema::PUBLIC) => Schema::Public,
+        Some(name) => Schema::Custom(name.to_owned()),
+    }
 }
 
 fn invalid(location: &Location, key: Key, expected: Expected) -> Error {

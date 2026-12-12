@@ -41,14 +41,6 @@ pub enum Schema {
 
 impl Schema {
     pub const PUBLIC: &str = "public";
-
-    /// What the URL's `schema` parameter selects, `None` for a URL without one.
-    pub fn from_url(parameter: Option<&str>) -> Self {
-        match parameter {
-            None | Some(Self::PUBLIC) => Self::Public,
-            Some(name) => Self::Custom(name.to_owned()),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -210,18 +202,6 @@ mod tests {
             statement_cache_capacity: 100,
             pool: LIMITS,
         }
-    }
-
-    #[rstest]
-    #[case::no_schema(None, Schema::Public)]
-    #[case::an_explicit_public(Some("public"), Schema::Public)]
-    #[case::a_custom_schema(Some("foo"), Schema::Custom("foo".to_owned()))]
-    #[case::a_name_differing_in_case(Some("Public"), Schema::Custom("Public".to_owned()))]
-    fn a_url_schema_is_public_unless_it_names_another(
-        #[case] parameter: Option<&str>,
-        #[case] schema: Schema,
-    ) {
-        assert_eq!(Schema::from_url(parameter), schema);
     }
 
     #[test]
