@@ -248,6 +248,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.vercel_ai_gateway.decisions.transformation",
                     "VercelAIGatewayDecisionsConfig",
                 ),
+                "VercelAIGatewayExtractionConfig": (
+                    ".llms.vercel_ai_gateway.extraction.transformation",
+                    "VercelAIGatewayExtractionConfig",
+                ),
                 "NvidiaNimRerankConfig": (".llms.nvidia_nim.rerank.transformation", "NvidiaNimRerankConfig"),
                 "NvidiaNimRankingConfig": (".llms.nvidia_nim.rerank.ranking_transformation", "NvidiaNimRankingConfig"),
                 "VertexAIRerankConfig": (".llms.vertex_ai.rerank.transformation", "VertexAIRerankConfig"),

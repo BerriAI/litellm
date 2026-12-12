@@ -11340,6 +11340,8 @@ class ProviderConfigManager:
     def get_provider_extraction_config(model: str, provider: LlmProviders) -> BaseExtractionConfig | None:
         if provider == LlmProviders.CLOUDFLARE:
             return litellm.CloudflareExtractionConfig()
+        if provider == LlmProviders.VERCEL_AI_GATEWAY:
+            return litellm.VercelAIGatewayExtractionConfig()
         return None
 
     @staticmethod
