@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
     callable_of,
     claude_subscription_usage,
+    coerce_token_limit,
     concatenated,
     dict_from_pairs,
     drop_params_env_flag,
@@ -1342,3 +1343,25 @@ class TestAgentAttributionSurvivesASecondMetadataBucket:
         resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c2": True})
 
         assert "agent_actor_chain" not in resolved
+
+
+@pytest.mark.parametrize("value", [-5, "-5", -5.0])
+def test_coerce_token_limit_treats_negative_limit_as_absent(value: object) -> None:
+    assert coerce_token_limit(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (4096, 4096),
+        ("128000", 128000),
+        (8192.0, 8192),
+        (True, None),
+        ("128,000", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_coerce_token_limit_keeps_usable_and_drops_malformed_limits(value: object, expected: int | None) -> None:
+    assert coerce_token_limit(value) == expected

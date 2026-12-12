@@ -543,17 +543,20 @@ def coerce_token_limit(value: object) -> int | None:
 
     Returns:
         The value as an int, or None if it is missing or not a usable number.
-        Bools are rejected because True/False is never a meaningful token limit.
+        Bools are rejected because True/False is never a meaningful token limit,
+        and so are negative values, which no model can serve. Zero stays, since
+        cost-map rows use it for models with no output side, such as embeddings.
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        return value if value >= 0 else None
     if isinstance(value, (str, float)):
         try:
-            return int(value)
+            coerced: Final = int(value)
         except (TypeError, ValueError, OverflowError):
             return None
+        return coerced if coerced >= 0 else None
     return None
 
 
