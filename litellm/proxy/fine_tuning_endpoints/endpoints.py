@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_create_may_exist
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_base64_encoded_unified_file_id,
@@ -231,7 +232,7 @@ async def create_fine_tuning_job(
         verbose_proxy_logger.exception(
             "litellm.proxy.proxy_server.create_fine_tuning_job(): Exception occurred - %s", e
         )
-        raise handle_exception_on_proxy(e)
+        raise with_notice_when_the_create_may_exist(handle_exception_on_proxy(e), e, "fine_tuning_job")
 
 
 @router.get(
