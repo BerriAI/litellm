@@ -28,6 +28,9 @@ else:
     LiteLLMLoggingObj = Any
     HttpxBinaryResponseContent = Any
 
+# The only SampleRate Polly accepts for ogg_opus (SynthesizeSpeech API reference).
+OGG_OPUS_SAMPLE_RATE: Final = "48000"
+
 
 class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
     """
@@ -62,7 +65,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
     # Response format mappings from OpenAI to Polly
     FORMAT_MAPPINGS = {
         "mp3": "mp3",
-        "opus": "ogg_vorbis",
+        "opus": "ogg_opus",
         "aac": "mp3",  # Polly doesn't support AAC, use MP3
         "flac": "mp3",  # Polly doesn't support FLAC, use MP3
         "wav": "pcm",
@@ -193,7 +196,10 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
         if "lexicon_names" in kwargs:
             mapped_params["LexiconNames"] = kwargs["lexicon_names"]
         if "sample_rate" in kwargs:
-            mapped_params["SampleRate"] = kwargs["sample_rate"]
+            # Polly accepts only "48000" for ogg_opus, so send that rather than a rate it rejects.
+            mapped_params["SampleRate"] = (
+                OGG_OPUS_SAMPLE_RATE if mapped_params["output_format"] == "ogg_opus" else kwargs["sample_rate"]
+            )
 
         return mapped_voice, mapped_params
 
