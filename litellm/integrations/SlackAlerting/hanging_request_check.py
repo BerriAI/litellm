@@ -23,6 +23,7 @@ from litellm.types.integrations.slack_alerting import (
 )
 
 _REQUEST_STATUS_TARGET: Final = "request_status"
+MISSING_CALL_ID: Final = ""
 
 if TYPE_CHECKING:
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
@@ -71,7 +72,7 @@ class AlertingHangingRequestCheck:
             )
 
         hanging_request_data: Final = HangingRequestData(
-            request_id=request_data.get("litellm_call_id", ""),
+            request_id=request_data.get("litellm_call_id", MISSING_CALL_ID),
             model=model,
             api_base=api_base,
             key_alias=request_metadata.get("user_api_key_alias", ""),
