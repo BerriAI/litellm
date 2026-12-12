@@ -1197,6 +1197,24 @@ class TestStreamingTransform:
         assert "BLOCKME" not in _streamed_refusal(out)
 
     @pytest.mark.asyncio
+    async def test_incremental_diff_finishes_a_refused_choice_beside_an_answered_one(self):
+        chunks: Final = [
+            _stream_chunk("hi", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(refusal="I can't help."))]),
+            _stream_chunk("", finish_reason="stop", index=0),
+            ModelResponseStream(choices=[StreamingChoices(index=1, delta=Delta(), finish_reason="stop")]),
+        ]
+
+        out: Final = await _drive_stream(UnifiedLLMGuardrails(), _StreamingTextGuardrail(), chunks)
+
+        choices: Final = tuple(itertools.chain.from_iterable(item.choices for item in out))
+        refused_choice: Final = [
+            (getattr(choice.delta, "refusal", None), choice.finish_reason) for choice in choices if choice.index == 1
+        ]
+        assert refused_choice == [("I CAN'T HELP.", None), (None, "stop")]
+        assert [choice.finish_reason for choice in choices if choice.index == 0 and choice.finish_reason] == ["stop"]
+
+    @pytest.mark.asyncio
     async def test_end_of_stream_only_emits_single_final_chunk(self):
         """incremental_diff + streaming_end_of_stream_only: a single post-stream
         synthetic chunk carries the whole guardrailed text and the finish_reason."""

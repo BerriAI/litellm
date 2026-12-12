@@ -641,31 +641,31 @@ class UnifiedLLMGuardrails(CustomLogger):
         silently leave un-transformed text on the wire; a guardrail that needs to
         rewrite recent output must withhold it first via ``stream_holdback_chars``.
         """
+        # Fix #4 — on the final flush a finish_reason recorded for a choice with no
+        # guardrailed text (a refusal, or a mixed content+tool_calls chunk whose
+        # passthrough suppressed it) still needs to reach the client.
+        finish_only_choices: Final = (
+            tuple(
+                StreamingChoices(
+                    index=choice_idx,
+                    delta=Delta(content="", role=None, tool_calls=None),
+                    finish_reason=finish_reason,
+                )
+                for choice_idx, finish_reason in finish_reason_per_choice.items()
+                if finish_reason is not None and choice_idx not in mutated_text_per_choice
+            )
+            if is_final
+            else ()
+        )
         if not mutated_text_per_choice:
-            # Fix #4 — on the final flush a deferred finish_reason (from a mixed
-            # content+tool_calls chunk whose passthrough suppressed it) still
-            # needs to reach the client, even if the guardrail returned no text
-            # to emit. Build a terminator chunk carrying finish_reason per choice.
-            if is_final and finish_reason_per_choice:
-                terminator_choices: Final[list[StreamingChoices]] = []
-                for choice_idx, finish_reason in finish_reason_per_choice.items():
-                    if finish_reason is None:
-                        continue
-                    terminator_choices.append(
-                        StreamingChoices(
-                            index=choice_idx,
-                            delta=Delta(content="", role=None, tool_calls=None),
-                            finish_reason=finish_reason,
-                        )
-                    )
-                if terminator_choices:
-                    return ModelResponseStream(
-                        id=getattr(reference_chunk, "id", None),
-                        created=getattr(reference_chunk, "created", None),
-                        model=getattr(reference_chunk, "model", None),
-                        choices=terminator_choices,
-                    )
-            return None
+            if not finish_only_choices:
+                return None
+            return ModelResponseStream(
+                id=getattr(reference_chunk, "id", None),
+                created=getattr(reference_chunk, "created", None),
+                model=getattr(reference_chunk, "model", None),
+                choices=list(finish_only_choices),
+            )
 
         deltas: Final[dict[int, str]] = {}
         for choice_idx, text in mutated_text_per_choice.items():
@@ -714,7 +714,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 )
             )
 
-        if not synthetic_choices:
+        if not synthetic_choices and not finish_only_choices:
             return None
 
         for choice_idx in mutated_text_per_choice:
@@ -726,7 +726,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             id=getattr(reference_chunk, "id", None),
             created=getattr(reference_chunk, "created", None),
             model=getattr(reference_chunk, "model", None),
-            choices=synthetic_choices,
+            choices=[*synthetic_choices, *finish_only_choices],
         )
 
     async def _emit_transform_round(
