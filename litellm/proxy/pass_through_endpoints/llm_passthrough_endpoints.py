@@ -75,6 +75,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -102,6 +103,7 @@ from litellm.llms.deepgram.common_utils import (
 )
 from litellm.llms.gnani.common_utils import GNANI_API_KEY_HEADER
 from litellm.llms.gnani.text_to_speech.websocket import (
+    GNANI_TTS_BINARY_FRAME_ANSWER,
     GnaniSpeechMeter,
     gnani_tts_connect_failure,
     gnani_tts_websocket_target,
@@ -4326,6 +4328,7 @@ class _WebsocketRelay(Protocol):
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
         client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
+        client_binary_answer: WebSocketClientFrameAnswer | None = None,
         model: str | None = None,
         routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
@@ -4648,6 +4651,7 @@ _GNANI_WS_UNPRICED_REASON: Final = (
 )
 _GNANI_WS_MISSING_KEY_REASON: Final = "Set api_key on the Gnani deployment or GNANI_API_KEY in the environment"
 _GNANI_WS_GUARDRAILS_REASON: Final = "Guardrails are not supported on Gnani TTS sockets"
+_GNANI_WS_REQUEST_REFUSED_REASON: Final = "This key's request rules cannot be met on a Gnani TTS socket: {detail}"
 _GNANI_WS_INPUT_GUARDRAIL_HOOKS: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
 _GNANI_WS_IDLE_CLOSE_SECONDS: Final = 60.0
 _DEPLOYMENT_PICK_MISSES: Final = (litellm.BadRequestError, RouterRateLimitError)
@@ -4661,33 +4665,61 @@ async def gnani_tts_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=_gnani_tts_requested_model(websocket))
 
 
+@dataclass(frozen=True, slots=True)
+class _GnaniTtsRequestRefused:
+    reason: str
+
+
+async def _caller_model_group_alias(user_api_key_dict: UserAPIKeyAuth) -> object:
+    from litellm.proxy.proxy_server import prisma_client, proxy_config, proxy_logging_obj
+
+    settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    return settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+
+
 async def _gnani_tts_request_data(
     websocket: WebSocket, model: str, user_api_key_dict: UserAPIKeyAuth
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | _GnaniTtsRequestRefused:
     from litellm.proxy.litellm_pre_call_utils import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
     )
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, version
 
-    request_data: Final = as_str_mapping(
-        await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
-            data={"model": model},
-            request=Request(scope={**websocket.scope, "type": "http", "method": "GET"}),
-            user_api_key_dict=user_api_key_dict,
-            proxy_config=proxy_config,
-            general_settings=dict(general_settings_view()),
-            version=version,
+    try:
+        request_data: Final = as_str_mapping(
+            await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
+                data={"model": model},
+                request=Request(scope={**websocket.scope, "type": "http", "method": "GET"}),
+                user_api_key_dict=user_api_key_dict,
+                proxy_config=proxy_config,
+                general_settings=dict(general_settings_view()),
+                version=version,
+            )
         )
-    )
+    except ValueError as error:
+        return _GnaniTtsRequestRefused(reason=str(error))
+    except HTTPException as error:
+        return _GnaniTtsRequestRefused(reason=str(error.detail))
     return MappingProxyType({}) if request_data is None else request_data
 
 
-def _gnani_tts_input_guardrails_apply(request_data: Mapping[str, object]) -> bool:
+def _gnani_tts_input_guardrails_apply(
+    request_data: Mapping[str, object], llm_router: Router | None, model_group: str
+) -> bool:
     from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.utils import (
+        check_and_merge_model_level_guardrails,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
+    )
 
-    return any(
-        proxy_logging_obj.request_has_pre_call_guardrails(request_data, hook)
-        for hook in _GNANI_WS_INPUT_GUARDRAIL_HOOKS
+    guarded: Final = as_str_mapping(
+        check_and_merge_model_level_guardrails(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
+            dict(request_data), llm_router, trust_client_model_info=False, model_alias=model_group
+        )
+    )
+    return guarded is not None and any(
+        proxy_logging_obj.request_has_pre_call_guardrails(guarded, hook) for hook in _GNANI_WS_INPUT_GUARDRAIL_HOOKS
     )
 
 
@@ -4767,11 +4799,19 @@ async def gnani_tts_websocket_route(
     if not model:
         await websocket.close(code=1008, reason=_GNANI_WS_MISSING_MODEL_REASON)
         return
-    request_data: Final = await _gnani_tts_request_data(websocket, model, user_api_key_dict)
-    if _gnani_tts_input_guardrails_apply(request_data):
+    group_alias: Final = await _caller_model_group_alias(user_api_key_dict)
+    routed_model: Final = resolve_model_group_alias(group_alias, model) or model
+    request_data: Final = await _gnani_tts_request_data(websocket, routed_model, user_api_key_dict)
+    if isinstance(request_data, _GnaniTtsRequestRefused):
+        await websocket.close(
+            code=1008,
+            reason=truncated_close_reason(_GNANI_WS_REQUEST_REFUSED_REASON.format(detail=request_data.reason)),
+        )
+        return
+    model_group: Final = request_served_model(routed_model, user_api_key_dict, group_alias, llm_router)
+    if _gnani_tts_input_guardrails_apply(request_data, llm_router, model_group):
         await websocket.close(code=1008, reason=_GNANI_WS_GUARDRAILS_REASON)
         return
-    model_group: Final = request_served_model(model, user_api_key_dict, None, llm_router)
     deployment: Final = await _picked_deployment(llm_router, model_group, request_data)
     if llm_router is None or deployment is None:
         await websocket.close(
@@ -4788,13 +4828,17 @@ async def gnani_tts_websocket_route(
         await websocket.close(code=1008, reason=truncated_close_reason(_GNANI_WS_UNPRICED_REASON.format(model=model)))
         return
     litellm_params: Final = {**declared_params, **await acredential_updates(declared_params)}
-    api_key: Final = _str_param(litellm_params, "api_key") or get_secret_str("GNANI_API_KEY")
+    api_key: Final = (
+        _str_param(request_data, "api_key") or _str_param(litellm_params, "api_key") or get_secret_str("GNANI_API_KEY")
+    )
     if api_key is None:
         await websocket.close(code=1011, reason=_GNANI_WS_MISSING_KEY_REASON)
         return
     await relay(
         websocket=websocket,
-        target=gnani_tts_websocket_target(_str_param(litellm_params, "api_base")),
+        target=gnani_tts_websocket_target(
+            _str_param(request_data, "api_base") or _str_param(litellm_params, "api_base")
+        ),
         custom_headers={GNANI_API_KEY_HEADER: api_key},
         user_api_key_dict=user_api_key_dict,
         forward_headers=False,
@@ -4802,6 +4846,7 @@ async def gnani_tts_websocket_route(
         accept_websocket=False,
         meter=GnaniSpeechMeter(model=provider_model, character_rate=character_rate),
         client_text_rewriter=partial(pin_tts_frame_model, provider_model),
+        client_binary_answer=GNANI_TTS_BINARY_FRAME_ANSWER,
         model=model,
         routed_deployment=WebSocketRoutedDeployment(
             model_group=model_group,

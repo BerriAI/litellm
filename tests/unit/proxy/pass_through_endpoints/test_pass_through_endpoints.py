@@ -8597,6 +8597,7 @@ async def _relay_client_frames(
     gate: WebsocketFrameModelGate | None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
     client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
+    client_binary_answer: WebSocketClientFrameAnswer | None = None,
 ) -> SimpleNamespace:
     upstream_ws: Final = RecordingUpstreamWebSocket()
     websocket: Final = _client_websocket(
@@ -8617,6 +8618,7 @@ async def _relay_client_frames(
             accept_websocket=False,
             client_frame_model_gate=gate,
             client_text_rewriter=client_text_rewriter,
+            client_binary_answer=client_binary_answer,
         )
 
     return SimpleNamespace(upstream=upstream_ws, client=websocket, success_handler=success_handler)
@@ -8961,6 +8963,25 @@ async def test_websocket_passthrough_with_a_text_rewriter_closes_on_a_binary_fra
 
     assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [_bracketed(frames[0])]
     assert relayed.client.close.await_args_list[0].kwargs["code"] == 1003
+
+
+_BINARY_ANSWER: Final = WebSocketClientFrameAnswer('{"type": "error", "message": "send text"}')
+
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_answers_a_binary_frame_and_keeps_relaying_later_text_frames():
+    frames: Final = (json.dumps({"text": "first"}), b'{"text": "unpinned"}', json.dumps({"text": "after"}))
+
+    relayed: Final = await _relay_client_frames(
+        frames, None, client_text_rewriter=_bracketed, client_binary_answer=_BINARY_ANSWER
+    )
+
+    assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [
+        _bracketed(frames[0]),
+        _bracketed(frames[2]),
+    ]
+    assert [call_.args[0] for call_ in relayed.client.send_text.await_args_list] == [_BINARY_ANSWER.text]
+    assert 1003 not in [call_.kwargs.get("code") for call_ in relayed.client.close.await_args_list]
 
 
 @pytest.mark.asyncio

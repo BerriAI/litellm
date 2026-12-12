@@ -3643,7 +3643,11 @@ async def _relay_client_binary_frame(
     gate: WebsocketFrameModelGate | None,
     ledger: _WebsocketTurnLedger,
     text_only: bool,
-) -> _ForwardClientFrame | _RefuseClientFrame:
+    binary_answer: WebSocketClientFrameAnswer | None,
+) -> _ForwardClientFrame | _RefuseClientFrame | _AnsweredClientFrame:
+    if binary_answer is not None:
+        await websocket.send_text(binary_answer.text)
+        return _AnsweredClientFrame()
     if text_only:
         await websocket.close(code=CloseCode.UNSUPPORTED_DATA, reason=TEXT_ONLY_BINARY_CLOSE_REASON)
         return _TEXT_ONLY_BINARY_CLIENT_FRAME
@@ -3686,6 +3690,7 @@ async def websocket_passthrough_request(
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
     client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
+    client_binary_answer: WebSocketClientFrameAnswer | None = None,
     routed_deployment: WebSocketRoutedDeployment | None = None,
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
     idle_close_seconds: float | None = None,
@@ -3713,7 +3718,9 @@ async def websocket_passthrough_request(
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
         client_text_rewriter: Optional rewrite of every client text frame before it reaches the upstream, or an answer
             sent back to the client in place of forwarding the frame. A relay with one forwards text frames only and
-            closes the client with 1003 on a binary frame
+            closes the client with 1003 on a binary frame, unless client_binary_answer is set
+        client_binary_answer: Optional answer sent back to the client in place of forwarding a binary frame, which
+            keeps the session open
         routed_deployment: The router model group and deployment the route picked the upstream from, logged on
             every success and failure row
         logs_upstream_frame: Optional filter of the upstream JSON frames the session log keeps, so frames carrying
@@ -4003,6 +4010,25 @@ async def websocket_passthrough_request(
                     case _AnsweredClientFrame():
                         return 0
 
+            async def relay_client_binary(bytes_data: bytes) -> bool:
+                match await _relay_client_binary_frame(
+                    websocket,
+                    upstream_ws,
+                    bytes_data,
+                    setup_model_rewriter,
+                    client_frame_model_gate,
+                    ledger,
+                    text_only=client_text_rewriter is not None,
+                    binary_answer=client_binary_answer,
+                ):
+                    case _RefuseClientFrame():
+                        return False
+                    case _ForwardClientFrame():
+                        observe_delivered_frame(bytes_data)
+                        return True
+                    case _AnsweredClientFrame():
+                        return True
+
             async def forward_client_to_upstream() -> None:
                 """Forward messages from client to upstream WebSocket"""
                 nonlocal metered_total
@@ -4077,21 +4103,8 @@ async def websocket_passthrough_request(
                             if (measured := await measure_relayed_client_text(text_data)) is None:
                                 break
                             metered_total += measured
-                        elif bytes_data is not None:
-                            if isinstance(
-                                await _relay_client_binary_frame(
-                                    websocket,
-                                    upstream_ws,
-                                    bytes_data,
-                                    setup_model_rewriter,
-                                    client_frame_model_gate,
-                                    ledger,
-                                    text_only=client_text_rewriter is not None,
-                                ),
-                                _RefuseClientFrame,
-                            ):
-                                break
-                            observe_delivered_frame(bytes_data)
+                        elif bytes_data is not None and not await relay_client_binary(bytes_data):
+                            break
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                         await upstream_ws.close()
                 except asyncio.CancelledError:

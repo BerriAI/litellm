@@ -84,6 +84,7 @@ class _RelayCall:
     accept_websocket: bool
     meter: WebSocketSessionMeter | None
     client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None
+    client_binary_answer: WebSocketClientFrameAnswer | None
     model: str | None
     routed_deployment: WebSocketRoutedDeployment | None
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None
@@ -107,6 +108,7 @@ class _FakeRelay:
         accept_websocket: bool,
         meter: WebSocketSessionMeter | None = None,
         client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
+        client_binary_answer: WebSocketClientFrameAnswer | None = None,
         model: str | None = None,
         routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
@@ -123,6 +125,7 @@ class _FakeRelay:
                 accept_websocket=accept_websocket,
                 meter=meter,
                 client_text_rewriter=client_text_rewriter,
+                client_binary_answer=client_binary_answer,
                 model=model,
                 routed_deployment=routed_deployment,
                 logs_upstream_frame=logs_upstream_frame,
@@ -498,10 +501,106 @@ async def test_gnani_tts_refuses_a_session_whose_input_guardrails_would_never_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("deployment_guardrails", "refused"),
+    [
+        pytest.param(["blocks-words"], True, id="guarded deployment"),
+        pytest.param(["other-guardrail"], False, id="deployment guarded by another guardrail"),
+        pytest.param(None, False, id="unguarded deployment"),
+    ],
+)
+async def test_gnani_tts_refuses_a_session_whose_deployment_carries_an_input_guardrail(
+    monkeypatch: pytest.MonkeyPatch, deployment_guardrails: list[str] | None, refused: bool
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="blocks-words", event_hook=GuardrailEventHooks.pre_call, default_on=False)],
+    )
+
+    websocket, relay = await _serve(f"model={ALIAS}", _router(_gnani_deployment(guardrails=deployment_guardrails)))
+
+    assert (websocket.closed, len(relay.calls)) == (
+        ((1008, "Guardrails are not supported on Gnani TTS sockets"), 0) if refused else (None, 1)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "router_settings"),
+    [
+        pytest.param(ALIAS, None, id="model group"),
+        pytest.param("narrator", {"model_group_alias": {"narrator": ALIAS}}, id="key router_settings alias"),
+    ],
+)
+async def test_gnani_tts_sends_the_teams_model_config_credential_as_rest_speech_does(
+    monkeypatch: pytest.MonkeyPatch, requested: str, router_settings: Mapping[str, object] | None
+):
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="team-gnani",
+                credential_values={"api_key": "gnani-team-key", "api_base": "https://team.gnani.example"},
+                credential_info={},
+            )
+        ],
+    )
+    caller: Final = UserAPIKeyAuth(
+        team_id="team-voice",
+        team_metadata={"model_config": {ALIAS: {"gnani": {"litellm_credentials": "team-gnani"}}}},
+        router_settings=router_settings,
+    )
+
+    _, relay = await _serve(f"model={requested}", _router(_gnani_deployment()), caller)
+
+    call: Final = _only_call(relay)
+    assert (call.target, call.custom_headers) == (
+        "wss://team.gnani.example/api/v1/tts",
+        {"X-API-Key-ID": "gnani-team-key"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_refuses_a_key_whose_enforced_params_a_socket_cannot_send(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+
+    websocket, relay = await _serve(
+        f"model={ALIAS}", _router(_gnani_deployment()), UserAPIKeyAuth(metadata={"enforced_params": ["user"]})
+    )
+
+    assert websocket.closed is not None
+    assert websocket.closed[0] == 1008
+    assert "param=user" in websocket.closed[1]
+    assert len(websocket.closed[1].encode()) <= WEBSOCKET_CLOSE_REASON_MAX_BYTES
+    assert relay.calls == []
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_answers_a_binary_frame_with_a_gnani_style_error_event():
+    _, relay = await _serve(f"model={ALIAS}", _router(_gnani_deployment()))
+
+    answer: Final = _only_call(relay).client_binary_answer
+    assert answer is not None
+    assert json.loads(answer.text)["type"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "caller",
     [
         pytest.param(UserAPIKeyAuth(aliases={"narrator": ALIAS}), id="key alias"),
         pytest.param(UserAPIKeyAuth(team_model_aliases={"narrator": ALIAS}), id="team alias"),
+        pytest.param(
+            UserAPIKeyAuth(router_settings={"model_group_alias": {"narrator": ALIAS}}), id="key router_settings alias"
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                aliases={"narrator": "storyteller"}, router_settings={"model_group_alias": {"storyteller": ALIAS}}
+            ),
+            id="key alias then router_settings alias",
+        ),
     ],
 )
 async def test_gnani_tts_routes_a_callers_model_alias_to_its_target(caller: UserAPIKeyAuth):

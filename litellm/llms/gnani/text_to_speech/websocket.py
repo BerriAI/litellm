@@ -24,6 +24,9 @@ _UNREACHABLE_UPSTREAM_STATUS: Final = 500
 _NOT_A_JSON_OBJECT_ANSWER: Final = WebSocketClientFrameAnswer(
     json.dumps({"type": "error", "message": "Invalid JSON format: send each message as a JSON object"})
 )
+GNANI_TTS_BINARY_FRAME_ANSWER: Final = WebSocketClientFrameAnswer(
+    json.dumps({"type": "error", "message": "Binary messages are not supported: send each message as JSON text"})
+)
 
 
 def gnani_tts_websocket_target(api_base: str | None) -> str:
