@@ -18,7 +18,7 @@ use serde_json::json;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
 
-/// `general_settings.allowed_ips`, `use_x_forwarded_for` and `allowed_routes`, as
+/// `general_settings.allowed_ips`, `allowed_routes` and the `x-forwarded-for` settings, as
 /// `gateway-auth-core` reads them.
 #[derive(Debug, Default)]
 pub struct Settings {
@@ -78,12 +78,14 @@ pub(crate) fn check_allowlists(
     let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| peer_address(*peer));
-    let forwarded_for = headers
-        .get(FORWARDED_FOR)
-        .map(|value| litellm_python_compat::unicode::decode_latin1(value.as_bytes()));
+    let forwarded_for: Vec<String> = headers
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .map(|value| litellm_python_compat::unicode::decode_latin1(value.as_bytes()))
+        .collect();
     let origin = Origin {
         peer: peer.as_deref(),
-        forwarded_for: forwarded_for.as_deref(),
+        forwarded_for: &forwarded_for,
     };
     check_request(route, origin, allowlists)
 }
@@ -147,8 +149,7 @@ mod tests {
     const ROUTES: &str = "general_settings:\n  allowed_routes: [/health]\n";
     const ADDRESSES: &str = "general_settings:\n  allowed_ips: [10.0.0.1, '::1']\n";
     const SCOPED: &str = "general_settings:\n  allowed_ips: ['fe80::1%3']\n";
-    const FORWARDED: &str =
-        "general_settings:\n  allowed_ips: [10.0.0.9, 'caf\u{e9}']\n  use_x_forwarded_for: true\n";
+    const FORWARDED: &str = "general_settings:\n  allowed_ips: [10.0.0.9, 'caf\u{e9}']\n  use_x_forwarded_for: true\n  trusted_proxy_ranges: [10.0.0.0/30]\n";
 
     #[rstest]
     #[case::no_allowlist("model_list: []\n", "/v1/messages", "10.0.0.9", None, served())]
@@ -193,9 +194,23 @@ mod tests {
     #[case::a_forwarded_header_that_is_not_listed(
         FORWARDED,
         "/v1/messages",
-        "10.0.0.9",
-        Some(b"10.0.0.1".as_slice()),
-        refused("Access forbidden: IP address 10.0.0.1 not allowed.")
+        "10.0.0.1",
+        Some(b"10.0.0.7".as_slice()),
+        refused("Access forbidden: IP address 10.0.0.7 not allowed.")
+    )]
+    #[case::a_forwarded_header_from_a_peer_outside_the_proxy_ranges(
+        FORWARDED,
+        "/v1/messages",
+        "192.0.2.5",
+        Some(b"10.0.0.9".as_slice()),
+        refused("Access forbidden: IP address 192.0.2.5 not allowed.")
+    )]
+    #[case::the_rightmost_entry_outside_the_proxy_ranges(
+        FORWARDED,
+        "/v1/messages",
+        "10.0.0.1",
+        Some(b"10.0.0.7, 10.0.0.9, 10.0.0.2".as_slice()),
+        served()
     )]
     #[case::a_forwarded_header_read_as_latin1(
         FORWARDED,

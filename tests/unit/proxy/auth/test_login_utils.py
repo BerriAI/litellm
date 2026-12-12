@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from starlette.datastructures import Headers
 
 if TYPE_CHECKING:
     from litellm.proxy.auth.login_throttle import LoginThrottle
@@ -929,7 +930,7 @@ async def test_without_trusted_proxy_ranges_the_source_scope_is_off(monkeypatch)
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
     request = MagicMock()
-    request.headers = {"x-forwarded-for": "203.0.113.9"}
+    request.headers = Headers({"x-forwarded-for": "203.0.113.9"})
     request.client = MagicMock()
     request.client.host = "10.0.0.1"
     throttle = LoginThrottle.from_request(
@@ -950,7 +951,7 @@ async def test_an_empty_trusted_proxy_ranges_means_the_peer_is_the_client_and_th
     monkeypatch.setenv("UI_USERNAME", "admin")
     monkeypatch.setenv("UI_PASSWORD", "right")
     request = MagicMock()
-    request.headers = {"x-forwarded-for": "203.0.113.9"}
+    request.headers = Headers({"x-forwarded-for": "203.0.113.9"})
     request.client = MagicMock()
     request.client.host = "198.51.100.7"
     throttle = LoginThrottle.from_request(
@@ -993,7 +994,7 @@ def test_a_trusted_proxy_ranges_value_that_names_no_ranges_leaves_the_topology_u
     assert declared_proxy_ranges(settings) is None
 
     request = MagicMock()
-    request.headers = {}
+    request.headers = Headers({})
     request.client = MagicMock()
     request.client.host = "198.51.100.7"
     throttle = LoginThrottle.from_request(request, general_settings=settings, redis_cache=None)
@@ -1027,7 +1028,7 @@ async def test_with_trusted_proxy_ranges_the_source_is_the_forwarded_client(monk
 
     def _from(peer: str, forwarded: str):
         request = MagicMock()
-        request.headers = {"x-forwarded-for": forwarded}
+        request.headers = Headers({"x-forwarded-for": forwarded})
         request.client = MagicMock()
         request.client.host = peer
         return LoginThrottle.from_request(request, general_settings=settings, redis_cache=None)
@@ -1058,7 +1059,7 @@ def test_source_overrides_pick_the_most_specific_matching_range():
 
     def _limit(client: str) -> int | None:
         request = MagicMock()
-        request.headers = {"x-forwarded-for": client}
+        request.headers = Headers({"x-forwarded-for": client})
         request.client = MagicMock()
         request.client.host = "10.0.0.1"
         return LoginThrottle.from_request(request, general_settings=settings, redis_cache=None).source_limit
@@ -1522,7 +1523,7 @@ async def test_counters_do_not_share_the_key_authentication_cache(monkeypatch):
     auth_cache_sizes_before: Final = ps.user_api_key_cache.store.len_local()
 
     request = MagicMock()
-    request.headers = {}
+    request.headers = Headers({})
     request.client = MagicMock()
     request.client.host = "1.2.3.4"
     throttle = LoginThrottle.from_request(request, general_settings={}, redis_cache=None)
@@ -1540,7 +1541,7 @@ def test_settings_that_arrive_as_environment_strings_are_honored():
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
     request = MagicMock()
-    request.headers = {"x-forwarded-for": "203.0.113.9"}
+    request.headers = Headers({"x-forwarded-for": "203.0.113.9"})
     request.client = MagicMock()
     request.client.host = "10.0.0.1"
 
@@ -1565,7 +1566,7 @@ def test_the_defaults_are_the_agreed_ones():
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
     request = MagicMock()
-    request.headers = {"x-forwarded-for": "203.0.113.9"}
+    request.headers = Headers({"x-forwarded-for": "203.0.113.9"})
     request.client = MagicMock()
     request.client.host = "10.0.0.1"
     throttle = LoginThrottle.from_request(
@@ -1597,7 +1598,7 @@ def _throttle_behind_trusted_proxy(client_ip: str, settings: Mapping[str, object
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
     request = MagicMock()
-    request.headers = {"x-forwarded-for": client_ip}
+    request.headers = Headers({"x-forwarded-for": client_ip})
     request.client = MagicMock()
     request.client.host = "10.0.0.1"
     return LoginThrottle.from_request(request, general_settings=settings, redis_cache=None)
@@ -1645,7 +1646,7 @@ def test_the_per_username_allowance_follows_the_peer_override_when_the_source_sc
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
     request = MagicMock()
-    request.headers = {}
+    request.headers = Headers({})
     request.client = MagicMock()
     request.client.host = "192.0.2.8"
     throttle = LoginThrottle.from_request(
@@ -1668,7 +1669,7 @@ def test_the_disable_flag_is_read_once_not_per_login_attempt(monkeypatch):
     )
     login_throttle._rate_limit_disabled.cache_clear()
     request = MagicMock()
-    request.headers = {}
+    request.headers = Headers({})
     request.client = MagicMock()
     request.client.host = "1.2.3.4"
 

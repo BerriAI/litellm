@@ -107,7 +107,7 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
+from litellm.proxy.auth.auth_utils import get_request_ip_address, get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars, object_sequence
@@ -4060,16 +4060,14 @@ async def add_litellm_data_to_request(
     if user_api_key_dict.allowed_model_region is not None:
         data["allowed_model_region"] = user_api_key_dict.allowed_model_region
     start_time: Final = time.time()
-    requester_ip_address = ""
-    if (
-        general_settings is not None
-        and general_settings.get("use_x_forwarded_for") is True
-        and hasattr(request, "headers")
-        and "x-forwarded-for" in request.headers
-    ):
-        requester_ip_address = request.headers["x-forwarded-for"]
-    elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
-        requester_ip_address = request.client.host
+    requester_ip_address: Final = (
+        get_request_ip_address(
+            request,
+            use_x_forwarded_for=general_settings is not None and general_settings.get("use_x_forwarded_for") is True,
+            general_settings=general_settings,
+        )
+        or ""
+    )
     data[_metadata_variable_name]["requester_ip_address"] = requester_ip_address
 
     # Add User-Agent

@@ -34773,7 +34773,7 @@ export interface components {
             transcribe_media_buckets?: string[] | null;
             /**
              * Trusted Proxy Ranges
-             * @description CIDR ranges of trusted reverse proxies allowed to provide identity headers for header-based auth paths such as enable_oauth2_proxy_auth and custom_ui_sso_sign_in_handler, and whose X-Forwarded-For is used to attribute Admin UI sign-in attempts to a source address. Set it to an empty list when clients connect directly, so the peer address is the source. Left unset, or containing an entry that is not an address or CIDR range, the per-source sign-in limit is off.
+             * @description CIDR ranges of trusted reverse proxies allowed to provide identity headers for header-based auth paths such as enable_oauth2_proxy_auth and custom_ui_sso_sign_in_handler, whose X-Forwarded-For attributes Admin UI sign-in attempts to a source address, and, when use_x_forwarded_for is on, whose X-Forwarded-For names the client address for allowed_ips and request logs as its rightmost entry outside these ranges and mcp_trusted_proxy_ranges. With neither set, or from a peer outside them, X-Forwarded-For is ignored and the peer address is used unless x_forwarded_for_from_any_peer is true. Set it to an empty list when clients connect directly, so the peer address is the source. Left unset, or containing an entry that is not an address or CIDR range, the per-source sign-in limit is off.
              */
             trusted_proxy_ranges?: string[] | null;
             /**
@@ -34841,6 +34841,11 @@ export interface components {
              * @description anthropic-beta header values the Vertex AI pass-through routes (/vertex_ai/* and /vertex-ai/*) remove before calling Vertex, for a beta a Vertex Claude model rejects, whether the client sent them as anthropic-beta or x-pass-anthropic-beta. Every other value the client sent is forwarded unchanged, and the header is left out when no value remains. Unset forwards the header as sent.
              */
             vertex_ai_pass_through_drop_anthropic_betas?: string[] | null;
+            /**
+             * X Forwarded For From Any Peer
+             * @description When True and use_x_forwarded_for is on, the client address for allowed_ips and request logs is the first X-Forwarded-For header as sent, from any peer, instead of being resolved through trusted_proxy_ranges. Use it only when every peer is a proxy that overwrites the header.
+             */
+            x_forwarded_for_from_any_peer?: boolean | null;
         };
         /** ConfigList */
         ConfigList: {

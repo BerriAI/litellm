@@ -36,6 +36,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use axum::{Router, routing::post};
 use litellm_cost::adjust::CostConfig;
+use litellm_gateway_auth_core::client_address::ForwardedFor;
 use litellm_http::{ClientVariant, HttpClientConfig, media::UrlPolicy};
 use litellm_inference::resources::CoreResources;
 use litellm_inference_messages::{MessagesRoute, MessagesSettings};
@@ -77,8 +78,8 @@ pub struct Gateway<H> {
     pub http: HttpClientConfig,
     /// What the request body check reads besides the request.
     body_check: BodyCheck,
-    /// `general_settings.use_x_forwarded_for`, which decides the requester address a call logs.
-    use_x_forwarded_for: bool,
+    /// The `x-forwarded-for` entry, if any, a call logs as the requester address.
+    forwarded_for: ForwardedFor,
     /// `MAX_BASE64_LENGTH_FOR_LOGGING`, the longest base64 payload a call logs whole, 0 for no
     /// limit.
     max_base64_length_for_logging: usize,
@@ -92,9 +93,9 @@ impl<H: Host> Gateway<H> {
         Self { body_check, ..self }
     }
 
-    pub fn with_use_x_forwarded_for(self, use_x_forwarded_for: bool) -> Self {
+    pub fn with_forwarded_for(self, forwarded_for: ForwardedFor) -> Self {
         Self {
-            use_x_forwarded_for,
+            forwarded_for,
             ..self
         }
     }
@@ -242,7 +243,7 @@ impl<H: Host> Gateway<H> {
             resources,
             http,
             body_check: BodyCheck::new(&litellm_config::GeneralSettings::default()),
-            use_x_forwarded_for: false,
+            forwarded_for: ForwardedFor::Unread,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
             forward_client_headers_to_llm_api: false,
         })
@@ -263,7 +264,7 @@ pub fn router<H: Host>(gateway: Arc<Gateway<H>>) -> Router {
         ))
         .layer(axum::middleware::from_fn(headers::render_response_headers))
         .layer(axum::middleware::from_fn_with_state(
-            gateway.use_x_forwarded_for,
+            gateway.forwarded_for.clone(),
             record::scope_call_record,
         ))
         .with_state(gateway)

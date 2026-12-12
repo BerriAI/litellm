@@ -20,6 +20,7 @@ use litellm_gateway::{
     Admit, AppState, Companion, CostMapRefresh, Live, Loaded, Poller, PythonEnforced, Refused,
     Resources, Served, Source, StoredConfig, middleware::InFlight,
 };
+use litellm_gateway_auth_core::client_address::ForwardedFor;
 use litellm_tracing::{KeyLength, Level, Logger, Metadata, Record, Scrubbed, Sink};
 use serde_json::json;
 use tower::{Layer, Service};
@@ -144,6 +145,11 @@ async fn alone_state(
     PythonEnforced::refuse_alone(config).inspect_err(|error| {
         tracing::error!(error = %litellm_error::Report::new(error), "the gateway cannot start");
     })?;
+    if ForwardedFor::names_no_proxy(&config.general_settings) {
+        tracing::warn!(
+            "use_x_forwarded_for is on but neither trusted_proxy_ranges nor mcp_trusted_proxy_ranges is set, so X-Forwarded-For is ignored and each request's peer address is used. Set trusted_proxy_ranges to your load balancer's address ranges, or x_forwarded_for_from_any_peer: true to read the header from any peer as before"
+        );
+    }
     let state = AppState::build(config, environment).await?;
     let admit = Admit::new(config, &state, stored, Companion::Alone);
     Ok((state, admit))
@@ -866,7 +872,17 @@ mod tests {
     #[case::an_unlisted_route("  allowed_routes: [/health]\n", "10.0.0.1", None)]
     #[case::an_unlisted_peer("  allowed_ips: [10.0.0.1]\n", "10.0.0.9", None)]
     #[case::an_unlisted_forwarded_address(
-        "  allowed_ips: [10.0.0.1]\n  use_x_forwarded_for: true\n",
+        "  allowed_ips: [10.0.0.1]\n  use_x_forwarded_for: true\n  trusted_proxy_ranges: [10.0.0.1]\n",
+        "10.0.0.1",
+        Some("10.0.0.9")
+    )]
+    #[case::a_listed_entry_left_of_the_client(
+        "  allowed_ips: [203.0.113.9]\n  use_x_forwarded_for: true\n  trusted_proxy_ranges: [10.0.0.0/8]\n",
+        "10.0.0.1",
+        Some("203.0.113.9, 198.51.100.1")
+    )]
+    #[case::a_listed_address_from_an_untrusted_peer(
+        "  allowed_ips: [10.0.0.9]\n  use_x_forwarded_for: true\n  trusted_proxy_ranges: [192.0.2.0/24]\n",
         "10.0.0.1",
         Some("10.0.0.9")
     )]
@@ -884,17 +900,36 @@ mod tests {
     }
 
     #[rstest]
+    #[case::a_listed_peer("  allowed_ips: [10.0.0.1]\n", "10.0.0.1", None)]
+    #[case::forwarded_for_without_proxy_ranges(
+        "  use_x_forwarded_for: true\n",
+        "10.0.0.1",
+        Some("10.0.0.9")
+    )]
+    #[case::a_listed_peer_whose_header_is_unread(
+        "  allowed_ips: [10.0.0.1]\n  use_x_forwarded_for: true\n",
+        "10.0.0.1",
+        Some("10.0.0.9")
+    )]
+    #[case::a_listed_client_behind_trusted_proxies(
+        "  allowed_ips: [203.0.113.9]\n  use_x_forwarded_for: true\n  trusted_proxy_ranges: [10.0.0.0/8]\n  mcp_trusted_proxy_ranges: [192.0.2.0/24]\n",
+        "10.0.0.1",
+        Some("198.51.100.1, 203.0.113.9, 192.0.2.7")
+    )]
+    #[case::a_listed_forwarded_header_from_any_peer(
+        "  allowed_ips: [203.0.113.9]\n  use_x_forwarded_for: true\n  x_forwarded_for_from_any_peer: true\n",
+        "198.51.100.1",
+        Some("203.0.113.9")
+    )]
     #[tokio::test]
     async fn a_listed_address_is_served_in_rust(
         #[values(Front::Nothing, Front::Python)] front: Front,
+        #[case] general: &str,
+        #[case] peer: &str,
+        #[case] forwarded_for: Option<&str>,
     ) {
         assert_eq!(
-            status_for(
-                front,
-                "  allowed_ips: [10.0.0.1]\n",
-                sent_from("10.0.0.1", None)
-            )
-            .await,
+            status_for(front, general, sent_from(peer, forwarded_for)).await,
             Some(StatusCode::INTERNAL_SERVER_ERROR)
         );
     }
