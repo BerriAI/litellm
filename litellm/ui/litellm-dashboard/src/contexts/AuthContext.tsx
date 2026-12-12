@@ -5,7 +5,8 @@ import { jwtDecode } from "jwt-decode";
 import { clearTokenCookies, getCookie } from "@/utils/cookieUtils";
 import { isJwtExpired } from "@/utils/jwtUtils";
 import { effectiveSessionRole } from "@/utils/roles";
-import { getUiConfig, setGlobalLitellmHeaderName } from "@/components/networking";
+import { fallBackFromUnconfirmedWorker, getUiConfig, setGlobalLitellmHeaderName } from "@/components/networking";
+import { isWorkerRouteInvalidated, isWorkerRoutePending } from "@/utils/workerSessions";
 
 function deleteCookie(name: string, path = "/") {
   document.cookie = `${name}=; Max-Age=0; Path=${path}`;
@@ -97,15 +98,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // the module-init default. Then read the cookie and validate JWT expiry.
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    (async () => {
+    const initializeAuth = async (retry = false) => {
       try {
-        await getUiConfig();
+        if (!retry || isWorkerRoutePending()) await getUiConfig();
       } catch {
-        // proceed regardless; auth state must still be resolved
+        if (cancelled) return;
+        if (isWorkerRoutePending()) {
+          if (!retry) {
+            retryTimer = setTimeout(() => void initializeAuth(true), 1000);
+            return;
+          }
+          fallBackFromUnconfirmedWorker();
+          return;
+        }
       }
 
-      if (cancelled) return;
+      if (cancelled || isWorkerRouteInvalidated()) return;
 
       const raw = getCookie("token");
       const valid = raw && !isJwtExpired(raw) ? raw : null;
@@ -117,10 +127,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setToken(valid);
       setAuthLoading(false);
-    })();
+    };
+    void initializeAuth();
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
     };
   }, []);
 

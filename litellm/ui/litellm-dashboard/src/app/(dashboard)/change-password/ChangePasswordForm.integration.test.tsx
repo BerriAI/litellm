@@ -11,6 +11,7 @@ vi.mock("@/components/networking", () => ({
   changePasswordCall: (...args: unknown[]) => mockChangePasswordCall(...args),
   getProxyBaseUrl: () => "",
   getUiPageUrl: (url: string) => url,
+  sessionLogoutCall: vi.fn().mockResolvedValue({ message: "Session revoked." }),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({

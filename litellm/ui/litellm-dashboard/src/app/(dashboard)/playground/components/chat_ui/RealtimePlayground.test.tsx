@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerRequestGuard } from "@/lib/http/runtime";
 import RealtimePlayground from "./RealtimePlayground";
 
 vi.mock("@/components/networking", () => ({
@@ -88,10 +89,22 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  registerRequestGuard(() => {});
   vi.unstubAllGlobals();
 });
 
 describe("RealtimePlayground", () => {
+  it("does not open an explicit WebSocket target from a blocked page", async () => {
+    registerRequestGuard(() => {
+      throw new Error("Worker route is no longer available.");
+    });
+    render(<RealtimePlayground {...props} customProxyBaseUrl="https://gateway.example.com" />);
+
+    await userEvent.setup().click(screen.getByRole("button", { name: /Connect/i }));
+
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
   it("opens disconnected, with the invitation to connect", () => {
     render(<RealtimePlayground {...props} />);
 

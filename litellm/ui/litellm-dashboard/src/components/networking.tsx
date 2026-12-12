@@ -89,8 +89,23 @@ export const getAutoRouterAssembledPromptCall = async (
 import i18n from "@/i18n/i18n";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies, getCookie, storeLoginToken } from "@/utils/cookieUtils";
+import {
+  adoptWorkerSelection,
+  confirmWorkerRoute,
+  hasDocumentWorkerSelectionChanged,
+  invalidateWorkerRoute,
+  isWorkerNavigationPending,
+  isWorkerRouteInvalidated,
+  isWorkerRoutePending,
+  readWorkerStorage,
+  SELECTED_WORKER_KEY,
+  setOutgoingWorker,
+  WORKER_URL_KEY,
+  writeWorkerStorage,
+} from "@/utils/workerSessions";
 import { decodeToken } from "@/utils/jwtUtils";
-import { normalizeBackendPageUrlToUiOrigin } from "@/utils/returnUrlUtils";
+import { clearStoredReturnUrl, normalizeBackendPageUrlToUiOrigin } from "@/utils/returnUrlUtils";
+import { navigateToUiDocument, workerLoginHref } from "@/utils/uiHref";
 import { TagNewRequest, TagUpdateRequest, TagListResponse, TagInfoResponse } from "./tag_management/types";
 import { Team } from "./key_team_helpers/key_list";
 import { EmailEventSettingsResponse, EmailEventSettingsUpdateRequest } from "./email_events/types";
@@ -137,7 +152,7 @@ import type {
   SubscriptionUsageResponse,
 } from "@/app/(dashboard)/usage/_components/components/SubscriptionCost/types";
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
-import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
+import { controlPlaneProxyOrigin, proxyFetch } from "@/lib/http/controlPlaneProxy";
 import {
   createApiClient,
   deriveErrorMessage,
@@ -164,6 +179,7 @@ import {
   registerAuthTokenGetter,
   registerBaseUrlGetter,
   registerErrorHandler,
+  registerRequestGuard,
 } from "@/lib/http/runtime";
 import { serverRootPath, setServerRootPath } from "@/lib/serverRootPath";
 
@@ -181,24 +197,7 @@ const resolveDefaultBase = (fallback: string | null): string | null =>
       ? "http://localhost:4000"
       : fallback;
 const defaultProxyBaseUrl = resolveDefaultBase(null);
-const WORKER_URL_KEY = "litellm_worker_url";
-// If a worker URL is in localStorage, use it as the initial proxyBaseUrl.
-// This survives page navigation.
-const _rawWorkerUrl = typeof window !== "undefined" ? window.localStorage.getItem(WORKER_URL_KEY) : null;
-// Validate stored worker URL — reject non-HTTP schemes to prevent exfiltration
-const _initialWorkerUrl = (() => {
-  if (!_rawWorkerUrl) return null;
-  try {
-    const parsed = new URL(_rawWorkerUrl);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") return _rawWorkerUrl;
-  } catch {
-    /* invalid URL */
-  }
-  // Invalid URL in storage — clear it
-  if (typeof window !== "undefined") window.localStorage.removeItem(WORKER_URL_KEY);
-  return null;
-})();
-export let proxyBaseUrl: string | null = _initialWorkerUrl ?? defaultProxyBaseUrl;
+export let proxyBaseUrl: string | null = defaultProxyBaseUrl;
 let discoveredProxyBaseUrl: string | null = defaultProxyBaseUrl;
 let gatewayBaseUrl: string | null = null;
 let runtimeBackendBaseUrl: string | null = null;
@@ -222,7 +221,7 @@ const updateProxyBaseUrl = (serverRootPath: string, receivedProxyBaseUrl: string
     serverRootPath,
   });
   discoveredProxyBaseUrl = resolvedProxyBaseUrl || null;
-  if (typeof window !== "undefined" && window.localStorage.getItem(WORKER_URL_KEY)) return;
+  if (isWorkerNavigationPending() || readWorkerStorage(WORKER_URL_KEY)) return;
   proxyBaseUrl = resolvedProxyBaseUrl;
 };
 
@@ -256,18 +255,12 @@ const normalizeHttpUrl = (url: string | null | undefined): string | null => {
 export const getGatewayBaseUrl = (): string => {
   const controlPlaneOrigin = controlPlaneProxyOrigin();
   if (controlPlaneOrigin) return controlPlaneOrigin;
-  if (typeof window !== "undefined" && window.localStorage.getItem(WORKER_URL_KEY)) {
+  if (isWorkerNavigationPending() || readWorkerStorage(WORKER_URL_KEY)) {
     return getProxyBaseUrl();
   }
   return gatewayBaseUrl ?? getProxyBaseUrl();
 };
 
-/**
- * Switch API calls to point at a worker (or back to the control plane).
- * Persists to localStorage so it survives page navigation. Also updates the
- * module-level proxyBaseUrl so in-flight code in this JS execution sees the
- * new value immediately.
- */
 function isValidHttpUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
@@ -278,16 +271,14 @@ function isValidHttpUrl(url: string): boolean {
 }
 
 export function switchToWorkerUrl(workerUrl: string | null): void {
+  if (isWorkerRouteInvalidated()) return;
   if (workerUrl && !isValidHttpUrl(workerUrl)) {
     return;
   }
-  if (typeof window !== "undefined") {
-    if (workerUrl) {
-      window.localStorage.setItem(WORKER_URL_KEY, workerUrl);
-    } else {
-      window.localStorage.removeItem(WORKER_URL_KEY);
-    }
-  }
+  writeWorkerStorage(WORKER_URL_KEY, workerUrl);
+  adoptWorkerSelection();
+  confirmWorkerRoute();
+  setOutgoingWorker(null);
   proxyBaseUrl = workerUrl ?? discoveredProxyBaseUrl;
 }
 
@@ -538,8 +529,36 @@ export function setGlobalLitellmHeaderName(headerName: string = "Authorization")
 
 // Function to get the global header name
 export function getGlobalLitellmHeaderName(): string {
+  assertWorkerRouteValid();
   return globalLitellmHeaderName;
 }
+
+let cachedWorkerPage = false;
+
+if (typeof window !== "undefined") {
+  window.addEventListener?.("pagehide", (event) => {
+    if (event.persisted && (isWorkerNavigationPending() || readWorkerStorage(WORKER_URL_KEY) !== null)) {
+      cachedWorkerPage = true;
+    }
+  });
+  window.addEventListener?.("pageshow", (event) => {
+    if (!event.persisted || (!cachedWorkerPage && !hasDocumentWorkerSelectionChanged())) return;
+    cachedWorkerPage = true;
+    window.location.reload();
+  });
+}
+
+function assertWorkerRouteValid(): void {
+  const staleDocument = cachedWorkerPage || hasDocumentWorkerSelectionChanged();
+  if (isWorkerRouteInvalidated() || isWorkerNavigationPending() || staleDocument) {
+    throw new Error("Worker route is no longer available.");
+  }
+}
+
+const fetch: typeof globalThis.fetch = async (input, init) => {
+  assertWorkerRouteValid();
+  return proxyFetch(input, init);
+};
 
 export const apiClient = createApiClient({
   getBaseUrl: getProxyBaseUrl,
@@ -553,7 +572,11 @@ const gatewayApiClient = createApiClient({
   onError: handleError,
 });
 
-registerBaseUrlGetter(getProxyBaseUrl);
+registerBaseUrlGetter(() => {
+  assertWorkerRouteValid();
+  return getProxyBaseUrl();
+});
+registerRequestGuard(assertWorkerRouteValid);
 registerAuthHeaderNameGetter(getGlobalLitellmHeaderName);
 registerAuthTokenGetter(() => decodeToken(getCookie("token"))?.key ?? null);
 registerErrorHandler(handleError);
@@ -573,22 +596,50 @@ export const makeModelGroupPublic = async (accessToken: string, modelGroups: str
   return response.json();
 };
 
-export const getUiConfig = async () => {
-  const controlPlaneOrigin = controlPlaneProxyOrigin();
-  if (controlPlaneOrigin) {
-    const response = await globalThis.fetch("/litellm/.well-known/litellm-ui-config", {
-      credentials: "omit",
-      redirect: "error",
-    });
-    return (await response.json()) as LiteLLMWellKnownUiConfig;
+function reconcileWorkerRoute(config: LiteLLMWellKnownUiConfig): void {
+  if (isWorkerNavigationPending() || hasDocumentWorkerSelectionChanged()) return;
+  const id = readWorkerStorage(SELECTED_WORKER_KEY);
+  const url = readWorkerStorage(WORKER_URL_KEY);
+  if (!url) return;
+  const registered = config.workers?.find((worker) => worker.worker_id === id);
+  if (config.is_control_plane && registered?.url === url && isValidHttpUrl(url)) {
+    proxyBaseUrl = url;
+    confirmWorkerRoute();
+    return;
   }
+  redirectInvalidWorkerRoute(workerLoginHref(id));
+}
+
+export function fallBackFromUnconfirmedWorker(): void {
+  if (!isWorkerRoutePending() || isWorkerNavigationPending() || hasDocumentWorkerSelectionChanged()) return;
+  const id = readWorkerStorage(SELECTED_WORKER_KEY);
+  const login = workerLoginHref(id);
+  const { origin, pathname } = window.location;
+  const currentUiBase = pathname.match(/^.*?\/ui(?=\/|$)/)?.[0];
+  const fallback = currentUiBase && login.startsWith("/ui/") ? login.replace(/^\/ui/, () => currentUiBase) : login;
+  const target = new URL(fallback, origin);
+  redirectInvalidWorkerRoute(target.origin === origin ? fallback : login, true);
+}
+
+function redirectInvalidWorkerRoute(loginHref: string, retainWorkerSession = false): void {
+  clearTokenCookies(retainWorkerSession);
+  clearStoredReturnUrl();
+  writeWorkerStorage(SELECTED_WORKER_KEY, null);
+  switchToWorkerUrl(null);
+  invalidateWorkerRoute();
+  navigateToUiDocument(loginHref);
+}
+
+async function discoverUiConfig(signal?: AbortSignal) {
   /**Special route to get the proxy base url and server root path */
   const runtimeBackendUrl = defaultProxyBaseUrl
     ? null
     : await (async (): Promise<string | null> => {
         try {
-          // eslint-disable-next-line no-restricted-syntax -- read the UI static config before the API origin is known
-          const response = await fetch("/ui/litellm-runtime-config.json", { cache: "no-store" });
+          const response = await globalThis.fetch("/ui/litellm-runtime-config.json", {
+            cache: "no-store",
+            ...(signal && { signal }),
+          });
           if (!response.ok) return null;
           const runtimeConfig: unknown = await response.json();
           if (
@@ -604,18 +655,46 @@ export const getUiConfig = async () => {
           return null;
         }
       })();
-  runtimeBackendBaseUrl = runtimeBackendUrl;
   const discoveryBaseUrl = defaultProxyBaseUrl ?? runtimeBackendUrl;
   const url = discoveryBaseUrl
     ? `${discoveryBaseUrl}/litellm/.well-known/litellm-ui-config`
     : `/litellm/.well-known/litellm-ui-config`;
-  const response = await fetch(url);
+  const response = await globalThis.fetch(url, { cache: "no-store", ...(signal && { signal }) });
+  if (response.ok === false) throw new Error("Could not load UI configuration");
   const jsonData: LiteLLMWellKnownUiConfig = await response.json();
+  return { jsonData, runtimeBackendUrl };
+}
+
+export async function getWorkersForLogout(): Promise<WorkerInfo[] | null> {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 3000);
+  try {
+    const { jsonData } = await discoverUiConfig(controller.signal);
+    return jsonData.is_control_plane ? jsonData.workers ?? [] : [];
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+export const getUiConfig = async () => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) {
+    const response = await globalThis.fetch("/litellm/.well-known/litellm-ui-config", {
+      credentials: "omit",
+      redirect: "error",
+    });
+    return (await response.json()) as LiteLLMWellKnownUiConfig;
+  }
+  const { jsonData, runtimeBackendUrl } = await discoverUiConfig();
+  runtimeBackendBaseUrl = runtimeBackendUrl;
   /**
    * Update the proxy base url and server root path
    */
   updateServerRootPath(jsonData.server_root_path);
   updateProxyBaseUrl(jsonData.server_root_path, jsonData.proxy_base_url || runtimeBackendUrl);
+  reconcileWorkerRoute(jsonData);
   gatewayBaseUrl = normalizeHttpUrl(jsonData.gateway_base_url);
   return jsonData;
 };
@@ -1632,8 +1711,17 @@ export const claimOnboardingToken = async (
  * unreachable, so callers swallow rejections.
  */
 export const sessionLogoutCall = async (accessToken: string): Promise<{ message: string }> => {
-  return await apiClient.post(`/session/logout`, {
+  const pendingNavigation = isWorkerNavigationPending();
+  const client = pendingNavigation
+    ? createApiClient({
+        getBaseUrl: () => discoveredProxyBaseUrl ?? getWindowLocation()?.origin ?? "",
+        getAuthHeaderName: () => globalLitellmHeaderName,
+        skipWorkerRouteGuard: true,
+      })
+    : apiClient;
+  return await client.post(`/session/logout`, {
     accessToken,
+    redirect: pendingNavigation ? "error" : undefined,
     signal: AbortSignal.timeout(3000),
   });
 };
@@ -6808,6 +6896,7 @@ interface LoginResponse {
 
 export const loginCall = async (username: string, password: string, useV3?: boolean): Promise<LoginResponse> => {
   const proxyBaseUrl = getProxyBaseUrl();
+  const worker = useV3 ? { id: readWorkerStorage(SELECTED_WORKER_KEY), url: proxyBaseUrl } : undefined;
   const loginPath = useV3 ? "/v3/login" : "/v2/login";
   const loginUrl = proxyBaseUrl ? `${proxyBaseUrl}${loginPath}` : loginPath;
 
@@ -6816,14 +6905,16 @@ export const loginCall = async (username: string, password: string, useV3?: bool
     password,
   });
 
-  const response = await fetch(loginUrl, {
+  const loginOptions: RequestInit = {
     method: "POST",
     body,
-    credentials: "include",
+    credentials: useV3 ? "omit" : "include",
+    redirect: useV3 ? "error" : "follow",
     headers: {
       "Content-Type": "application/json",
     },
-  });
+  };
+  const response = await fetch(loginUrl, loginOptions);
 
   if (!response.ok) {
     const errorData = await response.json();
@@ -6837,12 +6928,14 @@ export const loginCall = async (username: string, password: string, useV3?: bool
   if (useV3 && data.code) {
     const exchangeUrl = proxyBaseUrl ? `${proxyBaseUrl}/v3/login/exchange` : "/v3/login/exchange";
 
-    const exchangeResponse = await fetch(exchangeUrl, {
+    const exchangeOptions: RequestInit = {
       method: "POST",
       body: JSON.stringify({ code: data.code }),
       credentials: "include",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
-    });
+    };
+    const exchangeResponse = await fetch(exchangeUrl, exchangeOptions);
 
     if (!exchangeResponse.ok) {
       const errorData = await exchangeResponse.json();
@@ -6851,14 +6944,15 @@ export const loginCall = async (username: string, password: string, useV3?: bool
 
     const exchangeData: LoginResponse = await exchangeResponse.json();
     if (exchangeData.token) {
-      storeLoginToken(exchangeData.token);
+      await storeLoginToken(exchangeData.token, worker);
     }
     return exchangeData;
   }
 
   // Backwards compatibility: v2 or old v3 returns token directly
   if (data.token) {
-    storeLoginToken(data.token);
+    if (worker) await storeLoginToken(data.token, worker);
+    else await storeLoginToken(data.token);
   }
 
   return data;
@@ -6870,11 +6964,15 @@ export const loginCall = async (username: string, password: string, useV3?: bool
  */
 export const exchangeLoginCode = async (code: string, workerBaseUrl?: string | null): Promise<string> => {
   const base = workerBaseUrl || getProxyBaseUrl();
-  const response = await fetch(`${base}/v3/login/exchange`, {
+  const worker = workerBaseUrl ? { id: readWorkerStorage(SELECTED_WORKER_KEY), url: workerBaseUrl } : undefined;
+  const options: RequestInit = {
     method: "POST",
     body: JSON.stringify({ code }),
+    credentials: workerBaseUrl ? "omit" : "same-origin",
+    redirect: workerBaseUrl ? "error" : "follow",
     headers: { "Content-Type": "application/json" },
-  });
+  };
+  const response = await fetch(`${base}/v3/login/exchange`, options);
 
   if (!response.ok) {
     const errorData = await response.json();
@@ -6883,7 +6981,8 @@ export const exchangeLoginCode = async (code: string, workerBaseUrl?: string | n
 
   const data = await response.json();
   if (data.token) {
-    storeLoginToken(data.token);
+    if (worker) await storeLoginToken(data.token, worker);
+    else await storeLoginToken(data.token);
   }
   return data.token;
 };

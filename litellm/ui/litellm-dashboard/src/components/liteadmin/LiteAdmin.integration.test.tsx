@@ -15,6 +15,8 @@ import { SidebarProvider } from "@/components/ui/sidebar";
 import { AriaUsageTrigger, LiteAdminFrame, LiteAdminPage, AriaSidebarLink } from "./LiteAdmin";
 import { MAX_INPUT_LENGTH } from "./agent";
 import type { ModelGroup } from "@/components/llm_calls/fetch_models";
+import { storeLoginToken } from "@/utils/cookieUtils";
+import { SELECTED_WORKER_KEY, WORKER_URL_KEY } from "@/utils/workerSessions";
 
 const { transport, push } = vi.hoisted(() => {
   const transport = vi.fn<typeof fetch>();
@@ -95,6 +97,12 @@ function session(
 function SessionReady() {
   const { authLoading } = useAuth();
   return <output>{authLoading ? "Session loading" : "Session ready"}</output>;
+}
+
+function signInToWorker(url: string) {
+  sessionStorage.setItem(SELECTED_WORKER_KEY, url);
+  switchToWorkerUrl(url);
+  storeLoginToken(session(), { id: url, url });
 }
 
 let pageMounts = 0;
@@ -346,11 +354,11 @@ describe("Aria Agent in the gateway", () => {
     const settings = deferred<Response>();
     gateway([], {
       uiSettings: async () =>
-        localStorage.getItem("litellm_worker_url") ? settings.promise : json({ values: { disable_aria: false } }),
+        sessionStorage.getItem(WORKER_URL_KEY) ? settings.promise : json({ values: { disable_aria: false } }),
     });
     const view = renderWidget(undefined, false, true, { showPage: false });
     await screen.findByRole("link", { name: "Ask Aria" });
-    switchToWorkerUrl("https://other-gateway.test");
+    signInToWorker("https://other-gateway.test");
     view.refresh();
     expect(screen.queryByRole("link", { name: "Aria Agent" })).not.toBeInTheDocument();
     await act(async () => settings.resolve(json({ values: { disable_aria: true } })));
@@ -709,11 +717,11 @@ describe("Aria Agent in the gateway", () => {
     view.refresh();
     expect(screen.queryByRole("link", { name: "Aria Agent" })).not.toBeInTheDocument();
 
-    switchToWorkerUrl("https://other-gateway.test");
+    signInToWorker("https://other-gateway.test");
     view.refresh();
     expect(await screen.findByRole("link", { name: "Aria Agent" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Toggle hide Aria Agent" })).not.toBeChecked();
-    switchToWorkerUrl(MANAGEMENT);
+    signInToWorker(MANAGEMENT);
     view.refresh();
     expect(screen.queryByRole("link", { name: "Aria Agent" })).not.toBeInTheDocument();
 
@@ -1179,7 +1187,7 @@ describe("Aria Agent in the gateway", () => {
       view.refresh();
     } else if (transition === "gateway") {
       settings.target = "https://worker.test/inference";
-      switchToWorkerUrl("https://worker.test/proxy");
+      signInToWorker("https://worker.test/proxy");
       view.refresh();
     } else if (transition === "destination") {
       settings.target = INFERENCE + "/updated";
@@ -1293,7 +1301,7 @@ describe("Aria Agent in the gateway", () => {
     await screen.findByText("Original gateway.");
 
     act(() => {
-      switchToWorkerUrl(worker);
+      signInToWorker(worker);
       view.refresh();
     });
     await settingsRequested.promise;
