@@ -3281,9 +3281,16 @@ def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
     audit_create = AsyncMock()
     fake_prisma = MagicMock()
     fake_prisma.db.litellm_auditlog.create = audit_create
-    save_config = AsyncMock(side_effect=lambda new_config: new_config)
 
-    async def _get_config():
+    def _apply_saved_row(new_config: dict[str, dict[str, object]]) -> None:
+        saved = new_config["general_settings"]
+        store.apply_db_row("general_settings", {key: saved[key] for key in saved if key not in file_settings})
+
+    save_config = AsyncMock(side_effect=_apply_saved_row)
+
+    async def _get_config() -> dict[str, dict[str, object]]:
+        store.load_yaml(file_settings)
+        store.apply_db_row("general_settings", {"allowed_ips": list(stored)})
         return {"general_settings": {**file_settings, "allowed_ips": list(stored)}}
 
     monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)

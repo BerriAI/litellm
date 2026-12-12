@@ -869,10 +869,6 @@ async def delete_allowed_ip(
         del config["general_settings"]["allowed_ips"]
 
     await proxy_config.save_config(new_config=config)
-    if after_allowed_ips:
-        general_settings["allowed_ips"] = list(after_allowed_ips)
-    elif "allowed_ips" in general_settings:
-        del general_settings["allowed_ips"]
 
     asyncio.create_task(
         create_config_audit_log(
