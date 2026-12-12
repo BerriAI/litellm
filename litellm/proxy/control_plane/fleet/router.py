@@ -15,6 +15,7 @@ from litellm.proxy.control_plane.dataplanes.dependencies import (
     selected_dataplanes,
 )
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
+from litellm.proxy.control_plane.fleet.models import FleetModels
 from litellm.proxy.control_plane.fleet.service import fetch_models, fetch_teams, group_models
 from litellm.proxy.control_plane.fleet.teams import FleetTeams
 from litellm.proxy.control_plane.store.dependencies import audited_fleet_write
@@ -30,6 +31,16 @@ from litellm.types.proxy.control_plane.fleet import (
     FleetTeamStatus,
     ManagedFleetTeam,
 )
+from litellm.types.proxy.control_plane.fleet_models import (
+    FleetModelAdoption,
+    FleetModelDetail,
+    FleetModelId,
+    FleetModelPut,
+    FleetModelStatus,
+    FleetModelSummary,
+    ManagedFleetModel,
+    ModelAdoptionProblem,
+)
 
 T = TypeVar("T")
 
@@ -42,6 +53,10 @@ Selected: TypeAlias = Annotated[tuple[Dataplane, ...], Depends(selected_dataplan
 
 def get_fleet_teams() -> FleetTeams:
     raise RuntimeError("get_fleet_teams is not bound, build the app with create_app")
+
+
+def get_fleet_models() -> FleetModels:
+    raise RuntimeError("get_fleet_models is not bound, build the app with create_app")
 
 
 def _or_503(gathered: Gathered[T]) -> Gathered[T]:
@@ -123,5 +138,48 @@ async def put_team(
 async def team_status(
     fleet_team_id: str, principal: FleetRead, service: Annotated[FleetTeams, Depends(get_fleet_teams)]
 ) -> FleetTeamStatus:
-    """Compare applied budgets with current regional settings. Drift is reported, not overwritten."""
+    """Compare applied budgets with current regional settings while reconciliation repairs drift."""
     return await service.status(fleet_team_id, principal)
+
+
+@router.post("/models/adopt", response_model=ManagedFleetModel, responses={409: {"model": ModelAdoptionProblem}})
+async def adopt_model(
+    data: FleetModelAdoption, principal: FleetWrite, service: Annotated[FleetModels, Depends(get_fleet_models)]
+) -> ManagedFleetModel:
+    """Link exactly one existing deployment with the given name on each selected dataplane."""
+    return await service.adopt(data, principal)
+
+
+@router.put(
+    "/models/{fleet_model_id}", response_model=ManagedFleetModel, responses={409: {"model": ModelAdoptionProblem}}
+)
+async def put_model(
+    fleet_model_id: FleetModelId,
+    data: FleetModelPut,
+    principal: FleetWrite,
+    service: Annotated[FleetModels, Depends(get_fleet_models)],
+) -> ManagedFleetModel:
+    """Set managed configuration and targets without deleting deployments on removed targets."""
+    return await service.put(fleet_model_id, data, principal)
+
+
+@router.get("/models/{fleet_model_id}/status", response_model=FleetModelStatus)
+async def model_status(
+    fleet_model_id: FleetModelId, principal: FleetRead, service: Annotated[FleetModels, Depends(get_fleet_models)]
+) -> FleetModelStatus:
+    """Report reconciliation progress and drift without returning credential settings."""
+    return await service.status(fleet_model_id, principal)
+
+
+@router.get("/models/managed", response_model=tuple[FleetModelSummary, ...])
+async def managed_models(
+    principal: FleetRead, service: Annotated[FleetModels, Depends(get_fleet_models)]
+) -> tuple[FleetModelSummary, ...]:
+    return await service.list_managed(principal)
+
+
+@router.get("/models/{fleet_model_id}/desired", response_model=FleetModelDetail, response_model_exclude_unset=True)
+async def model_detail(
+    fleet_model_id: FleetModelId, principal: FleetRead, service: Annotated[FleetModels, Depends(get_fleet_models)]
+) -> FleetModelDetail:
+    return await service.detail(fleet_model_id, principal)

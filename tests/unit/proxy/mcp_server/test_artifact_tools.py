@@ -632,9 +632,9 @@ async def test_list_returns_only_what_the_caller_published_with_links(prisma):
 @pytest.mark.parametrize("scope", ["mine", "shared"])
 async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma, monkeypatch, scope):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
-    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c")]
+    pages = [await _publish(title=title, share_with=["guest"]) for title in ("a", "b", "c", "d")]
     published_minutes_apart(prisma, *[page["artifact_id"] for page in pages])
-    await limits.set_limit(prisma, "artifact", pages[1]["artifact_id"], "none", "root")
+    await limits.set_limit(prisma, "artifact", pages[2]["artifact_id"], "none", "root")
 
     caller = OWNER_KEY if scope == "mine" else GUEST_KEY
     first = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {"scope": scope}, caller)))
@@ -644,9 +644,9 @@ async def test_list_pages_through_all_results_using_the_offset_it_returns(prisma
         )
     )
 
-    assert [item["title"] for item in first["artifacts"]] == (["c", "b"] if scope == "mine" else ["c"])
+    assert [item["title"] for item in first["artifacts"]] == (["d", "c"] if scope == "mine" else ["d", "b"])
     assert first["next_offset"] == 2
-    assert [item["title"] for item in second["artifacts"]] == ["a"]
+    assert [item["title"] for item in second["artifacts"]] == (["b", "a"] if scope == "mine" else ["a"])
     assert second["next_offset"] is None
 
 
@@ -823,10 +823,25 @@ async def test_only_the_owners_own_key_can_share_and_everyone_else_is_told_the_p
 
 
 @pytest.mark.asyncio
-async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(prisma):
-    published = await _publish(share_with=["guest"])
+@pytest.mark.parametrize(
+    ("key", "settings"),
+    [
+        (OWNER_KEY, {}),
+        (
+            OWNER_KEY.model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN}),
+            {"admin_only_routes": ["/user/filter/ui"]},
+        ),
+    ],
+    ids=["default", "admin-with-directory-access"],
+)
+async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(
+    prisma, monkeypatch, key, settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    published = await _publish(key, share_with=["guest"])
 
-    result = await _share(OWNER_KEY, published["artifact_id"], add_users=["@example.com"], visibility="team")
+    result = await _share(key, published["artifact_id"], add_users=["@example.com"], visibility="team")
 
     assert (result.is_error, _text(result)) == (
         True,
@@ -836,6 +851,38 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
     )
     row = prisma.db.litellm_artifacttable.rows[published["artifact_id"]]
     assert (row.visibility, _invited(prisma, published["artifact_id"])) == ("private", ["guest"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "settings"),
+    [
+        (UserAPIKeyAuth(user_id="owner", allowed_routes=["llm_api_routes"]), {}),
+        (OWNER_KEY, {"allowed_routes": ["/mcp"]}),
+        (OWNER_KEY, {"admin_only_routes": ["/user/filter/ui"]}),
+    ],
+    ids=["key", "proxy", "admin-only"],
+)
+async def test_sharing_with_a_directory_restriction_requires_a_unique_exact_recipient(
+    prisma, monkeypatch, key, settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    published = await _publish(key)
+    artifact_id = published["artifact_id"]
+    prisma.users["other-mate"] = {"user_email": "mate@example.com"}
+
+    for name in ("mat", "unknown", "mate@example.com"):
+        refused = await _share(key, artifact_id, add_users=[name])
+        assert (refused.is_error, _text(refused)) == (
+            True,
+            f"Nothing was changed. '{name}' requires an exact email address or user ID. "
+            "If the email does not identify one person, use the user ID.",
+        )
+    assert _invited(prisma, artifact_id) == []
+
+    shared = await _share(key, artifact_id, add_users=["mate", "guest@example.com"])
+    assert not shared.is_error and _invited(prisma, artifact_id) == ["guest", "mate"]
 
 
 @pytest.mark.asyncio
@@ -1349,9 +1396,9 @@ async def test_builtin_artifacts_guardrails_lookup_and_optional_catalog_pages(pr
 
 
 @pytest.mark.asyncio
-async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, monkeypatch):
+async def test_find_pages_through_visible_results(prisma, monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
-    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c")]
+    published = [await _publish(title=title, visibility="everyone") for title in ("a", "b", "c", "d")]
     published_minutes_apart(prisma, *[artifact["artifact_id"] for artifact in published])
     await limits.set_limit(prisma, "artifact", published[1]["artifact_id"], "users", "root")
 
@@ -1361,7 +1408,7 @@ async def test_find_leaves_out_a_page_a_limit_closed_and_pages_past_it(prisma, m
     assert [
         ([item["title"] for item in page["artifacts"]], page["has_more"], page["next_offset"])
         for page in (first, second)
-    ] == [(["c"], True, 2), (["a"], False, None)]
+    ] == [(["d", "c"], True, 2), (["a"], False, None)]
 
 
 @pytest.mark.asyncio
