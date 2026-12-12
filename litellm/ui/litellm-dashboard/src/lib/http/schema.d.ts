@@ -9055,6 +9055,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/key/fleet/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key List */
+        get: operations["fleet_key_list_key_fleet_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/key/generate": {
         parameters: {
             query?: never;
@@ -48417,6 +48434,20 @@ export interface components {
             /** Tpm Limit */
             tpm_limit?: number | null;
         };
+        /** RegionalFleetKeyPage */
+        RegionalFleetKeyPage: {
+            /** Keys */
+            keys: components["schemas"]["RegionalFleetKeyRef"][];
+            /** Next After */
+            next_after: string | null;
+        };
+        /** RegionalFleetKeyRef */
+        RegionalFleetKeyRef: {
+            /** Key Alias */
+            key_alias: string | null;
+            /** Key Id */
+            key_id: string;
+        };
         /** RegionalFleetKeySelector */
         RegionalFleetKeySelector: {
             /** Key Id */
@@ -72422,6 +72453,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RegionalFleetKey"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_list_key_fleet_list_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKeyPage"];
                 };
             };
             /** @description Validation Error */
