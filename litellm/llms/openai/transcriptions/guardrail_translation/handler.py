@@ -91,6 +91,14 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
     return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
 
+def _with_added(texts: tuple[str, ...], leading: tuple[str, ...], trailing: tuple[str, ...]) -> tuple[str, ...]:
+    if not texts:
+        return texts
+    if len(texts) == 1:
+        return (_joined((*leading, texts[0], *trailing)),)
+    return (_joined((*leading, texts[0])), *texts[1:-1], _joined((texts[-1], *trailing)))
+
+
 def _glued_count(originals: tuple[str, ...], glued: str) -> int:
     ends: Final = tuple(accumulate(len(original) for original in originals[:-1]))
     return next(
@@ -176,41 +184,74 @@ def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tu
     return tuple(owned.get(index, "").strip() for index in range(len(originals)))
 
 
-def _peeled_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...] | None:
+def _peeled_texts(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int, keep_added: bool
+) -> tuple[str, ...] | None:
     leading: Final = _glued_count(originals, guardrailed[0])
     if leading:
         rest: Final = guardrailed[0][sum(map(len, originals[:leading])) :]
-        return (*originals[:leading], *_aligned_texts(originals[leading:], (rest, *guardrailed[1:]), depth + 1))
+        return (
+            *originals[:leading],
+            *_aligned_texts(originals[leading:], (rest, *guardrailed[1:]), depth + 1, keep_added),
+        )
     trailing: Final = _glued_count(_reversed_texts(originals), guardrailed[-1][::-1])
     if trailing:
         kept: Final = guardrailed[-1][: len(guardrailed[-1]) - sum(map(len, originals[-trailing:]))]
-        return (*_aligned_texts(originals[:-trailing], (*guardrailed[:-1], kept), depth + 1), *originals[-trailing:])
+        return (
+            *_aligned_texts(originals[:-trailing], (*guardrailed[:-1], kept), depth + 1, keep_added),
+            *originals[-trailing:],
+        )
     return None
 
 
-def _unspaced_text(texts: tuple[str, ...]) -> str:
-    return "".join("".join(texts).split())
+def _inserted(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], index: int, guardrailed: tuple[str, ...]
+) -> tuple[str, ...]:
+    if not 0 <= index < len(opcodes) or opcodes[index][0] != "insert":
+        return ()
+    _, _, _, start, end = opcodes[index]
+    return guardrailed[start:end]
 
 
-def _matched_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...] | None:
-    opcodes: Final = SequenceMatcher(None, originals, guardrailed).get_opcodes()
+def _opcode_texts(
+    opcodes: tuple[tuple[str, int, int, int, int], ...],
+    index: int,
+    originals: tuple[str, ...],
+    guardrailed: tuple[str, ...],
+    depth: int,
+    keep_added: bool,
+) -> tuple[str, ...]:
+    tag, i1, i2, j1, j2 = opcodes[index]
+    if tag != "equal":
+        return _unanchored_texts(originals[i1:i2], guardrailed[j1:j2], depth + 1, keep_added)
+    if not keep_added:
+        return guardrailed[j1:j2]
+    leading: Final = _inserted(opcodes, index - 1, guardrailed) if index == 1 else ()
+    return _with_added(guardrailed[j1:j2], leading, _inserted(opcodes, index + 1, guardrailed))
+
+
+def _matched_texts(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int, keep_added: bool
+) -> tuple[str, ...] | None:
+    opcodes: Final = tuple(SequenceMatcher(None, originals, guardrailed).get_opcodes())
     if not any(tag == "equal" for tag, _, _, _, _ in opcodes):
         return None
     return tuple(
         chain.from_iterable(
-            guardrailed[j1:j2] if tag == "equal" else _unanchored_texts(originals[i1:i2], guardrailed[j1:j2], depth + 1)
-            for tag, i1, i2, j1, j2 in opcodes
+            _opcode_texts(opcodes, index, originals, guardrailed, depth, keep_added) for index in range(len(opcodes))
         )
     )
 
 
-def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+def _unanchored_texts(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int, keep_added: bool
+) -> tuple[str, ...]:
     if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
         return _merged_into_first(originals, guardrailed)
-    peeled: Final = _peeled_texts(originals, guardrailed, depth)
-    if peeled is not None and _unspaced_text(peeled) == _unspaced_text(guardrailed):
+    peeled: Final = _peeled_texts(originals, guardrailed, depth, keep_added)
+    if peeled is not None:
         return peeled
-    matched: Final = _matched_texts(originals, guardrailed, depth)
+    matched: Final = _matched_texts(originals, guardrailed, depth, keep_added)
     return _glued_texts(originals, guardrailed) if matched is None else matched
 
 
@@ -254,7 +295,9 @@ def _splits_a_bracket_pair(tokens: tuple[str, ...]) -> bool:
     return any(opening in present and closing in present for opening, closing in _BRACKET_PAIRS)
 
 
-def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+def _anchored_texts(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int, keep_added: bool
+) -> tuple[str, ...]:
     same_length: Final = len(guardrailed) == len(originals)
     anchor: Final = (
         _middle_anchor(originals, guardrailed, (1,) if same_length else _ANCHOR_WIDTHS)
@@ -265,25 +308,36 @@ def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], de
         return (
             guardrailed
             if same_length and not _splits_a_bracket_pair(guardrailed)
-            else _unanchored_texts(originals, guardrailed, depth)
+            else _unanchored_texts(originals, guardrailed, depth, keep_added)
         )
     original_index, guardrailed_index, width = anchor
+    before: Final = guardrailed[:guardrailed_index]
+    after: Final = guardrailed[guardrailed_index + width :]
     return (
-        *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index], depth + 1),
-        *guardrailed[guardrailed_index : guardrailed_index + width],
-        *_aligned_texts(originals[original_index + width :], guardrailed[guardrailed_index + width :], depth + 1),
+        *_aligned_texts(originals[:original_index], before, depth + 1, keep_added),
+        *_with_added(
+            guardrailed[guardrailed_index : guardrailed_index + width],
+            () if original_index or not keep_added else before,
+            () if originals[original_index + width :] or not keep_added else after,
+        ),
+        *_aligned_texts(originals[original_index + width :], after, depth + 1, keep_added),
     )
 
 
-def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int = 0) -> tuple[str, ...]:
+def _aligned_texts(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int = 0, keep_added: bool = True
+) -> tuple[str, ...]:
     prefix: Final = _common_prefix_length(originals, guardrailed)
     suffix: Final = _common_prefix_length(originals[prefix:][::-1], guardrailed[prefix:][::-1])
+    leading: Final = guardrailed[:prefix]
+    middle: Final = guardrailed[prefix : len(guardrailed) - suffix]
+    trailing: Final = guardrailed[len(guardrailed) - suffix :]
+    if keep_added and prefix + suffix == len(originals) and middle:
+        return (*_with_added(leading, (), middle), *trailing) if leading else _with_added(trailing, middle, ())
     return (
-        *guardrailed[:prefix],
-        *_anchored_texts(
-            originals[prefix : len(originals) - suffix], guardrailed[prefix : len(guardrailed) - suffix], depth
-        ),
-        *guardrailed[len(guardrailed) - suffix :],
+        *leading,
+        *_anchored_texts(originals[prefix : len(originals) - suffix], middle, depth, keep_added),
+        *trailing,
     )
 
 
@@ -501,7 +555,8 @@ def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned:
 
 
 def _places_every_word(originals: tuple[str, ...], returned: tuple[str, ...]) -> bool:
-    return _letters_and_digits(_aligned_texts(originals, returned)) == _letters_and_digits(returned)
+    placed: Final = _aligned_texts(originals, returned, keep_added=False)
+    return _letters_and_digits(placed) == _letters_and_digits(returned)
 
 
 def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:

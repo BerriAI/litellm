@@ -816,6 +816,10 @@ class TestPIIMaskingScenario:
             ("This transcript was withheld.", ("This", "transcript", "was", "withheld"), "This transcript was withheld by policy."),
             ("Call me back.", ("Call", "me", "back"), "Policy blocked this, call back"),
             ("Call me back.", ("Call", "me", "back"), "Blocked: call me back"),
+            ("Yes, no, no, maybe.", ("yes", "no", "no", "maybe"), "Note: yes no no Maybe"),
+            ("Yes, no, no, maybe.", ("yes", "no", "no", "maybe"), "Yes no no maybe (flagged)"),
+            ("No, no, no, no!", ("no", "no", "no", "no"), "Note: no no (flagged) no no."),
+            ("One two, three four five.", ("one", "two", "three", "four", "five"), "Note: one two three four Five"),
         ],
     )
     async def test_a_one_text_refusal_closer_to_the_word_list_than_to_the_text_comes_back_as_the_text(
@@ -933,6 +937,40 @@ class TestPIIMaskingScenario:
         )
 
         assert [word["word"] for word in result.words] == masked_words
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spoken, guardrailed, guardrailed_words",
+        [
+            (
+                ("call", "Dana", "Whitfield", "back", "this", "afternoon"),
+                "call [PERSON] back this afternoon (reviewed)",
+                ["call", "[PERSON]", "", "back", "this", "afternoon (reviewed)"],
+            ),
+            (
+                ("call", "Dana", "Whitfield", "back", "this", "afternoon"),
+                "Reviewed: call [PERSON] back this afternoon",
+                ["Reviewed: call", "[PERSON]", "", "back", "this", "afternoon"],
+            ),
+            (("call", "me", "back"), "call me back (reviewed)", ["call", "me", "back (reviewed)"]),
+            (("call", "me", "back"), "Reviewed: call me back", ["Reviewed: call", "me", "back"]),
+            (("hi",), "hi (reviewed)", ["hi (reviewed)"]),
+            (("call", "me", "back"), "call me (beep) back", ["call", "me (beep)", "back"]),
+            (("Dana", "called", "back"), "[PERSON] called back (reviewed)", ["[PERSON]", "called", "back (reviewed)"]),
+            (("no", "no", "no", "no"), "Note: no no (beep) no [REDACTED]", ["Note: no", "no (beep)", "no", "[REDACTED]"]),
+        ],
+    )
+    async def test_text_a_guardrail_adds_between_or_around_the_words_stays_on_the_nearest_word(
+        self, spoken: tuple[str, ...], guardrailed: str, guardrailed_words: List[str]
+    ):
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._every_text_replaced_by(guardrailed)
+        )
+
+        assert [word["word"] for word in result.words] == guardrailed_words
 
     @pytest.mark.asyncio
     async def test_a_chinese_block_message_comes_back_whole_in_the_first_caption(self):
