@@ -466,13 +466,12 @@ async def _sync_access_group_on_teams(
     """Rows are locked in sorted team_id order, the order every spend writer locks team rows in, so this
     cannot deadlock with them. Returns the aliases of the synced teams, whose cache entries go stale too."""
     to_add: Final = frozenset(add)
-    aliases: Final[list[str]] = []
-    for team_id in sorted(to_add | frozenset(remove)):
-        team = await tx.litellm_teamtable.find_unique(where={"team_id": team_id})
-        if team is None:
-            continue
-        if team.team_alias:
-            aliases.append(team.team_alias)
+    teams: Final = [
+        (team_id, team)
+        for team_id in sorted(to_add | frozenset(remove))
+        if (team := await tx.litellm_teamtable.find_unique(where={"team_id": team_id})) is not None
+    ]
+    for team_id, team in teams:
         current = list(team.access_group_ids or [])
         if team_id in to_add and access_group_id not in current:
             await tx.litellm_teamtable.update(
@@ -483,7 +482,7 @@ async def _sync_access_group_on_teams(
                 where={"team_id": team_id},
                 data={"access_group_ids": list(_without_access_group(current, access_group_id))},
             )
-    return tuple(aliases)
+    return tuple(team.team_alias for _, team in teams if team.team_alias)
 
 
 async def _sync_access_group_on_keys(
