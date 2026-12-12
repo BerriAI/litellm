@@ -45,6 +45,7 @@ from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
+from tests.unit.proxy.mcp_server.conftest import stub_mcp_catalog_transaction
 
 
 def test_mcp_available_on_sdk2():
@@ -5647,6 +5648,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        stub_mcp_catalog_transaction(mock_prisma.writer_db)
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[db_row])
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
@@ -5692,6 +5694,7 @@ class TestMCPServerManagerReload:
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[db_row])
+        stub_mcp_catalog_transaction(mock_prisma.writer_db)
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
             patch(
@@ -5749,6 +5752,7 @@ class TestMCPServerManagerReload:
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(
             return_value=[healthy_row, bad_row, another_healthy_row]
         )
+        stub_mcp_catalog_transaction(mock_prisma.writer_db)
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
             patch(
@@ -5821,6 +5825,7 @@ class TestMCPServerManagerReload:
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[healthy_row, bad_openapi_row])
+        stub_mcp_catalog_transaction(mock_prisma.writer_db)
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
             patch(

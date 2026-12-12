@@ -92,6 +92,7 @@ M2MTokenEndpointPost = Callable[[str, "dict[str, str]", "dict[str, str]"], Await
 
 
 _TOKEN_BODY_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_CONFIGURATION_CHANGED: Final = "MCP server configuration changed; retry the operation"
 
 
 async def post_client_credentials_grant(
@@ -169,6 +170,10 @@ class _PreparedGrant:
     form: dict[str, str]
     headers: dict[str, str]
     identity_key: str
+    profile_is_current: Callable[[], bool] | None
+
+    def is_current(self) -> bool:
+        return self.profile_is_current is None or self.profile_is_current()
 
 
 class ClientCredentialsTokenSource:
@@ -211,10 +216,14 @@ class ClientCredentialsTokenSource:
                 return Error(err)
             case Ok(grant):
                 cached = await self._backend.get(grant.identity_key, server_id)
+                if not grant.is_current():
+                    return Error(CredError.of_upstream_unavailable(_CONFIGURATION_CHANGED))
                 if cached is not None:
                     return Ok(cached)
                 async with self._lock(server_id, grant.identity_key):
                     cached = await self._backend.get(grant.identity_key, server_id)
+                    if not grant.is_current():
+                        return Error(CredError.of_upstream_unavailable(_CONFIGURATION_CHANGED))
                     if cached is not None:
                         return Ok(cached)
                     return await self._fetch_and_cache(server_id, grant)
@@ -238,6 +247,8 @@ class ClientCredentialsTokenSource:
             case Ok(grant):
                 async with self._lock(server_id, grant.identity_key):
                     cached: Final = await self._backend.get(grant.identity_key, server_id)
+                    if not grant.is_current():
+                        return None
                     if cached is not None and cached.access_token != failed_access_token:
                         return cached.access_token
                     await self._backend.delete(grant.identity_key, server_id)
@@ -248,6 +259,8 @@ class ClientCredentialsTokenSource:
                             return None
 
     async def _fetch_and_cache(self, server_id: str, grant: _PreparedGrant) -> Result[OAuthToken, CredError]:
+        if not grant.is_current():
+            return Error(CredError.of_upstream_unavailable(_CONFIGURATION_CHANGED))
         outcome: Final = await self._post(grant.token_url, grant.form, grant.headers)
         match outcome:
             case TokenEndpointUnreachable():
@@ -257,6 +270,8 @@ class ClientCredentialsTokenSource:
                     return Error(CredError.of_upstream_unavailable(f"OAuth2 token endpoint failed: {outcome.detail}"))
                 return Error(CredError.of_misconfigured(f"OAuth2 client_credentials grant rejected: {outcome.detail}"))
             case TokenEndpointSuccess():
+                if not grant.is_current():
+                    return Error(CredError.of_upstream_unavailable(_CONFIGURATION_CHANGED))
                 return await self._cache_token(server_id, grant, outcome.body)
         assert_never(outcome)
 
@@ -282,6 +297,8 @@ class ClientCredentialsTokenSource:
         )
         if ttl > 0:
             await self._backend.set(grant.identity_key, server_id, token, ttl)
+        if not grant.is_current():
+            return Error(CredError.of_upstream_unavailable(_CONFIGURATION_CHANGED))
         return Ok(token)
 
 
@@ -320,6 +337,7 @@ def _prepare_grant(config: ClientCredentialsConfig) -> Result[_PreparedGrant, Cr
             form=form,
             headers=client_auth.headers,
             identity_key=_identity_key(config),
+            profile_is_current=config.profile_is_current,
         )
     )
 
@@ -370,6 +388,10 @@ class ClientCredentialsBearerAuth(httpx2.Auth):
         )
 
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        if isinstance(self._carrier, ClientCredentialsConfig):
+            check: Final = self._carrier.profile_is_current
+            if check is not None and not check():
+                raise httpx2.RequestError(_CONFIGURATION_CHANGED, request=request)
         token: Final = self._access_token.get_secret_value()
         name, value = self._carrier.header(token)
         request.headers[name] = value

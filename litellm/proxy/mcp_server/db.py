@@ -3,11 +3,11 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -953,13 +953,47 @@ async def get_all_mcp_servers(
     return list(_readable_mcp_servers(mcp_servers))
 
 
-async def get_runtime_mcp_server_rows(
-    prisma_client: PrismaClient,
-) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:
+@dataclass(frozen=True, slots=True)
+class RuntimeMCPServerRows:
+    rows: Sequence["prisma_db_models.LiteLLM_MCPServerTable"]
+    profiles: Mapping[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredProfileRow:
+    server_id: str
+    additional_auth: JsonValue
+
+
+_STORED_PROFILE_ROWS: Final = TypeAdapter(tuple[_StoredProfileRow, ...])
+_PROFILE_ROWS_SQL: Final = (
+    'SELECT server_id, additional_auth FROM "LiteLLM_MCPServerTable" '
+    "WHERE server_id = ANY($1) AND additional_auth IS NOT NULL"
+)
+_PROFILE_COLUMN_SQL: Final = (
+    "SELECT 1 FROM pg_catalog.pg_attribute "
+    """WHERE attrelid = '"LiteLLM_MCPServerTable"'::regclass """
+    "AND attname = 'additional_auth' AND NOT attisdropped"
+)
+
+
+async def get_runtime_mcp_server_rows(prisma_client: PrismaClient) -> RuntimeMCPServerRows:
+    """Read approved rows and their profiles from the same writer snapshot."""
     where: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = {
         "OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]
     }
-    return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
+    async with prisma_client.writer_db.tx() as tx:
+        await tx.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        rows: Final = await tx.litellm_mcpservertable.find_many(where=where)
+        # The server read holds a table lock that prevents ALTER TABLE through the profile read.
+        if not rows or not await tx.query_raw(_PROFILE_COLUMN_SQL):
+            return RuntimeMCPServerRows(rows, MappingProxyType({}))
+        stored: Final = _STORED_PROFILE_ROWS.validate_python(
+            await tx.query_raw(_PROFILE_ROWS_SQL, [row.server_id for row in rows])
+        )
+        return RuntimeMCPServerRows(
+            rows, MappingProxyType({entry.server_id: entry.additional_auth for entry in stored})
+        )
 
 
 async def get_mcp_server(

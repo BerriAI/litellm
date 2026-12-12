@@ -17,6 +17,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.proxy._types import LiteLLM_MCPServerTable
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.mcp import MCPAuth
+from tests.unit.proxy.mcp_server.conftest import stub_mcp_catalog_transaction
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
 
 if TYPE_CHECKING:
@@ -13329,7 +13330,7 @@ class _JwtOAuthConfig:
 
 
 @pytest.fixture
-def jwt_oauth_identity(monkeypatch: pytest.MonkeyPatch) -> tuple[_JwtOAuthConfig, "RSAPrivateKey"]:
+def jwt_oauth_identity(monkeypatch: pytest.MonkeyPatch) -> "Iterator[tuple[_JwtOAuthConfig, RSAPrivateKey]]":
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -13337,6 +13338,7 @@ def jwt_oauth_identity(monkeypatch: pytest.MonkeyPatch) -> tuple[_JwtOAuthConfig
     from litellm.models.user import LiteLLM_UserTable
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_JWTAuth
+    from litellm.proxy.auth.auth_checks import forget_missing_user
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -13362,7 +13364,12 @@ def jwt_oauth_identity(monkeypatch: pytest.MonkeyPatch) -> tuple[_JwtOAuthConfig
     prisma.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_mcpusercredentials.find_unique = AsyncMock(return_value=None)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    return _JwtOAuthConfig(jwt_auth, cache), signing_key
+    # A preceding missing-owner case can suppress this case's database lookup.
+    forget_missing_user("jwt-owner")
+    try:
+        yield _JwtOAuthConfig(jwt_auth, cache), signing_key
+    finally:
+        forget_missing_user("jwt-owner")
 
 
 def _oauth_identity_jwt(
@@ -14347,6 +14354,7 @@ async def test_authorize_observes_committed_peer_server_changes(monkeypatch, cha
         )
     )
     prisma.writer_db = prisma.db
+    stub_mcp_catalog_transaction(prisma.writer_db)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(
         global_mcp_server_manager, "registry", {} if change == "create" else {old_server.server_id: old_server}
