@@ -494,6 +494,9 @@ class _MockInMemoryCache:
     async def async_set_cache(self, key: str, value: float, **kwargs: object) -> None:
         self.values[key] = float(value)
 
+    def delete_cache(self, key: str) -> None:
+        self.values.pop(key, None)
+
 
 def _new_router_budget_limiter(
     *,
@@ -864,4 +867,36 @@ async def test_spend_in_flight_when_a_limiter_is_retired_reaches_redis_after_tha
     await asyncio.wait_for(pipeline_completed.wait(), timeout=5)
 
     assert redis_cache.values == {_SPEND_KEY: 10.0}
+    assert budget_limiter.redis_increment_operation_queue == []
+
+
+@pytest.mark.asyncio
+async def test_sync_keeps_pending_increment_when_redis_window_expired_during_read() -> None:
+    io_started: Final = asyncio.Event()
+    allow_io_to_complete: Final = asyncio.Event()
+    redis_cache: Final = _MockRedisCache(
+        initial_values={},
+        read_started=io_started,
+        allow_read_to_complete=allow_io_to_complete,
+    )
+    in_memory_cache: Final = _MockInMemoryCache(initial_values={_SPEND_KEY: 200.0})
+    budget_limiter: Final = _new_router_budget_limiter(
+        redis_cache=redis_cache,
+        in_memory_cache=in_memory_cache,
+        provider_budget_config={"openai": BudgetConfig(time_period="1d", budget_limit=175.0)},
+    )
+
+    sync_task: Final = asyncio.create_task(budget_limiter._sync_in_memory_spend_with_redis())
+    await asyncio.wait_for(io_started.wait(), timeout=1)
+    await budget_limiter._increment_spend_in_current_window(_SPEND_KEY, 15.0, 86400)
+    allow_io_to_complete.set()
+    await sync_task
+
+    assert in_memory_cache.values[_SPEND_KEY] == 15.0
+    assert budget_limiter.redis_increment_operation_queue == [_increment(15.0)]
+
+    await budget_limiter._sync_in_memory_spend_with_redis()
+
+    assert redis_cache.values[_SPEND_KEY] == 15.0
+    assert in_memory_cache.values[_SPEND_KEY] == 15.0
     assert budget_limiter.redis_increment_operation_queue == []
