@@ -9,8 +9,16 @@
 //! on their own; deliveries go in first with `ON CONFLICT DO NOTHING`, a batch or video job
 //! that a pre-ledger cost row already charged loses its delivery again, and only the logs whose
 //! delivery this commit accepted are written, all inside one transaction with its own deadline.
+//!
+//! A provider that answers every request with the same response id gives distinct requests one
+//! `request_id`. The first keeps it; a later completion, embedding or response log is stored
+//! under its own `litellm_call_id` with the provider's id in `metadata.response_id`, and its
+//! delivery follows it, so no accepted charge is left without its log.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use litellm_db::Call;
@@ -20,7 +28,7 @@ use serde_json::{Value, value::RawValue};
 use sqlx::types::Json;
 
 use super::queries;
-use super::record::{SpendLogDelivery, SpendLogRecord, SpendLogWrite};
+use super::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite};
 use crate::database::{Connections, DefaultSchema, Session};
 use crate::{Database, Side};
 
@@ -165,6 +173,106 @@ fn first_write_per_delivery<'a>(
     by_delivery.into_values().collect()
 }
 
+/// The call types whose log is one request's own row, so two of them sharing a `request_id` are
+/// two requests the provider answered with one id, never one row written twice.
+const CALL_TYPES_LOGGED_PER_REQUEST: [&str; 8] = [
+    "acompletion",
+    "completion",
+    "atext_completion",
+    "text_completion",
+    "aembedding",
+    "embedding",
+    "aresponses",
+    "responses",
+];
+
+/// `log` under its own call id with the provider's response id kept in `metadata.response_id`,
+/// or `None` when the row has no call id of its own to move to.
+fn under_its_call_id(log: &SpendLogRecord) -> Option<SpendLogRecord> {
+    let call_id = log
+        .litellm_call_id
+        .as_ref()
+        .filter(|call_id| !call_id.is_empty() && **call_id != log.request_id)?;
+    if !CALL_TYPES_LOGGED_PER_REQUEST.contains(&log.call_type.as_str()) {
+        return None;
+    }
+    let mut metadata: BTreeMap<String, Box<RawValue>> = log
+        .metadata
+        .as_ref()
+        .and_then(|metadata| serde_json::from_str(metadata.get()).ok())
+        .unwrap_or_default();
+    metadata.insert(
+        "response_id".to_owned(),
+        serde_json::value::to_raw_value(&log.request_id).ok()?,
+    );
+    Some(SpendLogRecord {
+        request_id: call_id.clone(),
+        metadata: Some(JsonText::new(serde_json::to_string(&metadata).ok()?).ok()?),
+        ..log.clone()
+    })
+}
+
+/// One delivery's move to the request id its log was stored under.
+#[derive(Serialize)]
+struct DeliveryMove<'a> {
+    delivery_id: &'a str,
+    request_id: &'a str,
+}
+
+/// Writes the logs of accepted deliveries. A log whose `request_id` another request already
+/// holds, in this commit or in the table, is written under its call id and its delivery moved
+/// with it.
+async fn write_logs(
+    transaction: &mut impl Connections,
+    logged: &[(&SpendLogDelivery, &SpendLogRecord)],
+) -> Result<(), Error> {
+    if logged.is_empty() {
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    let (firsts, repeats): (Vec<_>, Vec<_>) = logged
+        .iter()
+        .partition(|(_, log)| seen.insert(log.request_id.as_str()));
+    let first_logs: Vec<&SpendLogRecord> = firsts.iter().map(|(_, log)| *log).collect();
+    let inserted = transaction
+        .with(Side::Writer, async |db| {
+            queries::insert_spend_log_rows(db, json_text(&first_logs)?).await
+        })
+        .await?;
+    let moved: Vec<(&SpendLogDelivery, SpendLogRecord)> = firsts
+        .iter()
+        .filter(|(_, log)| !inserted.contains(&log.request_id))
+        .chain(repeats.iter())
+        .filter(|(delivery, _)| !delivery.is_batch)
+        .filter_map(|(delivery, log)| Some((*delivery, under_its_call_id(log)?)))
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let moved_logs: Vec<&SpendLogRecord> = moved.iter().map(|(_, log)| log).collect();
+    let stored = transaction
+        .with(Side::Writer, async |db| {
+            queries::insert_spend_log_rows(db, json_text(&moved_logs)?).await
+        })
+        .await?;
+    let moves: Vec<DeliveryMove<'_>> = moved
+        .iter()
+        .filter(|(_, log)| stored.contains(&log.request_id))
+        .map(|(delivery, log)| DeliveryMove {
+            delivery_id: &delivery.delivery_id,
+            request_id: &log.request_id,
+        })
+        .collect();
+    if moves.is_empty() {
+        return Ok(());
+    }
+    transaction
+        .with(Side::Writer, async |db| {
+            queries::update_spend_log_delivery_request_ids(db, json(&moves)?).await
+        })
+        .await
+}
+
 /// Writes `writes` on `connection`, which holds an open transaction: the first write per
 /// delivery id wins, a delivery already stored is skipped, and only the logs of accepted
 /// deliveries are written. Returns how many deliveries were accepted.
@@ -206,18 +314,12 @@ async fn write_ledger(
     let kept = |delivery_id: &String| {
         accepted.contains(delivery_id) && !charged_by_legacy.contains(delivery_id)
     };
-    let logs: Vec<&SpendLogRecord> = ledger
+    let logged: Vec<(&SpendLogDelivery, &SpendLogRecord)> = ledger
         .iter()
         .filter(|(delivery, _)| kept(&delivery.delivery_id))
-        .filter_map(|(_, write)| write.log.as_ref())
+        .filter_map(|(delivery, write)| Some((*delivery, write.log.as_ref()?)))
         .collect();
-    if !logs.is_empty() {
-        transaction
-            .with(Side::Writer, async |db| {
-                queries::insert_spend_log_rows(db, json_text(&logs)?).await
-            })
-            .await?;
-    }
+    write_logs(transaction, &logged).await?;
     Ok(accepted.iter().filter(|id| kept(id)).count())
 }
 
@@ -231,7 +333,10 @@ mod tests {
     use serde_json::{Map, Value, json};
     use sqlx::{PgExecutor, PgPool};
 
-    use super::{commit_ledger, first_write_per_delivery, json_text, queries, write_ledger};
+    use super::{
+        commit_ledger, first_write_per_delivery, json_text, queries, under_its_call_id,
+        write_ledger,
+    };
     use crate::{
         spend_log::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite},
         test_support::{OneTransaction, database_pool},
@@ -521,6 +626,149 @@ mod tests {
         );
         tx.rollback().await?;
         Ok(())
+    }
+
+    fn request(delivery_id: &str, request_id: &str, call_id: &str) -> SpendLogWrite {
+        let charged = write(delivery_id, request_id, false);
+        SpendLogWrite {
+            log: Some(SpendLogRecord {
+                litellm_call_id: Some(call_id.to_owned()),
+                ..row(request_id)
+            }),
+            ..charged
+        }
+    }
+
+    const DELIVERY_REQUEST_IDS: &str = r#"SELECT request_id FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = ANY($1) ORDER BY 1"#;
+    const RESPONSE_IDS: &str = r#"SELECT metadata->>'response_id' FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1) ORDER BY request_id"#;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn requests_the_provider_answered_with_one_id_are_each_logged(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let earlier = [request("reused-delivery-1", "reused-id", "reused-call-1")];
+        let later = [
+            request("reused-delivery-2", "reused-id", "reused-call-2"),
+            request("reused-delivery-3", "reused-id", "reused-call-3"),
+            request("reused-delivery-4", "fresh-id", "reused-call-4"),
+        ];
+        let earlier_writes: Vec<&SpendLogWrite> = earlier.iter().collect();
+        let later_writes: Vec<&SpendLogWrite> = later.iter().collect();
+
+        let accepted = (
+            write_ledger(&mut OneTransaction(&mut tx), &earlier_writes).await?,
+            write_ledger(&mut OneTransaction(&mut tx), &later_writes).await?,
+        );
+
+        let stored = [
+            "reused-id",
+            "fresh-id",
+            "reused-call-1",
+            "reused-call-2",
+            "reused-call-3",
+            "reused-call-4",
+        ];
+        let deliveries = [
+            "reused-delivery-1",
+            "reused-delivery-2",
+            "reused-delivery-3",
+            "reused-delivery-4",
+        ];
+        assert_eq!(accepted, (1, 3));
+        assert_eq!(
+            ids(&mut *tx, LOGS, &stored).await?,
+            ["fresh-id", "reused-call-2", "reused-call-3", "reused-id"]
+        );
+        assert_eq!(
+            ids(&mut *tx, DELIVERY_REQUEST_IDS, &deliveries).await?,
+            ["fresh-id", "reused-call-2", "reused-call-3", "reused-id"]
+        );
+        assert_eq!(
+            ids(&mut *tx, RESPONSE_IDS, &["reused-call-2", "reused-call-3"]).await?,
+            ["reused-id", "reused-id"]
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_settle_once_job_never_moves_to_its_call_id(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let failed = SpendLogRecord {
+            status: Some("failure".to_owned()),
+            ..row("settled-job")
+        };
+        queries::insert_spend_log_rows(Statements::new(&mut *tx, true), json_text(&[&failed])?)
+            .await?;
+        let charged = request("settled-job", "settled-job", "settled-job-call");
+        let job = SpendLogWrite {
+            delivery: charged.delivery.map(|delivery| SpendLogDelivery {
+                is_batch: true,
+                ..delivery
+            }),
+            ..charged
+        };
+
+        assert_eq!(
+            write_ledger(&mut OneTransaction(&mut tx), &[&job]).await?,
+            1
+        );
+
+        assert_eq!(
+            ids(&mut *tx, LOGS, &["settled-job", "settled-job-call"]).await?,
+            ["settled-job"]
+        );
+        assert_eq!(
+            ids(&mut *tx, DELIVERY_REQUEST_IDS, &["settled-job"]).await?,
+            ["settled-job"]
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::keeps_the_rest_of_its_metadata(
+        "acompletion",
+        Some("call-1"),
+        Some(r#"{"n":18446744073709551616}"#),
+        Some(("call-1", r#"{"n":18446744073709551616,"response_id":"provider-id"}"#))
+    )]
+    #[case::without_metadata("aresponses", Some("call-1"), None, Some(("call-1", r#"{"response_id":"provider-id"}"#)))]
+    #[case::already_under_its_call_id("acompletion", Some("provider-id"), None, None)]
+    #[case::without_a_call_id("acompletion", None, None, None)]
+    #[case::with_an_empty_call_id("acompletion", Some(""), None, None)]
+    #[case::a_row_that_settles_an_earlier_request("aretrieve_batch", Some("call-1"), None, None)]
+    fn a_log_moves_to_its_call_id_only_when_it_is_its_request_s_own_row(
+        #[case] call_type: &str,
+        #[case] call_id: Option<&str>,
+        #[case] metadata: Option<&str>,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let log = SpendLogRecord {
+            call_type: call_type.to_owned(),
+            litellm_call_id: call_id.map(str::to_owned),
+            metadata: metadata.and_then(|metadata| JsonText::new(metadata.to_owned()).ok()),
+            ..row("provider-id")
+        };
+
+        let moved = under_its_call_id(&log);
+
+        assert_eq!(
+            moved.as_ref().map(|log| (
+                log.request_id.as_str(),
+                log.metadata.as_ref().map_or("", JsonText::get)
+            )),
+            expected
+        );
     }
 
     #[rstest]

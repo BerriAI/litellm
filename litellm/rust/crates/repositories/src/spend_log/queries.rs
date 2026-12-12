@@ -81,6 +81,21 @@ pub(super) async fn spend_log_jobs_charged_by_legacy(
     .await?)
 }
 
+/// Points each delivery in `moves` (a JSON array of `delivery_id` and `request_id`) at the
+/// request id its log was stored under.
+pub(super) async fn update_spend_log_delivery_request_ids(
+    executor: impl PgExecutor<'_>,
+    moves: Value,
+) -> Result<(), Error> {
+    sqlx::query_file!(
+        "src/spend_log/queries/update_spend_log_delivery_request_ids.sql",
+        moves
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 /// Removes the deliveries in `delivery_ids`.
 pub(super) async fn delete_spend_log_deliveries(
     executor: impl PgExecutor<'_>,

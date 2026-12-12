@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SpendLogDelivery\" AS delivery\nSET request_id = moved.request_id\nFROM jsonb_to_recordset($1::jsonb) AS moved(delivery_id text, request_id text)\nWHERE delivery.delivery_id = moved.delivery_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f14e78c6e5b97ea6e759c192199e07173e7d83a025b0872b478c6121b2b72c3b"
+}

@@ -34,6 +34,7 @@ class _RawQueryWriterClientView(Protocol):
 
 
 _SPEND_LOG_FIELDS: Final = TypeAdapter(dict[str, object])
+_SPEND_LOG_METADATA: Final = TypeAdapter(object)
 
 
 def _accounting_payload(value: object) -> Mapping[str, object]:
@@ -52,6 +53,37 @@ def _settles_once(row: Mapping[str, object]) -> bool:
 
 def _delivery_id(row: Mapping[str, object]) -> str:
     return str(row["accounting_delivery_id"]) if not _settles_once(row) else str(row["request_id"])
+
+
+_CALL_TYPES_LOGGED_PER_REQUEST: Final = frozenset(
+    {
+        "acompletion",
+        "completion",
+        "atext_completion",
+        "text_completion",
+        "aembedding",
+        "embedding",
+        "aresponses",
+        "responses",
+    }
+)
+
+
+def _under_its_call_id(row: Mapping[str, object]) -> Mapping[str, object] | None:
+    """The row under its own call id with the provider's response id kept in metadata.response_id, for a
+    completion, embedding or response whose provider answered an earlier request with the same id."""
+    call_id: Final = row.get("litellm_call_id")
+    if (
+        not isinstance(call_id, str)
+        or not call_id
+        or call_id == row["request_id"]
+        or row.get("call_type") not in _CALL_TYPES_LOGGED_PER_REQUEST
+    ):
+        return None
+    stored: Final = row.get("metadata")
+    parsed: Final = _SPEND_LOG_METADATA.validate_json(stored) if isinstance(stored, str) else stored
+    metadata: Final = _SPEND_LOG_FIELDS.validate_python(parsed) if isinstance(parsed, Mapping) else {}
+    return {**row, "request_id": call_id, "metadata": safe_dumps({**metadata, "response_id": row["request_id"]})}
 
 
 class SpendLogOwner(str, Enum):
@@ -85,7 +117,7 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         self, rows: Sequence[Mapping[str, object]], *, write_spend_logs: bool = True
     ) -> int:
         legacy: Final = tuple(row for row in rows if "accounting_payload" not in row)
-        legacy_count: Final = await self.table.create_many(data=legacy, skip_duplicates=True) if legacy else 0
+        legacy_count: Final = await self._insert_legacy(legacy) if legacy else 0
         ledger: Final = tuple(
             sorted(
                 {_delivery_id(row): row for row in reversed(rows) if "accounting_payload" in row}.values(),
@@ -98,6 +130,26 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         async with database.tx(timeout=timedelta(seconds=60)) as transaction:
             accepted: Final = await self._insert_ledger(transaction, ledger, write_spend_logs=write_spend_logs)
         return legacy_count + accepted
+
+    async def _insert_legacy(self, rows: Sequence[Mapping[str, object]]) -> int:
+        """A log whose request_id another call's log already holds is stored under its own call id, so a provider
+        that answers every request with one response id cannot leave a request without its log."""
+        inserted: Final = await self.table.create_many(data=rows, skip_duplicates=True)
+        if inserted == len(rows):
+            return inserted
+        database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
+        holders: Final = await database.query_raw(
+            'SELECT request_id, litellm_call_id FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1::text[])',
+            [str(row["request_id"]) for row in rows],
+        )
+        held_by: Final = {str(holder["request_id"]): holder["litellm_call_id"] for holder in holders}
+        moved: Final = tuple(
+            rekeyed
+            for row in rows
+            for rekeyed in (_under_its_call_id(row),)
+            if rekeyed is not None and held_by.get(str(row["request_id"])) != rekeyed["request_id"]
+        )
+        return inserted + (await self.table.create_many(data=moved, skip_duplicates=True) if moved else 0)
 
     @staticmethod
     async def _insert_ledger(
