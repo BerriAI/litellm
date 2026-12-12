@@ -1484,7 +1484,8 @@ class TestKeychainBackedCommands:
         self, isolated_home, secret_vault_factory
     ):
         vault = secret_vault_factory()
-        self._login(vault)
+        with time_machine.travel(RELOGIN_CLOCK - 60, tick=False):
+            self._login(vault)
         lock_file = Path(cli_token_lock().lock_file)
 
         def refuse_the_token_file_and_leave_the_lock_unusable(*_args, **_kwargs):
@@ -1492,9 +1493,12 @@ class TestKeychainBackedCommands:
             lock_file.mkdir()
             raise OSError(errno.EBUSY, "Device or resource busy")
 
-        with patch(
-            "litellm.litellm_core_utils.cli_token_utils.commit_staged_json",
-            side_effect=refuse_the_token_file_and_leave_the_lock_unusable,
+        with (
+            time_machine.travel(RELOGIN_CLOCK, tick=False),
+            patch(
+                "litellm.litellm_core_utils.cli_token_utils.commit_staged_json",
+                side_effect=refuse_the_token_file_and_leave_the_lock_unusable,
+            ),
         ):
             result = self._login(vault, key="sk-relogin")
         lock_file.rmdir()
@@ -1513,9 +1517,11 @@ class TestKeychainBackedCommands:
     ):
         vault = secret_vault_factory()
         for base_url in earlier_logins:
-            self._login(vault, base_url=base_url)
+            with time_machine.travel(RELOGIN_CLOCK - 60, tick=False):
+                self._login(vault, base_url=base_url)
 
-        result = self._login_whose_token_file_cannot_be_replaced(vault)
+        with time_machine.travel(RELOGIN_CLOCK, tick=False):
+            result = self._login_whose_token_file_cannot_be_replaced(vault)
 
         assert result.exit_code == 1, result.output
         assert "Error: The new login was not fully saved" in result.output
@@ -1526,9 +1532,12 @@ class TestKeychainBackedCommands:
         self, isolated_home, secret_vault_factory, args
     ):
         vault = secret_vault_factory()
-        save_token(_pkce_record(client_id="llm_dcrc_earlier", timestamp=1000.0, expires_at=0.0), vault=vault)
+        save_token(
+            _pkce_record(client_id="llm_dcrc_earlier", timestamp=RELOGIN_CLOCK - 60, expires_at=0.0), vault=vault
+        )
 
         with (
+            time_machine.travel(RELOGIN_CLOCK, tick=False),
             patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
             patch("litellm.proxy.client.cli.commands.auth.requests.Session", _FakeSession),
             patch(
