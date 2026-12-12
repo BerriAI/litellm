@@ -2048,7 +2048,7 @@ async def test_refresh_cached_skill_from_stored_source_updates_archive_and_prese
         "ref": "main",
         "path": None,
         "skill": NAME,
-        "git_host": None,
+        "git_host": "gitlab",
     }
     hub.plugins.find_unique.return_value = _stored_upload(hub)
 
@@ -2324,3 +2324,70 @@ async def test_import_resolves_slash_branch_refs_in_pasted_browser_urls(
     downloaded: Final = await hub.client.get(f"{HUB}/{NAME}/archive", headers=_headers(PLAIN_KEY))
     assert downloaded.status_code == 200
     _assert_portable(downloaded)
+
+
+@pytest.mark.asyncio
+async def test_refresh_browser_url_ref_override_persists_winning_candidate_path(hub: HubClient) -> None:
+    browser_url: Final = "https://github.com/author/repo/tree/release/v2/skills/pdf-summarizer"
+    hub.upstream.side_effect = lambda request: (
+        httpx.Response(200, content=_zip(FILES, "repo-release-v2/skills/pdf-summarizer/"))
+        if str(request.url) == "https://codeload.github.com/author/repo/zip/release%2Fv2"
+        else httpx.Response(404, text="not found")
+    )
+    imported: Final = await hub.client.post(f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": browser_url})
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["import_source"] == {
+        "url": "https://github.com/author/repo",
+        "ref": "release/v2",
+        "path": "skills/pdf-summarizer",
+        "skill": None,
+        "git_host": None,
+    }
+    record: Final = _stored_upload(hub)
+    manifest: Final = json.loads(record.manifest_json)
+    manifest["agent_skill"].pop("import_source", None)
+    manifest["agent_skill"]["origin"] = browser_url
+    hub.plugins.find_unique.return_value = record.model_copy(update={"manifest_json": json.dumps(manifest)})
+
+    v2_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Summarize repository diffs.\n---\n\nRefreshed on hotfix.\n"
+        ).encode(),
+    }
+    hub.upstream.side_effect = None
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v2_files, "repo-hotfix/skills/pdf-summarizer/"))
+    refreshed: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={"ref": "hotfix"},
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["import_source"] == {
+        "url": "https://github.com/author/repo",
+        "ref": "hotfix",
+        "path": "skills/pdf-summarizer",
+        "skill": None,
+        "git_host": None,
+    }
+
+    updated_data: Final = hub.plugins.update.await_args.kwargs["data"]
+    updated_record: Final = record.model_copy(
+        update={
+            "version": updated_data["version"],
+            "manifest_json": updated_data["manifest_json"],
+        }
+    )
+    v3_files: Final = {
+        "SKILL.md": (
+            f"---\nname: {NAME}\ndescription: Summarize repository diffs.\n---\n\nSecond refresh on hotfix.\n"
+        ).encode(),
+    }
+    hub.plugins.find_unique.return_value = updated_record
+    hub.upstream.return_value = httpx.Response(200, content=_zip(v3_files, "repo-hotfix/skills/pdf-summarizer/"))
+    second_refresh: Final = await hub.client.post(
+        f"{HUB}/{NAME}/refresh",
+        headers=_headers(MASTER_KEY),
+        json={},
+    )
+    assert second_refresh.status_code == 200, second_refresh.text
+    assert second_refresh.json()["version"] == "1.0.2"

@@ -310,6 +310,18 @@ def read_import_source(manifest: Mapping[str, object]) -> SkillImportSource | No
     return SkillImportSource(url=origin, skill=skill_name)
 
 
+def canonical_import_source(source: GitHubSkillSource) -> SkillImportSource:
+    repo_path: Final = source.project_path or f"{source.owner}/{source.repository}"
+    canonical_host: Final[SkillHostKind | None] = None if source.host in ("github.com", "gitlab.com") else source.kind
+    return SkillImportSource(
+        url=f"https://{source.netloc}/{repo_path}",
+        ref=source.ref,
+        path=source.path,
+        skill=source.skill,
+        git_host=canonical_host,
+    )
+
+
 def resolve_refresh_sources(
     stored: SkillImportSource,
     ref_override: str | None = None,
@@ -341,20 +353,8 @@ def resolve_refresh_sources(
     )
     if not isinstance(reparsed, SkillImportError):
         return reparsed, updated_stored.model_copy(update={"ref": ref_override})
-    primary: Final = sources[0]
     updated_sources: Final = tuple(replace(source, ref=ref_override) for source in sources)
-    repo_path: Final = primary.project_path or f"{primary.owner}/{primary.repository}"
-    canonical_host: Final[SkillHostKind | None] = None if primary.host in ("github.com", "gitlab.com") else primary.kind
-    return (
-        updated_sources,
-        SkillImportSource(
-            url=f"https://{primary.netloc}/{repo_path}",
-            ref=ref_override,
-            path=primary.path,
-            skill=primary.skill,
-            git_host=canonical_host,
-        ),
-    )
+    return updated_sources, canonical_import_source(updated_sources[0])
 
 
 def resolve_refresh_source(

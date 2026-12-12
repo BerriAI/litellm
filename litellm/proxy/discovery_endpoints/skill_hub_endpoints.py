@@ -76,7 +76,7 @@ from litellm.proxy.discovery_endpoints.skill_import import (
     MAX_IMPORT_BYTES,
     GitHubSkillSource,
     SkillImportError,
-    import_skill_archive,
+    canonical_import_source,
     import_skill_archive_with_source,
     parse_skill_sources,
     read_import_source,
@@ -531,12 +531,11 @@ async def import_skill(
         if parsed_source.path is not None or parsed_source.skill is not None
         else archive.declared_name
     )
-    import_source: Final = SkillImportSource(
-        url=body.url,
-        ref=body.ref,
-        path=body.path,
-        skill=selected_skill,
-        git_host=body.git_host,
+    canonical: Final = canonical_import_source(parsed_source)
+    import_source: Final = (
+        canonical.model_copy(update={"skill": selected_skill})
+        if selected_skill is not None and canonical.skill is None
+        else canonical
     )
     return await _publish(
         request, store, submissions, caller, archive, body.version, body.url, body.metadata, import_source
@@ -569,13 +568,19 @@ async def refresh_skill(
     if isinstance(resolved, SkillImportError):
         raise HTTPException(resolved.status, resolved.message)
     parsed_sources, updated_source = resolved
-    archive: Final = await import_skill_archive(parsed_sources, client, request_body.access_token)
-    if isinstance(archive, SkillImportError):
-        raise HTTPException(archive.status, archive.message)
+    imported: Final = await import_skill_archive_with_source(parsed_sources, client, request_body.access_token)
+    if isinstance(imported, SkillImportError):
+        raise HTTPException(imported.status, imported.message)
+    archive, matched_source = imported
+    persisted_source: Final = (
+        canonical_import_source(matched_source)
+        if updated_source.url != stored_source.url or len(parsed_sources) > 1
+        else updated_source
+    )
     declared: Final = SkillHubAgentSkill.model_validate(existing.manifest["agent_skill"])
     if archive.declared_name != declared.name:
         raise HTTPException(422, "Refreshed SKILL.md must declare the existing skill name and a description")
-    if archive.digest == declared.digest and request_body.version is None and updated_source == stored_source:
+    if archive.digest == declared.digest and request_body.version is None and persisted_source == stored_source:
         return await get_skill(request, name, uploads, caller)
     publication: Final = await _prepare_agent_skill_replacement(
         request,
@@ -584,7 +589,7 @@ async def refresh_skill(
         existing,
         request_body.version,
         caller.user_id,
-        updated_source,
+        persisted_source,
     )
     return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
 
