@@ -4337,3 +4337,121 @@ async def test_listing_session_tracker_pauses_expiration_while_active() -> None:
     tracker.expire_in(defer_now, 0.0)
     await asyncio.sleep(0)
     assert terminated == ["sid-active", "sid-active-retain", "sid-active-defer", "sid-defer-now"]
+
+
+@pytest.mark.asyncio
+async def test_tool_listing_session_retention_and_response_capture() -> None:
+    from mcp.types import INTERNAL_ERROR, REQUEST_TIMEOUT
+
+    from litellm.mcp_client.client import (
+        MCPToolListingSessionLimitError,
+        ToolListingSession,
+        _should_preserve_continuation_on_error,
+    )
+
+    session: Final = ToolListingSession(ttl_seconds=600.0, final_page_retry_window_seconds=30.0)
+    assert session.headers == {}
+    assert not session.reattaching
+
+    await session.observe_response(httpx2.Response(500, headers={"mcp-session-id": "ignored-error-sid"}))
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": ""}))
+    assert session.session_id is None
+
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "sid-ok"}))
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "sid-later"}))
+    assert session.session_id == "sid-ok"
+    session.mark_initialized("2025-03-26")
+    assert session.headers == {"Mcp-Session-Id": "sid-ok", "MCP-Protocol-Version": "2025-03-26"}
+
+    session.retain_for_page(had_cursor=False, has_next_cursor=True)
+    assert session.retention_seconds == 600.0
+    assert session.requires_retention
+
+    session.retain_for_page(had_cursor=True, has_next_cursor=False)
+    assert session.retention_seconds == 30.0
+    assert not session.requires_retention
+
+    session.retain_for_page(had_cursor=False, has_next_cursor=False)
+    assert session.retention_seconds is None
+
+    released_delays: Final[list[float]] = []
+    session.set_release_retained(released_delays.append)
+    session.release_retained(5.0)
+    assert released_delays == [5.0]
+
+    req: Final = httpx2.Request("POST", "https://example.test/mcp")
+    not_found: Final = httpx2.HTTPStatusError("404", request=req, response=httpx2.Response(404, request=req))
+    server_err: Final = httpx2.HTTPStatusError("503", request=req, response=httpx2.Response(503, request=req))
+    limit_err: Final = MCPToolListingSessionLimitError()
+    relayed_timeout: Final = MCPError(code=REQUEST_TIMEOUT, message="Upstream timeout")
+    sdk_timeout: Final = MCPError(code=REQUEST_TIMEOUT, message="Timed out waiting for response")
+    sdk_timeout.__context__ = TimeoutError("read timeout")
+    assert limit_err.code == INTERNAL_ERROR
+    assert not _should_preserve_continuation_on_error(not_found)
+    assert not _should_preserve_continuation_on_error(limit_err)
+    assert not _should_preserve_continuation_on_error(relayed_timeout)
+    assert _should_preserve_continuation_on_error(sdk_timeout)
+    assert _should_preserve_continuation_on_error(server_err)
+    assert _should_preserve_continuation_on_error(asyncio.CancelledError())
+
+    reattached: Final = ToolListingSession(session_id="sid-ok", ttl_seconds=600.0)
+    reattached.stop_retaining_on_error(server_err)
+    assert reattached.retention_seconds == 600.0
+    assert not reattached.requires_retention
+    reattached.stop_retaining_on_error(not_found)
+    assert reattached.retention_seconds is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_http_client_factory_wires_listing_session_hooks_and_retry() -> None:
+    from collections.abc import Awaitable
+
+    from litellm.mcp_client.client import ToolListingSession, _MCPHTTPClient
+
+    attempts: Final[list[str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        attempts.append(request.method)
+        if request.method == "POST" and len(attempts) == 1:
+            return httpx2.Response(503, request=request)
+        if request.method == "POST" and request.url.path == "/fail":
+            return httpx2.Response(502, request=request)
+        return httpx2.Response(200, headers={"mcp-session-id": "sid-captured"}, request=request)
+
+    session: Final = ToolListingSession()
+    retry_calls = 0
+
+    async def retry_once(send_once: Callable[[], Awaitable[httpx2.Response]]) -> httpx2.Response:
+        nonlocal retry_calls
+        retry_calls += 1
+        try:
+            return await send_once()
+        except httpx2.HTTPStatusError:
+            return await send_once()
+
+    session.response_retry = retry_once
+    client: Final = MCPClient(server_url="https://example.test/mcp")
+    factory: Final = client._create_httpx_client_factory(
+        transport=httpx2.MockTransport(handler),
+        listing_session=session,
+    )
+    http_client: Final = factory()
+    assert isinstance(http_client, _MCPHTTPClient)
+    loop: Final = asyncio.get_running_loop()
+    http_client.post_failure = loop.create_future()
+
+    async with http_client:
+        ok_resp: Final = await http_client.post("https://example.test/mcp")
+        assert ok_resp.status_code == 200
+        assert session.session_id == "sid-captured"
+        assert retry_calls == 1
+        assert not http_client.post_failure.done()
+
+        get_resp: Final = await http_client.get("https://example.test/mcp")
+        assert get_resp.status_code == 200
+        assert retry_calls == 1
+
+        with pytest.raises(httpx2.HTTPStatusError):
+            await http_client.post("https://example.test/fail")
+        assert http_client.post_failure.done()
+        assert isinstance(http_client.post_failure.result(), httpx2.HTTPStatusError)
