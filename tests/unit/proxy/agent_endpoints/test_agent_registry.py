@@ -16,8 +16,8 @@ from litellm.proxy.agent_endpoints.agent_registry import (
     AGENT_INCLUDE,
     AgentRegistry,
     GrantMigrationResult,
-    _restore_redacted_litellm_params,
     redact_sensitive_agent_litellm_params,
+    restore_redacted_litellm_params,
 )
 from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
 
@@ -709,7 +709,7 @@ def test_redact_sensitive_agent_litellm_params_redacts_secrets_inside_model_list
     assert redacted["model_list"][1]["litellm_params"]["model"] == "bedrock/claude"
 
 
-def test_restore_redacted_litellm_params_preserves_secret_inside_model_list():
+def test_restore_redacted_litellm_params_preserves_secret_inside_model_list() -> None:
     """The write-side counterpart: a caller editing a model_list entry's own
     non-secret field (renaming it) while leaving that same entry's nested
     secret masked must not corrupt the stored per-deployment credential.
@@ -735,14 +735,14 @@ def test_restore_redacted_litellm_params_preserves_secret_inside_model_list():
         ],
     }
 
-    restored = _restore_redacted_litellm_params(incoming, existing)
+    restored: Final = restore_redacted_litellm_params(incoming, existing)
 
     assert SENTINEL_AWS_SECRET_ACCESS_KEY == restored["model_list"][0]["litellm_params"]["api_key"]
     assert restored["model_list"][0]["model_name"] == "gpt-4-renamed"
     assert restored["agent_name"] == "my-agent-renamed"
 
 
-def test_restore_redacted_litellm_params_matches_list_entries_by_position():
+def test_restore_redacted_litellm_params_matches_list_entries_by_position() -> None:
     """Documents the accepted trade-off: a list has no stable per-element
     identity in a plain ``dict[str, object]`` schema, so restoration matches
     entries by index, the same correspondence every other part of this merge
@@ -766,12 +766,12 @@ def test_restore_redacted_litellm_params_matches_list_entries_by_position():
         ],
     }
 
-    restored = _restore_redacted_litellm_params(incoming, existing)
+    restored: Final = restore_redacted_litellm_params(incoming, existing)
 
     assert restored["model_list"][0]["litellm_params"]["api_key"] == SENTINEL_AWS_SECRET_ACCESS_KEY
 
 
-def test_restore_redacted_litellm_params_recovers_a_whole_subtree_collapsed_by_the_depth_cap():
+def test_restore_redacted_litellm_params_recovers_a_whole_subtree_collapsed_by_the_depth_cap() -> None:
     """Past the read-side recursion depth cap, a whole nested subtree is
     collapsed to the flat REDACTED_BY_LITELM marker rather than a dict/list.
     If the caller echoes that flat marker back unchanged, the whole
@@ -780,7 +780,7 @@ def test_restore_redacted_litellm_params_recovers_a_whole_subtree_collapsed_by_t
     incoming = {"provider_config": REDACTED_BY_LITELM_STRING}
     existing = {"provider_config": existing_subtree}
 
-    restored = _restore_redacted_litellm_params(incoming, existing)
+    restored: Final = restore_redacted_litellm_params(incoming, existing)
 
     assert restored["provider_config"] == existing_subtree
 
