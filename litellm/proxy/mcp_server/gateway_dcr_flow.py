@@ -40,11 +40,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import json
 import secrets
 from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from time import monotonic
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -58,6 +60,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_bearer_token,
@@ -68,6 +71,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
     render_native_client_consent_page,
 )
+from litellm.proxy.mcp_server import refresh_rotation
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.oauth_utils import (
     TOKEN_NO_CACHE_HEADERS,
@@ -932,6 +936,7 @@ class NativeClientAuthContract(TypedDict):
     token_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     revocation_endpoint_auth_methods_supported: ReadOnly[tuple[str, ...]]
     dpop_signing_alg_values_supported: ReadOnly[tuple[str, ...]]
+    refresh_token_idempotency_supported: NotRequired[ReadOnly[bool]]
 
 
 def native_client_auth_contract(
@@ -957,6 +962,8 @@ def native_client_auth_contract(
         "revocation_endpoint_auth_methods_supported": ("none",),
         "dpop_signing_alg_values_supported": (DPOP_ALGORITHM,),
     }
+    if refresh_rotation.enabled():
+        return {**contract, "refresh_token_idempotency_supported": True}
     return contract
 
 
@@ -1521,6 +1528,13 @@ class _SingleUseGuard:
     def __init__(self, cache: DualCache) -> None:
         self._cache = cache
 
+    def shared_cache(self) -> RedisCache | None:
+        from litellm.proxy.proxy_server import (
+            redis_usage_cache,  # noqa: PLC0415  # Avoid the proxy startup import cycle.
+        )
+
+        return redis_usage_cache or self._cache.redis_cache
+
     @with_service_target(_DCR_CLAIMS_TARGET)
     async def claim(self, key: str, ttl_seconds: int) -> ClaimOutcome:
         """Atomically claim ``key``. ``"first"`` iff this caller is the first (increment to 1),
@@ -1539,6 +1553,10 @@ class _SingleUseGuard:
             # CLOSED on any Redis fault (async_increment re-raises) rather than fall back to the
             # per-worker in-memory count, which would let each replica observe count==1 and replay the id.
             try:
+                if key.startswith(_USED_REFRESH_CACHE_PREFIX):
+                    previous: Final = await refresh_rotation.read(redis_cache, key)
+                    if refresh_rotation.is_result(previous):
+                        return "replayed"
                 count = await redis_cache.async_increment(key, 1, ttl=ttl_seconds)
             except Exception as e:  # noqa: BLE001  # ANY Redis fault fails the single-use claim closed
                 verbose_logger.warning(
@@ -1796,7 +1814,8 @@ async def aggregate_token(
             lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
         )
     if grant_type == "refresh_token":
-        return await _refresh_token_grant(
+        started: Final = monotonic()
+        response: Final = await _refresh_token_grant(
             request=request,
             refresh_token=refresh_token,
             client_id=client_id,
@@ -1805,6 +1824,8 @@ async def aggregate_token(
             issue=issue,
             lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
         )
+        refresh_rotation.observe_response(response, started, request.headers.get("idempotency-key"))
+        return response
     if grant_type == TOKEN_EXCHANGE_GRANT_TYPE:
         return await _token_exchange_grant(
             subject_token=subject_token,
@@ -1831,12 +1852,7 @@ async def aggregate_token(
 
 
 class _ProxyCredentialIssuer:
-    """The proxy-API tail every grant for that audience shares once its own proof has checked
-    out: refuse a rotation chain that was already ended, mint the live credential (which
-    revalidates the user and the team membership against the database), then claim the
-    single-use marker, ending the whole chain when the marker was already claimed. The claim
-    comes AFTER minting so a transient DB 503 or a membership refusal never burns a
-    still-valid grant, and it fails closed when it cannot be recorded."""
+    """Revalidate authorization before claiming a credential generation."""
 
     def __init__(
         self, signing: SessionSigning, mint_proxy_credential: MintProxyCredential, guard: _SingleUseGuard
@@ -1852,6 +1868,8 @@ class _ProxyCredentialIssuer:
         claim_ttl_seconds: int,
         replayed: str,
         family: str | None = None,
+        attempt: str | None = None,
+        binding: str = "",
     ) -> Response:
         ended: Final = await _family_refusal(self._guard, family)
         if ended is not None:
@@ -1869,6 +1887,32 @@ class _ProxyCredentialIssuer:
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
+        if attempt is not None:
+            candidate: Final = proxy_credential_response(minted, principal, self._signing, family=family)
+            if not isinstance(candidate, JSONResponse) or candidate.status_code != 200:
+                return candidate
+            cache: Final = self._guard.shared_cache()
+            if cache is None:
+                return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
+            rotation: Final = await refresh_rotation.rotate(
+                cache,
+                claim_key,
+                refresh_rotation.RotationRecord(
+                    attempt=attempt,
+                    binding=binding,
+                    response=bytes(candidate.body).decode(),
+                    access_expires_at=int(self._signing.now.timestamp()) + minted.expires_in,
+                ),
+                claim_ttl_seconds,
+            )
+            if rotation == "unavailable":
+                return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
+            if rotation == "replayed":
+                return _oauth_error(400, "invalid_grant", replayed)
+            revoked: Final = await _family_refusal(self._guard, family)
+            if revoked is not None:
+                return revoked
+            return refresh_rotation.response(rotation, int(self._signing.now.timestamp()))
         refusal: Final = _claim_refusal(
             await self._guard.claim(claim_key, claim_ttl_seconds),
             replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
@@ -1916,6 +1960,22 @@ class _GrantIssuer:
                 return await self._issue_proxy_credential(principal, claim_key, claim_ttl_seconds, replayed, family)
             case _:
                 assert_never(principal.audience)
+
+    async def resume_refresh(self, opened: SessionRefreshOpened, attempt: str, binding: str) -> Response:
+        if opened.principal.audience != PROXY_API_AUDIENCE:
+            return _oauth_error(400, "invalid_request", "idempotent refresh requires the proxy API audience")
+        target_refusal: Final = self._proxy_api_target_refusal()
+        if target_refusal is not None:
+            return target_refusal
+        return await self._proxy_credential(
+            opened.principal,
+            _refresh_claim_key(opened.jti),
+            _REFRESH_CLAIM_TTL_SECONDS,
+            _REFRESH_REPLAYED_DESCRIPTION,
+            opened.family,
+            attempt=attempt,
+            binding=binding,
+        )
 
     async def token_endpoint_proof(self, bound_key: str | None = None) -> DpopProof | Response:
         """This token request's proof, or the refusal for one that is missing, invalid, replayed or
@@ -2140,6 +2200,14 @@ async def _refresh_token_grant(
         client: Final = open_gateway_dcr_client(client_id)
         if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
             return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
+    attempt: Final = request.headers.get("idempotency-key")
+    if attempt is not None:
+        if not refresh_rotation.valid_attempt(attempt):
+            return _oauth_error(400, "invalid_request", "Idempotency-Key must contain 32 to 128 URL-safe characters")
+        binding: Final = hashlib.sha256(
+            json.dumps((refresh_token, client_id, get_request_base_url(request), resource)).encode()
+        ).hexdigest()
+        return await issue.resume_refresh(opened, attempt, binding)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

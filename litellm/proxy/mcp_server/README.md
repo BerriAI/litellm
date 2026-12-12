@@ -50,3 +50,50 @@ general_settings:
 ```
 
 When enabled, LiteLLM accepts `x-litellm-team-id` values matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$` (1-255 ASCII characters; values outside this format are ignored) and writes the value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.
+
+## Resumable native refresh
+
+After every replica has this implementation, set `LITELLM_ENABLE_IDEMPOTENT_REFRESH=true`
+on the fleet. The native CLI discovery document then advertises
+`refresh_token_idempotency_supported` in contract version 1. This extension applies to
+proxy API refresh grants. Existing clients without the header keep single-use rotation.
+
+An opted-in client persists a cryptographically random attempt ID before sending a refresh,
+then sends it in `Idempotency-Key`. The ID must contain 32 to 128 URL-safe characters.
+Retry the same token, client ID, resource, endpoint, and attempt after a timeout or restart.
+A committed retry returns the same token pair and echoes `refresh_attempt_id`. A different
+attempt or binding cannot recover that pair. DPoP clients must send a fresh valid proof on
+every HTTP retry. User membership, connected application access, and family revocation are
+checked again before a cached pair is returned.
+
+`expires_in` is the remaining access lifetime and can be zero after delayed recovery.
+Clients must durably save the recovered refresh successor, then use a new attempt to renew
+it. Do not discard a recoverable successor because its access token expired. Retry transient
+failures with bounded backoff, retain the attempt across process restarts, and treat
+`invalid_grant` as terminal. This protocol never authorizes replaying inference requests.
+
+The consumed-generation marker and encrypted result occupy one Redis key, committed by
+`SET NX EX`. All regions must use one authoritative coordination Redis, the same namespace,
+and the same persistent encryption salt. There is no in-memory fallback. Keep markers for
+the existing refresh lifetime plus its expiry buffer. Use noeviction and persistence. Redis
+failover that loses acknowledged writes can lose both the consumed marker and the result.
+This extension does not provide exactly-once rotation across that failure. A deployment
+requiring that guarantee needs a store with durable, linearizable commits before enabling it.
+Capacity planning must account for an encrypted token pair per refresh, retained for that
+lifetime. Do not delete these keys to reclaim space while their credentials remain valid.
+
+For rollback, disable the flag to stop advertising and accepting new attempts. Already
+committed attempts remain recoverable while the handler is installed. Keep capable replicas
+serving token requests until pending attempts and their predecessors expire. Downgrading the
+binary, changing the salt, splitting Redis authorities, or evicting records can strand clients.
+Enabling discovery while old replicas still handle token requests can consume a token without
+saving its result. Upgrade the entire pool before advertising the capability.
+
+The `litellm.oauth.refresh` logger emits a fixed outcome, duration, and the first 16 hex
+characters of SHA-256 of the attempt ID. Its dedicated INFO handler stays active even with
+`LITELLM_LOG=ERROR`, and follows `JSON_LOGS` formatting. It never emits tokens, bodies, identities, or raw
+attempt IDs. With the proxy Prometheus endpoint enabled, `litellm_oauth_refresh_total` and
+`litellm_oauth_refresh_duration_seconds` use only the bounded `outcome` label. Inspect
+`recovered`, `invalid_grant`, and `temporarily_unavailable` rates during rollout. Correlate a
+client's hashed attempt with the server log when investigating a lost response. Existing
+logger/collector configuration still needs to export these records centrally.

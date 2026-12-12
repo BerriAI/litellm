@@ -2688,6 +2688,11 @@ def _redis_that(async_increment, get=None):
     cache.redis_cache.async_increment = async_increment
     cache.redis_cache.check_and_fix_namespace = MagicMock(side_effect=lambda key: key)
     cache.redis_cache.init_async_client.return_value.get = get or AsyncMock(return_value=None)
+    async def execute_command(command, key):
+        assert command == "GET"
+        return await cache.redis_cache.init_async_client.return_value.get(key)
+
+    cache.redis_cache.init_async_client.return_value.execute_command = AsyncMock(side_effect=execute_command)
     cache.redis_cache.async_get_cache = AsyncMock(
         side_effect=AssertionError("peek must read the client, not the wrapper")
     )
@@ -2761,6 +2766,10 @@ class _RedisThatFaultsOnTheSecondWrite:
 
     async def get(self, key: str) -> int | None:
         return self.landed.count(key) or None
+
+    async def execute_command(self, command: str, key: str) -> int | None:
+        assert command == "GET"
+        return await self.get(key)
 
 
 @pytest.mark.asyncio
@@ -4428,3 +4437,81 @@ async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() ->
         )
         assert response.status_code == 400
         assert json.loads(response.body)["error"] == "invalid_grant"
+
+
+@pytest.mark.asyncio
+async def test_native_refresh_recovers_across_workers_but_still_enforces_authorization_and_revocation(monkeypatch):
+    from fakeredis.aioredis import FakeRedis
+
+    monkeypatch.setenv("LITELLM_ENABLE_IDEMPOTENT_REFRESH", "true")
+    client_id: Final = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    payload: Final = json.loads((await _redeem_native(await _native_code(client_id), client_id, _Minter())).body)
+    attempt: Final = secrets.token_urlsafe(32)
+    request: Final = _request("/token", method="POST", headers=((b"idempotency-key", attempt.encode()),))
+    async with FakeRedis() as redis:
+
+        async def increment(key, value, ttl):
+            count = await redis.incrby(key, value)
+            _ = await redis.expire(key, ttl)
+            return count
+
+        cache: Final = _redis_that(increment, redis.get)
+        cache.redis_cache.init_async_client.return_value = redis
+        first: Final = await _refresh_native(payload["refresh_token"], client_id, _Minter(), cache, request=request)
+        assert first.status_code == 200
+        body: Final = json.loads(first.body)
+        assert body["refresh_attempt_id"] == attempt
+        successor: Final = body["refresh_token"]
+        assert successor != payload["refresh_token"]
+        worker: Final = _redis_that(increment, redis.get)
+        worker.redis_cache.init_async_client.return_value = redis
+        recovered: Final = await _refresh_native(
+            payload["refresh_token"], client_id, _Minter(), worker, request=request
+        )
+        assert recovered.status_code == 200
+        assert json.loads(recovered.body)["refresh_token"] == successor
+        assert recovered.headers["X-LiteLLM-Refresh-Outcome"] == "recovered"
+        denied: Final = await _refresh_native(
+            payload["refresh_token"], client_id, _Minter("not_a_member"), worker, request=request
+        )
+        assert denied.status_code == 400 and json.loads(denied.body)["error"] == "invalid_grant"
+        different: Final = await _refresh_native(
+            payload["refresh_token"],
+            client_id,
+            _Minter(),
+            worker,
+            request=_request(
+                "/token", method="POST", headers=((b"idempotency-key", secrets.token_urlsafe(32).encode()),)
+            ),
+        )
+        assert different.status_code == 400 and json.loads(different.body)["error"] == "invalid_grant"
+        legacy: Final = await _refresh_native(payload["refresh_token"], client_id, _Minter(), worker)
+        assert legacy.status_code == 400 and json.loads(legacy.body)["error"] == "invalid_grant"
+        revoked: Final = await revoke_refresh_token(
+            token=successor, client_id=client_id, master_key=MASTER_KEY, cache=worker
+        )
+        assert revoked.status_code == 200
+        ended: Final = await _refresh_native(payload["refresh_token"], client_id, _Minter(), worker, request=request)
+        assert ended.status_code == 400 and json.loads(ended.body)["error"] == "invalid_grant"
+
+
+@pytest.mark.asyncio
+async def test_native_refresh_requires_shared_storage_and_discovery_is_opt_in(monkeypatch):
+    monkeypatch.delenv("LITELLM_ENABLE_IDEMPOTENT_REFRESH", raising=False)
+    assert "refresh_token_idempotency_supported" not in native_client_auth_contract(
+        _request(), token_exchange_available=False
+    )
+    monkeypatch.setenv("LITELLM_ENABLE_IDEMPOTENT_REFRESH", "true")
+    assert (
+        native_client_auth_contract(_request(), token_exchange_available=False)["refresh_token_idempotency_supported"]
+        is True
+    )
+    client_id: Final = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    payload: Final = json.loads((await _redeem_native(await _native_code(client_id), client_id, _Minter())).body)
+    request: Final = _request(
+        "/token", method="POST", headers=((b"idempotency-key", secrets.token_urlsafe(32).encode()),)
+    )
+    refused: Final = await _refresh_native(payload["refresh_token"], client_id, _Minter(), DualCache(), request=request)
+    assert refused.status_code == 503
+    legacy: Final = await _refresh_native(payload["refresh_token"], client_id, _Minter(), DualCache())
+    assert legacy.status_code == 200
