@@ -137,7 +137,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     UserApiKeyCache,
     get_management_object_ttl,
 )
-from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded, bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
@@ -4558,9 +4558,16 @@ async def get_jwt_key_mapping_cache_keys_for_tokens(
     """Cache keys of every JWT claim mapped to any of the given virtual keys."""
     if not hashed_tokens:
         return ()
-    claims: Final = await bounded_db_lookup(
-        JWTKeyMappingRepository(prisma_client).mapped_claims(hashed_tokens), name="jwt_key_mapping"
-    )
+    try:
+        claims: Final = await bounded_db_lookup(
+            JWTKeyMappingRepository(prisma_client).mapped_claims(hashed_tokens), name="jwt_key_mapping"
+        )
+    except DBLookupDeadlineExceeded as e:
+        verbose_proxy_logger.warning(
+            "jwt_key_mapping lookup exceeded deadline while collecting cache keys to evict; skipping cache eviction: %s",
+            e,
+        )
+        return ()
     return tuple(
         AuthObject.jwt_key_mapping(claim.jwt_claim_name, claim.jwt_claim_value, claim.jwt_issuer).key
         for claim in claims
