@@ -4736,6 +4736,7 @@ dependencies = [
  "litellm-secret-value",
  "litellm-secrets",
  "litellm-tracing",
+ "litellm-ws-relay",
  "reqwest",
  "rstest",
  "serde_json",
