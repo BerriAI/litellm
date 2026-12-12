@@ -104,7 +104,7 @@ VALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),
     (NOW() AT TIME ZONE 'UTC') + make_interval(secs => $2::double precision))
 ON CONFLICT (cronjob_id) DO UPDATE
 SET pod_id = EXCLUDED.pod_id, status = EXCLUDED.status, last_updated = EXCLUDED.last_updated, ttl = EXCLUDED.ttl
-WHERE lease.pod_id = EXCLUDED.pod_id OR lease.ttl <= (NOW() AT TIME ZONE 'UTC')
+WHERE lease.ttl <= (NOW() AT TIME ZONE 'UTC')
 RETURNING lease.pod_id"""
 _RELEASE_DRAIN_LOCK: Final = """UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC')
 WHERE cronjob_id = 'accounting_delivery' AND pod_id = $1"""
@@ -310,9 +310,9 @@ class AccountingDeliveryRepository:
         self._transaction_timeout = transaction_timeout
 
     async def _drains(self) -> bool:
-        """Takes the drain lock for this repository's flush unless another holder has an unexpired one. The lock is
-        never extended, so a holder that dies or hangs stops blocking other pods once it expires. It is taken in its
-        own transaction so the lock row is never locked for as long as a drain runs."""
+        """Takes the drain lock for this repository's flush unless an unexpired one exists, this pod's own included.
+        The lock is never extended, so a holder that dies or hangs stops blocking other pods once it expires. It is
+        taken in its own transaction so the lock row is never locked for as long as a drain runs."""
         if self._drain_lock is None:
             return True
         if self._holds_drain_lock is None:
