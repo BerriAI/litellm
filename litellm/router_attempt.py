@@ -112,7 +112,7 @@ def _wildcard_match(pattern: object, requested: str) -> "re.Match[str] | None":
     if not isinstance(pattern, str) or "*" not in pattern:
         return None
     regex: Final = PatternMatchRouter().pattern_to_regex(pattern)
-    return re.match(regex, requested) or re.match(regex, f"{inferred_provider(requested)}/{requested}")
+    return re.fullmatch(regex, requested) or re.fullmatch(regex, f"{inferred_provider(requested)}/{requested}")
 
 
 def for_requested_model(deployment: Mapping[str, object], requested: str | None) -> Mapping[str, object]:

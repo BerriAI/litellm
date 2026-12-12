@@ -397,7 +397,7 @@ def _routes_back_to(
     deployment_pattern: str,
     routes_to_model: Callable[[str, str], bool],
 ) -> bool:
-    name_match: Final = name_regex.match(listed_id)
+    name_match: Final = name_regex.fullmatch(listed_id)
     catalog_pattern, catalog_id = catalog_route
     return (
         name_match is not None
@@ -544,12 +544,12 @@ RivalPatterns: TypeAlias = Callable[[str], _Rivals | None]
 
 
 def _rival_may_take(listed_id: str, rivals: _Rivals) -> bool:
-    if any(rival.match(listed_id) for rival in rivals.direct):
+    if any(rival.fullmatch(listed_id) for rival in rivals.direct):
         return True
     if not rivals.under_a_provider:
         return False
     provider_request: Final = f"{inferred_provider(listed_id)}/{listed_id}"
-    return any(rival.match(provider_request) for rival in rivals.under_a_provider)
+    return any(rival.fullmatch(provider_request) for rival in rivals.under_a_provider)
 
 
 def _routes_through_alias(
@@ -560,7 +560,7 @@ def _routes_through_alias(
     alias_regex: Final = _wildcard_name_regex(name_pattern)
 
     def routes_through(listed_id: str) -> bool:
-        alias_match: Final = alias_regex.match(listed_id)
+        alias_match: Final = alias_regex.fullmatch(listed_id)
         if alias_match is None or alias_match.group(1) == AZURE_MODEL_PLACEHOLDER:
             return False
         no_rival_matches: Final = rivals is not None and not _rival_may_take(listed_id, rivals)
@@ -860,7 +860,7 @@ def _wildcard_name_regex(name_pattern: str) -> re.Pattern[str]:
 
 
 def _routed_deployment_model(name_pattern: str, listed_name: str, deployment_model: str) -> str:
-    name_match: Final = _wildcard_name_regex(name_pattern).match(listed_name)
+    name_match: Final = _wildcard_name_regex(name_pattern).fullmatch(listed_name)
     if name_match is None:
         return listed_name
     return PatternMatchRouter.set_deployment_model_name(
@@ -879,7 +879,7 @@ def _can_expand_to_an_allowed_name(wildcard_pattern: str, allowed_model_names: C
     if allowed_model_names is None:
         return True
     pattern: Final = _wildcard_name_regex(wildcard_pattern)
-    return any(pattern.match(name) for name in allowed_model_names)
+    return any(pattern.fullmatch(name) for name in allowed_model_names)
 
 
 def expand_wildcard_deployments_for_model_info(
