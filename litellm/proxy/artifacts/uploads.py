@@ -1,12 +1,14 @@
 """One short-lived Redis hash per upload. Only an authenticated MCP call can reserve or consume one."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm._internal_context import with_service_target
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.artifacts.files import Manifest
 from litellm.proxy.artifacts.service import PublishRequest, Refused
@@ -28,12 +30,16 @@ _STAGE: Final = """
 if redis.call('HGET', KEYS[1], 'manifest') ~= ARGV[1] then return 0 end
 return redis.call('HSETNX', KEYS[1], 'content', ARGV[2])
 """
-_CONSUME: Final = """
+_READ: Final = """
 if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return nil end
 local page = redis.call('HMGET', KEYS[1], 'manifest', 'content')
 if not page[2] then return nil end
-redis.call('DEL', KEYS[1])
 return page
+"""
+_CLAIM: Final = """
+if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
+if redis.call('HEXISTS', KEYS[1], 'content') == 0 then return 0 end
+return redis.call('DEL', KEYS[1])
 """
 _PAGE: Final = TypeAdapter(tuple[str, str])
 
@@ -66,6 +72,7 @@ def _owner(key: UserAPIKeyAuth) -> str:
     return sha256(repr(principal).encode()).hexdigest()
 
 
+@with_service_target("artifact_uploads")
 async def _execute(script: str, upload_id: str, *args: str | int) -> object:
     from litellm.proxy.proxy_server import redis_usage_cache
 
@@ -77,6 +84,7 @@ async def _execute(script: str, upload_id: str, *args: str | int) -> object:
         return UNAVAILABLE
 
 
+@with_service_target("artifact_uploads")
 async def reserve(upload_id: str, key: UserAPIKeyAuth, reservation: Reservation) -> Refused | None:
     from litellm.proxy.proxy_server import redis_usage_cache
 
@@ -109,8 +117,21 @@ async def stage(upload_id: str, reservation: Reservation, page: str) -> Refused 
     return None if saved == 1 else NOT_FOUND
 
 
-async def consume(upload_id: str, key: UserAPIKeyAuth) -> tuple[PublishRequest, datetime | None] | Refused:
-    raw: Final = await _execute(_CONSUME, upload_id, _owner(key))
+@dataclass(frozen=True, slots=True)
+class StagedUpload:
+    upload_id: str
+    document: PublishRequest
+    revision: datetime | None
+
+    async def claim(self, key: UserAPIKeyAuth) -> Refused | None:
+        claimed: Final = await _execute(_CLAIM, self.upload_id, _owner(key))
+        if isinstance(claimed, Refused):
+            return claimed
+        return None if claimed == 1 else NOT_FOUND
+
+
+async def read_staged(upload_id: str, key: UserAPIKeyAuth) -> StagedUpload | Refused:
+    raw: Final = await _execute(_READ, upload_id, _owner(key))
     if isinstance(raw, Refused):
         return raw
     if not isinstance(raw, Sequence):
@@ -119,11 +140,12 @@ async def consume(upload_id: str, key: UserAPIKeyAuth) -> tuple[PublishRequest, 
         metadata, content = _PAGE.validate_python(raw)
         reservation: Final = Reservation.model_validate_json(metadata)
         manifest: Final = reservation.manifest
-        return PublishRequest(
+        document: Final = PublishRequest(
             title=manifest.page_title,
             artifact_id=manifest.artifact_id,
             content=content,
             format="markdown" if manifest.files[0].extension == ".md" else "html",
-        ), reservation.revision
+        )
+        return StagedUpload(upload_id, document, reservation.revision)
     except ValidationError:
         return UNAVAILABLE

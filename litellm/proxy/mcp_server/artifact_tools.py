@@ -3,7 +3,6 @@ gateways. Calls require gateway-wide activation and act as the authenticated cal
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, get_args
 from urllib.parse import quote
 
@@ -597,7 +596,7 @@ async def _run(
     settings: ArtifactSettings,
     viewer: Viewer,
     key: UserAPIKeyAuth,
-    expected_revision: datetime | None = None,
+    staged: uploads.StagedUpload | None,
 ) -> "GatewayNativeToolRun":
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
@@ -608,12 +607,15 @@ async def _run(
             return GatewayNativeToolRun(_result(uploads.NOT_FOUND.reason, is_error=True))
         case PublishRequest():
             prepared: Final = await service.prepare_publish(
-                prisma_client, settings, viewer, call, expected_revision=expected_revision
+                prisma_client, settings, viewer, call, expected_revision=staged.revision if staged else None
             )
             if isinstance(prepared, Refused):
                 return GatewayNativeToolRun(_result(prepared.reason, is_error=True))
 
             async def commit() -> CallToolResult | None:
+                refused: Final = await staged.claim(key) if staged is not None else None
+                if refused is not None:
+                    return _result(refused.reason, is_error=True)
                 saved: Final = await prepared.save()
                 return _result(saved.reason, is_error=True) if isinstance(saved, Refused) else None
 
@@ -750,14 +752,14 @@ async def dispatch_artifact_tool(
         return _result(service.NO_USER, is_error=True)
 
     # Run the assembled document through the same content guardrails and redaction as an inline publish.
-    completed: Final = (
-        await uploads.consume(requested.upload_id, user_api_key_auth)
+    staged: Final = (
+        await uploads.read_staged(requested.upload_id, user_api_key_auth)
         if isinstance(requested, uploads.Completion)
-        else (None, None)
+        else None
     )
-    if isinstance(completed, Refused):
-        return _result(completed.reason, is_error=True)
-    document, revision = completed
+    if isinstance(staged, Refused):
+        return _result(staged.reason, is_error=True)
+    document: Final = staged.document if staged else None
     effective_name: Final = PUBLISH_ARTIFACT_TOOL_NAME if document is not None else bare_name
     effective_payload: Final = document.model_dump(exclude_none=True) if document is not None else payload
     manage_requested: Final = isinstance(requested, _FindArguments) and requested.scope == "manage"
@@ -778,7 +780,7 @@ async def dispatch_artifact_tool(
                 if manage_requested and isinstance(call, _FindArguments) and call.scope == "manage"
                 else replace(caller, is_admin=False)
             )
-            return await _run(call, prisma_client, settings, viewer, user_api_key_auth, revision)
+            return await _run(call, prisma_client, settings, viewer, user_api_key_auth, staged)
         except ValidationError as error:
             return GatewayNativeToolRun(_invalid(bare_name, error))
 

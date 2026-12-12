@@ -1528,22 +1528,34 @@ async def test_file_reservations_enforce_ownership_and_quota_before_upload(prism
     assert stored_pages(prisma) == ["<p>v1</p>"]
 
 
+def _stage_report(monkeypatch, page, artifact_id=None, revision=None):
+    from hashlib import sha256
+
+    content = page.encode()
+    file = {"name": "report.html", "size": len(content), "sha256": sha256(content).hexdigest()}
+    manifest = {"files": [file], "artifact_id": artifact_id}
+    metadata = json.dumps({"manifest": manifest, "revision": revision}).encode()
+    replies = iter(([metadata, content], 1))
+
+    async def execute(keys, args):
+        return next(replies)
+
+    monkeypatch.setattr(
+        proxy_server, "redis_usage_cache", SimpleNamespace(async_register_script=lambda script: execute)
+    )
+
+
 @pytest.mark.asyncio
 async def test_file_publish_checks_the_page_with_inline_guardrails_and_redacts_the_log(prisma, monkeypatch):
-    from litellm.proxy.artifacts import uploads
-
     page = "<p>uploaded report</p>"
     seen = []
-
-    async def uploaded(upload_id, key):
-        return service.PublishRequest(format="html", title="Report", content=page), None
 
     async def masking_hook(user_api_key_dict, data, call_type):
         logged = data["litellm_logging_obj"].model_call_details["mcp_tool_call_metadata"]["arguments"]
         seen.append((data["mcp_tool_name"], data["mcp_arguments"]["content"], logged["content"]))
         return {**data, "modified_arguments": {**data["mcp_arguments"], "content": "<p>masked</p>"}}
 
-    monkeypatch.setattr(uploads, "consume", uploaded)
+    _stage_report(monkeypatch, page)
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", masking_hook)
     result = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
     assert not result.is_error and stored_pages(prisma) == ["<p>masked</p>"]
@@ -1552,19 +1564,10 @@ async def test_file_publish_checks_the_page_with_inline_guardrails_and_redacts_t
 
 @pytest.mark.asyncio
 async def test_file_publish_cannot_overwrite_an_edit_made_during_upload(prisma, monkeypatch):
-    from datetime import datetime
-
-    from litellm.proxy.artifacts import uploads
-
     first = await _publish()
     await _publish(artifact_id=first["artifact_id"], content="newer")
 
-    async def uploaded(upload_id, key):
-        return service.PublishRequest(
-            format="html", title="Report", content="stale", artifact_id=first["artifact_id"]
-        ), datetime.fromisoformat(first["updated_at"])
-
-    monkeypatch.setattr(uploads, "consume", uploaded)
+    _stage_report(monkeypatch, "stale", first["artifact_id"], first["updated_at"])
     result = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
     assert result.is_error and _text(result) == service.STALE_ARTIFACT.reason
     assert stored_pages(prisma) == ["newer"]
@@ -1572,12 +1575,7 @@ async def test_file_publish_cannot_overwrite_an_edit_made_during_upload(prisma, 
 
 @pytest.mark.asyncio
 async def test_guardrail_cannot_redirect_a_reserved_upload_or_change_its_audience(prisma, monkeypatch):
-    from litellm.proxy.artifacts import uploads
-
     first = await _publish()
-
-    async def uploaded(upload_id, key):
-        return service.PublishRequest(format="html", title="Report", content="new"), None
 
     async def change_destination(user_api_key_dict, data, call_type):
         return {
@@ -1585,7 +1583,7 @@ async def test_guardrail_cannot_redirect_a_reserved_upload_or_change_its_audienc
             "modified_arguments": {**data["mcp_arguments"], "artifact_id": first["artifact_id"], "visibility": "team"},
         }
 
-    monkeypatch.setattr(uploads, "consume", uploaded)
+    _stage_report(monkeypatch, "new")
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", change_destination)
     result = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
     assert result.is_error and "destination changed" in _text(result)
