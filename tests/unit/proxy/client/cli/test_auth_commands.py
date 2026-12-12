@@ -1473,6 +1473,29 @@ class TestKeychainBackedCommands:
         assert "Error: The new login was not fully saved" not in result.output
         assert self._key_later_commands_get(vault).stdout.strip() == "sk-relogin"
 
+    def test_a_relogin_the_keychain_kept_succeeds_when_the_credential_store_cannot_be_locked_after_the_save(
+        self, isolated_home, secret_vault_factory
+    ):
+        vault = secret_vault_factory()
+        self._login(vault)
+        lock_file = Path(cli_token_lock().lock_file)
+
+        def refuse_the_token_file_and_leave_the_lock_unusable(*_args, **_kwargs):
+            lock_file.unlink()
+            lock_file.mkdir()
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        with patch(
+            "litellm.litellm_core_utils.cli_token_utils.commit_staged_json",
+            side_effect=refuse_the_token_file_and_leave_the_lock_unusable,
+        ):
+            result = self._login(vault, key="sk-relogin")
+        lock_file.rmdir()
+
+        assert result.exit_code == 0, result.output
+        assert "Error: The new login was not fully saved" not in result.output
+        assert self._key_later_commands_get(vault).stdout.strip() == "sk-relogin"
+
     @pytest.mark.parametrize(
         "earlier_logins",
         [(), ("https://other.example.com",)],

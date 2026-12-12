@@ -959,6 +959,7 @@ def _finish_login(
     config_claude: bool,
     stored: SecretSave,
     *,
+    saved: bool,
     renews: bool,
     guided: bool,
     vault: SecretVault,
@@ -974,7 +975,6 @@ def _finish_login(
         click.echo(storage_notice(stored))
     if config_claude:
         _configure_claude_code(base_url, _claude_credential(base_url, api_key, renews, stored), renews)
-    saved: Final = _later_commands_get(record, stored, vault)
     launched: Final = guided and _guide_tool_setup(base_url, api_key, vault, renews=renews, saved=saved)
     if not saved and not launched:
         if config_claude:
@@ -1007,14 +1007,15 @@ def _locked_credentials() -> Generator[None, None, None]:
 
 
 @_locked_credentials()
-def _replace_stored_token(record: CliTokenData, http: Http, vault: SecretVault) -> SecretSave:
+def _replace_stored_token(record: CliTokenData, http: Http, vault: SecretVault) -> tuple[SecretSave, bool]:
     previous: Final = _credentials_to_revoke(vault)
     stored: Final = save_token(record, vault=vault)
+    saved: Final = _later_commands_get(record, stored, vault)
     if isinstance(stored, CredentialNotSaved):
-        return stored
+        return stored, saved
     for login in previous:
         _revoke_the_replaced_login(login, http, click.echo)
-    return stored
+    return stored, saved
 
 
 def _revoke_the_replaced_login(login: Mapping[str, object], http: Http, report: Callable[[str], None]) -> None:
@@ -1032,8 +1033,8 @@ def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault, *, guide
     if isinstance(credential, PkceFailure):
         raise click.ClickException(f"Authentication failed: {credential.reason}")
     record: Final = pkce_token_record(base_url, credential)
-    stored: Final = _replace_stored_token(record, http, vault)
-    _finish_login(base_url, record, config_claude, stored, renews=True, guided=guided, vault=vault)
+    stored, saved = _replace_stored_token(record, http, vault)
+    _finish_login(base_url, record, config_claude, stored, saved=saved, renews=True, guided=guided, vault=vault)
 
 
 @click.command(name="login")
@@ -1126,8 +1127,8 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
             "jwt_token": "",
             "timestamp": time.time(),
         }
-        stored: Final = _replace_stored_token(record, requests.Session(), vault)
-        _finish_login(base_url, record, config_claude, stored, renews=False, guided=guided, vault=vault)
+        stored, saved = _replace_stored_token(record, requests.Session(), vault)
+        _finish_login(base_url, record, config_claude, stored, saved=saved, renews=False, guided=guided, vault=vault)
 
     except KeyboardInterrupt:
         click.echo(err=True)
