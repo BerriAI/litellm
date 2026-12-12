@@ -61,6 +61,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION,
 )
 from litellm.proxy.mcp_server.tool_search import MCP_TOOL_SEARCH_SETTINGS_KEY
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.spend_tracking.ptu_feature_flag import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     is_ptu_cost_attribution_enabled,
@@ -2360,6 +2361,7 @@ async def update_ui_settings(
 
 @router.post(
     "/upload/logo",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["UI Theme Settings"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2465,6 +2467,7 @@ def _ui_theme_asset_upload_response(outcome: StoredThemeAsset | ThemeAssetReject
 
 @router.post(
     "/upload/ui_theme_asset",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["UI Theme Settings"],
     dependencies=[Depends(user_api_key_auth)],
 )

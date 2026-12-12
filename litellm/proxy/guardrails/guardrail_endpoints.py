@@ -65,6 +65,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     user_api_key_has_admin_view,
 )
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.types.guardrails import (
@@ -2353,6 +2354,7 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
 
 @router.post(
     "/guardrails/test_custom_code",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
@@ -2683,8 +2685,16 @@ async def _emit_guardrail_success_logs(
     return updated_response
 
 
-@router.post("/guardrails/apply_guardrail", response_model=GuardrailEndpointResponse)
-@router.post("/apply_guardrail", response_model=GuardrailEndpointResponse)
+@router.post(
+    "/guardrails/apply_guardrail",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
+    response_model=GuardrailEndpointResponse,
+)
+@router.post(
+    "/apply_guardrail",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
+    response_model=GuardrailEndpointResponse,
+)
 async def apply_guardrail(
     fastapi_request: Request,
     request: ApplyGuardrailRequest,

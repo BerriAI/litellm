@@ -34,6 +34,7 @@ from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
     write_target,
 )
 from litellm.proxy.discovery_endpoints.skill_import import MAX_IMPORT_BYTES
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import resolve_plugin_version
 from litellm.types.proxy.skill_hub import (
     SkillHubRejection,
@@ -296,7 +297,11 @@ async def edit_submission(
     return _response(request, _changed(result), caller)
 
 
-@router.put("/{submission_id}/upload", response_model=SkillHubSubmission)
+@router.put(
+    "/{submission_id}/upload",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
+    response_model=SkillHubSubmission,
+)
 async def edit_submission_archive(
     request: Request,
     submission_id: str,
