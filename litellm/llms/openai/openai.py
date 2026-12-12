@@ -34,6 +34,7 @@ from openai._legacy_response import LegacyAPIResponse
 from openai._models import construct_type
 from openai._types import RequestOptions
 from openai.pagination import SyncCursorPage
+from openai.resources.embeddings import Embeddings
 from openai.types import CreateEmbeddingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.file_deleted import FileDeleted
@@ -118,6 +119,12 @@ openaiOSeriesConfig: Final = OpenAIOSeriesConfig()
 openAIGPT5Config: Final = OpenAIGPT5Config()
 
 
+# OpenAI embedding param -> Mistral's name for it (https://docs.mistral.ai/api/endpoint/embeddings).
+_MISTRAL_EMBEDDING_PARAM_NAMES: Final[Mapping[str, str]] = types.MappingProxyType(
+    {"encoding_format": "encoding_format", "dimensions": "output_dimension"}
+)
+
+
 class MistralEmbeddingConfig:
     """
     Reference: https://docs.mistral.ai/api/#operation/createEmbedding
@@ -151,14 +158,12 @@ class MistralEmbeddingConfig:
         }
 
     def get_supported_openai_params(self):
-        return [
-            "encoding_format",
-        ]
+        return list(_MISTRAL_EMBEDDING_PARAM_NAMES)
 
     def map_openai_params(self, non_default_params: Mapping[str, object], optional_params: dict[str, object]):
         for param, value in non_default_params.items():
-            if param == "encoding_format":
-                optional_params["encoding_format"] = value
+            if (mistral_param := _MISTRAL_EMBEDDING_PARAM_NAMES.get(param)) is not None:
+                optional_params[mistral_param] = value
         return optional_params
 
 
@@ -439,6 +444,23 @@ _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | 
     dict[str, str | InstanceOf[Omit]] | None
 )
 _EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
+_EXTRA_BODY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
+# Keyword arguments the OpenAI SDK's embeddings.create() accepts; anything else must travel in extra_body.
+_EMBEDDINGS_CREATE_KWARGS: Final = frozenset(inspect.signature(Embeddings.create).parameters) - {"self"}
+
+
+def _embeddings_create_kwargs(data: Mapping[str, object]) -> Mapping[str, object]:
+    """Move provider-specific body fields (e.g. Mistral's output_dimension) into extra_body for the SDK call."""
+    provider_fields: Final = {k: v for k, v in data.items() if k not in _EMBEDDINGS_CREATE_KWARGS}
+    if not provider_fields:
+        return data
+    return {
+        **{k: v for k, v in data.items() if k in _EMBEDDINGS_CREATE_KWARGS},
+        # A caller's extra_body wins over a top-level field, as it does on the raw-body path.
+        "extra_body": {**provider_fields, **(_EXTRA_BODY_ADAPTER.validate_python(data.get("extra_body")) or {})},
+    }
+
+
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
 _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
@@ -1401,7 +1423,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             assert isinstance(bypass_response, LegacyAPIResponse)
             return bypass_response
-        return await openai_aclient.embeddings.with_raw_response.create(**data, timeout=timeout)
+        return await openai_aclient.embeddings.with_raw_response.create(
+            **_embeddings_create_kwargs(data), timeout=timeout
+        )
 
     @track_llm_api_timing()
     def make_sync_openai_embedding_request(
@@ -1418,7 +1442,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             assert isinstance(bypass_response, LegacyAPIResponse)
             return bypass_response
-        return openai_client.embeddings.with_raw_response.create(**data, timeout=timeout)
+        return openai_client.embeddings.with_raw_response.create(**_embeddings_create_kwargs(data), timeout=timeout)
 
     async def aembedding(
         self,
