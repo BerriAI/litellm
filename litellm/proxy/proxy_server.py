@@ -11639,10 +11639,15 @@ class ProxyStartupEvent:
         # but YAML config has False.
         if store_model_in_db is not True and prisma_client is not None:
             try:
-                _db_gs_record: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_first(
-                    where={"param_name": "general_settings"}
+                _db_gs_record: Final[_ConfigParamRow | None] = await call_with_db_reconnect_retry(
+                    prisma_client,
+                    lambda: _config_param_table(prisma_client).find_first(where={"param_name": "general_settings"}),
+                    reason="startup_store_model_in_db_general_settings_lookup_failure",
                 )
-                if _db_gs_record is not None and isinstance(_db_gs_record.param_value, dict):
+                # Same rule as ProxyConfig._update_general_settings: a row that is not a JSON object is
+                # ignored whole, so startup never honours store_model_in_db from a row whose other
+                # settings (allowed_ips) the runtime reload would drop.
+                if _db_gs_record is not None and isinstance(_db_gs_record.param_value, Mapping):
                     _db_val: Final = _db_gs_record.param_value.get("store_model_in_db")
                     if _db_val is True or (isinstance(_db_val, str) and _db_val.lower() == "true"):
                         store_model_in_db = True
