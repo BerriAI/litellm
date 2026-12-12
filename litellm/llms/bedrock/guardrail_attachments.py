@@ -144,6 +144,16 @@ def _messages_and_classifier(
         body: Final = data.get("data")
         messages: Final = _mappings(body.get("messages") if _is_mapping(body) else None)
         return messages, _classify_converse_block, _converse_tool_result_blocks
+    if call_type == CallTypes.allm_passthrough_route.value and data.get("custom_llm_provider") == "bedrock":
+        endpoint = data.get("endpoint")
+        body = data.get("data")
+        if (
+            isinstance(endpoint, str)
+            and endpoint.rstrip("/").rsplit("/", 1)[-1] in {"invoke", "invoke-with-response-stream"}
+            and _is_mapping(body)
+            and isinstance(body.get("anthropic_version"), str)
+        ):
+            return _mappings(body.get("messages")), _classify_invoke_block, _anthropic_tool_result_blocks
     return (), _classify_nothing, _no_nested_blocks
 
 
@@ -257,6 +267,14 @@ def _classify_openai_block(block: Mapping[str, object]) -> _Classified:
     if isinstance(block_type, str) and block_type in _OPENAI_UNSCANNABLE_TYPES:
         return _Unscannable(block_type)
     return None
+
+
+def _classify_invoke_block(block: Mapping[str, object]) -> _Classified:
+    if block.get("type") != "search_result":
+        return _classify_anthropic_block(block)
+    parts = (block.get("source"), block.get("title"), *(part.get("text") for part in _mappings(block.get("content"))))
+    text = "\n".join(part for part in parts if isinstance(part, str) and part)
+    return _DocumentText(text) if text else None
 
 
 def _classify_anthropic_block(block: Mapping[str, object]) -> _Classified:

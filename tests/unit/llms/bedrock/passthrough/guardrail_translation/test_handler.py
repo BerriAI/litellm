@@ -4081,3 +4081,29 @@ def test_sse_events_keeps_a_data_line_whose_json_holds_unicode_line_separators()
     sse: Final = f"event: content_block_delta\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
 
     assert _sse_events(sse) == (event,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["invoke", "invoke-with-response-stream"])
+async def test_bedrock_translates_the_question_and_preserves_the_scanned_attachments(action: str) -> None:
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}}
+    search = {
+        "type": "search_result",
+        "title": "Weather",
+        "source": "catalog",
+        "content": [{"type": "text", "text": "Calm"}],
+    }
+    question = "What color is the lighthouse?"
+    messages = [{"role": "user", "content": [pdf, search, {"type": "text", "text": question}]}]
+    body = {"anthropic_version": "bedrock-2023-05-31", "messages": messages}
+    data = {"endpoint": f"model/claude/{action}", "custom_llm_provider": "bedrock", "data": body}
+    original = copy.deepcopy(body)
+    guardrail = BedrockGuardrail(
+        guardrail_name="pdf", guardrailIdentifier="test", guardrailVersion="1", skip_unscannable_attachments=True
+    )
+    with patch.object(guardrail, "apply_guardrail", new_callable=AsyncMock, return_value={"texts": [question]}) as scan:
+        result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    scan.assert_awaited_once()
+    assert scan.await_args.kwargs["inputs"]["texts"] == [question]
+    assert result["data"] == original
