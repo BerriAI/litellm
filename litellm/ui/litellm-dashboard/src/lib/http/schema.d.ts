@@ -9278,6 +9278,10 @@ export interface paths {
          *         - last_active: datetime | None - When the key was last used
          *         - object_permission: dict | None - Resolved vector store / MCP permissions when the key has
          *           an object_permission_id
+         *         - mcp_auth_profiles: dict | "unreadable" | absent - Maps server IDs to the profile IDs stored on a live key.
+         *           The response omits this field for archived keys and keys without grants. A value of "unreadable" means
+         *           the stored grants are malformed or the database lacks the grant column.
+         *           Set grants through object_permission.mcp_auth_profiles on /key/update.
          *
          *     Example Curl:
          *     ```
@@ -57108,6 +57112,10 @@ export interface components {
             max_budget?: number | null;
             /** Max Parallel Requests */
             max_parallel_requests?: number | null;
+            /** Mcp Auth Profiles */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | components["schemas"]["StoredProfileGrantError"] | null;
             /**
              * Metadata
              * @default {}

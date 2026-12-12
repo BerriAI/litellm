@@ -53,6 +53,7 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, UpdateKeyRequest
+from litellm.types.proxy.management_endpoints.request_base import MCP_AUTH_PROFILES_FIELD
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -254,6 +255,22 @@ async def _stored_permission(
         else None
     )
     return stored or LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id or str(uuid4()))
+
+
+# interface-ok: the one read key responses show stored grants from
+async def shown_key_grants(database: RawQueries, object_permission_ids: Iterable[str | None]) -> StoredKeyGrants:
+    """Read only the requested keys' stored choices, even if their servers are gone."""
+    permission_ids: Final = tuple(pid for pid in object_permission_ids if pid)
+    grants: Final = await _read_key_grants(database, permission_ids)
+    if grants is None:
+        return dict.fromkeys(permission_ids, StoredProfileGrantError.UNREADABLE)
+    return grants
+
+
+def key_with_grants(key: Mapping[str, object], grants: StoredKeyGrants) -> Mapping[str, object]:
+    permission_id: Final = optional_str(key.get("object_permission_id"))
+    shown: Final = grants.get(permission_id) if permission_id else None
+    return key if shown is None else {**key, MCP_AUTH_PROFILES_FIELD: shown}
 
 
 class _LockContended(Exception):

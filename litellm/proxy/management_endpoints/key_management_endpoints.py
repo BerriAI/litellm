@@ -57,6 +57,7 @@ from litellm.integrations.lens.policy import (
     lens_logging_metadata_error,
     lens_switch_changed,
 )
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -201,12 +202,15 @@ from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
     REACH_CHANGE_NOT_YET,
     GrantedKeyWriter,
     KeyUpdateGuard,
+    StoredKeyGrants,
     grant_transaction,
     granted_key_writer,
     key_update_grant_write,
+    key_with_grants,
     regenerate_reach_guard,
     requested_key_update_grants,
     requested_new_key_grants,
+    shown_key_grants,
     write_key_grants,
 )
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
@@ -6229,6 +6233,10 @@ async def info_key_fn(
         - last_active: datetime | None - When the key was last used
         - object_permission: dict | None - Resolved vector store / MCP permissions when the key has
           an object_permission_id
+        - mcp_auth_profiles: dict | "unreadable" | absent - Maps server IDs to the profile IDs stored on a live key.
+          The response omits this field for archived keys and keys without grants. A value of "unreadable" means
+          the stored grants are malformed or the database lacks the grant column.
+          Set grants through object_permission.mcp_auth_profiles on /key/update.
 
     Example Curl:
     ```
@@ -6317,7 +6325,13 @@ async def info_key_fn(
         if budget_limits_usage is not None:
             key_info_dict["budget_limits_usage"] = budget_limits_usage
 
-        return {"key": key, "info": await attach_object_permission_to_dict(key_info_dict, prisma_client)}
+        info: Final = cast(  # cast-ok: attach_object_permission_to_dict returns a bare dict
+            "dict[str, object]", await attach_object_permission_to_dict(key_info_dict, prisma_client)
+        )
+        permission_id: Final = optional_str(info.get("object_permission_id")) if live_key_info is not None else None
+        grants: Final[StoredKeyGrants] = (
+            await shown_key_grants(prisma_client.db, [permission_id]) if permission_id else {}
+        )
     except (ProxyException, HTTPException) as e:
         raise handle_exception_on_proxy(e)
     except Exception as e:
@@ -6328,6 +6342,7 @@ async def info_key_fn(
             param=openai_error_param(e),
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
+    return {"key": key, "info": key_with_grants(info, grants)}
 
 
 async def _find_deleted_key_info(
@@ -8601,6 +8616,7 @@ async def list_keys(
             use_key_alias_substring_matching=use_key_alias_substring_matching,
             expires_filter=expires if isinstance(expires, str) else None,
             search=search,
+            include_mcp_auth_profiles=True,
         )
 
         verbose_proxy_logger.debug("Successfully prepared response")
@@ -8992,6 +9008,8 @@ async def list_key_helper(
     use_key_alias_substring_matching: bool = False,
     expires_filter: str | None = None,
     search: str | None = None,
+    *,
+    include_mcp_auth_profiles: bool = False,
 ) -> KeyListResponseObject:
     """
     Helper function to list keys
@@ -9003,6 +9021,7 @@ async def list_key_helper(
         key_alias: Optional[str]
         exclude_team_id: Optional[str] # exclude a specific team_id
         return_full_object: bool # when true, will return UserAPIKeyAuth objects instead of just the token
+        include_mcp_auth_profiles: Read stored grants for API responses. Budget metrics only need the key fields.
         admin_team_ids: Optional[List[str]] # list of team IDs where the user is an admin
         member_team_ids: Optional[List[str]] # list of team IDs where user is a member (for service account visibility)
 
@@ -9103,6 +9122,13 @@ async def list_key_helper(
             )
             user_map = {user.user_id: user for user in users}
 
+    returns_full_objects: Final = return_full_object is True or bool(expand and "user" in expand)
+    grants: Final[StoredKeyGrants] = (
+        await shown_key_grants(prisma_client.db, (key.object_permission_id for key in keys))
+        if include_mcp_auth_profiles and returns_full_objects and not use_deleted_table
+        else {}
+    )
+
     # Prepare response
     key_list: Final[list[str | UserAPIKeyAuth | LiteLLM_DeletedVerificationToken]] = []
     for key in keys:
@@ -9131,13 +9157,18 @@ async def list_key_helper(
                     "user_alias": created_by_user.user_alias,
                 }
 
-        if return_full_object is True or (expand and "user" in expand):
+        if returns_full_objects:
             if use_deleted_table:
                 # Use deleted key type to preserve deleted_at, deleted_by, etc.
                 key_list.append(LiteLLM_DeletedVerificationToken.model_validate(key_dict))
             else:
                 key_list.append(
-                    UserAPIKeyAuth(**key_dict)  # pyright: ignore[reportAny]  # model_dump() is dict[str, Any]
+                    UserAPIKeyAuth.model_validate(
+                        key_with_grants(
+                            cast("Mapping[str, object]", key_dict),  # cast-ok: permission helper returns a bare dict
+                            grants,
+                        )
+                    )
                 )
         else:
             _token = key_dict.get("token")

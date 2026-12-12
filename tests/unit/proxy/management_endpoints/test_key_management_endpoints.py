@@ -1594,9 +1594,13 @@ async def test_key_info_returns_lifetime_total_spend_next_to_resettable_spend(mo
 @pytest.mark.asyncio
 async def test_list_keys_full_object_returns_lifetime_total_spend():
     mock_prisma_client = AsyncMock()
-    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
-        return_value=[_stored_key_with_lifetime_spend(token="hashed_key", spend=0.0, total_spend=3.75)]
+    key = _stored_key_with_lifetime_spend(token="hashed_key", spend=0.0, total_spend=3.75)
+    key.object_permission_id = "permission"
+    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.return_value = LiteLLM_ObjectPermissionTable(
+        object_permission_id="permission"
     )
+    mock_prisma_client.db.query_raw.return_value = []
+    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key])
     mock_prisma_client.db.litellm_verificationtoken.count = AsyncMock(return_value=1)
 
     result = await list_key_helper(
@@ -1617,6 +1621,7 @@ async def test_list_keys_full_object_returns_lifetime_total_spend():
     assert isinstance(listed_key, UserAPIKeyAuth)
     assert listed_key.spend == 0.0
     assert listed_key.total_spend == 3.75
+    mock_prisma_client.db.query_raw.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -6868,7 +6873,7 @@ async def test_list_keys_with_expand_user():
         "key_alias": "key1",
         "models": ["gpt-4"],
     }
-    mock_key1 = MagicMock()
+    mock_key1 = MagicMock(object_permission_id=None)
     mock_key1.token = "token1"
     mock_key1.user_id = "user123"
     mock_key1.created_by = None
@@ -6884,7 +6889,7 @@ async def test_list_keys_with_expand_user():
         "key_alias": "key2",
         "models": ["gpt-3.5-turbo"],
     }
-    mock_key2 = MagicMock()
+    mock_key2 = MagicMock(object_permission_id=None)
     mock_key2.token = "token2"
     mock_key2.user_id = "user456"
     mock_key2.created_by = None
@@ -6952,6 +6957,7 @@ async def test_list_keys_with_expand_user():
             "admin_team_ids": None,
             "include_created_by_keys": False,
             "expand": ["user"],  # Test the expand parameter
+            "include_mcp_auth_profiles": True,
         }
 
         result = await list_key_helper(**args)
@@ -6959,6 +6965,7 @@ async def test_list_keys_with_expand_user():
         # Verify that keys were fetched
         mock_find_many_keys.assert_called_once()
         mock_count_keys.assert_called_once()
+        mock_prisma_client.db.query_raw.assert_not_awaited()
 
         # Verify that users were fetched
         # Note: Order doesn't matter for the 'in' query, so we just check that both user_ids are present
@@ -7009,7 +7016,7 @@ async def test_list_keys_with_expand_user_includes_created_by_user():
         "key_alias": "key1",
         "models": ["gpt-4"],
     }
-    mock_key1 = MagicMock()
+    mock_key1 = MagicMock(object_permission_id=None)
     mock_key1.token = "token1"
     mock_key1.user_id = "user123"
     mock_key1.created_by = "user789"
@@ -7063,6 +7070,7 @@ async def test_list_keys_with_expand_user_includes_created_by_user():
             "admin_team_ids": None,
             "include_created_by_keys": False,
             "expand": ["user"],
+            "include_mcp_auth_profiles": True,
         }
 
         result = await list_key_helper(**args)
