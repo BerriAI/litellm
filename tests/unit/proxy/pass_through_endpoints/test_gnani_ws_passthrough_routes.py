@@ -18,6 +18,7 @@ from websockets.http11 import Response
 
 import litellm
 from litellm.constants import WEBSOCKET_CLOSE_REASON_MAX_BYTES
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import cache_key_object
@@ -30,7 +31,9 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
 )
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.utils import hash_token
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    WebSocketClientFrameAnswer,
     WebSocketRoutedDeployment,
     WebSocketSessionMeter,
 )
@@ -54,6 +57,12 @@ def gnani_env(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeWebSocket:
     def __init__(self, query: str) -> None:
         self.url = SimpleNamespace(path=TTS_PATH, query=query)
+        self.scope: dict[str, object] = {
+            "type": "websocket",
+            "path": TTS_PATH,
+            "query_string": query.encode(),
+            "headers": [],
+        }
         self.headers: dict[str, str] = {}
         self.accepts: list[str | None] = []
         self.closed: tuple[int, str] | None = None
@@ -74,7 +83,7 @@ class _RelayCall:
     endpoint: str
     accept_websocket: bool
     meter: WebSocketSessionMeter | None
-    client_text_rewriter: Callable[[str], str] | None
+    client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None
     model: str | None
     routed_deployment: WebSocketRoutedDeployment | None
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None
@@ -97,7 +106,7 @@ class _FakeRelay:
         endpoint: str,
         accept_websocket: bool,
         meter: WebSocketSessionMeter | None = None,
-        client_text_rewriter: Callable[[str], str] | None = None,
+        client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
         model: str | None = None,
         routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
@@ -313,7 +322,9 @@ async def test_gnani_tts_pins_every_frame_to_the_deployment_model(
 
     rewriter: Final = _only_call(relay).client_text_rewriter
     assert rewriter is not None
-    assert json.loads(rewriter(json.dumps(frame))) == {**frame, "model": PROVIDER_MODEL}
+    pinned: Final = rewriter(json.dumps(frame))
+    assert isinstance(pinned, str)
+    assert json.loads(pinned) == {**frame, "model": PROVIDER_MODEL}
 
 
 @pytest.mark.asyncio
@@ -385,7 +396,6 @@ async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connect
     assert {_only_call(relay).custom_headers["X-API-Key-ID"] for relay in relays} == {"gnani-working-key"}
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("connect_failure", "logged_error", "still_served"),
@@ -419,6 +429,7 @@ async def test_gnani_tts_logs_and_cools_a_lone_deployment_on_a_failed_connect_as
         *((1, None) if still_served else (0, (1008, f"No deployment is available for model '{ALIAS}'"))),
     )
 
+
 def _team_deployment() -> Mapping[str, object]:
     return {
         **_gnani_deployment(model_name="team-voice-deployment", api_key="gnani-team-key"),
@@ -441,6 +452,48 @@ async def test_gnani_tts_keeps_a_team_only_deployment_from_keys_outside_the_team
     assert websocket.closed is not None
     assert websocket.closed[0] == 1008
     assert relay.calls == []
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_picks_the_deployment_tagged_for_the_keys_tags():
+    llm_router: Final = litellm.Router(
+        model_list=[
+            dict(_gnani_deployment(api_key="gnani-team-a-key", tags=["team-a"])),
+            dict(_gnani_deployment(api_key="gnani-team-b-key", tags=["team-b"])),
+        ],
+        enable_tag_filtering=True,
+    )
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["team-a"]})
+
+    served_keys: Final = [
+        _only_call((await _serve(f"model={ALIAS}", llm_router, caller))[1]).custom_headers["X-API-Key-ID"]
+        for _ in range(10)
+    ]
+
+    assert set(served_keys) == {"gnani-team-a-key"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_hook", "refused"),
+    [
+        pytest.param(GuardrailEventHooks.pre_call, True, id="pre_call"),
+        pytest.param(GuardrailEventHooks.during_call, True, id="during_call"),
+        pytest.param(GuardrailEventHooks.post_call, False, id="post_call"),
+    ],
+)
+async def test_gnani_tts_refuses_a_session_whose_input_guardrails_would_never_see_its_frames(
+    monkeypatch: pytest.MonkeyPatch, event_hook: GuardrailEventHooks, refused: bool
+):
+    monkeypatch.setattr(
+        litellm, "callbacks", [CustomGuardrail(guardrail_name="blocks-words", event_hook=event_hook, default_on=True)]
+    )
+
+    websocket, relay = await _serve(f"model={ALIAS}", _router(_gnani_deployment()))
+
+    assert (websocket.closed, len(relay.calls)) == (
+        ((1008, "Guardrails are not supported on Gnani TTS sockets"), 0) if refused else (None, 1)
+    )
 
 
 @pytest.mark.asyncio
@@ -477,7 +530,10 @@ async def test_gnani_tts_logs_the_session_against_the_deployment_the_router_pick
 
 
 def _openai_deployment() -> Mapping[str, object]:
-    return {"model_name": ALIAS, "litellm_params": {"model": "openai/gpt-4o-mini-tts", "api_key": "openai-deployment-key"}}
+    return {
+        "model_name": ALIAS,
+        "litellm_params": {"model": "openai/gpt-4o-mini-tts", "api_key": "openai-deployment-key"},
+    }
 
 
 @pytest.mark.asyncio

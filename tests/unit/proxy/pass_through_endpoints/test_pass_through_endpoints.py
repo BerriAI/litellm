@@ -5,6 +5,7 @@ import gzip
 import json
 import logging
 import os
+import selectors
 import sys
 import threading
 import uuid
@@ -103,6 +104,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     EndpointType,
     PassthroughStandardLoggingPayload,
+    WebSocketClientFrameAnswer,
     WebSocketRoutedDeployment,
     WebSocketSessionUsage,
 )
@@ -8594,7 +8596,7 @@ async def _relay_client_frames(
     frames: Sequence[str | bytes],
     gate: WebsocketFrameModelGate | None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
-    client_text_rewriter: Callable[[str], str | None] | None = None,
+    client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
 ) -> SimpleNamespace:
     upstream_ws: Final = RecordingUpstreamWebSocket()
     websocket: Final = _client_websocket(
@@ -8930,19 +8932,25 @@ async def test_websocket_passthrough_gates_the_frame_the_client_sent_not_the_rew
     assert relayed.upstream.send.await_args_list == []
 
 
-def _bracketed_unless_unreadable(text: str) -> str | None:
-    return None if text == "unreadable" else _bracketed(text)
+_UNREADABLE_ANSWER: Final = WebSocketClientFrameAnswer('{"type": "error", "message": "unreadable"}')
+
+
+def _bracketed_unless_unreadable(text: str) -> str | WebSocketClientFrameAnswer:
+    return _UNREADABLE_ANSWER if text == "unreadable" else _bracketed(text)
 
 
 @pytest.mark.asyncio
-async def test_websocket_passthrough_refuses_a_text_frame_its_rewriter_cannot_rewrite_without_forwarding_it():
+async def test_websocket_passthrough_answers_a_frame_its_rewriter_answers_and_keeps_relaying_later_frames():
     frames: Final = (json.dumps({"text": "first"}), "unreadable", json.dumps({"text": "after"}))
 
     relayed: Final = await _relay_client_frames(frames, None, client_text_rewriter=_bracketed_unless_unreadable)
 
-    assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [_bracketed(frames[0])]
-    assert json.loads(relayed.client.send_text.await_args_list[0].args[0])["type"] == "error"
-    assert relayed.client.close.await_args_list[0].kwargs["code"] == 1008
+    assert [call_.args[0] for call_ in relayed.upstream.send.await_args_list] == [
+        _bracketed(frames[0]),
+        _bracketed(frames[2]),
+    ]
+    assert [call_.args[0] for call_ in relayed.client.send_text.await_args_list] == [_UNREADABLE_ANSWER.text]
+    assert 1008 not in [call_.kwargs.get("code") for call_ in relayed.client.close.await_args_list]
 
 
 @pytest.mark.asyncio
@@ -10717,7 +10725,7 @@ def _patched_success_handler():
     )
 
 
-async def _relay_tts_session(websocket, upstream_ws, **relay_kwargs) -> AsyncMock:
+async def _relay_tts_session(websocket, upstream_ws, guard_seconds: float = 5, **relay_kwargs) -> AsyncMock:
     with _patched_websocket_passthrough_environment(upstream_ws), _patched_success_handler() as success_handler:
         await asyncio.wait_for(
             websocket_passthrough_request(
@@ -10730,7 +10738,7 @@ async def _relay_tts_session(websocket, upstream_ws, **relay_kwargs) -> AsyncMoc
                 accept_websocket=False,
                 **relay_kwargs,
             ),
-            timeout=5,
+            timeout=guard_seconds,
         )
     return success_handler
 
@@ -10846,49 +10854,86 @@ async def test_websocket_passthrough_closes_a_session_with_no_frames_in_either_d
     upstream_ws.send.assert_not_awaited()
 
 
-class _TricklingUpstreamWebSocket(FakeUpstreamWebSocket):
-    def __init__(self, gap_seconds: float, *frames: str | bytes):
-        super().__init__(*frames)
-        self._gap_seconds = gap_seconds
+_IDLE_CLOSE_SECONDS: Final = 10.0
+_FRAME_GAP_SECONDS: Final = 6.0
+_TRICKLED_FRAMES: Final = 8
 
+
+class _FastForwardSelector(selectors.DefaultSelector):
+    def __init__(self) -> None:
+        super().__init__()
+        self.skipped_seconds = 0.0
+
+    def select(self, timeout: float | None = None):
+        ready: Final = super().select(None if timeout is None else 0)
+        if not ready and timeout:
+            self.skipped_seconds += timeout
+        return ready
+
+
+class _FastForwardLoop(asyncio.SelectorEventLoop):
+    def __init__(self) -> None:
+        self.fast_forward = _FastForwardSelector()
+        super().__init__(self.fast_forward)
+
+    def time(self) -> float:
+        return super().time() + self.fast_forward.skipped_seconds
+
+
+class _TricklingUpstreamWebSocket(FakeUpstreamWebSocket):
     async def recv(self, decode: bool | None = None):
-        await asyncio.sleep(self._gap_seconds)
+        await asyncio.sleep(_FRAME_GAP_SECONDS)
         return await super().recv(decode)
 
 
-def _trickling_receive(gap_seconds: float, *messages: Mapping[str, object]):
+def _trickling_receive(*messages: Mapping[str, object]):
     pending = iter(messages)
 
     async def receive():
-        await asyncio.sleep(gap_seconds)
+        await asyncio.sleep(_FRAME_GAP_SECONDS)
         return next(pending)
 
     return receive
 
 
-@pytest.mark.asyncio
-async def test_websocket_passthrough_keeps_a_session_open_while_upstream_frames_keep_arriving():
-    frames = tuple(json.dumps({"type": "audio", "data": {"chunk_index": index}}) for index in range(8))
-    websocket = _client_websocket(_pending_receive)
+def _relay_trickled_tts_session(loop: _FastForwardLoop, websocket, upstream_ws) -> None:
+    try:
+        loop.run_until_complete(
+            _relay_tts_session(
+                websocket,
+                upstream_ws,
+                guard_seconds=5 + (_TRICKLED_FRAMES + 1) * _FRAME_GAP_SECONDS,
+                idle_close_seconds=_IDLE_CLOSE_SECONDS,
+            )
+        )
+    finally:
+        loop.close()
 
-    await _relay_tts_session(websocket, _TricklingUpstreamWebSocket(0.03, *frames), idle_close_seconds=0.1)
 
+def test_websocket_passthrough_keeps_a_session_open_while_upstream_frames_keep_arriving():
+    loop: Final = _FastForwardLoop()
+    frames: Final = tuple(
+        json.dumps({"type": "audio", "data": {"chunk_index": index}}) for index in range(_TRICKLED_FRAMES)
+    )
+    websocket: Final = _client_websocket(_pending_receive)
+
+    _relay_trickled_tts_session(loop, websocket, _TricklingUpstreamWebSocket(*frames))
+
+    assert loop.fast_forward.skipped_seconds > _IDLE_CLOSE_SECONDS
     assert [call.args[0] for call in websocket.send_text.await_args_list] == list(frames)
     assert all("seconds" not in call.kwargs.get("reason", "") for call in websocket.close.await_args_list)
 
 
-@pytest.mark.asyncio
-async def test_websocket_passthrough_keeps_a_session_open_while_client_frames_keep_arriving():
-    texts = tuple(json.dumps({"text": f"line {index}"}) for index in range(8))
-    upstream_ws = RecordingUpstreamWebSocket()
-    websocket = _client_websocket(
-        _trickling_receive(
-            0.03, *({"type": "websocket.receive", "text": text} for text in texts), {"type": "websocket.disconnect"}
-        )
-    )
+def test_websocket_passthrough_keeps_a_session_open_while_client_frames_keep_arriving():
+    loop: Final = _FastForwardLoop()
+    texts: Final = tuple(json.dumps({"text": f"line {index}"}) for index in range(_TRICKLED_FRAMES))
+    upstream_ws: Final = RecordingUpstreamWebSocket()
+    frames: Final = tuple({"type": "websocket.receive", "text": text} for text in texts)
+    websocket: Final = _client_websocket(_trickling_receive(*frames, {"type": "websocket.disconnect"}))
 
-    await _relay_tts_session(websocket, upstream_ws, idle_close_seconds=0.1)
+    _relay_trickled_tts_session(loop, websocket, upstream_ws)
 
+    assert loop.fast_forward.skipped_seconds > _IDLE_CLOSE_SECONDS
     assert [call.args[0] for call in upstream_ws.send.await_args_list] == list(texts)
     assert all("seconds" not in call.kwargs.get("reason", "") for call in websocket.close.await_args_list)
 

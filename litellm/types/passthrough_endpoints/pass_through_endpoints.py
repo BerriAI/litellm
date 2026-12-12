@@ -114,6 +114,11 @@ class WebSocketRoutedDeployment:
     custom_llm_provider: str
 
 
+@dataclass(frozen=True, slots=True)
+class WebSocketClientFrameAnswer:
+    text: str
+
+
 class PassThroughGuardrailSettings(LiteLLMPydanticObjectBase):
     """
     Settings for a specific guardrail on a passthrough endpoint.

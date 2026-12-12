@@ -222,6 +222,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     normalize_litellm_params,
 )
 from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
@@ -230,6 +231,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     DeploymentPricingResolver,
+    WebSocketClientFrameAnswer,
     WebSocketRoutedDeployment,
     WebSocketSessionMeter,
 )
@@ -4323,7 +4325,7 @@ class _WebsocketRelay(Protocol):
         client_frame_model_gate: WebsocketFrameModelGate | None = None,
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
-        client_text_rewriter: Callable[[str], str | None] | None = None,
+        client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
         model: str | None = None,
         routed_deployment: WebSocketRoutedDeployment | None = None,
         logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
@@ -4645,6 +4647,8 @@ _GNANI_WS_UNPRICED_REASON: Final = (
     "No per-character price for '{model}': set input_cost_per_character on its deployment to enable it"
 )
 _GNANI_WS_MISSING_KEY_REASON: Final = "Set api_key on the Gnani deployment or GNANI_API_KEY in the environment"
+_GNANI_WS_GUARDRAILS_REASON: Final = "Guardrails are not supported on Gnani TTS sockets"
+_GNANI_WS_INPUT_GUARDRAIL_HOOKS: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
 _GNANI_WS_IDLE_CLOSE_SECONDS: Final = 60.0
 _DEPLOYMENT_PICK_MISSES: Final = (litellm.BadRequestError, RouterRateLimitError)
 
@@ -4657,13 +4661,43 @@ async def gnani_tts_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=_gnani_tts_requested_model(websocket))
 
 
-async def _picked_deployment(llm_router: Router | None, model: str, team_id: str | None) -> Mapping[str, object] | None:
+async def _gnani_tts_request_data(
+    websocket: WebSocket, model: str, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    from litellm.proxy.litellm_pre_call_utils import (
+        add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
+    )
+    from litellm.proxy.proxy_server import general_settings_view, proxy_config, version
+
+    request_data: Final = as_str_mapping(
+        await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
+            data={"model": model},
+            request=Request(scope={**websocket.scope, "type": "http", "method": "GET"}),
+            user_api_key_dict=user_api_key_dict,
+            proxy_config=proxy_config,
+            general_settings=dict(general_settings_view()),
+            version=version,
+        )
+    )
+    return MappingProxyType({}) if request_data is None else request_data
+
+
+def _gnani_tts_input_guardrails_apply(request_data: Mapping[str, object]) -> bool:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    return any(
+        proxy_logging_obj.request_has_pre_call_guardrails(request_data, hook)
+        for hook in _GNANI_WS_INPUT_GUARDRAIL_HOOKS
+    )
+
+
+async def _picked_deployment(
+    llm_router: Router | None, model: str, request_data: Mapping[str, object]
+) -> Mapping[str, object] | None:
     if llm_router is None:
         return None
     try:
-        return as_str_mapping(
-            await llm_router.select(model, {} if team_id is None else {"metadata": {"user_api_key_team_id": team_id}})
-        )
+        return as_str_mapping(await llm_router.select(model, dict(request_data)))
     except _DEPLOYMENT_PICK_MISSES:
         return None
 
@@ -4733,8 +4767,12 @@ async def gnani_tts_websocket_route(
     if not model:
         await websocket.close(code=1008, reason=_GNANI_WS_MISSING_MODEL_REASON)
         return
+    request_data: Final = await _gnani_tts_request_data(websocket, model, user_api_key_dict)
+    if _gnani_tts_input_guardrails_apply(request_data):
+        await websocket.close(code=1008, reason=_GNANI_WS_GUARDRAILS_REASON)
+        return
     model_group: Final = request_served_model(model, user_api_key_dict, None, llm_router)
-    deployment: Final = await _picked_deployment(llm_router, model_group, user_api_key_dict.team_id)
+    deployment: Final = await _picked_deployment(llm_router, model_group, request_data)
     if llm_router is None or deployment is None:
         await websocket.close(
             code=1008, reason=truncated_close_reason(_GNANI_WS_NO_DEPLOYMENT_REASON.format(model=model))

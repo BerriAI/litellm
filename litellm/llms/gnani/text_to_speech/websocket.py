@@ -12,12 +12,18 @@ from litellm.litellm_core_utils.core_helpers import loads_json_object
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gnani.common_utils import gnani_api_base
-from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    WebSocketClientFrameAnswer,
+    WebSocketSessionUsage,
+)
 from litellm.types.utils import LlmProviders
 
 _WEBSOCKET_SCHEMES: Final = MappingProxyType({"https": "wss", "http": "ws"})
 _TTS_STREAM_PATH: Final = "api/v1/tts"
 _UNREACHABLE_UPSTREAM_STATUS: Final = 500
+_NOT_A_JSON_OBJECT_ANSWER: Final = WebSocketClientFrameAnswer(
+    json.dumps({"type": "error", "message": "Invalid JSON format: send each message as a JSON object"})
+)
 
 
 def gnani_tts_websocket_target(api_base: str | None) -> str:
@@ -40,9 +46,9 @@ def logs_gnani_tts_frame(frame: Mapping[str, object]) -> bool:
     return frame.get("type") != "audio"
 
 
-def pin_tts_frame_model(model: str, client_text: str) -> str | None:
+def pin_tts_frame_model(model: str, client_text: str) -> str | WebSocketClientFrameAnswer:
     message: Final = loads_json_object(client_text)
-    return None if message is None else json.dumps({**message, "model": model})
+    return _NOT_A_JSON_OBJECT_ANSWER if message is None else json.dumps({**message, "model": model})
 
 
 @dataclass(frozen=True, slots=True)

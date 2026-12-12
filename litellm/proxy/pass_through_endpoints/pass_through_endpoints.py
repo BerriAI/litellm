@@ -210,6 +210,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
+    WebSocketClientFrameAnswer,
     WebSocketRoutedDeployment,
     WebSocketSessionMeter,
     WebSocketSessionUsage,
@@ -3260,6 +3261,11 @@ class _RefuseClientFrame:
 
 
 @dataclass(frozen=True, slots=True)
+class _AnsweredClientFrame:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class _ClientFrameRequests:
     starts_turn: bool
     lane: str | None
@@ -3617,15 +3623,15 @@ async def _relay_client_text_frame(
     upstream_ws: ClientConnection,
     text_data: str,
     setup_model_rewriter: Callable[[str], str] | None,
-    client_text_rewriter: Callable[[str], str | None] | None,
+    client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None,
     gate: WebsocketFrameModelGate | None,
     ledger: _WebsocketTurnLedger,
-) -> _ForwardClientFrame | _RefuseClientFrame:
+) -> _ForwardClientFrame | _RefuseClientFrame | _AnsweredClientFrame:
     setup_rewritten: Final = _rewrite_vertex_live_setup_model(text_data, setup_model_rewriter)
     forwarded: Final = setup_rewritten if client_text_rewriter is None else client_text_rewriter(setup_rewritten)
-    if forwarded is None:
-        await refuse_websocket(websocket, _UNREADABLE_CLIENT_FRAME.refusal)
-        return _UNREADABLE_CLIENT_FRAME
+    if isinstance(forwarded, WebSocketClientFrameAnswer):
+        await websocket.send_text(forwarded.text)
+        return _AnsweredClientFrame()
     return await _relay_client_frame(websocket, upstream_ws, text_data, forwarded, gate, ledger)
 
 
@@ -3679,7 +3685,7 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
-    client_text_rewriter: Callable[[str], str | None] | None = None,
+    client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
     routed_deployment: WebSocketRoutedDeployment | None = None,
     logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
     idle_close_seconds: float | None = None,
@@ -3705,8 +3711,8 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
-        client_text_rewriter: Optional rewrite of every client text frame before it reaches the upstream, returning None
-            for a frame it cannot rewrite, which refuses the client. A relay with one forwards text frames only and
+        client_text_rewriter: Optional rewrite of every client text frame before it reaches the upstream, or an answer
+            sent back to the client in place of forwarding the frame. A relay with one forwards text frames only and
             closes the client with 1003 on a binary frame
         routed_deployment: The router model group and deployment the route picked the upstream from, logged on
             every success and failure row
@@ -3979,6 +3985,24 @@ async def websocket_passthrough_request(
 
             frame_moved: Final = asyncio.Event()
 
+            async def measure_relayed_client_text(text_data: str) -> int | None:
+                match await _relay_client_text_frame(
+                    websocket,
+                    upstream_ws,
+                    text_data,
+                    setup_model_rewriter,
+                    client_text_rewriter,
+                    client_frame_model_gate,
+                    ledger,
+                ):
+                    case _RefuseClientFrame():
+                        return None
+                    case _ForwardClientFrame():
+                        observe_delivered_frame(text_data)
+                        return _metered_client_text(meter, text_data)
+                    case _AnsweredClientFrame():
+                        return 0
+
             async def forward_client_to_upstream() -> None:
                 """Forward messages from client to upstream WebSocket"""
                 nonlocal metered_total
@@ -4050,21 +4074,9 @@ async def websocket_passthrough_request(
                                     )
                                     # Not a JSON message or doesn't contain setup data
 
-                            if isinstance(
-                                await _relay_client_text_frame(
-                                    websocket,
-                                    upstream_ws,
-                                    text_data,
-                                    setup_model_rewriter,
-                                    client_text_rewriter,
-                                    client_frame_model_gate,
-                                    ledger,
-                                ),
-                                _RefuseClientFrame,
-                            ):
+                            if (measured := await measure_relayed_client_text(text_data)) is None:
                                 break
-                            observe_delivered_frame(text_data)
-                            metered_total += _metered_client_text(meter, text_data)
+                            metered_total += measured
                         elif bytes_data is not None:
                             if isinstance(
                                 await _relay_client_binary_frame(

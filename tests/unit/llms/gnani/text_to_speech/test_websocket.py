@@ -8,6 +8,7 @@ from litellm.llms.gnani.text_to_speech.websocket import (
     gnani_tts_websocket_target,
     pin_tts_frame_model,
 )
+from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketClientFrameAnswer
 
 _MODEL: Final = "timbre-v3.0"
 
@@ -51,15 +52,14 @@ def test_pin_tts_frame_model_sets_the_deployment_model_and_keeps_every_other_fie
 
     pinned: Final = pin_tts_frame_model(_MODEL, json.dumps(full_frame, ensure_ascii=False))
 
-    assert pinned is not None
+    assert isinstance(pinned, str)
     assert json.loads(pinned) == {**full_frame, "model": _MODEL}
 
 
 def test_pin_tts_frame_model_leaves_a_single_model_key_when_the_client_repeats_it():
     pinned: Final = pin_tts_frame_model(_MODEL, '{"model": "timbre-v2.0", "text": "hi", "model": "timbre-v1.0"}')
 
-    assert pinned is not None
-
+    assert isinstance(pinned, str)
     assert pinned.count('"model"') == 1
     assert json.loads(pinned) == {"model": _MODEL, "text": "hi"}
 
@@ -74,8 +74,12 @@ def test_pin_tts_frame_model_leaves_a_single_model_key_when_the_client_repeats_i
         pytest.param('{"text": "Namaste", "speed": ' + "1" * 5000 + "}", id="integer too long to parse"),
     ],
 )
-def test_pin_tts_frame_model_refuses_anything_but_a_json_object_it_can_parse(client_text: str):
-    assert pin_tts_frame_model(_MODEL, client_text) is None
+def test_pin_tts_frame_model_answers_anything_but_a_json_object_with_a_gnani_error_event(client_text: str):
+    answer: Final = pin_tts_frame_model(_MODEL, client_text)
+
+    assert isinstance(answer, WebSocketClientFrameAnswer)
+    assert json.loads(answer.text).keys() == {"type", "message"}
+    assert json.loads(answer.text)["type"] == "error"
 
 
 @pytest.mark.parametrize(
