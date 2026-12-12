@@ -15,6 +15,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { ChevronRight, CircleHelp, Info, UserPlus } from "lucide-react";
 import React, { useEffect, useState } from "react";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import TeamDropdown from "./common_components/team_dropdown";
@@ -139,6 +140,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
   premiumUser = false,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const [uiSettings, setUISettings] = useState<UISettings | null>(null);
   const defaultValues = isEmbedded ? EMBEDDED_DEFAULTS : STANDALONE_DEFAULTS;
@@ -170,8 +172,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
           availableModels.push(model.id);
         }
         setUserModels(availableModels);
-        const uiSettingsResponse = await getProxyUISettings(accessToken);
-        setUISettings(uiSettingsResponse);
+        if (!controlPlane) setUISettings(await getProxyUISettings(accessToken));
       } catch (error) {
         console.error("Error fetching model data:", error);
       }
@@ -187,6 +188,20 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
     setBudgetLimits([]);
     setModelMaxBudget({});
     form.reset(defaultValues);
+  };
+
+  const showInvitationLink = (userId: string) => {
+    if (controlPlane) return;
+    if (uiSettings?.SSO_ENABLED) {
+      setInvitationLinkData(buildSsoInvitationLink(userId, userID));
+      setIsInvitationLinkModalVisible(true);
+    } else {
+      invitationCreateCall(accessToken, userId).then((data) => {
+        data.has_user_setup_sso = false;
+        setInvitationLinkData(data);
+        setIsInvitationLinkModalVisible(true);
+      });
+    }
   };
 
   const validateCreateInputs = (formValues: CreateUserFormValues): boolean => {
@@ -228,16 +243,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
         return;
       }
 
-      if (!uiSettings?.SSO_ENABLED) {
-        invitationCreateCall(accessToken, user_id).then((data) => {
-          data.has_user_setup_sso = false;
-          setInvitationLinkData(data);
-          setIsInvitationLinkModalVisible(true);
-        });
-      } else {
-        setInvitationLinkData(buildSsoInvitationLink(user_id, userID));
-        setIsInvitationLinkModalVisible(true);
-      }
+      showInvitationLink(user_id);
 
       toast.success(t("users.createUser.toasts.created"));
       setBudgetLimits([]);
@@ -363,7 +369,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
     return (
       <TooltipProvider>
         <form onSubmit={form.handleSubmit(handleCreate)}>
-          <EmailInvitationsNotice />
+          {!controlPlane && <EmailInvitationsNotice />}
           <FieldGroup>
             {userEmailField}
             {userIdField}
@@ -393,7 +399,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
           </DialogHeader>
           <div className="flex flex-col gap-3">
             <p className="mb-1 text-sm text-foreground">{t("users.createUser.subtitle")}</p>
-            <EmailInvitationsNotice />
+            {!controlPlane && <EmailInvitationsNotice />}
           </div>
           <TooltipProvider>
             <form onSubmit={form.handleSubmit(handleCreate)}>

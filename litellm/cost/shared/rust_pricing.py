@@ -20,7 +20,7 @@ from litellm.cost.shared.pricing_bridge import (
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.web_search_requests import (
     get_anthropic_web_search_requests_from_response,
     get_web_search_requests_from_usage,
 )

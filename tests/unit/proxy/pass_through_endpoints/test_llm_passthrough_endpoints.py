@@ -681,6 +681,19 @@ async def test_router_passthrough_keeps_mapped_baggage_tags_outside_upstream_bod
     assert await read_request_body(request) == {"model": "qa-model"}
 
 
+def test_router_model_passthrough_metadata_carries_the_verified_ai_tool_budget_tags() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    request: Final = Request({"type": "http", "method": "POST", "path": "/bedrock/model/m/invoke", "headers": []})
+    request.state.litellm_baggage_mapped_tags = ("usecase:a",)
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    metadata: Final = get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key"), request)
+
+    assert metadata["tags"] == ["usecase:a", "LITELLM_AI_TOOL:claude-code:team:platform"]
+
+
 _VERTEX_DEPLOYMENT_PATH: Final = (
     "v1/projects/deployment-project/locations/global/publishers/anthropic/models/claude-sonnet-4-5:rawPredict"
 )

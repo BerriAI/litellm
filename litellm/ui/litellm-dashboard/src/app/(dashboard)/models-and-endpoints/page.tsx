@@ -39,6 +39,8 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 const MODEL_TAB_SLUGS = [
   "add",
@@ -103,6 +105,7 @@ const renderPanel = (key: string) => {
 
 export default function ModelsAndEndpointsPage() {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const { accessToken, userRole, userId: userID, premiumUser, isViewOnly } = useAuthorized();
   const { data: teams } = useTeams();
   const { data: uiSettings } = useUISettings();
@@ -148,7 +151,9 @@ export default function ModelsAndEndpointsPage() {
   );
 
   const visibleKeys: readonly string[] = visibleSlugs.map((slug) => slug || BASE_TAB_KEY);
-  const activeKey = visibleKeys.includes(requestedTab) ? requestedTab : BASE_TAB_KEY;
+  const isUnsupported = (key: string) =>
+    Boolean(controlPlane && ["pass-through", "retry-settings", "model-group-alias", "price-data"].includes(key));
+  const activeKey = visibleKeys.includes(requestedTab) && !isUnsupported(requestedTab) ? requestedTab : BASE_TAB_KEY;
   const primarySlugs = visibleSlugs.filter((slug) => slug !== "add" && !SETTINGS_SLUGS.includes(slug));
   const settingsSlugs = visibleSlugs.filter((slug) => SETTINGS_SLUGS.includes(slug));
   const activeSetting = settingsSlugs.find((slug) => slug === activeKey);
@@ -234,10 +239,16 @@ export default function ModelsAndEndpointsPage() {
               <TabsList variant="line" className="w-max justify-start gap-4">
                 {primarySlugs.map((slug) => {
                   const key = slug || BASE_TAB_KEY;
+                  const blocked = isUnsupported(key);
                   return (
-                    <TabsTrigger key={key} value={key} className="flex-none">
-                      {tabLabel(slug)}
-                    </TabsTrigger>
+                    <ControlPlaneActionTooltip
+                      key={key}
+                      reason={blocked ? t("controlPlane.actionUnavailable") : undefined}
+                    >
+                      <TabsTrigger value={key} className="flex-none" disabled={blocked}>
+                        {tabLabel(slug)}
+                      </TabsTrigger>
+                    </ControlPlaneActionTooltip>
                   );
                 })}
               </TabsList>
@@ -253,7 +264,7 @@ export default function ModelsAndEndpointsPage() {
                 <DropdownMenuContent align="end" className="w-72">
                   <DropdownMenuRadioGroup value={activeKey} onValueChange={handleTabChange}>
                     {settingsSlugs.map((slug) => (
-                      <DropdownMenuRadioItem key={slug} value={slug}>
+                      <DropdownMenuRadioItem key={slug} value={slug} disabled={isUnsupported(slug)}>
                         {tabLabel(slug)}
                       </DropdownMenuRadioItem>
                     ))}
@@ -264,6 +275,7 @@ export default function ModelsAndEndpointsPage() {
           </div>
           {visibleSlugs.map((slug) => {
             const key = slug || BASE_TAB_KEY;
+            if (isUnsupported(key)) return null;
             return (
               <TabsContent key={key} value={key} aria-label={slug ? t(TAB_LABELS[slug]) : allModelsLabel}>
                 {renderPanel(key)}
