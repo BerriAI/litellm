@@ -162,7 +162,7 @@ _NOT_VALID: Final = re.compile(r"\bNOT\s+VALID\b", re.IGNORECASE)
 _UNIQUE_INDEX: Final = re.compile(r"\bCREATE\s+UNIQUE\s+INDEX\b", re.IGNORECASE)
 
 _DROP_COLUMN_NAME: Final = re.compile(r'\bDROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?(?P<column>\w+)"?', re.IGNORECASE)
-_RENAME_COLUMN: Final = re.compile(r'\bRENAME\s+COLUMN\s+"?(?P<column>\w+)"?\s+TO\b', re.IGNORECASE)
+_RENAME_COLUMN: Final = re.compile(r'\bRENAME\s+(?:COLUMN\s+)?"?(?P<column>\w+)"?\s+TO\b', re.IGNORECASE)
 _RENAME_TABLE: Final = re.compile(r"\bRENAME\s+TO\b", re.IGNORECASE)
 _SET_NOT_NULL_COLUMN: Final = re.compile(
     r'\bALTER\s+(?:COLUMN\s+)?"?(?P<column>\w+)"?\s+SET\s+NOT\s+NULL', re.IGNORECASE
@@ -176,6 +176,10 @@ _CONSTRAINT_COLUMNS: Final = re.compile(
 _CHECK_BODY: Final = re.compile(r"\bCHECK\s*\((?P<body>.*)\)", re.IGNORECASE | re.DOTALL)
 _INDEX_COLUMNS: Final = re.compile(
     r'\bON\s+(?:ONLY\s+)?"?\w+"?\s*(?:USING\s+\w+\s*)?\((?P<columns>[^)]*)\)', re.IGNORECASE
+)
+_DROP_TABLE_LIST: Final = re.compile(
+    r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<tables>.*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
 )
 _DROP_INDEX_NAME: Final = re.compile(
     r'\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?"?(?P<index>\w+)"?', re.IGNORECASE
@@ -509,8 +513,12 @@ def _constraint_columns(statement: str) -> tuple[str, ...]:
 
 
 def _index_columns(statement: str) -> tuple[str, ...]:
+    """The column each index element names. Sort order, NULLS placement, and operator classes follow it."""
     match: Final = _INDEX_COLUMNS.search(statement)
-    return _identifiers(match.group("columns")) if match is not None else ()
+    if match is None:
+        return ()
+    names: Final = (_identifiers(element)[:1] for element in match.group("columns").split(","))
+    return tuple(dict.fromkeys(chain.from_iterable(names)))
 
 
 def _alias_map(body: str) -> tuple[Mapping[str, str], tuple[str, ...]]:
@@ -615,8 +623,9 @@ def _rule_new_table(site: _Site) -> Finding | None:
 
 
 def _rule_drop(site: _Site) -> Finding | None:
-    if _DROP_TABLE.search(site.statement) is not None:
-        if site.context.knows_table(site.table):
+    dropped_tables: Final = _DROP_TABLE_LIST.search(site.statement)
+    if dropped_tables is not None:
+        if any(site.context.knows_table(table) for table in _identifiers(dropped_tables.group("tables"))):
             return site.rate(
                 BREAKING, "Drops a table the previous version still queries. Old pods keep failing until they are gone."
             )
@@ -660,7 +669,8 @@ def _rule_not_null(site: _Site) -> Finding | None:
         unguarded: Final = [
             column
             for column in required
-            if (known := site.context.column(site.table, column)) is None or not known.required
+            if (site.table, column) not in site.context.defaulted_columns
+            and ((known := site.context.column(site.table, column)) is None or not known.required)
         ]
         if unguarded or site.context.schema is None:
             return site.rate(
@@ -668,14 +678,19 @@ def _rule_not_null(site: _Site) -> Finding | None:
                 f"Requires {', '.join(_inline_code(column) for column in (unguarded or required))}, which the previous version may write as NULL. "
                 "Those writes are now rejected.",
             )
-        return site.rate(INFO, "The previous version already always writes this column, so nothing changes for it.")
+        return site.rate(
+            INFO, "Rows the previous version writes already carry a value here, its own or the column's new default."
+        )
     return None
 
 
 def _rule_type_change(site: _Site) -> Finding | None:
-    changes: Final = list(_TYPE_CHANGE.finditer(site.statement))
-    if not changes:
+    altered: Final = list(_TYPE_CHANGE.finditer(site.statement))
+    if not altered:
         return None
+    changes: Final = [match for match in altered if site.knows(match.group("column"))]
+    if not changes:
+        return site.rate(INFO, "Changes the type of a column the previous version does not know.")
     narrowing: Final = [
         f"{_inline_code(match.group('column'))} to {match.group('type').upper()}"
         for match in changes
@@ -835,14 +850,11 @@ def build_report(repo: Path, base: str, head: str) -> Report:
     defaulted: Final = _defaulted_columns(all_statements)
     base_unique: Final = unique_indexes_at(repo, base)
 
+    # Every new migration is applied in one deploy, so an index dropped in one file is gone for all of them.
+    context: Final = _context_for(all_statements, fresh_tables, star_reads, schema, defaulted, base_unique)
     findings: Final = tuple(
         chain.from_iterable(
-            (
-                classify(
-                    name, statement, _context_for(statements, fresh_tables, star_reads, schema, defaulted, base_unique)
-                )
-                for statement in statements
-            )
+            (classify(name, statement, context) for statement in statements)
             for name, statements in statements_by_migration.items()
         )
     )

@@ -871,3 +871,76 @@ def test_markdown_keeps_repository_text_inside_code_spans() -> None:
     assert f"Rated against a pod still running {code_span}:" in rendered
     assert f"| **BREAKING** | {code_span} | {statement_span} | {finding.effect} |" in rendered.splitlines()
     assert f"no `schema.prisma` at {code_span}," in rendered
+
+
+def test_unique_index_sort_order_does_not_hide_a_write_rejection() -> None:
+    finding = _classify(
+        'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("key_name" DESC NULLS LAST, "team_id" text_pattern_ops)',
+        schema=_base_schema(),
+    )
+    assert finding.severity == impact.WRITE_REJECT
+    assert "`key_name`, `team_id` unique" in finding.effect
+
+
+def test_type_change_on_a_column_the_old_client_does_not_know_is_informational() -> None:
+    schema = _base_schema()
+    unknown = _classify('ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "tmp" TYPE INTEGER', schema=schema)
+    known = _classify('ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "key_name" TYPE INTEGER', schema=schema)
+    assert unknown.severity == impact.INFO
+    assert known.severity == impact.BREAKING
+
+
+@pytest.mark.parametrize(
+    "statement",
+    (
+        'DROP TABLE "LiteLLM_TmpTable", "LiteLLM_BudgetTable"',
+        'DROP TABLE IF EXISTS "LiteLLM_TmpTable", "LiteLLM_BudgetTable" CASCADE',
+        "DROP TABLE LiteLLM_TmpTable, LiteLLM_BudgetTable",
+    ),
+)
+def test_drop_table_checks_every_table_it_lists(statement: str) -> None:
+    assert _classify(statement, schema=_base_schema()).severity == impact.BREAKING
+    assert (
+        _classify('DROP TABLE "LiteLLM_TmpTable", "LiteLLM_OtherTmp" CASCADE', schema=_base_schema()).severity
+        == impact.INFO
+    )
+
+
+def test_set_not_null_on_a_column_added_with_a_default_is_informational() -> None:
+    statement = 'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "fresh" SET NOT NULL'
+    schema = _base_schema()
+    defaulted = _classify(statement, schema=schema, defaulted=frozenset({("LiteLLM_VerificationToken", "fresh")}))
+    assert defaulted.severity == impact.INFO
+    assert _classify(statement, schema=schema).severity == impact.BREAKING
+
+
+def test_renaming_a_column_without_the_column_keyword_is_breaking() -> None:
+    schema = _base_schema()
+    known = _classify('ALTER TABLE "LiteLLM_VerificationToken" RENAME "team_id" TO "owner_team"', schema=schema)
+    unknown = _classify('ALTER TABLE "LiteLLM_VerificationToken" RENAME tmp TO final', schema=schema)
+    assert known.severity == impact.BREAKING
+    assert "`team_id`" in known.effect
+    assert unknown.severity == impact.INFO
+
+
+def test_report_counts_a_unique_key_dropped_in_an_earlier_file_of_the_same_upgrade(tmp_path: Path) -> None:
+    repo = _two_version_repo(tmp_path)
+    _write_migration(
+        repo,
+        "20250301000000_old_key",
+        'CREATE UNIQUE INDEX "old_key" ON "LiteLLM_VerificationToken"("key_name");',
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base key")
+    _git(repo, "tag", "keyed-base")
+    _write_migration(repo, "20250302000000_drop_key", 'DROP INDEX "old_key";')
+    _write_migration(
+        repo,
+        "20250303000000_wider_key",
+        'CREATE UNIQUE INDEX "wider_key" ON "LiteLLM_VerificationToken"("key_name", "team_id");',
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "wider key")
+    report = impact.build_report(repo, "keyed-base", "HEAD")
+    finding = next(f for f in report.findings if 'CREATE UNIQUE INDEX "wider_key"' in f.statement)
+    assert finding.severity != impact.WRITE_REJECT
