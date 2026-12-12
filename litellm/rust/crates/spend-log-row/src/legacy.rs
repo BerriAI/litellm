@@ -172,6 +172,34 @@ impl BalanceTargets {
 
 pub type Balances = BTreeMap<&'static str, BTreeMap<String, f64>>;
 
+/// What a queued spend update names, Python's `Litellm_EntityType`. The proxy itself is one, and
+/// no balance is kept for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendEntity {
+    Balance(BalanceEntity),
+    Proxy,
+}
+
+impl SpendEntity {
+    pub fn balance(self) -> Option<BalanceEntity> {
+        match self {
+            Self::Balance(entity) => Some(entity),
+            Self::Proxy => None,
+        }
+    }
+}
+
+impl std::str::FromStr for SpendEntity {
+    type Err = strum::ParseError;
+
+    fn from_str(kind: &str) -> Result<Self, Self::Err> {
+        match kind {
+            "proxy" => Ok(Self::Proxy),
+            _ => kind.parse().map(Self::Balance),
+        }
+    }
+}
+
 pub fn balances(updates: impl IntoIterator<Item = (BalanceEntity, String, f64)>) -> Balances {
     let mut result = Balances::new();
     for (entity, id, amount) in updates {
@@ -648,6 +676,20 @@ mod tests {
     use super::*;
     use rstest::{fixture, rstest};
     use serde_json::json;
+
+    #[rstest]
+    #[case::proxy("proxy", Ok(None))]
+    #[case::key("key", Ok(Some(BalanceEntity::Key)))]
+    #[case::unknown("workspace", Err(strum::ParseError::VariantNotFound))]
+    fn a_spend_entity_names_its_balance_or_none_and_refuses_an_unknown_kind(
+        #[case] kind: &str,
+        #[case] balance: Result<Option<BalanceEntity>, strum::ParseError>,
+    ) {
+        assert_eq!(
+            kind.parse::<SpendEntity>().map(SpendEntity::balance),
+            balance
+        );
+    }
 
     #[fixture]
     fn request() -> DailyRequest {

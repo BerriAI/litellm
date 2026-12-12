@@ -107,20 +107,22 @@ impl RustSpendLogWriter {
         )
     }
 
-    /// The queued balance updates summed per entity. An entity type no balance is kept for is
-    /// refused, so a new one cannot lose its spend here.
+    /// The queued balance updates summed per entity. An update naming the proxy posts nothing, and
+    /// an entity type that is not known is refused, so a new one cannot lose its spend here.
     #[staticmethod]
     fn legacy_balances(updates: Vec<(String, String, f64)>) -> PyResult<legacy::Balances> {
         let updates = updates
             .into_iter()
-            .map(|(kind, id, amount)| match kind.parse() {
-                Ok(entity) => Ok((entity, id, amount)),
-                Err(_) => Err(PyValueError::new_err(format!(
-                    "no balance is kept for entity type {kind:?}"
-                ))),
-            })
+            .map(
+                |(kind, id, amount)| match kind.parse::<legacy::SpendEntity>() {
+                    Ok(entity) => Ok(entity.balance().map(|entity| (entity, id, amount))),
+                    Err(_) => Err(PyValueError::new_err(format!(
+                        "no balance is kept for entity type {kind:?}"
+                    ))),
+                },
+            )
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(legacy::balances(updates))
+        Ok(legacy::balances(updates.into_iter().flatten()))
     }
 
     /// The balance postings and keyed daily rows of one request's legacy charge, as the proxy's

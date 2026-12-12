@@ -373,8 +373,12 @@ def test_every_entity_type_with_a_balance_keeps_its_queued_spend(entity_type: Li
     assert [balances for balances in transactions.values() if balances] == [{"entity": 0.5}]
 
 
-def test_an_entity_type_without_a_balance_is_refused_instead_of_dropped() -> None:
-    with pytest.raises(ValueError, match="proxy"):
-        SpendUpdateQueue().get_aggregated_db_spend_update_transactions(
-            [SpendUpdateQueueItem(entity_type=Litellm_EntityType.PROXY, entity_id="proxy", response_cost=0.5)]
-        )
+def test_a_proxy_update_posts_no_balance_and_keeps_the_updates_queued_with_it() -> None:
+    transactions: Final = SpendUpdateQueue().get_aggregated_db_spend_update_transactions(
+        [
+            SpendUpdateQueueItem(entity_type=Litellm_EntityType.PROXY, entity_id="proxy", response_cost=0.5),
+            SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="hashed", response_cost=0.25),
+        ]
+    )
+
+    assert [balances for balances in transactions.values() if balances] == [{"hashed": 0.25}]
