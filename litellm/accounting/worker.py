@@ -71,6 +71,35 @@ def _longest_drain_interval() -> timedelta:
     return timedelta(seconds=proxy_server.proxy_batch_write_at + proxy_server.BATCH_WRITE_JITTER_MAX_SECONDS)
 
 
+class _RunBatch(Protocol):
+    async def __call__(self, *, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]: ...
+
+
+async def _emptied_queue(run_batch: _RunBatch, batch_size: int) -> bool:
+    deadline: Final = time.monotonic() + 5
+    for _ in range(batch_size):
+        if not _filled(await run_batch(retry_only=False), batch_size):
+            return True
+        if time.monotonic() >= deadline:
+            break
+    return False
+
+
+async def _stepped_down(
+    writer: "DBSpendUpdateWriter", repository: AccountingDeliveryRepository, *, kept_up: bool
+) -> bool:
+    if kept_up:
+        writer.accounting_drain_pace.kept_up()
+        return False
+    if not writer.accounting_drain_pace.fell_behind((await repository.backlog()).pending_count):
+        return False
+    await repository.step_down()
+    verbose_proxy_logger.warning(
+        "Accounting delivery gave up the drain lease after falling behind, so another pod can take it"
+    )
+    return True
+
+
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
@@ -155,21 +184,7 @@ async def _apply_pending_deliveries(
             )
         return result
 
-    fresh_deadline: Final = time.monotonic() + 5
-    kept_up = False
-    for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size):
-            kept_up = True
-            break
-        if time.monotonic() >= fresh_deadline:
-            break
-    if kept_up:
-        writer.accounting_drain_pace.kept_up()
-    elif writer.accounting_drain_pace.fell_behind((await repository.backlog()).pending_count):
-        await repository.step_down()
-        verbose_proxy_logger.warning(
-            "Accounting delivery gave up the drain lease after falling behind, so another pod can take it"
-        )
+    if await _stepped_down(writer, repository, kept_up=await _emptied_queue(run_batch, batch_size)):
         return
     retry_deadline: Final = time.monotonic() + 5
     for _ in range(batch_size):
