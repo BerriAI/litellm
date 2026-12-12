@@ -79,10 +79,17 @@ def test_translate_openai_response_to_anthropic_empty_choices() -> None:
     assert result["usage"]["input_tokens"] == 10
 
 
-@pytest.mark.parametrize("text,count,expected_stop", [
-    ("", 1, "compaction"), (None, 1, "compaction"), ("Answer", 1, "max_tokens"),
-    (" ", 1, "max_tokens"), ("", 2, "max_tokens"), ("", 0, "max_tokens"),
-])
+@pytest.mark.parametrize(
+    "text,count,expected_stop",
+    [
+        ("", 1, "compaction"),
+        (None, 1, "compaction"),
+        ("Answer", 1, "max_tokens"),
+        (" ", 1, "max_tokens"),
+        ("", 2, "max_tokens"),
+        ("", 0, "max_tokens"),
+    ],
+)
 def test_native_compaction_response_roundtrip(text: str | None, count: int, expected_stop: str) -> None:
     block: Final = {"type": "compaction", "content": "Exact summary", "signature": "opaque-signature"}
     message: Final = Message(content=text, provider_specific_fields={"compaction_blocks": [block] * count})
@@ -295,9 +302,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_content_block():
                 tool_calls=[
                     ChatCompletionDeltaToolCall(
                         id="call_d581d130-e234-4315-94e8-27e7ff7c4e55",
-                        function=Function(
-                            arguments='{"location": "Boston"}', name="get_weather"
-                        ),
+                        function=Function(arguments='{"location": "Boston"}', name="get_weather"),
                         type="function",
                         index=0,
                     )
@@ -369,9 +374,7 @@ def test_translate_streaming_openai_chunk_strips_gemini_thought_from_tool_call_i
                 tool_calls=[
                     ChatCompletionDeltaToolCall(
                         id=combined,
-                        function=Function(
-                            arguments='{"a": 17, "b": 25}', name="add_numbers"
-                        ),
+                        function=Function(arguments='{"a": 17, "b": 25}', name="add_numbers"),
                         type="function",
                         index=0,
                     )
@@ -608,10 +611,7 @@ def test_translate_anthropic_messages_to_openai_thinking_blocks():
     assert "thinking_blocks" in result[1]
     assert len(result[1]["thinking_blocks"]) == 2
     assert result[1]["thinking_blocks"][0]["type"] == "thinking"
-    assert (
-        result[1]["thinking_blocks"][0]["thinking"]
-        == "I will call the get_weather tool."
-    )
+    assert result[1]["thinking_blocks"][0]["thinking"] == "I will call the get_weather tool."
     assert result[1]["thinking_blocks"][0]["signature"] == "sigsig"
     assert result[1]["thinking_blocks"][1]["type"] == "redacted_thinking"
     assert result[1]["thinking_blocks"][1]["data"] == "REDACTED"
@@ -730,8 +730,8 @@ def test_chatgpt_messages_keep_encrypted_reasoning_and_replay_it():
     assert assistant["thinking_blocks"][0]["signature"] == encrypted_reasoning_signature(summary_encrypted)
     assert assistant["thinking_blocks"][1]["data"] == encrypted_reasoning_signature(bytes_encrypted)
 
-    responses_input, _instructions = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
-        kept
+    responses_input, _instructions = (
+        LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(kept)
     )
     reasoning: Final = tuple(item for item in responses_input if item.get("type") == "reasoning")
     assert [item["encrypted_content"] for item in reasoning] == [summary_encrypted, bytes_encrypted]
@@ -795,9 +795,7 @@ def test_translate_openai_reasoning_items_without_summary_become_redacted_thinki
             message=Message(
                 role="assistant",
                 content=None,
-                reasoning_items=[
-                    {"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}
-                ],
+                reasoning_items=[{"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}],
             )
         )
     ]
@@ -818,9 +816,7 @@ def test_translate_openai_reasoning_items_are_not_duplicated_when_thinking_block
                 role="assistant",
                 content="Oslo.",
                 thinking_blocks=[{"type": "redacted_thinking", "data": signature}],
-                reasoning_items=[
-                    {"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}
-                ],
+                reasoning_items=[{"type": "reasoning", "id": "rs_1", "encrypted_content": encrypted, "summary": []}],
             )
         )
     ]
@@ -888,8 +884,13 @@ def test_encrypted_reasoning_is_kept_when_a_custom_foundry_name_base_model_route
     deployment_model_info: dict[str, object], kept: bool
 ) -> None:
     request: Final = AnthropicMessagesRequest(
-        **{**_replayed_reasoning_request([{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]),
-           "model": "azure_ai/qa-prod-reasoner", "thinking": {"type": "enabled", "budget_tokens": 2048}}
+        **{
+            **_replayed_reasoning_request(
+                [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}]
+            ),
+            "model": "azure_ai/qa-prod-reasoner",
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+        }
     )
     openai_request, _mapping = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
         request,
@@ -1061,9 +1062,7 @@ def test_translate_anthropic_messages_to_openai_tool_message_placement():
 
     assert tool_message_idx is not None, "Tool message not found"
     assert user_message_idx is not None, "User message not found"
-    assert (
-        tool_message_idx < user_message_idx
-    ), "Tool message should be placed before user message"
+    assert tool_message_idx < user_message_idx, "Tool message should be placed before user message"
 
 
 @pytest.mark.parametrize(
@@ -1580,9 +1579,7 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_when_provider_lack
 
 
 def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litellm_proxy():
-    assert "prompt_cache_key" in litellm.get_supported_openai_params(
-        model="xai", custom_llm_provider="litellm_proxy"
-    )
+    assert "prompt_cache_key" in litellm.get_supported_openai_params(model="xai", custom_llm_provider="litellm_proxy")
     openai_request = _translate_with_metadata("litellm_proxy/xai", {"user_id": CLAUDE_CODE_USER_ID}, "litellm_proxy")
     assert openai_request["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in openai_request
@@ -1627,7 +1624,8 @@ def test_translate_openai_content_to_anthropic_empty_function_arguments():
                         id="call_empty_args",
                         type="function",
                         function=Function(
-                            name="test_function", arguments=""  # empty arguments string
+                            name="test_function",
+                            arguments="",  # empty arguments string
                         ),
                     )
                 ],
@@ -1642,9 +1640,7 @@ def test_translate_openai_content_to_anthropic_empty_function_arguments():
     assert result[0]["type"] == "tool_use"
     assert result[0]["id"] == "call_empty_args"
     assert result[0]["name"] == "test_function"
-    assert (
-        result[0]["input"] == {}
-    ), "Empty function arguments should result in empty dict"
+    assert result[0]["input"] == {}, "Empty function arguments should result in empty dict"
     assert "provider_specific_fields" not in result[0]
 
 
@@ -1819,9 +1815,7 @@ def test_translate_openai_response_to_anthropic_text_and_tool_calls():
                         ChatCompletionAssistantToolCall(
                             id="call_tool_combo",
                             type="function",
-                            function=Function(
-                                name="get_weather", arguments='{"location": "Paris"}'
-                            ),
+                            function=Function(name="get_weather", arguments='{"location": "Paris"}'),
                         )
                     ],
                 ),
@@ -1831,9 +1825,7 @@ def test_translate_openai_response_to_anthropic_text_and_tool_calls():
     )
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    anthropic_response = adapter.translate_openai_response_to_anthropic(
-        response=openai_response
-    )
+    anthropic_response = adapter.translate_openai_response_to_anthropic(response=openai_response)
 
     anthropic_content = anthropic_response.get("content")
     assert anthropic_content is not None
@@ -1874,9 +1866,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_with_partial_json():
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     print("Type of content:", type_of_content)
     print("Content block delta:", content_block_delta)
@@ -1985,9 +1975,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_thinking_delta():
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     assert type_of_content == "thinking_delta"
     assert content_block_delta["type"] == "thinking_delta"
@@ -2030,9 +2018,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_with_thinking():
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     assert type_of_content == "signature_delta"
     assert content_block_delta["type"] == "signature_delta"
@@ -2136,9 +2122,7 @@ def test_translate_anthropic_messages_to_openai_user_message_with_base64_image()
     # Check image content
     assert result[0]["content"][1]["type"] == "image_url"
     assert "image_url" in result[0]["content"][1]
-    assert result[0]["content"][1]["image_url"]["url"].startswith(
-        "data:image/png;base64,"
-    )
+    assert result[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
     assert (
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
         in result[0]["content"][1]["image_url"]["url"]
@@ -2176,18 +2160,14 @@ def test_translate_anthropic_messages_to_openai_user_message_with_url_image():
     # Check image content
     assert result[0]["content"][1]["type"] == "image_url"
     assert "image_url" in result[0]["content"][1]
-    assert (
-        result[0]["content"][1]["image_url"]["url"] == "https://example.com/forest.jpg"
-    )
+    assert result[0]["content"][1]["image_url"]["url"] == "https://example.com/forest.jpg"
 
 
 def test_translate_anthropic_messages_to_openai_tool_result_with_base64_image():
     """Test that base64 images in tool results are correctly translated to OpenAI format."""
 
     anthropic_messages = [
-        AnthropicMessagesUserMessageParam(
-            role="user", content=[{"type": "text", "text": "Take a screenshot"}]
-        ),
+        AnthropicMessagesUserMessageParam(role="user", content=[{"type": "text", "text": "Take a screenshot"}]),
         AnthopicMessagesAssistantMessageParam(
             role="assistant",
             content=[
@@ -2339,9 +2319,7 @@ def test_translate_anthropic_messages_to_openai_mixed_content_with_image():
 
     # Check first image (base64)
     assert result[0]["content"][1]["type"] == "image_url"
-    assert result[0]["content"][1]["image_url"]["url"].startswith(
-        "data:image/png;base64,"
-    )
+    assert result[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
 
     # Check middle text
     assert result[0]["content"][2]["type"] == "text"
@@ -2349,9 +2327,7 @@ def test_translate_anthropic_messages_to_openai_mixed_content_with_image():
 
     # Check second image (URL)
     assert result[0]["content"][3]["type"] == "image_url"
-    assert (
-        result[0]["content"][3]["image_url"]["url"] == "https://example.com/image2.jpg"
-    )
+    assert result[0]["content"][3]["image_url"]["url"] == "https://example.com/image2.jpg"
 
     # Check final text
     assert result[0]["content"][4]["type"] == "text"
@@ -2397,10 +2373,7 @@ def test_translate_anthropic_messages_to_openai_tool_use_with_signature():
     assert tool_call["id"] == "call_386f67af31f9415781bc35071405"
     assert "function" in tool_call
     assert "provider_specific_fields" in tool_call["function"]
-    assert (
-        tool_call["function"]["provider_specific_fields"]["thought_signature"]
-        == test_signature
-    )
+    assert tool_call["function"]["provider_specific_fields"]["thought_signature"] == test_signature
 
 
 def test_translate_anthropic_messages_to_openai_tool_result_with_multiple_content_items():
@@ -2458,9 +2431,7 @@ def test_translate_anthropic_messages_to_openai_tool_result_with_multiple_conten
     result = adapter.translate_anthropic_messages_to_openai(messages=anthropic_messages)
 
     # Count how many tool messages have the same tool_call_id
-    tool_messages = [
-        msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"
-    ]
+    tool_messages = [msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"]
     tool_call_ids = [msg.get("tool_call_id") for msg in tool_messages]
 
     # The critical assertion: each tool_call_id should appear only ONCE
@@ -2476,12 +2447,8 @@ def test_translate_anthropic_messages_to_openai_tool_result_with_multiple_conten
     # The content should be a list with all items combined
     tool_message = tool_messages[0]
     assert tool_message["tool_call_id"] == "toolu_016hYHBkTf4JDF3p22UoYk5C"
-    assert isinstance(
-        tool_message["content"], list
-    ), "Multiple content items should be combined into a list"
-    assert (
-        len(tool_message["content"]) == 3
-    ), f"Expected 3 content items, got {len(tool_message['content'])}"
+    assert isinstance(tool_message["content"], list), "Multiple content items should be combined into a list"
+    assert len(tool_message["content"]) == 3, f"Expected 3 content items, got {len(tool_message['content'])}"
 
     # Verify content types
     assert tool_message["content"][0]["type"] == "text"
@@ -2530,17 +2497,14 @@ def test_translate_anthropic_messages_to_openai_tool_result_single_item_backward
     adapter = LiteLLMAnthropicMessagesAdapter()
     result = adapter.translate_anthropic_messages_to_openai(messages=anthropic_messages)
 
-    tool_messages = [
-        msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"
-    ]
+    tool_messages = [msg for msg in result if isinstance(msg, dict) and msg.get("role") == "tool"]
 
     assert len(tool_messages) == 1
     tool_message = tool_messages[0]
 
     # Single item should be a string for backward compatibility
     assert isinstance(tool_message["content"], str), (
-        f"Single content item should be a string for backward compatibility, "
-        f"got {type(tool_message['content'])}"
+        f"Single content item should be a string for backward compatibility, got {type(tool_message['content'])}"
     )
     assert tool_message["content"] == "72°F and sunny"
 
@@ -2644,15 +2608,12 @@ def test_streaming_chunk_with_text_and_empty_tool_calls_returns_text_delta():
 # ============================================================================
 
 # Model constant for cache control tests
-CACHE_CONTROL_BEDROCK_CONVERSE_MODEL = (
-    "bedrock/converse/global.anthropic.claude-opus-4-5-20251101-v1:0"
-)
+CACHE_CONTROL_BEDROCK_CONVERSE_MODEL = "bedrock/converse/global.anthropic.claude-opus-4-5-20251101-v1:0"
 CACHE_CONTROL_NON_ANTHROPIC_MODEL = "gpt-4"
 # Bedrock Application Inference Profile ARN: the string contains neither
 # "anthropic" nor "claude", so the model can only be recognized via its ARN shape
 CACHE_CONTROL_BEDROCK_ARN_MODEL = (
-    "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:"
-    "application-inference-profile/abcdef123456"
+    "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
 )
 
 
@@ -2668,9 +2629,7 @@ def test_should_add_cache_control_for_anthropic_model():
         "vertex_ai/claude-3-sonnet@20240229",
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert "cache_control" in target
         assert target["cache_control"] == cache_control
 
@@ -2685,9 +2644,7 @@ def test_should_not_add_cache_control_for_non_anthropic_model():
         "openai/gpt-4-turbo",
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert "cache_control" not in target
 
 
@@ -2702,9 +2659,7 @@ def test_should_add_cache_control_for_gemini_model():
         "vertex_ai/gemini-2.5-pro",
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert target.get("cache_control") == cache_control
 
 
@@ -2747,9 +2702,7 @@ def test_cache_control_reaches_bedrock_nova_from_system_and_messages(model):
             "model": model,
             "max_tokens": 16,
             "system": [{"type": "text", "text": "notes", "cache_control": cache_control}],
-            "messages": [
-                {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]}
-            ],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": cache_control}]}],
         }
     )[0]
 
@@ -2770,9 +2723,7 @@ def test_should_not_add_cache_control_when_none():
         {},
     ]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            source, target, CACHE_CONTROL_BEDROCK_CONVERSE_MODEL
-        )
+        adapter._add_cache_control_if_applicable(source, target, CACHE_CONTROL_BEDROCK_CONVERSE_MODEL)
         assert "cache_control" not in target
 
 
@@ -2783,9 +2734,7 @@ def test_should_not_add_cache_control_when_model_none():
 
     for model in [None, ""]:
         target = {}
-        adapter._add_cache_control_if_applicable(
-            {"cache_control": cache_control}, target, model
-        )
+        adapter._add_cache_control_if_applicable({"cache_control": cache_control}, target, model)
         assert "cache_control" not in target
 
 
@@ -2891,12 +2840,7 @@ def test_cache_control_fix_does_not_broaden_claude_detection():
     make is_anthropic_claude_model treat ARN profiles as Claude, which would route
     thinking params through unmodified and break non-Claude Bedrock profiles.
     """
-    assert (
-        LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(
-            CACHE_CONTROL_BEDROCK_ARN_MODEL
-        )
-        is False
-    )
+    assert LiteLLMAnthropicMessagesAdapter.is_anthropic_claude_model(CACHE_CONTROL_BEDROCK_ARN_MODEL) is False
 
 
 def test_thinking_preserved_for_bedrock_arn_inference_profile():
@@ -2935,7 +2879,6 @@ def test_thinking_still_translated_to_reasoning_effort_for_non_claude_model():
 
     assert "thinking" not in new_kwargs
     assert new_kwargs["reasoning_effort"] == "low"
-
 
 
 @pytest.mark.parametrize(
@@ -3039,9 +2982,10 @@ def test_only_the_request_path_warns_when_drop_params_swaps_the_output_effort_fo
         )
 
     assert new_kwargs["reasoning_effort"] == "medium"
-    assert any(
-        "Dropping output_config.effort" in record.getMessage() for record in caplog.records
-    ) is report_reasoning_drops
+    assert (
+        any("Dropping output_config.effort" in record.getMessage() for record in caplog.records)
+        is report_reasoning_drops
+    )
 
 
 def test_unknown_output_effort_beside_disabled_thinking_sends_none_without_a_drop_warning(
@@ -3603,7 +3547,12 @@ def _effort_sent_to_a_model_accepting(
     monkeypatch.setitem(
         litellm.model_cost,
         model,
-        {"litellm_provider": "openai", "mode": "chat", "supports_reasoning": True, "reasoning_effort_levels": [*levels]},
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "reasoning_effort_levels": [*levels],
+        },
     )
     translated: Final = AnthropicAdapter().translate_completion_input_params(
         {
@@ -3703,9 +3652,7 @@ def test_translate_streaming_openai_chunk_to_anthropic_reasoning_content_without
     (
         type_of_content,
         content_block_delta,
-    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(
-        choices=choices
-    )
+    ) = LiteLLMAnthropicMessagesAdapter()._translate_streaming_openai_chunk_to_anthropic(choices=choices)
 
     assert type_of_content == "thinking_delta"
     assert content_block_delta["type"] == "thinking_delta"
@@ -3737,9 +3684,7 @@ def test_translate_openai_response_to_anthropic_with_reasoning_content_only():
     )
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    anthropic_response = adapter.translate_openai_response_to_anthropic(
-        response=openai_response
-    )
+    anthropic_response = adapter.translate_openai_response_to_anthropic(response=openai_response)
 
     anthropic_content = anthropic_response.get("content")
     assert anthropic_content is not None
@@ -3752,9 +3697,7 @@ def test_translate_openai_response_to_anthropic_with_reasoning_content_only():
 
     # Second block should be text
     assert anthropic_content[1]["type"] == "text"
-    assert (
-        anthropic_content[1]["text"] == 'There are **3** "r"s in the word strawberry.'
-    )
+    assert anthropic_content[1]["text"] == 'There are **3** "r"s in the word strawberry.'
 
     assert anthropic_response.get("stop_reason") == "end_turn"
 
@@ -3806,9 +3749,7 @@ def test_truncate_tool_name_deterministic():
 def test_truncate_tool_name_avoids_collisions():
     """Similar long names should produce different truncated names."""
     name1 = "process_user_data_with_validation_and_error_handling_for_production_environment"
-    name2 = (
-        "process_user_data_with_validation_and_error_handling_for_staging_environment"
-    )
+    name2 = "process_user_data_with_validation_and_error_handling_for_staging_environment"
 
     result1 = truncate_tool_name(name1)
     result2 = truncate_tool_name(name2)
@@ -3828,9 +3769,7 @@ def test_create_tool_name_mapping_no_long_names():
 
 def test_create_tool_name_mapping_with_long_names():
     """Mapping should contain entries for truncated names."""
-    long_name = (
-        "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
-    )
+    long_name = "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
     tools = [
         {"name": "short_name"},
         {"name": long_name},
@@ -3855,9 +3794,7 @@ def test_translate_anthropic_tools_with_long_names():
     ]
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(
-        tools=tools, model="gpt-4"
-    )
+    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(tools=tools, model="gpt-4")
 
     assert len(result) == 1
     # The tool name should be truncated
@@ -3879,9 +3816,7 @@ def test_translate_anthropic_tools_mixed_names():
     ]
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(
-        tools=tools, model="gpt-4"
-    )
+    result, tool_name_mapping = adapter.translate_anthropic_tools_to_openai(tools=tools, model="gpt-4")
 
     assert len(result) == 2
     # Short name unchanged
@@ -3895,9 +3830,7 @@ def test_translate_anthropic_tools_mixed_names():
 
 def test_translate_openai_response_restores_tool_names():
     """Tool names in responses should be restored to original."""
-    original_name = (
-        "a_very_long_tool_name_that_needs_truncation_for_openai_api_compatibility"
-    )
+    original_name = "a_very_long_tool_name_that_needs_truncation_for_openai_api_compatibility"
     truncated_name = truncate_tool_name(original_name)
     tool_name_mapping = {truncated_name: original_name}
 
@@ -3929,9 +3862,7 @@ def test_translate_openai_response_restores_tool_names():
     )
 
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, tool_name_mapping=tool_name_mapping
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, tool_name_mapping=tool_name_mapping)
 
     # Find the tool_use block in the response
     tool_use_blocks = [c for c in result["content"] if c.get("type") == "tool_use"]
@@ -4351,9 +4282,7 @@ def test_translate_streaming_openai_response_to_anthropic_cache_tokens_with_appl
     assert message_delta["usage"]["output_tokens"] == 50
     assert message_delta["usage"]["cache_read_input_tokens"] == 30
     assert message_delta["usage"]["cache_creation_input_tokens"] == 20
-    assert message_delta["context_management"]["applied_edits"][0]["type"] == (
-        "compact_20260112"
-    )
+    assert message_delta["context_management"]["applied_edits"][0]["type"] == ("compact_20260112")
 
 
 # =====================================================================
@@ -4402,9 +4331,7 @@ def test_translate_anthropic_client_web_search_preserves_schema_and_choice(schem
     translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
 
     assert "web_search_options" not in translated
-    assert translated["tools"] == [
-        {"type": "function", "function": {"name": "web_search", "parameters": schema}}
-    ]
+    assert translated["tools"] == [{"type": "function", "function": {"name": "web_search", "parameters": schema}}]
     assert translated["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
 
 
@@ -4549,15 +4476,8 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
         assert schema["required"] == ["user"]
         assert schema["properties"]["user"]["additionalProperties"] is False
         assert schema["properties"]["user"]["required"] == ["name", "address"]
-        assert (
-            schema["properties"]["user"]["properties"]["address"][
-                "additionalProperties"
-            ]
-            is False
-        )
-        assert schema["properties"]["user"]["properties"]["address"]["required"] == [
-            "city"
-        ]
+        assert schema["properties"]["user"]["properties"]["address"]["additionalProperties"] is False
+        assert schema["properties"]["user"]["properties"]["address"]["required"] == ["city"]
 
     def test_array_items_object_adds_additional_properties_false(self):
         output_format = {
@@ -4632,19 +4552,9 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
         assert sorted(schema["required"]) == ["age", "email", "name"]
 
     def test_invalid_output_format_returns_none(self):
-        assert (
-            self.adapter.translate_anthropic_output_format_to_openai("invalid") is None
-        )
-        assert (
-            self.adapter.translate_anthropic_output_format_to_openai({"type": "text"})
-            is None
-        )
-        assert (
-            self.adapter.translate_anthropic_output_format_to_openai(
-                {"type": "json_schema"}
-            )
-            is None
-        )
+        assert self.adapter.translate_anthropic_output_format_to_openai("invalid") is None
+        assert self.adapter.translate_anthropic_output_format_to_openai({"type": "text"}) is None
+        assert self.adapter.translate_anthropic_output_format_to_openai({"type": "json_schema"}) is None
 
 
 class TestAnthropicStreamWrapperToolArgs:
@@ -4848,9 +4758,7 @@ def test_translate_openai_response_to_anthropic_with_polyfill_compaction_block()
     )
     response = _make_simple_openai_response(text="Hello after compaction.")
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, polyfill_result=polyfill
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, polyfill_result=polyfill)
 
     content = result.get("content")
     assert content is not None
@@ -4882,9 +4790,7 @@ def test_translate_openai_response_to_anthropic_with_polyfill_iterations_usage()
     )
     response = _make_simple_openai_response(prompt_tokens=100, completion_tokens=30)
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, polyfill_result=polyfill
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, polyfill_result=polyfill)
 
     usage = result.get("usage")
     assert usage is not None
@@ -4939,13 +4845,9 @@ def test_translate_openai_response_to_anthropic_with_polyfill_both_compaction_an
             {"type": "compaction", "input_tokens": 300, "output_tokens": 75},
         ],
     )
-    response = _make_simple_openai_response(
-        text="After compaction.", prompt_tokens=120, completion_tokens=40
-    )
+    response = _make_simple_openai_response(text="After compaction.", prompt_tokens=120, completion_tokens=40)
     adapter = LiteLLMAnthropicMessagesAdapter()
-    result = adapter.translate_openai_response_to_anthropic(
-        response=response, polyfill_result=polyfill
-    )
+    result = adapter.translate_openai_response_to_anthropic(response=response, polyfill_result=polyfill)
 
     # compaction block must come first
     content = result.get("content")
@@ -5062,7 +4964,9 @@ def test_translate_anthropic_tools_to_openai_omits_unset_strict():
     assert function["parameters"]["required"] == ["query"]
 
 
-TOOL_RESULT_IMAGE_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+TOOL_RESULT_IMAGE_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
 TOOL_RESULT_IMAGE_URL = "https://example.com/screenshot.png"
 
 
@@ -5070,8 +4974,7 @@ def _anthropic_tool_use_turn(*tool_use_ids):
     return AnthopicMessagesAssistantMessageParam(
         role="assistant",
         content=[
-            {"type": "tool_use", "id": tid, "name": "read_file", "input": {"path": "img.png"}}
-            for tid in tool_use_ids
+            {"type": "tool_use", "id": tid, "name": "read_file", "input": {"path": "img.png"}} for tid in tool_use_ids
         ],
     )
 
@@ -5191,9 +5094,7 @@ def test_tool_result_parallel_tool_calls_keep_tool_message_adjacency():
     result = _run_chat_completions_pipeline(
         [
             _anthropic_tool_use_turn("toolu_01", "toolu_02"),
-            _anthropic_tool_result_turn(
-                {"toolu_01": [_base64_image_block()], "toolu_02": [_url_image_block()]}
-            ),
+            _anthropic_tool_result_turn({"toolu_01": [_base64_image_block()], "toolu_02": [_url_image_block()]}),
         ]
     )
 
@@ -5384,10 +5285,7 @@ def test_tool_result_text_and_document_reach_bedrock_converse_tool_result():
     )
 
     tool_results = [
-        block["toolResult"]
-        for message in converse_messages
-        for block in message["content"]
-        if "toolResult" in block
+        block["toolResult"] for message in converse_messages for block in message["content"] if "toolResult" in block
     ]
     assert len(tool_results) == 1
     documents = [part["document"] for part in tool_results[0]["content"] if "document" in part]
@@ -5446,7 +5344,9 @@ def test_translate_anthropic_to_openai_without_prompt_cache_breakpoint_adds_noth
 def test_translate_anthropic_messages_to_openai_carries_midturn_system_prompt_cache_breakpoint():
     explicit = {"mode": "explicit"}
     result = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
-        messages=[{"role": "system", "content": [{"type": "text", "text": "fix", "prompt_cache_breakpoint": explicit}]}],
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": "fix", "prompt_cache_breakpoint": explicit}]}
+        ],
         model="gpt-5.6",
     )
     assert result == [
@@ -6315,9 +6215,7 @@ def test_chat_bridge_sync_strips_a_missing_or_blank_user_text_without_drop_param
 
 
 _GEMINI_MODEL: Final = "gemini/gemini-3.8-flash"
-_GEMINI_URL: Final = (
-    r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
-)
+_GEMINI_URL: Final = r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
 _EMPTY_USER_MESSAGES: Final = (
     pytest.param({"role": "user", "content": ""}, id="empty_string"),
     pytest.param({"role": "user", "content": []}, id="empty_list"),
@@ -6446,7 +6344,11 @@ async def test_an_adapter_completion_request_ending_in_an_empty_user_message_rea
         {
             "model": _GEMINI_MODEL,
             "max_tokens": 64,
-            "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}, empty_user_message],
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                empty_user_message,
+            ],
         }
     )
     assert translated is not None
@@ -6587,9 +6489,7 @@ async def test_async_messages_retry_once_without_reasoning_the_backend_cannot_de
         "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
         "provider=azure model=gpt-5.6 status=400 code=invalid_encrypted_content",
     )
-    assert all(
-        "gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings
-    )
+    assert all("gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings)
 
 
 @pytest.mark.usefixtures("_chat_bridge_httpx")
@@ -6897,9 +6797,15 @@ _UNLISTED_MODEL: Final = "openai/house-thinker"
         pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "responses"}, "responses", id="pinned_to_responses"),
         pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
         pytest.param(
-            _CHAT_ONLY_MODEL, "https://api.openai.com/v1", {"mode": "chat"}, "responses", id="openai_hosted_pinned_to_chat"
+            _CHAT_ONLY_MODEL,
+            "https://api.openai.com/v1",
+            {"mode": "chat"},
+            "responses",
+            id="openai_hosted_pinned_to_chat",
         ),
-        pytest.param(_UNLISTED_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="unlisted_name_pinned_to_chat"),
+        pytest.param(
+            _UNLISTED_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="unlisted_name_pinned_to_chat"
+        ),
         pytest.param(
             _UNLISTED_MODEL,
             _CHAT_ONLY_HOST,
@@ -6908,7 +6814,11 @@ _UNLISTED_MODEL: Final = "openai/house-thinker"
             id="unlisted_name_with_another_providers_base_model_pinned_to_chat",
         ),
         pytest.param(
-            "openai/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_behind_gateway_pinned_to_chat"
+            "openai/gpt-5.5",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_behind_gateway_pinned_to_chat",
         ),
         pytest.param(
             _CHAT_ONLY_MODEL,
@@ -6918,7 +6828,11 @@ _UNLISTED_MODEL: Final = "openai/house-thinker"
             id="openai_base_model_behind_gateway_pinned_to_chat",
         ),
         pytest.param(
-            "openai/GPT-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_in_other_case_behind_gateway"
+            "openai/GPT-5.5",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_in_other_case_behind_gateway",
         ),
         pytest.param(
             "openai/ft:o4-mini-2025-04-16:acme::abc123",
@@ -6938,7 +6852,11 @@ _UNLISTED_MODEL: Final = "openai/house-thinker"
             "openai/azure/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_azures_name"
         ),
         pytest.param(
-            "openai/openai.gpt-6-sol", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_bedrocks_name"
+            "openai/openai.gpt-6-sol",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_under_bedrocks_name",
         ),
         pytest.param(
             "openai/openrouter/openai/gpt-6.2-astra",
@@ -6962,9 +6880,7 @@ async def test_openai_thinking_follows_the_mode_its_deployment_pins(
         "chat/completions": respx_mock.post(f"{api_base}/chat/completions").mock(
             return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY)
         ),
-        "responses": respx_mock.post(f"{api_base}/responses").mock(
-            return_value=httpx.Response(200, json=_RETRY_REPLY)
-        ),
+        "responses": respx_mock.post(f"{api_base}/responses").mock(return_value=httpx.Response(200, json=_RETRY_REPLY)),
     }
 
     await litellm.anthropic.messages.acreate(
@@ -7212,6 +7128,200 @@ def test_chat_route_passthrough_keeps_defer_loading_on_the_deferred_tool():
     }
     assert not any("defer_loading" in tool["function"]["parameters"] for tool in tools)
 
+
+def _chat_adapter_logging_obj(model: str, messages: list[dict[str, object]]) -> object:
+    import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    return LiteLLMLoggingObj(
+        model=model,
+        messages=messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="call-chat-recovered-test",
+        function_id="fn-chat-recovered-test",
+        log_raw_request_response=True,
+    )
+
+
+def _chat_adapter_standard_payload(logging_obj: object) -> Mapping[str, object]:
+    import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=getattr(logging_obj, "model_call_details"),
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=datetime.datetime(2026, 1, 1),
+        end_time=datetime.datetime(2026, 1, 1),
+        logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+        status="success",
+    )
+    assert payload is not None
+    return payload
+
+
+def _chat_adapter_recovered_header(logging_obj: object) -> str | None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-chat-recovered-test",
+        model_id="model-chat-recovered-test",
+        version="1.0.0",
+        litellm_logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+    )
+    return headers.get("x-litellm-recovered-provider-errors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_chat_adapter_reports_recovered_rejected_reasoning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post(url__regex=_RETRY_URL).mock(
+        side_effect=[_RETRY_REJECTION, httpx.Response(200, json=_RETRY_REPLY)]
+    )
+    history: Final = _history_with_foreign_reasoning()
+    logging_obj: Final = _chat_adapter_logging_obj("azure/gpt-5.6", history)
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                model="azure/gpt-5.6",
+                api_base=_RETRY_API_BASE,
+                api_key="<API_KEY>",
+                api_version="2025-04-01-preview",
+                max_tokens=64,
+                tools=_RETRY_TOOLS,
+                messages=history,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                model="azure/gpt-5.6",
+                api_base=_RETRY_API_BASE,
+                api_key="<API_KEY>",
+                api_version="2025-04-01-preview",
+                max_tokens=64,
+                tools=_RETRY_TOOLS,
+                messages=history,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in route.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "rejected_encrypted_reasoning_strip"),
+    ]
+    assert _chat_adapter_standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _chat_adapter_recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=rejected_encrypted_reasoning_strip" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_chat_adapter_reports_recovered_tool_use_id_rename_with_warning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    bad_tool_id_messages: Final[list[dict[str, object]]] = [
+        {"role": "user", "content": "Run the check."},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "call.bad:1", "name": "check", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call.bad:1", "content": "ok"}],
+        },
+    ]
+    bad_tool_id_rejection: Final = {
+        "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
+        }
+    }
+    chat_success: Final = {
+        "id": "chatcmpl-tool-rename-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "All good."},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+    }
+    route: Final = respx_mock.post("https://api.groq.com/openai/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json=bad_tool_id_rejection),
+            httpx.Response(200, json=chat_success),
+        ]
+    )
+    logging_obj: Final = _chat_adapter_logging_obj("groq/llama-3.3-70b-versatile", bad_tool_id_messages)
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                model="groq/llama-3.3-70b-versatile",
+                api_key="<API_KEY>",
+                max_tokens=64,
+                tools=[{"name": "check", "input_schema": {"type": "object", "properties": {}}}],
+                messages=bad_tool_id_messages,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                model="groq/llama-3.3-70b-versatile",
+                api_key="<API_KEY>",
+                max_tokens=64,
+                tools=[{"name": "check", "input_schema": {"type": "object", "properties": {}}}],
+                messages=bad_tool_id_messages,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in route.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "tool_use_id_rename"),
+    ]
+    assert _chat_adapter_standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["additional_args"]["complete_input_dict"] == first_wire
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _chat_adapter_recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=tool_use_id_rename" in msg and "attempt=1" in msg for msg in warning_messages
+    )
 
 
 _CONVERSE_EFFORT_MODEL: Final = "us.anthropic.claude-opus-4-7"

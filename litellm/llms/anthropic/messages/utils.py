@@ -1,7 +1,9 @@
 import copy
 import json
 import os
+import pickle
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, starmap
@@ -12,18 +14,24 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import redact_string
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.exceptions import MissingMessageRoleError
+from litellm.exceptions import BadRequestError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
-from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelInfo, StandardCallbackDynamicParams
+from litellm.types.utils import (
+    TRUSTED_CALLBACK_VARS_FIELD,
+    ModelInfo,
+    StandardCallbackDynamicParams,
+    StandardLoggingRecoveredProviderError,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -407,6 +415,139 @@ def litellm_logging_obj_from_kwargs(kwargs: Mapping[str, object]) -> "LiteLLMLog
 
     candidate: Final = kwargs.get("litellm_logging_obj")
     return candidate if isinstance(candidate, Logging) else None
+
+
+_RECOVERED_REQUEST_BODY_FIELDS: Final = frozenset(
+    {
+        "model",
+        "messages",
+        "input",
+        "instructions",
+        "system",
+        "max_tokens",
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stream",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "reasoning_effort",
+        "reasoning_summary",
+        "thinking",
+        "include",
+        "metadata",
+        "store",
+        "stop",
+        "stop_sequences",
+        "text",
+        "output_format",
+        "output_config",
+        "context_management",
+        "extra_body",
+        "service_tier",
+        "prompt_cache_key",
+        "truncation",
+        "conversation",
+        "parallel_tool_calls",
+        "response_format",
+    }
+)
+
+
+def _recovered_error_fields(error: BadRequestError) -> tuple[int, str | None, str]:
+    raw_status: Final[object] = getattr(error, "status_code", 400)
+    status_code: Final[int] = raw_status if isinstance(raw_status, int) else 400
+    body: Final = as_str_mapping(getattr(error, "body", None))
+    nested: Final = as_str_mapping(body.get("error")) if body is not None else None
+    raw_type: Final[object] = (
+        nested.get("type")
+        if nested is not None
+        else (body.get("type") if body is not None else getattr(error, "type", None))
+    )
+    error_type: Final[str | None] = raw_type if isinstance(raw_type, str) and raw_type and raw_type != "error" else None
+    nested_message: Final[object] = nested.get("message") if nested is not None else None
+    body_message: Final[object] = body.get("message") if body is not None else None
+    raw_message: Final[str] = (
+        nested_message
+        if isinstance(nested_message, str) and nested_message
+        else (body_message if isinstance(body_message, str) and body_message else (error.message or str(error)))
+    )
+    return status_code, error_type, redact_string(raw_message)[:1000]
+
+
+_UNCOPYABLE_ERRORS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_CopyT = TypeVar("_CopyT")
+
+
+def _try_deepcopy(value: _CopyT) -> _CopyT:
+    try:
+        return copy.deepcopy(value)
+    except _UNCOPYABLE_ERRORS:
+        try:
+            return copy.copy(value)
+        except _UNCOPYABLE_ERRORS:
+            return value
+
+
+def _retried_request_body_snapshot(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: _try_deepcopy(value)
+        for key, value in request_kwargs.items()
+        if key in _RECOVERED_REQUEST_BODY_FIELDS and value is not None
+    }
+
+
+def preserving_original_request_for_replay(
+    logging_obj: "LiteLLMLoggingObject | None",
+) -> AbstractContextManager[None]:
+    if logging_obj is None:
+        return nullcontext()
+    return logging_obj.preserving_original_request_for_replay()
+
+
+def record_recovered_messages_adapter_error(
+    *,
+    logging_obj: "LiteLLMLoggingObject | None",
+    error: BadRequestError,
+    trigger: str,
+    model: str,
+    retried_request_kwargs: Mapping[str, object],
+) -> StandardLoggingRecoveredProviderError:
+    status_code, error_type, error_message = _recovered_error_fields(error)
+    existing: Final[tuple[StandardLoggingRecoveredProviderError, ...]] = (
+        tuple(logging_obj.recovered_provider_errors or ()) if logging_obj is not None else ()
+    )
+    attempt: Final = len(existing) + 1
+    litellm.verbose_logger.warning(
+        "Anthropic /v1/messages: retrying after a recoverable HTTP error "
+        "(status=%s, trigger=%s, model=%s, attempt=%s).",
+        status_code,
+        trigger,
+        model,
+        attempt,
+    )
+    entry: Final = StandardLoggingRecoveredProviderError(
+        attempt=attempt,
+        status_code=status_code,
+        trigger=trigger,
+        error_type=error_type,
+        error_message=error_message,
+    )
+    if logging_obj is not None:
+        logging_obj.record_recovered_provider_errors(
+            (*existing, entry),
+            retried_request_body=_retried_request_body_snapshot(retried_request_kwargs),
+        )
+    return entry
 
 
 def anthropic_sse_frame(event: Mapping[str, object]) -> bytes:

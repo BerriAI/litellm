@@ -338,6 +338,32 @@ def _requested_stream(response_api_optional_request_params: Mapping[str, object]
     return response_api_optional_request_params.get("stream", False)
 
 
+def _record_rejected_reasoning_recovery(
+    logging_obj: "LiteLLMLoggingObj | None",
+    error: BaseLLMException,
+    *,
+    model: str,
+) -> None:
+    existing: Final = tuple(logging_obj.recovered_provider_errors or ()) if logging_obj is not None else ()
+    attempt: Final = len(existing) + 1
+    verbose_logger.warning(
+        "Responses API: retrying after a recoverable HTTP error (status=%s, trigger=%s, model=%s, attempt=%s).",
+        error.status_code,
+        "rejected_encrypted_reasoning_strip",
+        model,
+        attempt,
+    )
+    if logging_obj is not None:
+        entry: Final = StandardLoggingRecoveredProviderError(
+            attempt=attempt,
+            status_code=error.status_code,
+            trigger="rejected_encrypted_reasoning_strip",
+            error_type=None,
+            error_message=redact_string(error.message)[:1000],
+        )
+        logging_obj.record_recovered_provider_errors((*existing, entry))
+
+
 def _input_without_rejected_reasoning(
     request_input: str | ResponseInputParam, error: BaseLLMException, custom_llm_provider: str, model: str
 ) -> ResponseInputParam | None:
@@ -3593,7 +3619,9 @@ class BaseLLMHTTPHandler:
             retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
             if retry_input is None:
                 raise
-            return send(input=retry_input)
+            _record_rejected_reasoning_recovery(logging_obj, error, model=model)
+            with logging_obj.preserving_original_request_for_replay():
+                return send(input=retry_input)
 
     def _sync_response_api_request(
         self,
@@ -3830,7 +3858,9 @@ class BaseLLMHTTPHandler:
             retry_input: Final = _input_without_rejected_reasoning(input, error, custom_llm_provider, model)
             if retry_input is None:
                 raise
-            return await send(input=retry_input)
+            _record_rejected_reasoning_recovery(logging_obj, error, model=model)
+            with logging_obj.preserving_original_request_for_replay():
+                return await send(input=retry_input)
 
     async def _async_response_api_request(
         self,

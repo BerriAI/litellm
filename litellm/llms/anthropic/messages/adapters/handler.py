@@ -66,8 +66,10 @@ from litellm.llms.anthropic.messages.utils import (
     is_unconfirmed_none,
     litellm_logging_obj_from_kwargs,
     local_model_name,
+    preserving_original_request_for_replay,
     proxy_sub_call_logging_kwargs,
     proxy_sub_call_trace_id,
+    record_recovered_messages_adapter_error,
     requested_reasoning_summary,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
@@ -212,15 +214,27 @@ def _is_resent_rejection(messages: _AnthropicMessages, sent_encrypted_reasoning:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MessagesReplay:
+    trigger: str
+    messages: _AnthropicMessages
+
+
 def _replayed_messages(
     messages: _AnthropicMessages,
     error: litellm.BadRequestError,
     completion_kwargs: _CompletionKwargs,
     sent_encrypted_reasoning: bool,
-) -> "_AnthropicMessages | None":
-    return _messages_without_rejected_reasoning(
+) -> _MessagesReplay | None:
+    without_reasoning: Final = _messages_without_rejected_reasoning(
         messages, error, completion_kwargs, sent_encrypted_reasoning
-    ) or _messages_with_renamed_tool_use_ids(messages, error)
+    )
+    if without_reasoning is not None:
+        return _MessagesReplay(trigger="rejected_encrypted_reasoning_strip", messages=without_reasoning)
+    renamed_tool_ids: Final = _messages_with_renamed_tool_use_ids(messages, error)
+    if renamed_tool_ids is not None:
+        return _MessagesReplay(trigger="tool_use_id_rename", messages=renamed_tool_ids)
+    return None
 
 
 async def _acompletion_without_rejected_reasoning(
@@ -233,11 +247,20 @@ async def _acompletion_without_rejected_reasoning(
         with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, await litellm.acompletion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
-        if replayed_messages is None:
+        replay: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
+        if replay is None:
             raise
-        replay_kwargs: Final = prepare_replay(replayed_messages)
-        return replay_kwargs, await litellm.acompletion(**replay_kwargs)
+        replay_kwargs: Final = prepare_replay(replay.messages)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=replay.trigger,
+            model=_completion_text(completion_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, await litellm.acompletion(**replay_kwargs)
 
 
 def _completion_without_rejected_reasoning(
@@ -250,11 +273,20 @@ def _completion_without_rejected_reasoning(
         with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, litellm.completion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
-        if replayed_messages is None:
+        replay: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
+        if replay is None:
             raise
-        replay_kwargs: Final = prepare_replay(replayed_messages)
-        return replay_kwargs, litellm.completion(**replay_kwargs)
+        replay_kwargs: Final = prepare_replay(replay.messages)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=replay.trigger,
+            model=_completion_text(completion_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, litellm.completion(**replay_kwargs)
 
 
 def _is_compaction_block(block: object) -> bool:

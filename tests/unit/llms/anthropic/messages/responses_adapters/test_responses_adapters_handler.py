@@ -1261,7 +1261,10 @@ def test_client_cache_control_reaches_gpt_5_6_as_a_prompt_cache_breakpoint_on_th
     [
         pytest.param(
             {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "text", "text": "now"}]},
-            [{"type": "input_text", "text": "look"}, {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}}],
+            [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_text", "text": "now", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "12h"}},
+            ],
             id="block-list",
         ),
         pytest.param(
@@ -2447,7 +2450,9 @@ async def test_messages_prefers_extra_body_reasoning_over_a_reasoning_effort_obj
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [MODE_REFUSING_MODEL, f"responses/{MODE_REFUSING_MODEL}"], ids=["bare", "responses-prefix"])
+@pytest.mark.parametrize(
+    "model", [MODE_REFUSING_MODEL, f"responses/{MODE_REFUSING_MODEL}"], ids=["bare", "responses-prefix"]
+)
 @pytest.mark.parametrize(
     "effort, expected_reasoning",
     [("minimal", {"summary": "detailed"}), ("xhigh", {"effort": "xhigh", "summary": "detailed"})],
@@ -3070,8 +3075,7 @@ async def _reply_types(served: object, *, stream: bool) -> list[object]:
     if not stream:
         return [cast(Mapping[str, object], served)["type"]]
     return [
-        json.loads(chunk.decode().split("data: ", 1)[1])["type"]
-        async for chunk in cast(AsyncIterator[bytes], served)
+        json.loads(chunk.decode().split("data: ", 1)[1])["type"] async for chunk in cast(AsyncIterator[bytes], served)
     ]
 
 
@@ -3355,3 +3359,207 @@ async def test_under_drop_params_a_turn_refused_for_its_summary_then_its_web_sea
         (False, True),
         (False, False),
     ]
+
+
+def _make_messages_logging_obj(model: str, messages: list[dict[str, object]]) -> object:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+
+    return LiteLLMLoggingObj(
+        model=model,
+        messages=messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="call-recovered-test",
+        function_id="fn-recovered-test",
+        log_raw_request_response=True,
+    )
+
+
+def _standard_payload(logging_obj: object) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=getattr(logging_obj, "model_call_details"),
+        init_response_obj={"id": "msg_1", "type": "message", "content": []},
+        start_time=datetime.datetime(2026, 1, 1),
+        end_time=datetime.datetime(2026, 1, 1),
+        logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+        status="success",
+    )
+    assert payload is not None
+    return payload
+
+
+def _recovered_header(logging_obj: object) -> str | None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-recovered-test",
+        model_id="model-recovered-test",
+        version="1.0.0",
+        litellm_logging_obj=logging_obj,  # pyright: ignore[reportArgumentType]
+    )
+    return headers.get("x-litellm-recovered-provider-errors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_responses_adapter_reports_recovered_refused_fields_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", list(MESSAGES))
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=SUMMARY_REFUSAL), httpx.Response(400, json=WEB_SEARCH_FILTERS_REFUSAL)),
+        False,
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                max_tokens=1024,
+                messages=MESSAGES,
+                model="openai/gpt-5.6-luna",
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "high"},
+                tools=[dict(FILTERED_WEB_SEARCH)],
+                drop_params=True,
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=1024,
+                messages=MESSAGES,
+                model="openai/gpt-5.6-luna",
+                thinking={"type": "adaptive", "display": "summarized"},
+                output_config={"effort": "high"},
+                tools=[dict(FILTERED_WEB_SEARCH)],
+                drop_params=True,
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, _, final_wire = (json.loads(call.request.content) for call in upstream.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "reasoning_summary_drop"),
+        (2, 400, "web_search_filters_drop"),
+    ]
+    assert _standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["optional_params"]["reasoning"] == first_wire["reasoning"]
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert _recovered_header(logging_obj) == "2"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=reasoning_summary_drop" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+    assert any(
+        "status=400" in msg and "trigger=web_search_filters_drop" in msg and "attempt=2" in msg
+        for msg in warning_messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_responses_adapter_reports_recovered_rejected_reasoning_and_preserves_original_request(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sync: bool,
+) -> None:
+    history: Final = _history(replayed_reasoning=True)
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", history)
+    upstream: Final = _upstream_after(
+        respx_mock,
+        monkeypatch,
+        (httpx.Response(400, json=REJECTED_REPLAYED_REASONING),),
+        False,
+    )
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        if sync:
+            litellm.anthropic.messages.create(
+                max_tokens=64,
+                messages=history,
+                model="openai/gpt-5.6-luna",
+                tools=[dict(BASH_TOOL)],
+                litellm_logging_obj=logging_obj,
+            )
+        else:
+            await litellm.anthropic.messages.acreate(
+                max_tokens=64,
+                messages=history,
+                model="openai/gpt-5.6-luna",
+                tools=[dict(BASH_TOOL)],
+                litellm_logging_obj=logging_obj,
+            )
+
+    first_wire, final_wire = (json.loads(call.request.content) for call in upstream.calls)
+    recorded: Final = getattr(logging_obj, "recovered_provider_errors", None)
+    assert recorded is not None
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recorded] == [
+        (1, 400, "rejected_encrypted_reasoning_strip"),
+    ]
+    assert _standard_payload(logging_obj)["recovered_provider_errors"] == recorded
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
+    assert model_call_details["retried_request_body"] == final_wire
+    assert model_call_details["retried_request_body"] != first_wire
+    assert model_call_details["api_key"] is None
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["additional_args"]["complete_input_dict"] == {}
+    assert _recovered_header(logging_obj) == "1"
+    warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert any(
+        "status=400" in msg and "trigger=rejected_encrypted_reasoning_strip" in msg and "attempt=1" in msg
+        for msg in warning_messages
+    )
+
+
+def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_message() -> None:
+    import threading
+    from pydantic import BaseModel, PrivateAttr
+    from litellm.llms.anthropic.messages.utils import _retried_request_body_snapshot
+
+    class _UncopyableMessage(BaseModel):
+        role: str = "user"
+        content: str = "hello"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable: Final = _UncopyableMessage()
+    snapshot: Final = _retried_request_body_snapshot({"model": "openai/gpt-5.6-luna", "messages": [uncopyable]})
+    assert snapshot["model"] == "openai/gpt-5.6-luna"
+    assert snapshot["messages"] == [uncopyable]
+
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", [{"role": "user", "content": "hi"}])
+    original_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable]}
+    retried_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable], "retried": True}
+    logging_obj.pre_call(
+        input=[uncopyable],
+        api_key="placeholder-key",
+        additional_args={"complete_input_dict": original_body, "headers": {"Authorization": "placeholder"}},
+    )
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.pre_call(
+            input=[uncopyable],
+            api_key="placeholder-key",
+            additional_args={"complete_input_dict": retried_body},
+        )
+        logging_obj.post_call(original_response="ok", additional_args={"complete_input_dict": retried_body})
+
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["retried_request_body"] == retried_body
+    assert model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["api_key"] is None
