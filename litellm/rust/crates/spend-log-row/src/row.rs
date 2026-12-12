@@ -265,6 +265,15 @@ fn duration_ms(start: &Timestamp, end: &Timestamp) -> Option<i64> {
     }
 }
 
+fn carries_cache_hit_suffix(id: &str) -> bool {
+    id.rsplit_once("_cache_hit").is_some_and(|(_, stamp)| {
+        !stamp.is_empty()
+            && stamp
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    })
+}
+
 /// `first or second` over optional text, where the empty string is falsy.
 fn first_non_empty(first: Option<&str>, second: impl FnOnce() -> Option<String>) -> Option<String> {
     match first {
@@ -689,14 +698,14 @@ pub(crate) fn build(
         ),
     );
 
-    let request_id = if input.cache_hit == Some(true) || input.served_from_cache {
-        let base = input.request_id.as_deref().unwrap_or("None");
-        Some(format!(
-            "{base}_cache_hit{}",
+    let request_id = match input.request_id.as_deref() {
+        Some(id) if carries_cache_hit_suffix(id) => input.request_id.clone(),
+        base if input.cache_hit == Some(true) || input.served_from_cache => Some(format!(
+            "{}_cache_hit{}",
+            base.unwrap_or("None"),
             litellm_python_compat::repr::float_repr(input.now)
-        ))
-    } else {
-        input.request_id.clone()
+        )),
+        _ => input.request_id.clone(),
     };
 
     let mcp_namespaced_tool_name = match clean.get("mcp_tool_call_metadata") {

@@ -11,6 +11,7 @@ Moved out of ``spend_tracking_utils`` unchanged. The helpers both builders share
 """
 
 import json
+import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import reduce
@@ -281,6 +282,7 @@ def _get_messages_for_spend_logs_payload(
     return "{}"
 
 
+_CACHE_HIT_SUFFIX: Final = re.compile(r"_cache_hit[0-9.]+$")
 _STATEFUL_REQUEST_KEYS: Final = frozenset({"previous_response_id", "conversation"})
 
 
@@ -1069,7 +1071,7 @@ def logging_payload(
         cache_key = litellm_params["preset_cache_key"]
     else:
         cache_key = litellm.cache.get_cache_key(**kwargs)
-    if cache_hit is True or response_served_from_cache:
+    if (cache_hit is True or response_served_from_cache) and not _CACHE_HIT_SUFFIX.search(str(id)):
         import time
 
         id = f"{id}_cache_hit{time.time()}"  # SpendLogs does not allow duplicate request_id
