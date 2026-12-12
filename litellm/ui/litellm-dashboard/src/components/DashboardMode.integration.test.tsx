@@ -30,6 +30,7 @@ import DashboardMode from "./DashboardMode";
 import { ControlPlaneModeSelector } from "./DashboardHeader";
 import AppSidebar from "@/app/(dashboard)/components/AppSidebar";
 import DashboardLayout from "@/app/(dashboard)/layout";
+import ConnectPage from "@/app/(dashboard)/connect/page";
 import { SidebarProvider } from "./ui/sidebar";
 import { controlPlaneSessionKey } from "@/lib/http/controlPlane";
 import ModelsAndEndpointsPage from "@/app/(dashboard)/models-and-endpoints/page";
@@ -401,6 +402,35 @@ describe("control plane dashboard mode", () => {
     expect(within(account).queryByText("Could not load your Lens preference.")).not.toBeInTheDocument();
     expect(fetcher.mock.calls.some(([url]) => url.includes("/lens/privacy/me"))).toBe(false);
   });
+  it.each([true, false])("keeps a My Connections bookmark when choosing a dataplane (read access %s)", async (canRead) => {
+    const scopes = ["dataplanes:read", "fleet:read", ...(canRead ? ["proxy:read"] : [])];
+    const fetcher = mockApi({ scopes, bindings: null });
+    const list = "/dataplanes/east/proxy/v1/mcp/server";
+    overrideResponse(fetcher, list, () => Response.json([{ server_id: "example", server_name: "Example MCP" }]));
+    const router = { ...testRouter, replace: vi.fn() };
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <AppRouterContext.Provider value={router}>
+          <PathnameContext.Provider value="/ui/connect/">
+            <SearchParamsContext.Provider value={new URLSearchParams()}>
+              <DashboardMode>
+                <DashboardLayout>
+                  <ConnectPage />
+                </DashboardLayout>
+              </DashboardMode>
+            </SearchParamsContext.Provider>
+          </PathnameContext.Provider>
+        </AppRouterContext.Provider>
+      </NuqsTestingAdapter>,
+    );
+    await submitLoginForm();
+    expect(await screen.findByText("Select a dataplane to open this page.")).toBeVisible();
+    fireEvent.change(screen.getByRole("combobox", { name: "Dashboard mode" }), { target: { value: "east" } });
+    expect(await screen.findByText(canRead ? "Example MCP" : "Requires proxy:read.")).toBeVisible();
+    expect(fetcher.mock.calls.some(([url]) => url.includes(list))).toBe(canRead);
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
   it("commits the dataplane query before leaving a Fleet page", async () => {
     mockApi({ scopes: ["dataplanes:read", "proxy:read", "fleet:read"], bindings: null });
     const urlUpdates: string[] = [];
