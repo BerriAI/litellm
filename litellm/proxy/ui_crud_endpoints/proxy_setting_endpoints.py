@@ -1948,15 +1948,26 @@ async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
     return None if parsed is None else parsed.get(name)
 
 
-async def new_chat_ui_enabled() -> bool:
-    """Whether the deployment opted into the new Chat, from config first and saved UI settings otherwise."""
-    from litellm.proxy.proxy_server import general_settings
+async def _ui_setting_value(name: str, *, from_primary: bool = False) -> object:
+    """A UI setting's value, from config first and saved UI settings otherwise."""
+    from litellm.proxy.proxy_server import general_settings, prisma_client
 
     settings: Final = cast(Mapping[str, object], general_settings)  # cast-ok: bare dict
-    configured: Final = settings.get("enable_new_chat_ui")
+    configured: Final = settings.get(name)
     if configured is not None:
-        return configured is True
-    return (await get_ui_settings_cached()).get("enable_new_chat_ui") is True
+        return configured
+    if not from_primary:
+        return (await get_ui_settings_cached()).get(name)
+    return None if prisma_client is None else await ui_setting_from_primary(prisma_client, name)
+
+
+async def new_chat_ui_enabled() -> bool:
+    return await _ui_setting_value("enable_new_chat_ui") is True
+
+
+async def blog_posts_disabled(*, from_primary: bool = False) -> bool:
+    value: Final = await _ui_setting_value("disable_blog_posts", from_primary=from_primary)
+    return UISettings.model_validate({"disable_blog_posts": False if value is None else value}).disable_blog_posts
 
 
 async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
@@ -1997,6 +2008,13 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
 
     return ui_settings
+
+
+def forget_cached_ui_settings() -> None:
+    """Drop this worker's in-memory copy only, so a shared Redis copy written by a save survives."""
+    from litellm.proxy.proxy_server import ui_settings_cache
+
+    ui_settings_cache.in_memory_cache.delete_cache(UI_SETTINGS_CACHE_KEY)
 
 
 _UI_SETTINGS_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
