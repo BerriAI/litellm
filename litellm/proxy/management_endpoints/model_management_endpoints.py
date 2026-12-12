@@ -1991,9 +1991,13 @@ async def compare_fleet_model(
         if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
             raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
         return ModelComparison(exists=False)
-    if request.desired is None:
-        return ModelComparison(exists=True)
     model: Final = _dump_model_row(row).deployment
+    ownership_matches: Final = (
+        request.ownership_marker is not None
+        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker
+    )
+    if request.desired is None:
+        return ModelComparison(exists=True, ownership_matches=ownership_matches)
     actual: Final = _decrypted_litellm_params(model.litellm_params, exclude_unset=True)
     info: Final = model.model_info
     team_id: Final = info.team_id
@@ -2002,8 +2006,7 @@ async def compare_fleet_model(
     )
     return ModelComparison(
         exists=True,
-        ownership_matches=request.ownership_marker is not None
-        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker,
+        ownership_matches=ownership_matches,
         name_differs=name_differs,
         team_id=team_id,
         team_model_info=(

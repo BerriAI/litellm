@@ -656,6 +656,61 @@ async def test_get_email_params_default_templates(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["soft", "max", "threshold"])
+@pytest.mark.parametrize(
+    ("scope", "alias", "token", "identity"),
+    [
+        (Litellm_EntityType.KEY, "ops <west>", "a" * 64, "<b>Key alias:</b> ops &lt;west&gt;"),
+        (Litellm_EntityType.KEY, None, "a" * 64, "<b>Key hash prefix:</b> " + "a" * 12),
+        (Litellm_EntityType.KEY, None, "invalid-token", ""),
+        (Litellm_EntityType.USER, "request-key", "a" * 64, ""),
+    ],
+)
+async def test_key_identity_in_budget_email(
+    base_email_logger: BaseEmailLogger,
+    mock_send_email: mock.AsyncMock,
+    delivery: str,
+    scope: Litellm_EntityType,
+    alias: str | None,
+    token: str,
+    identity: str,
+) -> None:
+    recipient: Final = "alerts@example.com"
+    recipients: Final = [recipient, "finance@example.com"] if delivery == "threshold" else [recipient]
+    event: Final = WebhookEvent(
+        event="soft_budget_crossed" if delivery == "soft" else "max_budget_alert",
+        event_message="Budget update",
+        event_group=scope,
+        user_email=None if delivery == "threshold" else recipient,
+        key_alias=alias,
+        token=token,
+        soft_budget=50,
+        max_budget=100,
+        spend=90,
+    )
+    if delivery == "soft":
+        await base_email_logger.send_soft_budget_alert_email(event)
+    elif delivery == "threshold":
+        await base_email_logger.send_max_budget_alert_email(event, threshold_pct=90, recipient_emails=recipients)
+    else:
+        await base_email_logger.send_max_budget_alert_email(event)
+
+    mock_send_email.assert_awaited_once()
+    assert mock_send_email.await_args is not None
+    sent: Final = mock_send_email.await_args.kwargs
+    assert sent["to_email"] == recipients
+    assert sent["subject"] == "LiteLLM: Budget update"
+    body: Final = sent["html_body"]
+    greeting: Final = "Hi there," if delivery == "threshold" else f"Hi {recipient},"
+    assert greeting in body
+    assert token not in body
+    assert ("<b>Key alias:" in body) == ("Key alias:" in identity)
+    assert ("<b>Key hash prefix:" in body) == ("Key hash prefix:" in identity)
+    if identity:
+        assert identity + " <br />" in body
+
+
+@pytest.mark.asyncio
 async def test_send_soft_budget_alert_email(
     base_email_logger, mock_send_email, mock_lookup_user_email
 ):
