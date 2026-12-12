@@ -563,6 +563,14 @@ def secret_manager_would_be_consulted(secret_name: str) -> bool:
     return secret_name.removeprefix("os.environ/") in key_management_settings.hosted_keys
 
 
+def secret_is_listed_in_hosted_keys(secret_name: str) -> bool:
+    """Whether `hosted_keys` names `secret_name` and a `get_secret` read for it would reach the hosted manager."""
+    key_management_settings: Final = _configured_key_management_settings()
+    if key_management_settings is None or key_management_settings.hosted_keys is None:
+        return False
+    return secret_manager_would_be_consulted(secret_name)
+
+
 def _should_read_secret_from_secret_manager() -> bool:
     """
     Returns True if the secret manager should be used to read the secret, False otherwise
