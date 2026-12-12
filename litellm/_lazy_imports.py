@@ -174,8 +174,8 @@ def _star_import_source(module_name: str, name: str) -> str | None:
     return next((source for source in LAZY_STAR_IMPORTS.get(module_name, ()) if name in lazy_names(source)), None)
 
 
-def resolve_lazy_attribute(module_name: str, name: str) -> object:
-    """Import, cache and return `name`, the way `module_name.__getattr__` would."""
+def _resolve_declared(module_name: str, name: str) -> object:
+    """The name `module_name` declares itself, or raises AttributeError for one it only star imports or lacks."""
     hosts: Final = (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
     for host in hosts:
         location = LAZY_ATTRIBUTES.get(host, {}).get(name)
@@ -187,14 +187,26 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
         if cached_module is not _NOT_LOADED:
             return cached_module
         return _cache(module_name, name, import_provider_module(module_path))
-    star_imported_from: Final = None if name.startswith("_") else _star_import_source(module_name, name)
-    if star_imported_from is not None:
-        return _cache(module_name, name, resolve_lazy_attribute(star_imported_from, name))
     factory: Final = _LITELLM_FACTORIES.get(name) if module_name == "litellm" else None
     if factory is None:
         raise AttributeError(f"module {module_name!r} has no attribute {name!r}")
     cached: Final = _cached("litellm", name)
     return cached if cached is not _NOT_LOADED else _cache("litellm", name, factory())
+
+
+def _is_declared(module_name: str, name: str) -> bool:
+    hosts: Final = (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
+    return name in LAZY_MODULES.get(module_name, {}) or any(name in LAZY_ATTRIBUTES.get(host, {}) for host in hosts)
+
+
+def resolve_lazy_attribute(module_name: str, name: str) -> object:
+    """Import, cache and return `name`, the way `module_name.__getattr__` would."""
+    if _is_declared(module_name, name) or name.startswith("_"):
+        return _resolve_declared(module_name, name)
+    star_imported_from: Final = _star_import_source(module_name, name)
+    if star_imported_from is None:
+        return _resolve_declared(module_name, name)
+    return _cache(module_name, name, _resolve_declared(star_imported_from, name))
 
 
 def lazy_names(module_name: str) -> frozenset[str]:

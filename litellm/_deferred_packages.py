@@ -17,6 +17,8 @@ from contextlib import suppress
 from functools import cached_property
 from importlib._bootstrap import (  # pyright: ignore[reportMissingModuleSource]  # the import system's module lock
     _DeadlockError,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # what a plain import raises
+    _get_module_lock,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # a plain import's lock
+    _lock_unlock_module,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # waits for an import
     _ModuleLockManager,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # a plain import's lock
 )
 from importlib.abc import Loader, MetaPathFinder
@@ -119,13 +121,26 @@ def _run_pending_init(module: ModuleType) -> None:
             _become_plain_module(module)
 
 
+def _half_loaded_by_another_thread(error: ImportError) -> bool:
+    """Whether `error` is the init reading a submodule that another thread had not finished importing.
+
+    The import system answers that lock cycle by handing the init the half-loaded submodule instead of raising
+    its deadlock error.
+    """
+    if not error.name or error.name not in sys.modules:
+        return False
+    owner: Final[object] = getattr(_get_module_lock(error.name), "owner", None)
+    return owner != threading.get_ident()
+
+
 def _run_init(module: ModuleType) -> None:
     """Runs the real `__init__` under the import system's lock for the package, as a plain import would.
 
     A thread importing a submodule then waits for the package first. Where this thread and another each hold a lock
     the other needs, the import system raises its deadlock error in one of them instead of hanging. Raised inside
     the init, that leaves the init pending and frees the package for the other thread, so the init is run again
-    once that thread has had time to take the package.
+    once that thread has had time to take the package. The same holds when the init is handed a submodule the other
+    thread has half loaded, and the init is then run again once that submodule is whole.
     Raised while waiting for the package, the other thread is running the init, so this one goes on without it.
     """
     for attempt in range(_INIT_ATTEMPTS):
@@ -137,6 +152,10 @@ def _run_init(module: ModuleType) -> None:
             if _pending_init(module) is None:
                 return
             time.sleep(_FIRST_RETRY_DELAY_SECONDS * 2**attempt)
+        except ImportError as error:
+            if _pending_init(module) is None or not _half_loaded_by_another_thread(error):
+                raise
+            _lock_unlock_module(error.name)
     _run_pending_init(module)
 
 
