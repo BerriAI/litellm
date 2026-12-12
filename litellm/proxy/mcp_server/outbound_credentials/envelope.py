@@ -15,7 +15,7 @@ upstream token grant serialized to JSON, encrypted with the repo's symmetric
 encryption helpers (``encrypt_value``/``decrypt_value`` from
 ``encrypt_decrypt_utils`` — the same family ``encrypt_value_helper`` applies to
 persisted DCR credentials), and base64url-encoded, so the inner token never appears
-in plaintext anywhere in the envelope. With general_settings.fips_mode on, the grant is
+in plaintext anywhere in the envelope. With fips_mode on, the grant is
 instead sealed with the FIPS provider's AES-256-GCM through ``encrypt_value_helper``
 and carries its ``v2:gcm:`` prefix.
 
@@ -549,7 +549,7 @@ def _decode_claims(
 
 
 def _encrypt_grant_blob(plaintext: str, encryption_key: SecretStr) -> str:
-    """XSalsa20-Poly1305 as base64url, or with general_settings.fips_mode on, the FIPS provider's AES-256-GCM as a
+    """XSalsa20-Poly1305 as base64url, or with fips_mode on, the FIPS provider's AES-256-GCM as a
     ``v2:gcm:`` string."""
     if fips_mode_active():
         return encrypt_value_helper(value=plaintext, new_encryption_key=encryption_key.get_secret_value())
@@ -558,7 +558,7 @@ def _encrypt_grant_blob(plaintext: str, encryption_key: SecretStr) -> str:
 
 
 def _decrypt_blob(blob: str, encryption_key: SecretStr) -> str | DecryptFailed:
-    """The plaintext of a blob from :func:`_encrypt_grant_blob`. With general_settings.fips_mode on, only ``v2:gcm:``
+    """The plaintext of a blob from :func:`_encrypt_grant_blob`. With fips_mode on, only ``v2:gcm:``
     blobs open."""
     if fips_mode_active():
         opened: Final = decrypt_if_encrypted_with(value=blob, signing_key=encryption_key.get_secret_value())
