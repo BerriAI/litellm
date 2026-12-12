@@ -17,16 +17,16 @@ from litellm.proxy.mcp_server.subscriptions import (
 )
 
 
-class GetSkillParams(RequestParams, frozen=True):
+class GetSkillParams(RequestParams):
     uri: str
 
 
-class SkillList(PaginatedResult, CacheableResult, frozen=True):
+class SkillList(PaginatedResult, CacheableResult):
     skills: list[dict[str, JsonValue]]
     result_type: Literal["complete"] = "complete"
 
 
-class SkillResult(CacheableResult, frozen=True):
+class SkillResult(CacheableResult):
     skill: dict[str, JsonValue]
     result_type: Literal["complete"] = "complete"
 
