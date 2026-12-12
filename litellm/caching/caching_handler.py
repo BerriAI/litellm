@@ -35,10 +35,13 @@ from litellm.caching.caching import (
     SerializedResponse,
     has_per_input_extra_body,
     kwargs_for_input,
+    prompt_is_filled_after_the_cache_lookup,
     response_cache_phase,
     serialized_response,
 )
 from litellm.constants import (
+    CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
+    CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
@@ -50,6 +53,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
 )
+from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
 from litellm.litellm_core_utils.thinking_text_layout import (
     THINKING_TEXT_LAYOUT_KEY,
     merged_replay_keeps_order,
@@ -386,8 +390,11 @@ def create_cache_write_task(write_factory: Callable[[], Awaitable[None]]) -> "as
 
 
 def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
-    """Read the caller-supplied ``cache_key`` off the request kwargs."""
-    return request_kwargs.get("cache_key", None)
+    """Read the caller-supplied ``cache_key`` off the request kwargs, inside the caller's exact-cache partition."""
+    caller_key: Final = request_kwargs.get("cache_key", None)
+    if caller_key is None or litellm.cache is None:
+        return caller_key
+    return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
 
 
 def _stream_replay_loses_order(cached_result: object, kwargs: Mapping[str, object]) -> bool:
@@ -428,11 +435,19 @@ def _with_bridged_model_prefix(result: object, logging_obj: object) -> object:
     return result if model_prefix is None else SerializedResponse(response=entry, model_prefix=model_prefix)
 
 
-def _without_stored_model_prefix(cached_result: object) -> object:
+_STORED_ENTRY_FIELDS: Final = frozenset((LITELLM_MODEL_PREFIX_HIDDEN_PARAM, CACHE_ENTRY_PROMPT_FOLLOWS_KEY))
+
+
+def _without_stored_entry_fields(cached_result: object) -> object:
     entry: Final = as_str_mapping(cached_result)
-    if entry is None or LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in entry:
+    if entry is None or _STORED_ENTRY_FIELDS.isdisjoint(entry):
         return cached_result
-    return {key: value for key, value in entry.items() if key != LITELLM_MODEL_PREFIX_HIDDEN_PARAM}
+    return {key: value for key, value in entry.items() if key not in _STORED_ENTRY_FIELDS}
+
+
+def _entry_prompt_follows_key(cached_result: object) -> bool:
+    entry: Final = as_str_mapping(cached_result)
+    return entry is not None and entry.get(CACHE_ENTRY_PROMPT_FOLLOWS_KEY) is True
 
 
 class _CachedEmbeddingRecord(LiteLLMBaseModel):
@@ -684,7 +699,7 @@ class LLMCachingHandler:
         cache_check_end_time: Final = time.perf_counter()
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
-        cached_result: Final = _without_stored_model_prefix(stored)
+        cached_result: Final = _without_stored_entry_fields(stored)
         verbose_logger.debug("Cache Hit!")
         end_time: Final = datetime.datetime.now()
         provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
@@ -701,6 +716,7 @@ class LLMCachingHandler:
             is_async=True,
             custom_llm_provider=custom_llm_provider,
             cache_duration_ms=(cache_check_end_time - cache_check_start_time) * 1000,
+            entry_prompt_follows_key=_entry_prompt_follows_key(stored),
         )
         return CacheRead(
             kwargs=read_kwargs,
@@ -786,7 +802,7 @@ class LLMCachingHandler:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
                     converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=_without_stored_model_prefix(cached_result)
+                        cached_result=_without_stored_entry_fields(cached_result)
                         if expanded_entry is None
                         else expanded_entry,
                         call_type=call_type,
@@ -819,6 +835,7 @@ class LLMCachingHandler:
                         cached_result=converted_result,
                         is_async=False,
                         custom_llm_provider=custom_llm_provider,
+                        entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
                     )
 
                     if not is_internal_call.get() and not _should_defer_streaming_cache_hit_callbacks(
@@ -1191,7 +1208,8 @@ class LLMCachingHandler:
                 start_time=start_time,
                 end_time=end_time,
                 cache_hit=cache_hit,
-            )
+            ),
+            on_discard=logging_obj.release_held_sync_success,
         )
 
         logging_obj.handle_sync_success_callbacks_for_async_calls(
@@ -1757,6 +1775,7 @@ class LLMCachingHandler:
         is_embedding: bool = False,
         custom_llm_provider: str | None = None,
         cache_duration_ms: float | None = None,
+        entry_prompt_follows_key: bool = False,
     ):
         """
         Helper function to update the LiteLLMLoggingObj environment variables.
@@ -1789,6 +1808,12 @@ class LLMCachingHandler:
         if litellm.cache is not None:
             litellm_params["preset_cache_key"] = (
                 self.preset_cache_key or litellm.cache.get_preset_cache_key_from_kwargs(**request_kwargs)
+            )
+            litellm_params[CACHE_HIT_MAY_KEEP_PROMPT_FIELDS] = (
+                entry_prompt_follows_key
+                and asks_for_prompt_derived_fields(request_kwargs)
+                and litellm.cache.derives_key_from_request(request_kwargs)
+                and not prompt_is_filled_after_the_cache_lookup(model, request_kwargs)
             )
         else:
             litellm_params["preset_cache_key"] = None

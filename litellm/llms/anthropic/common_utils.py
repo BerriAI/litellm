@@ -6,10 +6,10 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse
+from itertools import chain, filterfalse, takewhile
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -1377,13 +1377,18 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
+        deployment_capabilities: Container[str] = frozenset(),
     ) -> None:
         thinking: Final = optional_params.get("thinking")
         if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
             return
-        if not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+        if "thinking_always_on" not in deployment_capabilities and not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ):
             return
-        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+        if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
+            model, "supports_between_tools_thinking", custom_llm_provider
+        ):
             optional_params["thinking"] = AnthropicThinkingParam(type="between_tools")  # rebind-ok: in-place out-param
             return
         litellm.verbose_logger.warning(DROP_DISABLED_THINKING_WARNING, model)
@@ -2281,6 +2286,59 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     if "signature" in lower and ("invalid" in lower or "valid string" in lower):
         return True
     return "must contain thinking" in lower
+
+
+def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
+    return "must start with a thinking block" in error_text
+
+
+def _is_unsigned_thinking_block(block: object) -> bool:
+    match block:
+        case {"type": "thinking", "signature": str() as signature} if signature:
+            return False
+        case {"type": "thinking"}:
+            return True
+        case _:
+            return False
+
+
+def _is_tool_result(block: object) -> bool:
+    match block:
+        case {"type": "tool_result"}:
+            return True
+        case _:
+            return False
+
+
+def _continues_the_final_turn(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    if fields is None or fields.get("role") != "user":
+        return True
+    return any(map(_is_tool_result, as_object_list(fields.get("content")) or ()))
+
+
+def _is_assistant(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    return fields is not None and fields.get("role") == "assistant"
+
+
+def _opens_with_unsigned_thinking(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    return _is_unsigned_thinking_block(next(iter(content or ()), None))
+
+
+def _final_turn_opens_with_unsigned_thinking(messages: Sequence[object]) -> bool:
+    final_turn: Final = tuple(takewhile(_continues_the_final_turn, reversed(messages)))
+    return _opens_with_unsigned_thinking(next(filter(_is_assistant, reversed(final_turn)), None))
+
+
+def stripped_the_unsigned_thinking_that_opened_the_final_turn(
+    caller_messages: Sequence[object], sent_messages: object
+) -> bool:
+    return _final_turn_opens_with_unsigned_thinking(caller_messages) and not _final_turn_opens_with_unsigned_thinking(
+        as_object_list(sent_messages) or ()
+    )
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(

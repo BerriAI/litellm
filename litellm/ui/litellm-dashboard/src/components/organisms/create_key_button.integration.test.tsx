@@ -207,7 +207,7 @@ const SECTION_PAYLOAD_ADDITIONS: Record<keyof typeof SECTIONS, Record<string, un
   router: { router_settings: ROUTER_SETTINGS_DEFAULT },
   aliases: {},
   lifecycle: {},
-  advanced: { key: undefined, soft_budget: undefined, blocked: undefined },
+  advanced: { allowed_ips: undefined, key: undefined, soft_budget: undefined, blocked: undefined },
 };
 
 const ALL_OPEN_PAYLOAD = {
@@ -493,6 +493,19 @@ describe("CreateKey", () => {
 
       const serialised = JSON.parse(JSON.stringify(await createdPayload())) as Record<string, unknown>;
       expect(Object.keys(serialised).sort()).toStrictEqual([...wireKeys].sort());
+    });
+
+    it("sends the IP addresses and networks entered in Advanced Settings", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      fireEvent.change(await screen.findByLabelText("Allowed IPs"), {
+        target: { value: "192.0.2.0/24, 2001:db8::7" },
+      });
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ allowed_ips: ["192.0.2.0/24", "2001:db8::7"] });
     });
 
     it("moves a picked private skill under object_permission.skills and off the top level", async () => {

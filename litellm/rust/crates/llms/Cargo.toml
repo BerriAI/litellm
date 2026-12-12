@@ -25,6 +25,7 @@ litellm-secrets.workspace = true
 litellm-python-compat.workspace = true
 litellm-router-types.workspace = true
 litellm-model-catalog.workspace = true
+litellm-cost.workspace = true
 litellm-tracing.workspace = true
 tracing.workspace = true
 base64.workspace = true
@@ -49,7 +50,8 @@ uuid.workspace = true
 [dev-dependencies]
 litellm-auth-gcp = { workspace = true, features = ["test-support"] }
 litellm-http = { workspace = true, features = ["test-support"] }
-aws-smithy-eventstream = "=0.61.4"
+aws-smithy-eventstream = "=0.61.6"
 aws-smithy-types = "1.6.1"
+proptest.workspace = true
 rstest.workspace = true
 tokio.workspace = true

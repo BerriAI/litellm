@@ -27,6 +27,7 @@ from prisma import Prisma
 from prisma.types import HttpConfig
 from psycopg import sql
 from pydantic import TypeAdapter
+from pytest_mock import MockerFixture
 
 from litellm import constants
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -654,6 +655,93 @@ async def test_aggregated_response_matches_base_golden(
         )
         golden_path: Final = Path(__file__).with_name("fixtures") / fixture_name
         assert result.model_dump_json() + "\n" == golden_path.read_text()
+
+
+@pytest.mark.asyncio
+async def test_aggregated_pages_merge_to_the_full_range_including_entity_key_counts() -> None:
+    async with _daily_activity_database(include_team_exclusion_activity=True) as database:
+        repository: Final = _repository(database)
+        scope: Final = replace(
+            _scope(DailyActivityTable.TEAM, "team_id", "team-1"), entity_ids=None, end_date="2026-06-04"
+        )
+        whole: Final = await get_daily_activity_aggregated(
+            repository, scope, include_entity_breakdown=True, api_key_limit=1
+        )
+        newest: Final = await get_daily_activity_aggregated(
+            repository, scope, include_entity_breakdown=True, api_key_limit=1, page=1, page_size=2
+        )
+        oldest: Final = await get_daily_activity_aggregated(
+            repository, scope, include_entity_breakdown=True, api_key_limit=1, page=2, page_size=2
+        )
+        assert [day.date.isoformat() for day in newest.results] == ["2026-06-04"]
+        assert [day.date.isoformat() for day in oldest.results] == ["2026-06-01"]
+        assert (newest.metadata.page, newest.metadata.total_pages, newest.metadata.has_more) == (1, 2, True)
+        assert (oldest.metadata.page, oldest.metadata.total_pages, oldest.metadata.has_more) == (2, 2, False)
+        assert newest.results + oldest.results == whole.results
+        for page in (newest, oldest):
+            assert page.metadata.model_dump(exclude={"page", "total_pages", "has_more", "entity_total_api_keys"}) == (
+                whole.metadata.model_dump(exclude={"page", "total_pages", "has_more", "entity_total_api_keys"})
+            )
+        counts: Final = {
+            **(newest.metadata.entity_total_api_keys or {}),
+            **(oldest.metadata.entity_total_api_keys or {}),
+        }
+        assert counts == whole.metadata.entity_total_api_keys
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("timezone_offset_minutes", "end_date"), [(360, "2026-06-01"), (-360, "2026-06-02")])
+async def test_aggregated_pages_preserve_timezone_adjusted_days_guardrails_and_totals(
+    timezone_offset_minutes: int,
+    end_date: str,
+    mocker: MockerFixture,
+) -> None:
+    clock: Final = mocker.patch("litellm.repositories.daily_activity_sql.datetime", wraps=datetime)
+    clock.now.return_value = datetime(2026, 6, 2, 3, tzinfo=timezone.utc)
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyUserSpend" (id, user_id, date, api_key, spend, api_requests, updated_at)
+            VALUES ('timezone-page', 'user-1', '2026-06-02', 'key-a', 5, 1, now())"""
+        )
+        await database.execute_raw(
+            'CREATE TABLE "LiteLLM_DailyGuardrailUsageUnits" '
+            '(LIKE public."LiteLLM_DailyGuardrailUsageUnits" INCLUDING DEFAULTS)'
+        )
+        await database.execute_raw(
+            'CREATE TABLE "LiteLLM_GuardrailsTable" (LIKE public."LiteLLM_GuardrailsTable" INCLUDING DEFAULTS)'
+        )
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyGuardrailUsageUnits"
+            (guardrail_id, date, team_id, api_key, usage_unit, cost, updated_at)
+            VALUES ('demo', '2026-06-01', '', 'key-a', 'unit', 0.75, now()),
+                   ('demo', '2026-06-02', '', 'key-a', 'unit', 1.25, now())"""
+        )
+        repository: Final = _repository(database)
+        scope: Final = replace(
+            _scope(DailyActivityTable.USER, "user_id", "user-1"),
+            end_date=end_date,
+            timezone_offset_minutes=timezone_offset_minutes,
+            include_current_utc_day=True,
+        )
+        whole: Final = await get_daily_activity_aggregated(repository, scope, include_guardrail_breakdown=True)
+        guardrail_query: Final = mocker.spy(repository, "guardrail_spend")
+        newest: Final = await get_daily_activity_aggregated(
+            repository, scope, include_guardrail_breakdown=True, page=1, page_size=1
+        )
+        assert [(row.date, row.spend) for row in guardrail_query.spy_return] == [("2026-06-02", 1.25)]
+        oldest: Final = await get_daily_activity_aggregated(
+            repository, scope, include_guardrail_breakdown=True, page=2, page_size=1
+        )
+        assert [(row.date, row.spend) for row in guardrail_query.spy_return] == [("2026-06-01", 0.75)]
+
+        days: Final = newest.results + oldest.results
+        assert [day.date.isoformat() for day in days] == ["2026-06-02", "2026-06-01"]
+        assert [day.breakdown.guardrails["demo"].metrics.spend for day in days] == [1.25, 0.75]
+        assert days == whole.results
+        assert sum(day.metrics.spend for day in days) == pytest.approx(whole.metadata.total_spend)
+        assert newest.metadata.model_dump(exclude={"page", "total_pages", "has_more"}) == whole.metadata.model_dump(
+            exclude={"page", "total_pages", "has_more"}
+        )
 
 
 @pytest.mark.asyncio

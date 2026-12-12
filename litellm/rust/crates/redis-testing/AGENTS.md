@@ -9,5 +9,5 @@
 - `TcpProxy` forwards one port from the test process. `blackhole_open_connections` stops forwarding on the connections open now while keeping their sockets open, which a container outage cannot do to one socket. `RedisCluster::announce_ports` makes the nodes announce proxy ports so a cluster client reaches them only through proxies
 - `cli` / `cli_on_every_node` run `redis-cli -e` inside the container for setup such as ACL users, so tests don't need a second client. `-e` makes an error reply fail the call, and a test whose setup changes server state also asserts that state before relying on it
 - Not `redis-test`'s server helpers, which need local `redis-server` and `openssl` binaries
-- `RedisDeployment` runs either `Topology`, so a test can take `#[values(Topology::Standalone, Topology::Cluster)]`. `clients()` returns every client connection on every node from `CLIENT LIST`, leaving out the CLI's own
+- `RedisDeployment` runs either `Topology`, so a test can take `#[values(Topology::Standalone, Topology::Cluster)]`. `clients()` returns every client connection on every node from `CLIENT LIST`, leaving out the CLI's own, and `last_commands()` the last command each of them ran
 - Server fixtures only. This crate never depends on a Redis client crate, so the client crates can dev-depend on it without a cycle

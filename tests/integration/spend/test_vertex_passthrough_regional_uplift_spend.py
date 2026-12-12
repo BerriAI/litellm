@@ -57,6 +57,9 @@ _UNFINISHED_FRAME: Final = json.dumps(
     }
 )
 _CUSTOM_DEPLOYMENT: Final = "vertex-custom-priced"
+# Google ranks with this model when the request names none (checked 2026-12-10):
+# https://cloud.google.com/generative-ai-app-builder/docs/ranking
+_DEFAULT_RANKER: Final = "semantic-ranker-default@latest"
 _CUSTOM_INPUT_RATE: Final = 1e-06
 _CUSTOM_OUTPUT_RATE: Final = 2e-06
 
@@ -202,16 +205,27 @@ def test_custom_priced_vertex_passthrough_bills_the_deployment_price_even_when_t
     )
 
 
-@pytest.mark.parametrize(("record_count", "units"), ((100, 1), (101, 2)))
-def test_discovery_rank_spend_uses_submitted_records(rig: _Rig, record_count: int, units: int) -> None:
-    model: Final = "semantic-ranker-default-004"
+@pytest.mark.parametrize(
+    ("requested_model", "model", "record_count", "units"),
+    (
+        ({"model": "semantic-ranker-default-004"}, "semantic-ranker-default-004", 100, 1),
+        ({"model": "semantic-ranker-default-004"}, "semantic-ranker-default-004", 101, 2),
+        ({}, _DEFAULT_RANKER, 100, 1),
+        ({}, _DEFAULT_RANKER, 101, 2),
+        ({"model": None}, _DEFAULT_RANKER, 1, 1),
+        ({"model": ""}, _DEFAULT_RANKER, 1, 1),
+    ),
+)
+def test_discovery_rank_spend_uses_submitted_records_and_the_default_ranker_when_none_is_named(
+    rig: _Rig, requested_model: dict[str, str | None], model: str, record_count: int, units: int
+) -> None:
     config: Final = "projects/caller-project/locations/global/rankingConfigs/default_ranking_config"
     records: Final = [{"id": f"doc-{index}", "content": f"document {index}"} for index in range(record_count)]
     with rig.proxy.scenario() as scenario:
         user: Final = scenario.user()
         response: Final = rig.proxy.client.post(
             f"/vertex_ai/discovery/v1/{config}:rank",
-            json={"query": "document", "model": model, "records": records, "topN": 1},
+            json={"query": "document", **requested_model, "records": records, "topN": 1},
             headers=_headers(scenario.key(user_id=user)),
         )
         assert response.status_code == 200, response.text

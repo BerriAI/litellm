@@ -1,4 +1,6 @@
-use litellm_python_compat::lenient::{IsTrue, LaxBool, Lenient, StrBool, Truthy, ValidatedBoolOr};
+use litellm_python_compat::lenient::{
+    IsTrue, LaxBool, LaxInt, Lenient, StrBool, Truthy, ValidatedBoolOr,
+};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -155,4 +157,30 @@ fn lax_bool_matches_core_helpers() {
         })
         .collect();
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[serde_as]
+#[derive(Deserialize)]
+struct Index(#[serde_as(as = "LaxInt")] Option<i64>);
+
+/// Expected values from CPython: the value as is when it is an `int`, `int(text)` for text, and
+/// `None` where `int(text)` raises `ValueError`.
+#[rstest]
+#[case::an_integer(json!(-1), Some(-1))]
+#[case::signed_text(json!(" -1 "), Some(-1))]
+#[case::digits_grouped_as_python_allows(json!("1_0"), Some(10))]
+#[case::a_fraction_as_text(json!("1.5"), None)]
+#[case::a_word(json!("last"), None)]
+#[case::past_i64(json!("9223372036854775808"), None)]
+#[case::null(json!(null), None)]
+fn lax_int_reads_text_as_pythons_int(#[case] value: Value, #[case] expected: Option<i64>) {
+    assert_eq!(serde_json::from_value::<Index>(value).unwrap().0, expected);
+}
+
+#[rstest]
+#[case::a_fraction(json!(1.5))]
+#[case::a_bool(json!(true))]
+#[case::a_list(json!([1]))]
+fn lax_int_refuses_a_value_that_is_no_integer_or_text(#[case] value: Value) {
+    assert!(serde_json::from_value::<Index>(value).is_err());
 }
