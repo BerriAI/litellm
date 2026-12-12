@@ -2452,6 +2452,17 @@ def _logged_under_the_failed_call(payload: object, call_id: str | None) -> objec
     return {**logged, "id": call_id}
 
 
+def _failure_row_clear_of_the_success_row(failure_payload: object, success_payload: object) -> Mapping[str, object]:
+    failure: Final = _as_str_mapping(failure_payload)
+    success: Final = _as_str_mapping(success_payload)
+    failure_id: Final = failure.get("id")
+    if success.get("status") != "success" or not isinstance(failure_id, str) or failure_id != success.get("id"):
+        return _EMPTY_LIFT
+    return MappingProxyType(
+        {"standard_logging_object": {**failure, "id": f"{failure_id}{STREAM_FAILURE_REQUEST_ID_SUFFIX}"}}
+    )
+
+
 def _failure_fields_to_lift(
     request_data: Mapping[str, object],
     provider_billed: bool = False,
@@ -5345,6 +5356,11 @@ class ProxyLogging:
 
         failure_request: Final = ProxyLogging._failure_request(request_data, in_flight_logging_obj)
         failure_logging_obj: Final = failure_request.get("litellm_logging_obj")
+        success_logged_before_the_failure: Final = (
+            logging_obj.model_call_details.get("standard_logging_object")
+            if in_flight_logging_obj is None and isinstance(logging_obj, Logging)
+            else None
+        )
 
         # Auth and pass-through failure bodies are unstripped client input, and
         # the logging handler below flattens body keys into model_call_details,
@@ -5399,6 +5415,11 @@ class ProxyLogging:
             if in_flight_logging_obj is None
             else await _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
         )
+        failure_request.update(
+            _failure_row_clear_of_the_success_row(
+                failure_request.get("standard_logging_object"), success_logged_before_the_failure
+            )
+        )
 
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
@@ -5426,9 +5447,19 @@ class ProxyLogging:
             lifted_after_success: Final = await lift_failure_fields(
                 {**edited_request, "litellm_logging_obj": logged}, success_logged=True
             )
+            failure_row: Final = {
+                **edited_request,
+                **{key: value for key, value in lifted_after_success.items() if key not in settled},
+            }
             return await run_callbacks(
                 waiting,
-                {**edited_request, **{key: value for key, value in lifted_after_success.items() if key not in settled}},
+                {
+                    **failure_row,
+                    **_failure_row_clear_of_the_success_row(
+                        failure_row.get("standard_logging_object"),
+                        logged.model_call_details.get("standard_logging_object"),
+                    ),
+                },
                 logging_obj=logged,
             )
 

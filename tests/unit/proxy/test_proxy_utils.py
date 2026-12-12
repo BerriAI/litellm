@@ -6514,12 +6514,13 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
     hooks: tuple[CustomLogger, ...] = (),
     loggers: tuple[CustomLogger, ...] = (),
     request_kwargs: Mapping[str, object] = MappingProxyType({}),
+    failure: Callable[[], Exception] = _crash,
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
 
     payloads: Final = _LoggedPayloads()
-    monkeypatch.setattr(litellm, "callbacks", [_FailingAfterTheLastChunk(_crash, after=None), payloads, *hooks])
+    monkeypatch.setattr(litellm, "callbacks", [_FailingAfterTheLastChunk(failure, after=None), payloads, *hooks])
     logging_obj: Final = Logging(
         model=model,
         messages=[{"role": "user", "content": _BRIDGED_PROMPT}],
@@ -6557,7 +6558,7 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
             relayed: Final = proxy_logging.async_post_call_streaming_iterator_hook(
                 response=response, user_api_key_dict=user_api_key_dict, request_data=request_data
             )
-            with pytest.raises(RuntimeError, match="callback crashed after the last chunk") as raised:
+            with pytest.raises(type(failure())) as raised:
                 _ = await asyncio.wait_for(_read_all(relayed), timeout=10)
         if success_logged_first:
             await _eventually(lambda: bool(payloads.at_success))
@@ -6735,10 +6736,25 @@ class _SpendRowIds(CustomLogger):
         self.rust_writer = (*self.rust_writer, ("failure", None if row_id is None else row_id.id))
 
 
+_REFUSED_STREAMS_WHOSE_SUCCESS_LOG_STILL_RUNS: Final = (
+    "chat-without-a-post-call-guardrail",
+    "gemini-generate-content",
+    "interactions",
+)
+_STREAMS_A_CALLBACK_FAILS_AFTER: Final = (
+    *(pytest.param(*stream.values, _crash, id=f"crashed-{stream.id}") for stream in _STREAMS_A_CALLBACK_CRASHES_AFTER),
+    *(
+        pytest.param(*stream.values, _violation, id=f"refused-{stream.id}")
+        for stream in _STREAMS_A_CALLBACK_CRASHES_AFTER
+        if stream.id in _REFUSED_STREAMS_WHOSE_SUCCESS_LOG_STILL_RUNS
+    ),
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(_STREAM_ROUTE_FIELDS, _STREAMS_A_CALLBACK_CRASHES_AFTER)
+@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _STREAMS_A_CALLBACK_FAILS_AFTER)
 @pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
-async def test_a_stream_a_callback_crashes_after_keeps_its_failure_row_beside_its_success_row_in_both_writers(
+async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_success_row_in_both_writers(
     monkeypatch: pytest.MonkeyPatch,
     request_route: str,
     call_type: str,
@@ -6747,6 +6763,7 @@ async def test_a_stream_a_callback_crashes_after_keeps_its_failure_row_beside_it
     served: Callable[[Logging], AsyncIterator[object]],
     held: _SuccessLogHold,
     success_logged_first: bool,
+    failure: Callable[[], Exception],
 ) -> None:
     rows: Final = _SpendRowIds()
     _ = await _payloads_of_a_stream_a_callback_crashed_after(
@@ -6760,6 +6777,7 @@ async def test_a_stream_a_callback_crashes_after_keeps_its_failure_row_beside_it
         success_logged_first,
         hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
         loggers=(rows,),
+        failure=failure,
     )
     await _eventually(lambda: len(rows.python_writer) == 2 and len(rows.rust_writer) == 2)
 

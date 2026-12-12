@@ -704,7 +704,7 @@ async def test_a_streamed_background_create_gives_failure_hooks_the_cost_its_hel
         messages=[],
         stream=True,
         call_type="pass_through_endpoint",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="7c1e9a44-2b3d-4f60-8a5e-91d0c3b2f7a1",
         function_id="background-stream-held",
         dynamic_async_success_callbacks=[held],
@@ -723,9 +723,9 @@ async def test_a_streamed_background_create_gives_failure_hooks_the_cost_its_hel
             url_route=url_route,
             request_body=dict(BACKGROUND_STREAM_REQUEST),
             endpoint_type=EndpointType.OPENAI,
-            start_time=datetime.now(),
+            start_time=datetime(2026, 1, 1),
             raw_bytes=list(chunks),
-            end_time=datetime.now(),
+            end_time=datetime(2026, 1, 1),
         )
     )
     try:
