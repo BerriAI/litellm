@@ -138,7 +138,7 @@ async fn commit(repository: &GatewayRequestRepository, snapshot: Snapshot) -> Sn
     let chunks = statement_chunks(snapshot);
     let total = chunks.len();
     for (index, chunk) in chunks.iter().enumerate() {
-        let counts = chunk.iter().map(stored).collect::<Vec<_>>();
+        let counts = chunk.iter().map(to_count_row).collect::<Vec<_>>();
         if let Err(error) = repository.increment(&counts).await {
             let unwritten: Snapshot = chunks[index..].iter().flatten().cloned().collect();
             tracing::warn!(
@@ -180,7 +180,7 @@ fn statement_chunks(snapshot: Snapshot) -> Vec<Vec<(Key, Counts)>> {
     )
 }
 
-fn stored((key, counts): &(Key, Counts)) -> GatewayRequestCount {
+fn to_count_row((key, counts): &(Key, Counts)) -> GatewayRequestCount {
     GatewayRequestCount {
         date: key.date.clone(),
         category: key.category,

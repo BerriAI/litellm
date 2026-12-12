@@ -581,7 +581,7 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
-      "count": 3
+      "count": 2
     },
     "no-nested-ternary": {
       "count": 1
@@ -1186,11 +1186,6 @@
       "count": 1
     }
   },
-  "src/components/ModelInfoEditForm.tsx": {
-    "max-lines": {
-      "count": 1
-    }
-  },
   "src/components/Navbar/BlogDropdown/BlogDropdown.test.tsx": {
     "max-nested-callbacks": {
       "count": 10
@@ -1430,11 +1425,6 @@
       "count": 4
     }
   },
-  "src/components/chat/MCPConnectPicker.tsx": {
-    "no-nested-ternary": {
-      "count": 1
-    }
-  },
   "src/components/chat/MCPCredentialsTab.tsx": {
     "no-nested-ternary": {
       "count": 1
@@ -1550,9 +1540,6 @@
   },
   "src/components/email_settings.tsx": {
     "local/filename-pascal-case": {
-      "count": 1
-    },
-    "prefer-const": {
       "count": 1
     }
   },
@@ -1687,7 +1674,7 @@
       "count": 1
     },
     "prefer-const": {
-      "count": 3
+      "count": 2
     },
     "react-hooks/set-state-in-effect": {
       "count": 1

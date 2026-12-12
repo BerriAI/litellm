@@ -9,6 +9,7 @@ import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACTS_SERVER_ID,
     McpCaller,
     McpPeer,
     call_tool,
@@ -415,7 +416,8 @@ def test_ui_session_lists_and_fetches_team_granted_config_server(
             headers: Final = {"Authorization": f"Bearer {token}"}
             listed: Final = candidate.client.get("/v1/mcp/server", headers=headers)
             assert listed.status_code == 200, listed.text
-            assert [server["server_id"] for server in listed.json()] == [server_id], listed.text
+            listed_ids: Final = sorted(server["server_id"] for server in listed.json())
+            assert listed_ids == sorted((server_id, ARTIFACTS_SERVER_ID)), listed.text
 
             detail: Final = candidate.client.get(f"/v1/mcp/server/{server_id}", headers=headers)
 

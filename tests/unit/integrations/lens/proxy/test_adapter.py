@@ -10,6 +10,7 @@ from starlette.requests import Request
 from litellm.integrations.lens.proxy.adapter import (
     Connection,
     Identity,
+    browser_session,
     delegated_identity,
     login_redirect,
     login_user_name,
@@ -471,6 +472,48 @@ def test_lens_login_token_cannot_be_used_as_a_forwarded_request_identity(
     assert token is not None
     with pytest.raises(jwt.InvalidAudienceError):
         jwt.decode(token, SECRET, algorithms=["HS256"], audience="litellm-lens", options={"verify_exp": False})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "permitted"), [("192.0.2.7", True), ("198.51.100.7", False)])
+async def test_lens_browser_session_enforces_the_backing_keys_ip_allowlist(
+    monkeypatch: pytest.MonkeyPatch, peer: str, permitted: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import hash_token
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    key: Final = "sk-" + "lens-browser-session"
+    hashed: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        AuthObject.virtual_key(hashed),
+        UserAPIKeyAuth(token=hashed, user_id="lens-user", allowed_ips=["192.0.2.0/24"], allowed_routes=["/lens/login"]),
+    )
+    monkeypatch.setattr(proxy_server, "master_key", SECRET)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    cookie: Final = jwt.encode(
+        {"user_id": "lens-user", "key": key, "login_method": "sso", "exp": 4070908800}, SECRET, algorithm="HS256"
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/lens/login",
+            "client": (peer, 8000),
+            "headers": [(b"cookie", f"token={cookie}".encode())],
+        }
+    )
+    if permitted:
+        auth: Final = await browser_session(request)
+        assert auth is not None and auth.user_id == "lens-user"
+        return
+    with pytest.raises(HTTPException) as denial:
+        await browser_session(request)
+    assert denial.value.status_code == 403
 
 
 def test_lens_login_sends_a_browser_without_a_dashboard_session_to_gateway_sign_in(connection: Connection) -> None:

@@ -76,6 +76,24 @@ func ResourceLiteLLMTeam() *schema.Resource {
 				Type:     schema.TypeString,
 				Optional: true,
 			},
+			"budget_limits": {
+				Type:        schema.TypeList,
+				ConfigMode:  schema.SchemaConfigModeAttr,
+				Optional:    true,
+				Description: "Concurrent team budget windows",
+				Elem: &schema.Resource{
+					Schema: map[string]*schema.Schema{
+						"budget_duration": {
+							Type:     schema.TypeString,
+							Required: true,
+						},
+						"max_budget": {
+							Type:     schema.TypeFloat,
+							Required: true,
+						},
+					},
+				},
+			},
 			"models": {
 				Type:     schema.TypeList,
 				Optional: true,
@@ -259,6 +277,16 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	}
 	d.Set("soft_budget", teamResp.SoftBudget)
 	d.Set("budget_duration", GetStringValue(teamResp.BudgetDuration, d.Get("budget_duration").(string)))
+	budgetLimits := make([]map[string]interface{}, len(teamResp.BudgetLimits))
+	for i, window := range teamResp.BudgetLimits {
+		budgetLimits[i] = map[string]interface{}{
+			"budget_duration": window.BudgetDuration,
+			"max_budget":      window.MaxBudget,
+		}
+	}
+	if err := d.Set("budget_limits", budgetLimits); err != nil {
+		return err
+	}
 
 	// Handle models separately as it's a list
 	if teamResp.Models != nil {
@@ -510,7 +538,7 @@ func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{}
 		}
 	}
 
-	for _, key := range []string{"model_rpm_limit", "model_tpm_limit"} {
+	for _, key := range []string{"model_rpm_limit", "model_tpm_limit", "budget_limits"} {
 		if v, ok := d.GetOk(key); ok || d.HasChange(key) {
 			teamData[key] = v
 		}

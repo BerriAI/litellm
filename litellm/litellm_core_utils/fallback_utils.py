@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     filter_internal_params,
+    prompt_management_callback_names,
     safe_deep_copy,
 )
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
@@ -109,7 +110,9 @@ class _FallbackPlan:
 
 
 def routes_through_a_prompt_manager(model: str | None) -> bool:
-    return model is not None and model.split("/", 1)[0] in litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+    return model is not None and model.split("/", 1)[0] in prompt_management_callback_names(
+        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+    )
 
 
 def _provider_of(model: str, custom_llm_provider: object) -> str | None:

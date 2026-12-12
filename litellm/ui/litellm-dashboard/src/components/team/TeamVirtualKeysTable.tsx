@@ -1,6 +1,7 @@
 "use client";
 import { useResetDetailState } from "@/hooks/useUrlTab";
 import { useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
 import { teamMemberBudgetGate } from "@/components/shared/InheritedBudgetHint";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -14,6 +15,7 @@ import {
 } from "@/components/shared/table_cells";
 import {
   DataTable,
+  createSelectionColumn,
   DataTableFilterDrawer,
   DataTableFilterField,
   DataTableSortHeader,
@@ -38,12 +40,15 @@ import { KEY_RATE_LIMIT_SORT_FIELDS } from "../key_team_helpers/key_sorting";
 import { KeyResponse, Team } from "../key_team_helpers/key_list";
 import { Organization } from "../networking";
 import KeyInfoView from "../templates/key_info_view";
+import { TeamKeysBulkActions } from "./TeamKeysBulkActions";
+import { useTeamKeySelection } from "./useTeamKeySelection";
 
 interface TeamVirtualKeysTableProps {
   teamId: string;
   teamAlias?: string;
   organization: Organization | null;
   initialOwnerFilter?: string;
+  canManageKeys?: boolean;
 }
 
 /**
@@ -57,8 +62,10 @@ export function TeamVirtualKeysTable({
   teamAlias,
   organization,
   initialOwnerFilter,
+  canManageKeys = false,
 }: TeamVirtualKeysTableProps) {
   const { t } = useTranslation();
+  const { accessToken } = useAuthorized();
   const resetKeyDetailState = useResetDetailState("key_tab");
   const [selectedKey, setSelectedKey] = useState<KeyResponse | null>(null);
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_SORTING);
@@ -569,6 +576,28 @@ export function TeamVirtualKeysTable({
     [expandedAccordions, teamMemberBudgets, teamId, organization?.organization_id, t, resetKeyDetailState],
   );
 
+  const keySelectionOptions = {
+    scope: JSON.stringify([teamId, searchInput, columnFilters]),
+    rows: displayKeys,
+    allowed: canManageKeys && Boolean(accessToken),
+    rowsSettled: [!isLoading, !isFetching, !isPlaceholderData, searchInput === searchQuery].every(Boolean),
+  };
+  const keySelection = useTeamKeySelection(keySelectionOptions);
+  const { selectionMode } = keySelection;
+  const tableColumns = useMemo(
+    () =>
+      selectionMode
+        ? [
+            createSelectionColumn<KeyResponse>({
+              rowAriaLabel: ({ original }) =>
+                t("apiKeys.virtualKeysTable.bulkDelete.selectKey", { key: original.key_alias || original.token }),
+            }),
+            ...columns,
+          ]
+        : columns,
+    [selectionMode, columns, t],
+  );
+
   const handleSortingChange = useCallback((updaterOrValue: React.SetStateAction<SortingState>) => {
     setSorting(updaterOrValue);
     setTablePagination((prev) => ({ ...prev, pageIndex: 0 }));
@@ -592,7 +621,11 @@ export function TeamVirtualKeysTable({
         <div className="py-4">
           <DataTable
             data={displayKeys}
-            columns={columns}
+            columns={tableColumns}
+            getRowId={(row) => row.token}
+            enableRowSelection={keySelection.rowsSelectable}
+            rowSelection={keySelection.rowSelection}
+            onRowSelectionChange={keySelection.onRowSelectionChange}
             sortingMode="server"
             sorting={sorting}
             onSortingChange={handleSortingChange}
@@ -622,7 +655,19 @@ export function TeamVirtualKeysTable({
                     user_id: t("teams.virtualKeysTable.filters.userId"),
                     key_hash: t("teams.virtualKeysTable.filters.keyId"),
                   }}
-                />
+                >
+                  {canManageKeys && accessToken && (
+                    <TeamKeysBulkActions
+                      teamId={teamId}
+                      accessToken={accessToken}
+                      selected={keySelection.selectedKeys}
+                      selectionMode={selectionMode}
+                      disabled={!keySelection.rowsSettled}
+                      onSelectionModeChange={keySelection.setSelectionMode}
+                      onKeysChanged={keySelection.deselect}
+                    />
+                  )}
+                </DataTableToolbar>
                 <DataTableFilterDrawer
                   table={table}
                   open={filtersOpen}

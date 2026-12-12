@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::{
     GcpTokenSource,
     google::{
-        builders::{exchanged, programmatic},
+        builders::{build_sts_exchange, programmatic},
         credentials::{
             BoundedRead, ExecutableSource, ExternalAccountInfo, read_bounded_off_runtime,
             target_principal,
@@ -209,7 +209,7 @@ pub(super) fn load(
         true => PythonException::Malformed,
         false => PythonException::DefaultCredentials,
     };
-    exchanged(
+    build_sts_exchange(
         info,
         programmatic(info, helper, unusable)?,
         environment,
@@ -221,7 +221,7 @@ impl Helper {
     /// The token a still-valid answer in `output_file` holds. A file that cannot be read or is
     /// over the credentials file limit is no cached answer; an answer that is malformed is
     /// refused.
-    async fn cached(&self) -> Result<Option<String>, GoogleLoginFailure> {
+    async fn read_cached_token(&self) -> Result<Option<String>, GoogleLoginFailure> {
         let Some(path) = &self.output_file else {
             return Ok(None);
         };
@@ -281,7 +281,7 @@ impl Helper {
     /// `pluggable.Credentials.retrieve_subject_token`: a cached answer, else the helper's own,
     /// read from `output_file` when it prints none.
     async fn run(&self) -> Result<String, GoogleLoginFailure> {
-        if let Some(token) = self.cached().await? {
+        if let Some(token) = self.read_cached_token().await? {
             return Ok(token);
         }
         let output = tokio::time::timeout(self.timeout, self.command()?.output())
@@ -464,7 +464,7 @@ mod tests {
         );
     }
 
-    fn cached_answer(extra: serde_json::Value) -> serde_json::Value {
+    fn cached_response(extra: serde_json::Value) -> serde_json::Value {
         json!({"version": 1, "success": true, "token_type": JWT, "id_token": "cached"})
             .as_object()
             .unwrap()
@@ -487,7 +487,7 @@ mod tests {
     ) {
         let script = scratch.script(PRINT_FRESH);
         let output = scratch.output_file();
-        std::fs::write(&output, cached_answer(extra).to_string()).unwrap();
+        std::fs::write(&output, cached_response(extra).to_string()).unwrap();
         let helper = helper(&info(false), &source(quoted(&script), Some(&output)), true).unwrap();
 
         assert_eq!(helper.run().await.unwrap(), expected);

@@ -1877,11 +1877,12 @@ describe("ModelInfoView", () => {
       await user.type(screen.getByPlaceholderText("Enter max retries"), "4");
       await user.type(screen.getByPlaceholderText("Enter timeout"), "33");
       await user.type(screen.getByPlaceholderText("Enter stream timeout"), "44");
+      fireEvent.change(screen.getByPlaceholderText("Enter upstream keep-alive timeout"), { target: { value: "5" } });
 
       const payload = await save(user);
 
       expect(payload.model_name).toBe("renamed-model");
-      expect(payload.litellm_params).toMatchObject({
+      const expectedLitellmParams = {
         model: "gpt-4o",
         api_base: "https://example.test/v1",
         custom_llm_provider: "azure",
@@ -1891,7 +1892,9 @@ describe("ModelInfoView", () => {
         max_retries: "4",
         timeout: "33",
         stream_timeout: "44",
-      });
+        keepalive_timeout: "5",
+      };
+      expect(payload.litellm_params).toMatchObject(expectedLitellmParams);
     });
 
     it("routes each edited pricing field into its own payload key", async () => {

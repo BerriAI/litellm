@@ -139,10 +139,12 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 vi.mock("@/components/team/TeamMemberTab", () => ({
   default: vi.fn(
     ({
+      canCreateMemberKeys,
       setIsAddMemberModalVisible,
       setSelectedEditMember,
       setIsEditMemberModalVisible,
     }: {
+      canCreateMemberKeys: boolean;
       setIsAddMemberModalVisible: (visible: boolean) => void;
       setSelectedEditMember: (member: Member) => void;
       setIsEditMemberModalVisible: (visible: boolean) => void;
@@ -157,6 +159,7 @@ vi.mock("@/components/team/TeamMemberTab", () => ({
         >
           Edit Member
         </button>
+        {canCreateMemberKeys && <button>Create keys for members</button>}
       </div>
     ),
   ),
@@ -1141,6 +1144,35 @@ describe("TeamInfoView", () => {
       await waitFor(() => {
         expect(networking.teamMemberAddCall).toHaveBeenCalled();
       });
+    });
+
+    it("offers bulk key creation to a proxy admin but not to a view-only admin the route would refuse", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData());
+
+      const { unmount } = renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
+      unmount();
+
+      authState.isViewOnly = true;
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+      await screen.findByRole("button", { name: "Edit Member" });
+      expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
+    });
+
+    it("offers bulk key creation to a team admin the server reports, even when the page did not pass the team in", async () => {
+      const user = userEvent.setup({ delay: null });
+      authState.userRole = "Internal User";
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(
+        createMockTeamData({ caller_edit_access: { kind: "team_admin_disabled" } }),
+      );
+
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} is_proxy_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
     });
 
     it("invalidates the member budget query after a successful member update", async () => {

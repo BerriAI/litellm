@@ -1145,6 +1145,46 @@ class TestUnrecognizedResponseIdIsRejected:
         assert data["previous_response_id"] == _FABRICATED_UNMANAGED_ID
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", sorted(_ADDRESSED_ID_FIELD_BY_CALL_TYPE))
+    async def test_key_with_empty_user_id_and_no_team_reads_its_own_id_on_every_route(
+        self, mock_cache: MagicMock, salt_key_env: str, call_type: str
+    ) -> None:
+        field: Final = _ADDRESSED_ID_FIELD_BY_CALL_TYPE[call_type]
+        hook: Final = _hook()
+        owner: Final = UserAPIKeyAuth(user_id="", token="empty-user-owner-token")
+
+        result: Final = await hook.async_pre_call_hook(
+            user_api_key_dict=owner,
+            cache=mock_cache,
+            data={field: _issue_managed_id(hook, owner)},
+            call_type=call_type,
+        )
+
+        assert result[field] == _FABRICATED_PROVIDER_RESPONSE_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", sorted(_ADDRESSED_ID_FIELD_BY_CALL_TYPE))
+    async def test_another_key_with_empty_user_id_cannot_read_that_id(
+        self, mock_cache: MagicMock, salt_key_env: str, call_type: str
+    ) -> None:
+        field: Final = _ADDRESSED_ID_FIELD_BY_CALL_TYPE[call_type]
+        hook: Final = _hook()
+        issued_id: Final = _issue_managed_id(hook, UserAPIKeyAuth(user_id="", token="empty-user-owner-token"))
+        data: Final = {field: issued_id}
+
+        with pytest.raises(HTTPException) as exc_info:
+            await hook.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(user_id="", token="empty-user-stranger-token"),
+                cache=mock_cache,
+                data=data,
+                call_type=call_type,
+            )
+
+        assert exc_info.value.status_code == 403
+        assert "not associated with the user" in exc_info.value.detail
+        assert data[field] == issued_id
+
+    @pytest.mark.asyncio
     async def test_re_entering_the_hook_on_the_same_request_does_not_reject(self, mock_cache, salt_key_env):
         """The rate-limit fallback retry runs pre-call twice over one already-rewritten dict."""
         hook = _hook()

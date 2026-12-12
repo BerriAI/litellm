@@ -30,6 +30,40 @@ pub fn decode_latin1(bytes: &[u8]) -> String {
     bytes.iter().copied().map(char::from).collect()
 }
 
+/// `text` with each Unicode decimal digit (category `Nd`) replaced by its ASCII digit, as
+/// CPython's `int()` and `float()` read their argument before parsing it.
+pub fn ascii_digits(text: &str) -> String {
+    text.chars()
+        .map(|c| match decimal(c) {
+            Some(digit) if !c.is_ascii() => char::from(b'0' + digit),
+            _ => c,
+        })
+        .collect()
+}
+
+/// `unicodedata.decimal(c)`: the digit a decimal digit character stands for. Each block of
+/// `Nd` characters runs from zero to nine, so the digit is the character's place in its block.
+fn decimal(c: char) -> Option<u8> {
+    if !is_decimal_digit(c) {
+        return None;
+    }
+    let mut place: u8 = 0;
+    let mut code = u32::from(c);
+    while let Some(previous) = code.checked_sub(1).and_then(char::from_u32) {
+        if !is_decimal_digit(previous) {
+            break;
+        }
+        place = (place + 1) % 10;
+        code -= 1;
+    }
+    Some(place)
+}
+
+fn is_decimal_digit(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    get_general_category(c) == GeneralCategory::DecimalNumber
+}
+
 /// `unicodedata.category(c)`: the two-letter Unicode general category of a character, from the
 /// Unicode tables this crate is built with, which may be newer or older than the host Python's.
 pub fn category(c: char) -> &'static str {
@@ -72,7 +106,7 @@ pub fn category(c: char) -> &'static str {
 mod tests {
     use rstest::rstest;
 
-    use super::category;
+    use super::{ascii_digits, category};
 
     #[rstest]
     #[case::lowercase('a', "Ll")]
@@ -85,5 +119,15 @@ mod tests {
     #[case::space(' ', "Zs")]
     fn category_names_the_general_category(#[case] c: char, #[case] expected: &str) {
         assert_eq!(category(c), expected);
+    }
+
+    #[rstest]
+    #[case::ascii("12.5", "12.5")]
+    #[case::arabic_indic("\u{0661}\u{0662}.\u{0665}", "12.5")]
+    #[case::mixed_scripts("\u{06F9}\u{0966}", "90")]
+    #[case::mathematical_bold("\u{1D7CE}\u{1D7D8}\u{1D7E2}", "000")]
+    #[case::superscript_is_no_decimal_digit("\u{00B2}", "\u{00B2}")]
+    fn decimal_digits_read_as_their_ascii_digit(#[case] text: &str, #[case] expected: &str) {
+        assert_eq!(ascii_digits(text), expected);
     }
 }

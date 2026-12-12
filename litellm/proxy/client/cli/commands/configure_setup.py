@@ -14,7 +14,8 @@ from InquirerPy import inquirer
 from InquirerPy.base.control import Choice
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.constants import CLAUDE_CODE_CLIENT, CLAUDE_CODE_PICKER_PATTERN, GATEWAY_CLIENT_HEADER
+from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
+from litellm.rust_bridge import _rust
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .agents import codex_config_path
@@ -188,7 +189,7 @@ def _apply_claude(base_url: str, credential: StaticToken, listing: _Listing, mod
         )
     except ClaudeSettingsError as e:
         raise click.ClickException(str(e))
-    in_picker: Final = sum(1 for listed_model in listed if CLAUDE_CODE_PICKER_PATTERN.search(listed_model))
+    in_picker: Final = sum(1 for listed_model in listed if _rust.claude_code_picker_accepts(listed_model))
     click.echo(f"Configured Claude Code: {settings_path} now routes through {base_url}.")
 
     click.echo("Credential: your virtual key, stored in the file as ANTHROPIC_AUTH_TOKEN.")

@@ -215,16 +215,21 @@ async def test_cancelled_leader_commit_requeues_the_unwritten_chunks_to_redis() 
     redis_cache: Final = MagicMock()
     stored: Final[list[str]] = []  # mutable-ok: stands in for the Redis list
 
-    async def rpush(key: str, values: tuple[str, ...]) -> int:
+    async def rpush_and_trim(
+        key: str, values: tuple[str, ...], max_len: int, ttl: int | None = None
+    ) -> int:
         stored.extend(values)
-        return len(stored)
+        pre_trim_len = len(stored)
+        if max_len > 0:
+            del stored[:-max_len]
+        return pre_trim_len
 
     async def lpop(key: str, count: int) -> list[str]:
         popped: Final = stored[:count]
         del stored[:count]
         return popped
 
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush)
+    redis_cache.async_rpush_and_trim = AsyncMock(side_effect=rpush_and_trim)
     redis_cache.async_lpop = AsyncMock(side_effect=lpop)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -249,7 +254,9 @@ async def test_cancelled_leader_commit_keeps_rows_in_memory_when_redis_refuses_t
     redis_cache: Final = MagicMock()
     stored: Final[list[str]] = []  # mutable-ok: stands in for the Redis list
 
-    async def rpush_once(key: str, values: tuple[str, ...]) -> int:
+    async def rpush_once(
+        key: str, values: tuple[str, ...], max_len: int, ttl: int | None = None
+    ) -> int:
         if stored:
             raise RuntimeError("redis down")
         stored.extend(values)
@@ -258,7 +265,7 @@ async def test_cancelled_leader_commit_keeps_rows_in_memory_when_redis_refuses_t
     async def lpop(key: str, count: int) -> list[str]:
         return list(stored)
 
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush_once)
+    redis_cache.async_rpush_and_trim = AsyncMock(side_effect=rpush_once)
     redis_cache.async_lpop = AsyncMock(side_effect=lpop)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -287,12 +294,17 @@ async def test_cancelled_drain_puts_the_popped_entries_back_in_redis() -> None:
         del stored[:count]
         return popped
 
-    async def rpush(key: str, values: tuple[str, ...]) -> int:
+    async def rpush_and_trim(
+        key: str, values: tuple[str, ...], max_len: int, ttl: int | None = None
+    ) -> int:
         stored.extend(values)
-        return len(stored)
+        pre_trim_len = len(stored)
+        if max_len > 0:
+            del stored[:-max_len]
+        return pre_trim_len
 
     redis_cache.async_lpop = AsyncMock(side_effect=lpop)
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush)
+    redis_cache.async_rpush_and_trim = AsyncMock(side_effect=rpush_and_trim)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
     prisma_client: Final = MagicMock()
@@ -321,16 +333,21 @@ async def test_redis_buffer_round_trips_and_leader_commits() -> None:
     redis_cache: Final = MagicMock()
     stored: Final[list[str]] = []  # mutable-ok: stands in for the Redis list
 
-    async def rpush(key: str, values: tuple[str, ...]) -> int:
+    async def rpush_and_trim(
+        key: str, values: tuple[str, ...], max_len: int, ttl: int | None = None
+    ) -> int:
         stored.extend(values)
-        return len(stored)
+        pre_trim_len = len(stored)
+        if max_len > 0:
+            del stored[:-max_len]
+        return pre_trim_len
 
     async def lpop(key: str, count: int) -> list[str]:
         popped: Final = stored[:count]
         del stored[:count]
         return popped
 
-    redis_cache.async_rpush = AsyncMock(side_effect=rpush)
+    redis_cache.async_rpush_and_trim = AsyncMock(side_effect=rpush_and_trim)
     redis_cache.async_lpop = AsyncMock(side_effect=lpop)
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=True)
@@ -354,7 +371,7 @@ async def test_redis_buffer_round_trips_and_leader_commits() -> None:
 @pytest.mark.asyncio
 async def test_redis_buffer_follower_leaves_rows_in_redis() -> None:
     redis_cache: Final = MagicMock()
-    redis_cache.async_rpush = AsyncMock()
+    redis_cache.async_rpush_and_trim = AsyncMock(return_value=1)
     redis_cache.async_lpop = AsyncMock()
     pod_lock_manager: Final = MagicMock()
     pod_lock_manager.acquire_lock = AsyncMock(return_value=False)
@@ -366,7 +383,103 @@ async def test_redis_buffer_follower_leaves_rows_in_redis() -> None:
 
     await flush_request_errors(prisma_client, accumulator, buffer)
 
-    redis_cache.async_rpush.assert_awaited_once()
+    redis_cache.async_rpush_and_trim.assert_awaited_once()
     redis_cache.async_lpop.assert_not_awaited()
     prisma_client.db.execute_raw.assert_not_awaited()
     assert accumulator.drain() == {}
+
+
+@pytest.mark.asyncio
+async def test_request_error_buffer_caps_expires_and_warns_on_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.constants import REDIS_REQUEST_ERRORS_BUFFER_KEY
+    from litellm.proxy.db import request_error_tracking as mod
+
+    monkeypatch.setattr(mod, "REDIS_TRANSACTION_BUFFER_MAX_LEN", 2)
+    monkeypatch.setattr(mod, "REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 3600)
+
+    stored: Final[list[str]] = []
+    ttls: Final[list[int | None]] = []
+
+    async def rpush_and_trim(
+        key: str, values: tuple[str, ...], max_len: int, ttl: int | None = None
+    ) -> int:
+        stored.extend(values)
+        pre_trim_len = len(stored)
+        del stored[:-max_len]
+        ttls.append(ttl)
+        return pre_trim_len
+
+    redis_cache: Final = MagicMock()
+    redis_cache.async_rpush_and_trim = AsyncMock(side_effect=rpush_and_trim)
+    buffer: Final = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=MagicMock())
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        await buffer.push({_key(400): 1})
+        await buffer.push({_key(429): 2})
+        await buffer.push({_key(500): 3})
+
+    assert len(stored) == 2
+    assert ttls == [3600, 3600, 3600]
+    assert [json.loads(entry)[0][5] for entry in stored] == [429, 500]
+    assert any(
+        REDIS_REQUEST_ERRORS_BUFFER_KEY in record.message and "dropped 1 oldest" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_request_error_buffer_clears_gauge_on_drain_and_idle_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.db import request_error_tracking as mod
+
+    emitted: list[int] = []
+
+    async def _capture_hook(**kwargs: object) -> None:
+        meta = kwargs.get("event_metadata")
+        if isinstance(meta, dict) and "gauge_value" in meta:
+            emitted.append(int(meta["gauge_value"]))
+
+    monkeypatch.setattr(mod.service_logger_obj, "async_service_success_hook", _capture_hook)
+
+    stored: list[str] = []
+
+    async def rpush_and_trim(key: str, values: tuple[str, ...], max_len: int, ttl: int | None = None) -> int:
+        stored.extend(values)
+        return len(stored)
+
+    async def lpop(key: str, count: int) -> list[str] | None:
+        if not stored:
+            return None
+        popped = stored[:count]
+        del stored[:count]
+        return popped
+
+    redis_cache = MagicMock()
+    redis_cache.async_rpush_and_trim = AsyncMock(side_effect=rpush_and_trim)
+    redis_cache.async_lpop = AsyncMock(side_effect=lpop)
+    redis_cache.async_llen = AsyncMock(side_effect=lambda key: len(stored))
+
+    worker = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=MagicMock())
+    leader = RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=MagicMock())
+
+    await worker.push({_key(500): 1})
+    await asyncio.sleep(0)
+    assert emitted == [1]
+
+    await leader.pop()
+    await asyncio.sleep(0)
+    assert emitted == [1, 0]
+
+    await worker.push({})
+    await asyncio.sleep(0)
+    assert emitted == [1, 0, 0]
+    assert redis_cache.async_llen.await_count == 1
+
+    await worker.push({})
+    await asyncio.sleep(0)
+    assert redis_cache.async_llen.await_count == 1
+

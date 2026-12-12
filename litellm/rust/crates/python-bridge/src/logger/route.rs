@@ -47,7 +47,7 @@ mod tests {
     #[case::router_call("litellm_router_core::call", PythonLogger::Sdk)]
     #[case::another_callback("litellm_callbacks_budgets::admission", PythonLogger::Sdk)]
     #[case::store("litellm_redis_store::cache_invalidation", PythonLogger::Sdk)]
-    #[case::bridge("_native::redis::events", PythonLogger::Sdk)]
+    #[case::bridge("_rust::redis::events", PythonLogger::Sdk)]
     fn a_target_logs_on_the_logger_its_python_version_used(
         #[case] target: &str,
         #[case] logger: PythonLogger,
