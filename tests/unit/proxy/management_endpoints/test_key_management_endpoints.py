@@ -25549,6 +25549,60 @@ def test_key_health_failure_body_carries_a_json_null_param():
     assert error["param"] is None
 
 
+def test_update_key_missing_selector_lists_fleet_key_id() -> None:
+    with pytest.raises(ValidationError, match="one of key, key_alias, or fleet_key_id must be provided"):
+        UpdateKeyRequest.model_validate({})
+
+
+@pytest.mark.asyncio
+async def test_update_key_audits_only_the_managed_fleet_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import Request
+
+    from litellm.proxy.management_endpoints.key_management_endpoints import update_key_fn
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+
+    regional_key_id: Final = str(uuid4())
+    key_hash: Final = hash_token("regional fixture")
+    existing_key: Final = LiteLLM_VerificationToken(
+        key_id=regional_key_id,
+        token=key_hash,
+        key_alias="fleet-proof-key",
+        rpm_limit=42,
+        tpm_limit=100,
+        max_budget=12,
+        metadata={"private": "not part of the audit"},
+    )
+    prisma_client: Final = MagicMock()
+    key_table: Final = prisma_client.writer_db.litellm_verificationtoken
+    key_table.find_unique = AsyncMock(return_value=existing_key)
+    key_table.update_many = AsyncMock(return_value=1)
+    audit_insert: Final = AsyncMock()
+    prisma_client.db.litellm_auditlog.create = audit_insert
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.store_audit_logs", True)
+
+    response: Final = await update_key_fn(
+        request=MagicMock(spec=Request),
+        data=UpdateKeyRequest(fleet_key_id=regional_key_id, rpm_limit=0, tpm_limit=None),
+        user_api_key_dict=UserAPIKeyAuth(user_id="fleet-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+    await drain_audit_tasks()
+
+    assert response.status_code == 204
+    audit_insert.assert_awaited_once()
+    audit_row: Final = audit_insert.await_args.kwargs["data"]
+    assert (audit_row["action"], audit_row["table_name"], audit_row["object_id"], audit_row["changed_by"]) == (
+        "updated",
+        "LiteLLM_VerificationToken",
+        key_hash,
+        "fleet-admin",
+    )
+    assert json.loads(audit_row["before_value"]) == {"rpm_limit": 42, "tpm_limit": 100}
+    assert json.loads(audit_row["updated_values"]) == {"rpm_limit": 0, "tpm_limit": None}
+
+
 @pytest.mark.asyncio
 async def test_update_key_reports_a_bad_budget_duration_as_a_request_error_not_an_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import Request

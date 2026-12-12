@@ -52,6 +52,8 @@ from litellm.proxy.control_plane.store.postgres import PostgresStore
 from litellm.proxy.control_plane.store.schema import dataplanes, metadata
 from litellm.proxy.control_plane.store.stream import ConfigStream, RedisStream
 from litellm.types.proxy.control_plane.fleet import FleetTeamStatus, ManagedFleetTeam
+from litellm.types.proxy.control_plane.fleet_keys import FleetKeyStatus, RegionalFleetKey
+from litellm.types.proxy.management_endpoints.key_requests import UpdateKeyRequest
 
 MASTER_KEY: Final = "01234567890123456789012345678901"
 
@@ -144,12 +146,12 @@ async def test_pending_revisions_run_in_order_and_each_commits_independently(
     assert source is not None
     scripts: Final = tmp_path / "migrations"
     shutil.copytree(source, scripts)
-    (scripts / "versions" / "0004_probe.py").write_text(
-        'from alembic import op\nrevision = "0004"\ndown_revision = "0003"\n'
+    (scripts / "versions" / "0005_probe.py").write_text(
+        'from alembic import op\nrevision = "0005"\ndown_revision = "0004"\n'
         'def upgrade():\n    op.execute("CREATE TABLE ordering_probe AS SELECT COUNT(*) AS count FROM control_plane_roles")\n'
     )
-    (scripts / "versions" / "0005_failure.py").write_text(
-        'from alembic import op\nrevision = "0005"\ndown_revision = "0004"\n'
+    (scripts / "versions" / "0006_failure.py").write_text(
+        'from alembic import op\nrevision = "0006"\ndown_revision = "0005"\n'
         'def upgrade():\n    op.execute("CREATE TABLE rolled_back (value TEXT)")\n    raise RuntimeError("planned migration failure")\n'
     )
     config.set_main_option("script_location", str(scripts))
@@ -160,7 +162,7 @@ async def test_pending_revisions_run_in_order_and_each_commits_independently(
     try:
         async with store.engine.connect() as connection:
             assert await connection.scalar(text("SELECT count FROM ordering_probe")) == 0
-            assert await connection.scalar(text("SELECT version_num FROM control_plane_alembic_version")) == "0004"
+            assert await connection.scalar(text("SELECT version_num FROM control_plane_alembic_version")) == "0005"
             assert not await connection.run_sync(lambda sync: inspect(sync).has_table("rolled_back"))
         assert not await store.current()
     finally:
@@ -751,6 +753,330 @@ async def test_model_adoption_requires_one_exact_deployment_per_target(services:
         assert [target["model_id"] for target in resumed.json()["dataplanes"]] == ["one", "three"]
         await eventually(lambda: edge.rows[("west.test", "three")].litellm_params.get("rpm") == 30)
         assert edge.create_attempts == []
+
+
+@dataclass
+class _RegionalKeys:
+    keys: dict[tuple[str, str], tuple[str, RegionalFleetKey]]
+    offline: set[str] = field(default_factory=set)
+    writes: list[tuple[str, str, dict[str, object]]] = field(default_factory=list)
+    read_timeouts: set[str] = field(default_factory=set)
+    slow_read_started: asyncio.Event | None = None
+    release_read: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @asynccontextmanager
+    async def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Sequence[tuple[str, str]] | None = None,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float,
+    ) -> AsyncIterator[httpx.Response]:
+        request: Final = httpx.Request(method, url, params=params, headers=headers)
+        host: Final = request.url.host
+        assert request.headers["Authorization"] == f"Bearer sk-{host.removesuffix('.test')}"
+        if host in self.offline:
+            raise httpx.ConnectError("proxy stopped", request=request)
+        alias: Final = request.url.params.get("key_alias")
+        key_id: Final = request.url.params.get("key_id")
+        if request.url.path == "/key/fleet/info":
+            assert method == "GET"
+            if key_id is not None and self.slow_read_started is not None:
+                self.slow_read_started.set()
+                await self.release_read.wait()
+            if host in self.read_timeouts:
+                await asyncio.sleep(timeout)
+                raise httpx.ReadTimeout("proxy paused", request=request)
+            hits: Final = tuple(
+                row
+                for (region, identifier), (name, row) in self.keys.items()
+                if region == host and (name == alias if alias is not None else identifier == key_id)
+            )
+            if len(hits) != 1:
+                yield httpx.Response(404 if not hits else 409, json={"token": "regional-secret-hash"}, request=request)
+            else:
+                yield httpx.Response(200, json=hits[0].model_dump(mode="json"), request=request)
+            return
+        assert method == "POST" and request.url.path == "/key/update"
+        assert json is not None and json.keys() <= {"fleet_key_id", "tpm_limit", "rpm_limit", "models", "max_budget"}
+        updating: Final = UpdateKeyRequest.model_validate(json).fleet_key_id
+        assert updating is not None
+        limits: Final = {key: value for key, value in json.items() if key != "fleet_key_id"}
+        name, before = self.keys[host, updating]
+        self.writes.append((host, updating, limits))
+        self.keys[host, updating] = (
+            name,
+            RegionalFleetKey.model_validate({**before.model_dump(mode="json"), **limits}),
+        )
+        yield httpx.Response(204, request=request)
+
+
+async def _wait_fleet_key(
+    client: httpx.AsyncClient, path: str, revision: str, states: tuple[str, ...]
+) -> FleetKeyStatus:
+    async with asyncio.timeout(20):
+        while True:
+            response: Final = await client.get(f"{path}/status")
+            assert response.status_code == 200, response.text
+            assert "regional-secret-hash" not in response.text
+            snapshot: Final = FleetKeyStatus.model_validate(response.json())
+            if snapshot.revision == revision and tuple(target.state for target in snapshot.dataplanes) == states:
+                return snapshot
+            await asyncio.sleep(0.025)
+
+
+@pytest.mark.asyncio
+async def test_fleet_key_put_can_supersede_revision_during_regional_read(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    key: Final = RegionalFleetKey(key_id="east-id")
+    read_started: Final = asyncio.Event()
+    edge: Final = _RegionalKeys({("east.test", key.key_id): ("fleet-proof", key)}, slow_read_started=read_started)
+    async with _fleet_replica(_fleet_settings(services), edge) as client:
+        adopted: Final = await client.post(
+            "/api/v1/fleet/keys/adopt", json={"key_alias": "fleet-proof", "dataplanes": ["east"]}
+        )
+        assert adopted.status_code == 200, adopted.text
+        path: Final = f"/api/v1/fleet/keys/{adopted.json()['fleet_key_id']}"
+        payload: Final = {"dataplanes": ["east"], "rpm_limit": 42}
+        initial: Final = await client.put(path, json=payload)
+        assert initial.status_code == 200, initial.text
+        await asyncio.wait_for(read_started.wait(), timeout=10)
+        try:
+            async with asyncio.timeout(5):
+                latest: Final = await client.put(path, json={**payload, "rpm_limit": 84})
+            assert latest.status_code == 200, latest.text
+            assert latest.json()["revision"] != initial.json()["revision"]
+            assert edge.writes == []
+        finally:
+            edge.release_read.set()
+        await _wait_fleet_key(client, path, latest.json()["revision"], ("applied",))
+        assert edge.writes == [("east.test", key.key_id, {"rpm_limit": 84})]
+
+
+@pytest.mark.asyncio
+async def test_fleet_key_readoption_repairs_only_the_same_regional_key(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    edge: Final = _RegionalKeys(
+        {
+            ("east.test", "east-id"): ("finance", RegionalFleetKey(key_id="east-id")),
+            ("west.test", "west-id"): ("finance", RegionalFleetKey(key_id="west-id")),
+            ("new-west.test", "other-id"): ("finance", RegionalFleetKey(key_id="other-id")),
+        }
+    )
+    settings: Final = _fleet_settings(services).model_copy(update={"dataplanes": {}})
+    async with _fleet_replica(settings, edge) as client:
+        for region in ("east", "west"):
+            registered: Final = await client.put(
+                f"/api/v1/dataplanes/{region}",
+                json={"url": f"https://{region}.test", "service_token": {"token": f"sk-{region}"}},
+            )
+            assert registered.status_code == 200, registered.text
+        adopted: Final = await client.post(
+            "/api/v1/fleet/keys/adopt", json={"key_alias": "finance", "dataplanes": ["east", "west"]}
+        )
+        assert adopted.status_code == 200, adopted.text
+        key_id: Final = adopted.json()["fleet_key_id"]
+        path: Final = f"/api/v1/fleet/keys/{key_id}"
+        saved: Final = await client.put(path, json={"dataplanes": ["east", "west"], "rpm_limit": 42})
+        assert saved.status_code == 200, saved.text
+        revision: Final = saved.json()["revision"]
+        await _wait_fleet_key(client, path, revision, ("applied", "applied"))
+        new_region: Final = "new-west"
+        moved: Final = await client.put(
+            "/api/v1/dataplanes/west",
+            json={"url": f"https://{new_region}.test", "service_token": {"token": f"sk-{new_region}"}},
+        )
+        assert moved.status_code == 200, moved.text
+        await _wait_fleet_key(client, path, revision, ("applied", "unreachable"))
+
+        payload: Final = {"fleet_key_id": key_id, "key_alias": "finance", "dataplanes": ["west"]}
+        refused: Final = await client.post("/api/v1/fleet/keys/adopt", json=payload)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["conflicts"] == [{"dataplane_id": "west", "reason": "Existing key link does not match."}]
+        assert sorted(host for host, _, _ in edge.writes) == ["east.test", "west.test"]
+        del edge.keys[("new-west.test", "other-id")]
+        edge.keys[("new-west.test", "west-id")] = ("finance", RegionalFleetKey(key_id="west-id"))
+        repaired: Final = await client.post("/api/v1/fleet/keys/adopt", json=payload)
+        assert repaired.status_code == 200, repaired.text
+        assert repaired.json() == saved.json()
+        await _wait_fleet_key(client, path, revision, ("applied", "applied"))
+        repeated: Final = await client.post("/api/v1/fleet/keys/adopt", json=payload)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json() == repaired.json()
+        assert sorted(host for host, _, _ in edge.writes) == ["east.test", "new-west.test", "west.test"]
+        assert edge.keys[("new-west.test", "west-id")][1].rpm_limit == 42
+
+
+@pytest.mark.asyncio
+async def test_fleet_key_resumes_at_new_registered_url_without_readoption(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    key: Final = RegionalFleetKey(key_id="west-id")
+    edge: Final = _RegionalKeys({("west.test", key.key_id): ("fleet-proof", key)})
+    settings: Final = _fleet_settings(services).model_copy(update={"dataplanes": {}})
+    async with _fleet_replica(settings, edge) as client:
+        region: Final = "west"
+        registered: Final = await client.put(
+            f"/api/v1/dataplanes/{region}",
+            json={"url": f"https://{region}.test", "service_token": {"token": f"sk-{region}"}},
+        )
+        assert registered.status_code == 200, registered.text
+        adopted: Final = await client.post(
+            "/api/v1/fleet/keys/adopt", json={"key_alias": "fleet-proof", "dataplanes": ["west"]}
+        )
+        assert adopted.status_code == 200, adopted.text
+        path: Final = f"/api/v1/fleet/keys/{adopted.json()['fleet_key_id']}"
+        saved: Final = await client.put(path, json={"dataplanes": ["west"], "rpm_limit": 42})
+        assert saved.status_code == 200, saved.text
+        await _wait_fleet_key(client, path, saved.json()["revision"], ("applied",))
+
+        new_region: Final = "new-west"
+        destination: Final = (f"{new_region}.test", key.key_id)
+        edge.keys[destination] = edge.keys.pop(("west.test", key.key_id))
+        moved: Final = await client.put(
+            "/api/v1/dataplanes/west",
+            json={"url": f"https://{destination[0]}", "service_token": {"token": f"sk-{new_region}"}},
+        )
+        assert moved.status_code == 200, moved.text
+        edited: Final = await client.put(path, json={"dataplanes": ["west"], "rpm_limit": 84})
+        assert edited.status_code == 200, edited.text
+        await _wait_fleet_key(client, path, edited.json()["revision"], ("applied",))
+        assert edge.keys[destination][1].rpm_limit == 84
+        assert edge.writes == [("west.test", key.key_id, {"rpm_limit": 42}), (*destination, {"rpm_limit": 84})]
+
+
+@pytest.mark.asyncio
+async def test_fleet_key_status_returns_unreachable_without_retrying_applied_target(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    edge: Final = _RegionalKeys(
+        {
+            ("east.test", "east-id"): ("finance", RegionalFleetKey(key_id="east-id", rpm_limit=42)),
+            ("west.test", "west-id"): ("finance", RegionalFleetKey(key_id="west-id", rpm_limit=42)),
+        }
+    )
+    settings: Final = _fleet_settings(services).model_copy(
+        update={"dataplane_timeout_seconds": 0.5, "dataplane_retry_attempts": 3}
+    )
+    async with _fleet_replica(settings, edge) as client:
+        adopted: Final = await client.post(
+            "/api/v1/fleet/keys/adopt", json={"key_alias": "finance", "dataplanes": ["east", "west"]}
+        )
+        assert adopted.status_code == 200, adopted.text
+        path: Final = f"/api/v1/fleet/keys/{adopted.json()['fleet_key_id']}"
+        saved: Final = await client.put(path, json={"dataplanes": ["east", "west"], "rpm_limit": 42})
+        assert saved.status_code == 200, saved.text
+        revision: Final = saved.json()["revision"]
+        await _wait_fleet_key(client, path, revision, ("applied", "applied"))
+
+        edge.read_timeouts.add("west.test")
+        async with asyncio.timeout(1.4):
+            response: Final = await client.get(f"{path}/status")
+        assert response.status_code == 200, response.text
+        status: Final = FleetKeyStatus.model_validate(response.json())
+        east, west = status.dataplanes
+        assert (east.dataplane_id, east.state, east.last_error) == ("east", "applied", None)
+        assert (west.dataplane_id, west.state, west.last_error) == (
+            "west",
+            "unreachable",
+            "Dataplane could not be reached.",
+        )
+        assert west.applied_revision == west.attempted_revision == revision
+
+
+@pytest.mark.asyncio
+async def test_fleet_keys_adopt_exact_aliases_then_reconcile_only_managed_fields(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    east: Final = ("east.test", "east-id")
+    west: Final = ("west.test", "west-id")
+    duplicate: Final = ("east.test", "duplicate")
+    edge: Final = _RegionalKeys(
+        {
+            east: ("finance", RegionalFleetKey(key_id=east[1], models=("regional",), max_budget=15)),
+            duplicate: ("finance", RegionalFleetKey(key_id=duplicate[1])),
+            west: ("FINANCE", RegionalFleetKey(key_id=west[1], max_budget=20)),
+        }
+    )
+    settings: Final = _fleet_settings(services)
+    policy: Final = build_policy({})
+    assert isinstance(policy, RolePolicy)
+    codec: Final = SessionTokenCodec(MASTER_KEY, settings.session_issuer, timedelta(minutes=5), policy)
+    viewer: Final = build_principal(
+        policy, "east-viewer", None, frozenset({VIEWER_ROLE}), None, frozenset({"east"}), "session"
+    )
+    headers: Final = {"Authorization": f"Bearer {codec.mint(viewer)}"}
+    async with _fleet_replica(settings, edge) as client:
+        adoption: Final = {"key_alias": "finance", "dataplanes": ["east", "west"]}
+        conflicts: Final = await client.post("/api/v1/fleet/keys/adopt", json=adoption)
+        assert conflicts.status_code == 409, conflicts.text
+        assert conflicts.json()["conflicts"] == [
+            {"dataplane_id": "east", "reason": "The alias is ambiguous or the regional key has no stable ID."},
+            {"dataplane_id": "west", "reason": "No matching regional key."},
+        ]
+        assert "regional-secret-hash" not in conflicts.text
+        del edge.keys[duplicate]
+        edge.keys[west] = ("finance", edge.keys[west][1])
+        adopted: Final = await client.post("/api/v1/fleet/keys/adopt", json=adoption)
+        assert adopted.status_code == 200, adopted.text
+        path: Final = f"/api/v1/fleet/keys/{adopted.json()['fleet_key_id']}"
+        restricted: Final = await client.get("/api/v1/fleet/keys", headers=headers)
+        hidden: Final = await client.get(f"{path}/desired", headers=headers)
+        assert restricted.status_code == 200, restricted.text
+        assert restricted.json() == []
+        assert hidden.status_code == 404, hidden.text
+        await _wait_fleet_key(client, path, adopted.json()["revision"], ("pending", "pending"))
+        assert edge.writes == []
+
+        edge.offline.add(west[0])
+        desired: Final = {"dataplanes": ["east", "west"], "rpm_limit": 42, "tpm_limit": 0, "models": ["chat"]}
+        saved: Final = await client.put(path, json=desired)
+        assert saved.status_code == 200, saved.text
+        revision: Final = saved.json()["revision"]
+        status: Final = await _wait_fleet_key(client, path, revision, ("applied", "unreachable"))
+        assert status.dataplanes[1].attempted_revision == revision
+        assert status.dataplanes[1].applied_revision is None
+        assert edge.writes == [(east[0], east[1], {"models": ["chat"], "rpm_limit": 42, "tpm_limit": 0})]
+        edge.offline.clear()
+        await _wait_fleet_key(client, path, revision, ("applied", "applied"))
+        assert edge.keys[west][1] == RegionalFleetKey(
+            key_id=west[1], models=("chat",), rpm_limit=42, tpm_limit=0, max_budget=20
+        )
+
+        edge.keys[east] = ("renamed", edge.keys[east][1].model_copy(update={"rpm_limit": 9, "max_budget": 17}))
+        edge.keys[duplicate] = ("finance", RegionalFleetKey(key_id=duplicate[1], rpm_limit=5))
+        await _wait_fleet_key(client, path, revision, ("drifted", "applied"))
+        await _wait_fleet_key(client, path, revision, ("applied", "applied"))
+        assert edge.writes[-1] == (east[0], east[1], {"rpm_limit": 42})
+        assert edge.keys[east][1].max_budget == 17
+        assert edge.keys[duplicate][1].rpm_limit == 5
+
+        changed: Final = await client.put(
+            path, json={"dataplanes": ["east"], "max_budget": 0, "models": [], "rpm_limit": None}
+        )
+        assert changed.status_code == 200, changed.text
+        summary: Final = {**changed.json(), "dataplanes": ["east"]}
+        listing: Final = await client.get("/api/v1/fleet/keys", headers=headers)
+        detail: Final = await client.get(f"{path}/desired", headers=headers)
+        assert listing.status_code == 200, listing.text
+        assert listing.json() == [summary]
+        assert detail.status_code == 200, detail.text
+        assert detail.json() == {
+            **summary,
+            "adopted_dataplanes": ["east"],
+            "desired": {"max_budget": 0, "models": [], "rpm_limit": None},
+        }
+        await _wait_fleet_key(client, path, changed.json()["revision"], ("applied",))
+        assert edge.keys[east][1] == RegionalFleetKey(key_id=east[1], models=(), tpm_limit=0, max_budget=0)
+        assert edge.keys[west][1].max_budget == 20
+        restored: Final = await client.put(path, json={"dataplanes": ["east", "west"], "rpm_limit": 31})
+        assert restored.status_code == 200, restored.text
+        await _wait_fleet_key(client, path, restored.json()["revision"], ("applied", "applied"))
+        assert edge.keys[west][1].rpm_limit == 31
+        audit: Final = await client.get("/api/v1/audit")
+        assert audit.status_code == 200, audit.text
+        assert all(marker not in audit.text for marker in ("regional-secret-hash", "east-id", "west-id"))
+        assert "/key/update" in audit.text
 
 
 @pytest.mark.asyncio

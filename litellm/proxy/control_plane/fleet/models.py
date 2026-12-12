@@ -17,20 +17,23 @@ from litellm.proxy.control_plane.dataplanes.client import DataplaneClient
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
 from litellm.proxy.control_plane.fleet.access import (
     STORE_ERRORS,
+    RegionalUnreachable,
     authorize_targets,
     can_access_targets,
+    committed_snapshot,
     require_scope,
     resolve_target,
+    runtime_storage,
 )
-from litellm.proxy.control_plane.fleet.model_dataplanes import ModelUnreachable, apply_model, compare, lookup_model
+from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, lookup_model
 from litellm.proxy.control_plane.fleet.reconcile import reconcile_targets
 from litellm.proxy.control_plane.fleet.team_dataplanes import BudgetUnreachable
 from litellm.proxy.control_plane.store import fleet_models
 from litellm.proxy.control_plane.store.fleet_models import FleetModelStore, MappedModel, ModelTarget, TargetKey
 from litellm.proxy.control_plane.store.models import Change
-from litellm.proxy.control_plane.store.postgres import PostgresStore, PostgresTransaction
-from litellm.proxy.control_plane.store.runtime import NOT_CONFIGURED, RuntimeConfig
-from litellm.proxy.control_plane.store.state import InvalidSnapshot, Snapshot
+from litellm.proxy.control_plane.store.postgres import PostgresTransaction
+from litellm.proxy.control_plane.store.runtime import RuntimeConfig
+from litellm.proxy.control_plane.store.state import Snapshot
 from litellm.proxy.control_plane.store.stream import ConfigStream
 from litellm.types.proxy.control_plane.fleet_models import (
     FleetModelAdoption,
@@ -106,24 +109,12 @@ class FleetModels:
         compare=False,
     )
 
-    def _config(self) -> tuple[PostgresStore, ConfigStream]:
-        store, stream = self.runtime.store, self.runtime.stream
-        if not self.runtime.ready or not isinstance(store, PostgresStore) or stream is None:
-            raise ControlPlaneException(service_unavailable(NOT_CONFIGURED))
-        return store, stream
-
-    async def _snapshot(self, transaction: PostgresTransaction) -> Snapshot:
-        snapshot: Final = self.runtime.state.build_committed(await transaction.load(), {})
-        if isinstance(snapshot, InvalidSnapshot):
-            raise ControlPlaneException(service_unavailable("Runtime config snapshot is invalid."))
-        return snapshot
-
     async def put(self, model_id: str, data: FleetModelPut, principal: Principal) -> ManagedFleetModel:
-        store, stream = self._config()
+        store, stream = runtime_storage(self.runtime)
         desired: Final = FleetModelConfig.model_validate(data.model_dump(exclude={"dataplanes"}, exclude_unset=True))
         try:
             async with store.transaction(fleet_model_id=model_id) as transaction:
-                snapshot: Final = await self._snapshot(transaction)
+                snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 authorize_targets(snapshot, principal, data.dataplanes)
                 existing: Final = await fleet_models.mappings(transaction.connection, model_id, include_inactive=True)
                 if not can_access_targets(
@@ -167,10 +158,10 @@ class FleetModels:
             self.runtime.fleet_changed.set()
 
     async def adopt(self, data: FleetModelAdoption, principal: Principal) -> ManagedFleetModel:
-        store, stream = self._config()
+        store, stream = runtime_storage(self.runtime)
         try:
             async with store.transaction() as transaction:
-                snapshot: Final = await self._snapshot(transaction)
+                snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 authorize_targets(snapshot, principal, data.dataplanes)
                 if data.fleet_model_id is not None:
                     await _linked_model(transaction, data.fleet_model_id, principal)
@@ -196,7 +187,7 @@ class FleetModels:
             )
             selected: Final = tuple(reached.value for reached in gathered.reached)
             async with store.transaction(fleet_model_id=data.fleet_model_id) as transaction:
-                current: Final = await self._snapshot(transaction)
+                current: Final = await committed_snapshot(self.runtime, transaction)
                 authorize_targets(current, principal, data.dataplanes)
                 _reject(
                     tuple(
@@ -273,10 +264,10 @@ class FleetModels:
         )
 
     async def list_managed(self, principal: Principal) -> tuple[FleetModelSummary, ...]:
-        store, _ = self._config()
+        store, _ = runtime_storage(self.runtime)
         try:
             async with store.transaction() as transaction:
-                snapshot: Final = await self._snapshot(transaction)
+                snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 require_scope(snapshot, principal, Scope.FLEET_READ)
                 summaries: Final = tuple(map(_model_summary, await fleet_models.resources(transaction.connection)))
                 return tuple(item for item in summaries if can_access_targets(principal, item.dataplanes))
@@ -297,10 +288,10 @@ class FleetModels:
         )
 
     async def _read(self, model_id: str, principal: Principal) -> tuple[Snapshot, tuple[MappedModel, ...]]:
-        store, _ = self._config()
+        store, _ = runtime_storage(self.runtime)
         try:
             async with store.transaction() as transaction:
-                snapshot: Final = await self._snapshot(transaction)
+                snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 require_scope(snapshot, principal, Scope.FLEET_READ)
                 linked: Final = await fleet_models.mappings(transaction.connection, model_id)
                 if not linked or not can_access_targets(principal, tuple(target.dataplane_id for target in linked)):
@@ -333,7 +324,7 @@ class FleetModels:
         return _status(target, observation)
 
     async def sweep(self, gate: asyncio.Semaphore) -> None:
-        store, _ = self._config()
+        store, _ = runtime_storage(self.runtime)
         models: Final = FleetModelStore(store.engine)
         await reconcile_targets(gate, await models.keys(), lambda key: self.reconcile(models, key))
 
@@ -345,7 +336,7 @@ class FleetModels:
             desired: Final = target.desired
             if desired is None:
                 return
-            snapshot: Final = await self._snapshot(transaction)
+            snapshot: Final = await committed_snapshot(self.runtime, transaction)
             dataplane: Final = resolve_target(snapshot.registry, target.dataplane_id, target.dataplane_url)
         observed: Final = (
             dataplane if isinstance(dataplane, Failure) else await self._compare(dataplane, target, desired)
@@ -356,7 +347,7 @@ class FleetModels:
             locked, current, current_version = confirmed
             if current.revision != target.revision or current_version != version:
                 return
-            fresh: Final = await self._snapshot(locked)
+            fresh: Final = await committed_snapshot(self.runtime, locked)
             if resolve_target(fresh.registry, current.dataplane_id, current.dataplane_url) != dataplane:
                 return
             outcome: Final = (
@@ -370,7 +361,7 @@ class FleetModels:
                 locked.connection,
                 current,
                 outcome.reason if outcome is not None else None,
-                unreachable=isinstance(outcome, (BudgetUnreachable, ModelUnreachable)),
+                unreachable=isinstance(outcome, (BudgetUnreachable, RegionalUnreachable)),
             )
 
     async def _compare(
@@ -404,7 +395,11 @@ class FleetModels:
                 target.dataplane_id,
                 "PATCH" if actual.exists else "POST",
                 path,
-                "allowed" if outcome is None else "unreachable" if isinstance(outcome, ModelUnreachable) else "denied",
+                "allowed"
+                if outcome is None
+                else "unreachable"
+                if isinstance(outcome, RegionalUnreachable)
+                else "denied",
                 detail=f"Fleet model revision {target.revision}.",
                 credential="service_token",
                 reservation=reservation,
@@ -424,7 +419,7 @@ def _status(target: MappedModel, observed: ModelComparison | Failure | None = No
         else None
     )
     unreachable: Final = (
-        isinstance(observed, (BudgetUnreachable, ModelUnreachable)) if observed is not None else target.unreachable
+        isinstance(observed, (BudgetUnreachable, RegionalUnreachable)) if observed is not None else target.unreachable
     )
     drifted: Final = isinstance(observed, ModelComparison) and (
         not observed.exists or observed.name_differs or bool(observed.differing_params)
