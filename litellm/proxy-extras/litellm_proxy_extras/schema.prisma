@@ -999,6 +999,25 @@ model LiteLLM_BudgetWindowSpend {
   @@id([entity_type, entity_id, window_duration])
 }
 
+model LiteLLM_AppliedBudget {
+  id                   String    @id @default(uuid())
+  entity_type          String
+  entity_id            String
+  budget_id            String
+  spend                Float     @default(0.0)
+  window_start         DateTime?
+  budget_reset_at      DateTime?
+  temp_budget_increase Float?
+  temp_budget_expiry   DateTime?
+  rollover_credit      Float?
+  created_at           DateTime  @default(now())
+  updated_at           DateTime  @updatedAt
+
+  @@unique([entity_type, entity_id, budget_id])
+  @@index([budget_id])
+  @@index([budget_reset_at])
+}
+
 // View spend, model, api_key per request
 model LiteLLM_ErrorLogs {
   request_id          String   @id @default(uuid())
