@@ -1,5 +1,6 @@
 import os
 import time
+from datetime import timedelta
 from functools import partial
 from typing import (
     TYPE_CHECKING,
@@ -21,9 +22,11 @@ from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
     DeliveryProjection,
+    DrainLeader,
     LedgerDatabase,
     LedgerTransaction,
 )
+from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import AlertType
 
 if TYPE_CHECKING:
@@ -58,7 +61,24 @@ async def _recheck_team_spend_key(failures: tuple[Exception, ...], prisma_client
         _ = await destructive_migration_runner.refresh(prisma_client)
 
 
+def _applies_deliveries() -> bool:
+    return str_to_bool(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ENABLED")) is not False
+
+
+def _longest_drain_interval() -> timedelta:
+    from litellm.proxy import proxy_server
+
+    return timedelta(seconds=proxy_server.proxy_batch_write_at + proxy_server.BATCH_WRITE_JITTER_MAX_SECONDS)
+
+
 async def flush_accounting_deliveries(
+    writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
+) -> None:
+    if _applies_deliveries():
+        await _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj)
+
+
+async def _apply_pending_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
@@ -86,7 +106,13 @@ async def flush_accounting_deliveries(
     database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
         LedgerDatabase, prisma_client
     )
-    repository: Final = AccountingDeliveryRepository(database)
+    repository: Final = AccountingDeliveryRepository(
+        database,
+        leader=DrainLeader(writer.pod_lock_manager.pod_id, _longest_drain_interval()),
+        transaction_timeout=timedelta(
+            seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
+        ),
+    )
     started: Final = time.monotonic()
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
