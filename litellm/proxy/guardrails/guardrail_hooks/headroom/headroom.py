@@ -914,7 +914,7 @@ class HeadroomGuardrail(CustomGuardrail):
         call_type: CallTypes | None,
     ) -> dict[str, object] | None:  # mutable-ok: overrides CustomLogger hook whose contract is a plain dict
         base_result: Final = await super().async_pre_call_deployment_hook(kwargs, call_type)
-        if call_type not in _STREAM_CONVERTIBLE_CALL_TYPES:
+        if not self.ccr_retrieval or call_type not in _STREAM_CONVERTIBLE_CALL_TYPES:
             return base_result
         effective: Final = kwargs if base_result is None else _REQUEST_DATA_ADAPTER.validate_python(base_result)
         if not effective.get("stream") or effective.get("background"):
@@ -933,7 +933,7 @@ class HeadroomGuardrail(CustomGuardrail):
         custom_llm_provider: str,
         kwargs: object,
     ) -> tuple[bool, dict[str, object]]:
-        if not has_headroom_retrieve_tool(tools):
+        if not self.ccr_retrieval or not has_headroom_retrieve_tool(tools):
             return False, {}
 
         tool_calls: Final = _extract_headroom_tool_calls(response)

@@ -54,13 +54,38 @@ def bridged_from_chat_completion(params: Mapping[str, object]) -> bool:
     return params.get("_agentic_loop_api_surface") == CHAT_COMPLETION_AGENTIC_SURFACE
 
 
+_CONVERTED_STREAM_EXTRA_BODY_KEYS: Final = frozenset(("stream", "stream_options"))
+
+
+def _as_mapping(value: object) -> Mapping[object, object] | None:
+    return value if isinstance(value, Mapping) else None
+
+
 def as_converted_stream(
     params: Mapping[str, object], prefix: str
 ) -> dict[str, object]:  # mutable-ok: deployment hooks hand back the kwargs dict their caller keeps editing
-    stream_options: Final = params.get("stream_options")
+    extra_body: Final = _as_mapping(params.get("extra_body"))
+    strips_extra_body: Final = extra_body is not None and any(
+        key in extra_body for key in _CONVERTED_STREAM_EXTRA_BODY_KEYS
+    )
+    stream_options: Final = (
+        extra_body["stream_options"]
+        if extra_body is not None and "stream_options" in extra_body
+        else params.get("stream_options")
+    )
+    cleaned_extra_body: Final = (
+        {key: value for key, value in extra_body.items() if key not in _CONVERTED_STREAM_EXTRA_BODY_KEYS}
+        if strips_extra_body and extra_body is not None
+        else None
+    )
+    extra_body_entry: Final = {"extra_body": cleaned_extra_body} if cleaned_extra_body else {}
     stash: Final = {} if stream_options is None else {f"{prefix}_stream_options": stream_options}
+    drop_keys: Final = (
+        frozenset(("stream_options", "extra_body")) if strips_extra_body else frozenset(("stream_options",))
+    )
     return {
-        **{key: value for key, value in params.items() if key != "stream_options"},
+        **{key: value for key, value in params.items() if key not in drop_keys},
+        **extra_body_entry,
         "stream": False,
         f"{prefix}_converted_stream": True,
         **stash,

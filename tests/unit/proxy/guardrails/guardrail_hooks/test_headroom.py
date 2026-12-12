@@ -42,6 +42,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import (
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, HEADROOM_STREAM_OPTIONS_KEY
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
@@ -2447,6 +2448,121 @@ async def test_pre_call_deployment_hook_moves_stream_options_off_the_forced_non_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", (CallTypes.acompletion, CallTypes.aresponses))
+@pytest.mark.parametrize(
+    ("extra_body", "top_level_stream_options", "expected_extra_body", "expected_stashed"),
+    [
+        pytest.param(
+            {"stream_options": {"include_usage": True}},
+            None,
+            None,
+            {"include_usage": True},
+            id="extra_body_only_stream_options",
+        ),
+        pytest.param(
+            {"stream": True, "stream_options": {"include_usage": True}, "custom_flag": 1},
+            None,
+            {"custom_flag": 1},
+            {"include_usage": True},
+            id="extra_body_stream_and_sibling_preserved",
+        ),
+        pytest.param(
+            {"stream_options": {"include_usage": True}},
+            {"include_usage": False},
+            None,
+            {"include_usage": True},
+            id="extra_body_overrides_top_level_stream_options",
+        ),
+    ],
+)
+async def test_pre_call_deployment_hook_strips_extra_body_stream_options_without_mutating_caller(
+    guardrail: HeadroomGuardrail,
+    call_type: CallTypes,
+    extra_body: dict[str, object],
+    top_level_stream_options: dict[str, object] | None,
+    expected_extra_body: dict[str, object] | None,
+    expected_stashed: dict[str, object],
+) -> None:
+    caller_extra_body: Final = dict(extra_body)
+    kwargs: Final[dict[str, object]] = {
+        "model": "deepseek/deepseek-chat",
+        "stream": True,
+        "extra_body": caller_extra_body,
+        "tools": [_retrieve_tool_definition()],
+        **({} if top_level_stream_options is None else {"stream_options": dict(top_level_stream_options)}),
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=call_type)
+
+    assert result is not None
+    assert result["stream"] is False
+    assert "stream_options" not in result
+    assert result[HEADROOM_CONVERTED_STREAM_KEY] is True
+    assert result[HEADROOM_STREAM_OPTIONS_KEY] == expected_stashed
+    if expected_extra_body is None:
+        assert "extra_body" not in result
+    else:
+        assert result["extra_body"] == expected_extra_body
+    assert caller_extra_body == extra_body
+    assert kwargs["stream"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ccr_retrieval", "tools"),
+    [
+        pytest.param(False, [_retrieve_tool_definition()], id="ccr_disabled_even_with_retrieve_tool"),
+        pytest.param(
+            True,
+            [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+            id="no_retrieve_tool",
+        ),
+    ],
+)
+async def test_pre_call_deployment_hook_preserves_stream_and_stream_options_when_not_converting(
+    ccr_retrieval: bool,
+    tools: list[dict[str, object]],
+) -> None:
+    guardrail: Final = HeadroomGuardrail(
+        api_base=FAKE_API_BASE,
+        guardrail_name="headroom",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        ccr_retrieval=ccr_retrieval,
+    )
+    stream_options: Final = {"include_usage": True}
+    extra_body: Final = {"stream_options": {"include_usage": True}}
+    kwargs: Final[dict[str, object]] = {
+        "model": "deepseek/deepseek-chat",
+        "stream": True,
+        "stream_options": stream_options,
+        "extra_body": extra_body,
+        "tools": tools,
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.acompletion)
+
+    assert result is kwargs
+    assert result["stream"] is True
+    assert result["stream_options"] == stream_options
+    assert result["extra_body"] == extra_body
+    assert HEADROOM_CONVERTED_STREAM_KEY not in result
+    assert HEADROOM_STREAM_OPTIONS_KEY not in result
+
+    if not ccr_retrieval:
+        should_run, tool_calls = await guardrail.async_should_run_agentic_loop(
+            response=_openai_tool_call_payload(),
+            model="deepseek/deepseek-chat",
+            messages=[],
+            tools=tools,
+            stream=False,
+            custom_llm_provider="deepseek",
+            kwargs={},
+        )
+        assert (should_run, tool_calls) == (False, {})
+
+
+@pytest.mark.asyncio
 async def test_pre_call_deployment_hook_leaves_background_streams_alone(guardrail: HeadroomGuardrail):
     kwargs = {
         "model": "gpt-4o",
@@ -2670,6 +2786,134 @@ def test_sync_streaming_responses_resolves_ccr_retrieval_end_to_end(
     mock_get.assert_called_once()
     assert len(upstream.calls) == 2
     assert not json.loads(upstream.calls[1].request.content).get("stream")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "expected_custom_flag"),
+    [
+        pytest.param({"stream_options": {"include_usage": True}}, None, id="top_level_stream_options"),
+        pytest.param(
+            {"extra_body": {"stream_options": {"include_usage": True}, "custom_flag": 1}},
+            1,
+            id="extra_body_stream_options",
+        ),
+        pytest.param(
+            {"extra_body": {"stream": True, "stream_options": {"include_usage": True}}},
+            None,
+            id="extra_body_stream_and_stream_options",
+        ),
+    ],
+)
+async def test_streaming_deepseek_ccr_strips_stream_options_from_top_level_and_extra_body(
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    request_params: dict[str, object],
+    expected_custom_flag: int | None,
+) -> None:
+    original_content: Final = "the full uncompressed document"
+    final_answer: Final = "the document says hello"
+    sent_bodies: Final[list[dict[str, object]]] = []
+    responses: Final = iter(
+        [
+            _openai_tool_call_payload(),
+            _openai_text_payload(final_answer),
+        ]
+    )
+
+    def _deepseek_handler(request: httpx.Request) -> httpx.Response:
+        body: Final[dict[str, object]] = json.loads(request.content)
+        sent_bodies.append(body)
+        if "stream_options" in body and not body.get("stream"):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "stream_options should be set along with stream = true",
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "invalid_request_error",
+                    }
+                },
+            )
+        return httpx.Response(200, json=next(responses))
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.deepseek.com/beta/chat/completions").mock(side_effect=_deepseek_handler)
+
+    with patch.object(
+        guardrail.async_handler,
+        "get",
+        new_callable=AsyncMock,
+        return_value=_make_retrieve_response(original_content),
+    ):
+        response: Final = await litellm.acompletion(
+            model="deepseek/deepseek-chat",
+            messages=[{"role": "user", "content": f"summarize hash={CCR_HASH}"}],
+            tools=[_retrieve_tool_definition()],
+            stream=True,
+            litellm_call_id="ccr-deepseek-call-id",
+            **request_params,
+            **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(CCR_HASH)},
+        )
+        chunks: Final = [chunk async for chunk in response]
+
+    assert len(sent_bodies) == 2
+    assert sent_bodies[0].get("stream") is False
+    for body in sent_bodies:
+        assert not body.get("stream")
+        assert "stream_options" not in body
+        if expected_custom_flag is not None:
+            assert body.get("custom_flag") == expected_custom_flag
+    streamed_text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices)
+    assert streamed_text == final_answer
+    assert any(getattr(chunk, "usage", None) is not None for chunk in chunks)
+
+
+def test_sync_streaming_responses_strips_extra_body_stream_options_before_provider_call(
+    guardrail: HeadroomGuardrail,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    final_answer: Final = "hello from responses"
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_openai_responses_text_payload(final_answer))
+    )
+
+    caller_extra_body: Final[dict[str, object]] = {
+        "stream": True,
+        "stream_options": {"include_obfuscation": True},
+        "custom_flag": 1,
+    }
+    response: Final = litellm.responses(
+        model="openai/gpt-4o",
+        input=[{"role": "user", "content": "hi"}],
+        tools=[_responses_retrieve_tool_definition()],
+        stream=True,
+        extra_body=caller_extra_body,
+    )
+    events: Final = list(response)
+
+    assert len(upstream.calls) == 1
+    wire_body: Final[dict[str, object]] = json.loads(upstream.calls[0].request.content)
+    assert wire_body.get("stream") is False
+    assert "stream_options" not in wire_body
+    assert wire_body.get("custom_flag") == 1
+    assert caller_extra_body == {
+        "stream": True,
+        "stream_options": {"include_obfuscation": True},
+        "custom_flag": 1,
+    }
+    streamed_text: Final = "".join(
+        getattr(event, "delta", "") for event in events if getattr(event, "type", None) == "response.output_text.delta"
+    )
+    assert streamed_text == final_answer
 
 
 # ---------------------------------------------------------------------------

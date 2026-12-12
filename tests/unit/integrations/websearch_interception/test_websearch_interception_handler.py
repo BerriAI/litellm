@@ -951,6 +951,51 @@ async def test_converted_stream_moves_stream_options_out_of_the_provider_request
     ) == (False, False, True, _STREAM_USAGE_OPTIONS)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "convert",
+    (_convert_via_deployment_hook_chat, _convert_via_deployment_hook_responses, _convert_via_pre_request_hook),
+    ids=("deployment_hook_chat", "deployment_hook_responses", "pre_request_hook"),
+)
+async def test_converted_stream_strips_extra_body_stream_options_across_all_hooks(convert: _Convert) -> None:
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["azure"])
+    caller_extra_body: Final[dict[str, object]] = {
+        "stream": True,
+        "stream_options": dict(_STREAM_USAGE_OPTIONS),
+        "custom_flag": 1,
+    }
+    kwargs: Final[dict[str, object]] = {
+        "model": "azure/gpt-4o",
+        "messages": [{"role": "user", "content": "Search for LiteLLM"}],
+        "custom_llm_provider": "azure",
+        "litellm_params": {"custom_llm_provider": "azure"},
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME, "parameters": {"type": "object"}},
+            }
+        ],
+        "stream": True,
+        "extra_body": caller_extra_body,
+    }
+
+    result: Final = await convert(logger, kwargs)
+
+    assert result is not None
+    assert (
+        result["stream"],
+        "stream_options" in result,
+        result.get("extra_body"),
+        result["_websearch_interception_converted_stream"],
+        result["_websearch_interception_stream_options"],
+    ) == (False, False, {"custom_flag": 1}, True, _STREAM_USAGE_OPTIONS)
+    assert caller_extra_body == {
+        "stream": True,
+        "stream_options": dict(_STREAM_USAGE_OPTIONS),
+        "custom_flag": 1,
+    }
+
+
 def test_sync_forced_tool_choice_repoints_converted_web_search():
     """Regression (tool_choice 400): a forced tool_choice naming the original
     web_search tool must be repointed to litellm_web_search after conversion.
