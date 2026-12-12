@@ -517,6 +517,7 @@ def test_help_prints_the_header_comment_block_without_shell_source(tmp_path: Pat
     assert result.returncode == 0, f"stdout={result.stdout} stderr={result.stderr}"
     assert "--admin-agent" in result.stderr
     assert "collector" in result.stderr
+    assert "  spend-log-replication  python -m litellm.proxy.db.spend_log_replication" in result.stderr.splitlines()
     assert "set -eu" not in result.stderr
     assert result.stderr.rstrip().endswith("other raw commands clear stale samples.")
 
