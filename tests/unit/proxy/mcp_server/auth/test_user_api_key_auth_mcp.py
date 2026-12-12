@@ -3958,6 +3958,8 @@ class TestMCPDelegateAuthToUpstream:
             ("/mcp/foo,bar", ["foo", "bar"]),
             # Comma-separated servers with trailing path.
             ("/mcp/foo,bar/tools", ["foo", "bar"]),
+            ("/mcp/foo,bar/", ["foo", "bar"]),
+            ("/mcp/foo,bar/tools/", ["foo", "bar"]),
             # Alternative form ``/<server>/mcp`` is also parsed (both auth
             # parser and routing parser handle it for defense-in-depth — some
             # entry points may not be rewritten by ``dynamic_mcp_route``).

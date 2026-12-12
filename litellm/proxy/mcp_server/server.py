@@ -1409,15 +1409,16 @@ if MCP_AVAILABLE:
                 if "," in servers_and_path:
                     # For comma-separated, look for a path at the end
                     # Common patterns: /tools, /chat/completions, etc.
-                    path_match: Final = re.search(r"/([^/,]+(?:/[^/,]+)*)$", servers_and_path)
+                    trimmed: Final = servers_and_path.rstrip("/")
+                    path_match: Final = re.search(r"/([^/,]+(?:/[^/,]+)*)$", trimmed)
                     if path_match:
                         # Path found at the end, remove it from servers
                         path_part: Final = "/" + path_match.group(1)
-                        servers_part: Final = servers_and_path[: -len(path_part)]
+                        servers_part: Final = trimmed[: -len(path_part)]
                         mcp_servers_from_path = [s.strip() for s in servers_part.split(",") if s.strip()]
                     else:
                         # No path, just comma-separated servers
-                        mcp_servers_from_path = [s.strip() for s in servers_and_path.split(",") if s.strip()]
+                        mcp_servers_from_path = [s.strip() for s in trimmed.split(",") if s.strip()]
                 else:
                     # Single server case - use regex approach for server/path separation
                     # This handles cases like "custom_solutions/user_123/chat/completions"

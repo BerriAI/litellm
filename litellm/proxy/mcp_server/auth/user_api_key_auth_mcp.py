@@ -1135,11 +1135,12 @@ class MCPRequestHandler:
 
         if "," in servers_and_path:
             # Comma-separated servers, possibly followed by a trailing path.
-            path_match: Final = re.search(r"/([^/,]+(?:/[^/,]+)*)$", servers_and_path)
+            trimmed: Final = servers_and_path.rstrip("/")
+            path_match: Final = re.search(r"/([^/,]+(?:/[^/,]+)*)$", trimmed)
             if path_match:
-                servers_part = servers_and_path[: -(len(path_match.group(1)) + 1)]
+                servers_part = trimmed[: -(len(path_match.group(1)) + 1)]
             else:
-                servers_part = servers_and_path
+                servers_part = trimmed
             return [s.strip() for s in servers_part.split(",") if s.strip()]
 
         # Single-server case — server name may contain at most one slash.
