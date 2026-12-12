@@ -21,11 +21,14 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     MAX_SKILL_MANIFEST_BYTES,
 )
 from litellm.proxy.discovery_endpoints.skill_import import (
+    MAX_BROWSER_REF_SEGMENTS,
     MAX_IMPORT_BYTES,
     GitHubSkillSource,
     SkillImportError,
     fetch_skill_source,
+    import_skill_archive,
     parse_skill_source,
+    parse_skill_sources,
     select_imported_skill,
 )
 from litellm.types.proxy.skill_hub import SkillHostKind
@@ -453,3 +456,225 @@ async def test_custom_host_https_pins_validated_ip_when_ssl_verify_env_is_false(
     assert str(seen[0].url) == "https://93.184.216.34/api/v4/projects/team%2Fskills/repository/archive.zip"
     assert seen[0].headers["host"] == "git.public.example"
     assert seen[0].extensions["sni_hostname"] == "git.public.example"
+
+
+def test_parse_skill_sources_enumerates_browser_ref_splits_and_bounds_depth() -> None:
+    tree_sources: Final = parse_skill_sources(
+        f"https://gitlab.com/team/sub/repo/-/tree/release/v2/{NESTED}",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(tree_sources, SkillImportError)
+    assert [(s.ref, s.path) for s in tree_sources] == [
+        ("release", f"v2/{NESTED}"),
+        ("release/v2", NESTED),
+        ("release/v2/skills", "pdf-summarizer"),
+        (f"release/v2/{NESTED}", ""),
+    ]
+
+    blob_sources: Final = parse_skill_sources(
+        f"https://github.com/author/repo/blob/release/v2/{NESTED}/SKILL.md",
+        skill="pdf-summarizer",
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(blob_sources, SkillImportError)
+    assert [(s.ref, s.path) for s in blob_sources] == [
+        ("release", f"v2/{NESTED}"),
+        ("release/v2", NESTED),
+        ("release/v2/skills", "pdf-summarizer"),
+        (f"release/v2/{NESTED}", ""),
+    ]
+
+    deep_segments: Final = "/".join(f"s{i}" for i in range(MAX_BROWSER_REF_SEGMENTS + 4))
+    deep_sources: Final = parse_skill_sources(
+        f"https://github.com/author/repo/tree/{deep_segments}",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(deep_sources, SkillImportError)
+    assert len(deep_sources) == MAX_BROWSER_REF_SEGMENTS
+
+    invalid_tail: Final = parse_skill_sources(
+        "https://github.com/author/repo/tree/main/../skills",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(invalid_tail, SkillImportError)
+    assert [(s.ref, s.path) for s in invalid_tail] == [("main", "../skills")]
+
+
+@pytest.mark.asyncio
+async def test_import_skill_archive_resolves_tag_prefix_collision_to_slash_branch() -> None:
+    sources: Final = parse_skill_sources(
+        f"https://github.com/author/repo/tree/release/v2/{NESTED}",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    tag_zip: Final = repository_zip((("repo-release/other/SKILL.md", MANIFEST),))
+    branch_zip: Final = repository_zip(
+        (
+            (f"repo-release-v2/{NESTED}/SKILL.md", MANIFEST),
+            (f"repo-release-v2/{NESTED}/references/guide.md", b"From release/v2"),
+        )
+    )
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=tag_zip)
+        if str(request.url).endswith("/zip/release%2Fv2"):
+            return httpx.Response(200, content=branch_zip)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        result: Final = await import_skill_archive(sources, client)
+    assert not isinstance(result, SkillImportError)
+    assert seen == [
+        "https://codeload.github.com/author/repo/zip/release",
+        "https://codeload.github.com/author/repo/zip/release%2Fv2",
+    ]
+    with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+        assert archive.read("references/guide.md") == b"From release/v2"
+
+
+@pytest.mark.asyncio
+async def test_import_skill_archive_preserves_selection_error_over_later_404s() -> None:
+    sources: Final = parse_skill_sources(
+        "https://github.com/author/repo/tree/main/skills/missing",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    main_zip: Final = repository_zip(((f"repo-main/{NESTED}/SKILL.md", MANIFEST),))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/main"):
+            return httpx.Response(200, content=main_zip)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        result: Final = await import_skill_archive(sources, client)
+    assert isinstance(result, SkillImportError)
+    assert result.status == 422
+    assert "Select exactly one skill" in result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_status", "has_token", "expected_status"),
+    (
+        (401, True, 401),
+        (403, True, 401),
+        (500, False, 422),
+    ),
+)
+async def test_import_skill_archive_stops_immediately_on_non_404_errors(
+    upstream_status: int, has_token: bool, expected_status: int
+) -> None:
+    sources: Final = parse_skill_sources(
+        f"https://gitlab.com/team/repo/-/tree/release/v2/{NESTED}",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    token: Final = SecretStr("unit-test-" + "stop-on-error-token") if has_token else None
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(upstream_status, text="error")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        result: Final = await import_skill_archive(sources, client, token)
+    assert isinstance(result, SkillImportError)
+    assert result.status == expected_status
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_import_skill_archive_falls_back_past_oversized_or_invalid_prefix_ref() -> None:
+    sources: Final = parse_skill_sources(
+        f"https://github.com/author/repo/tree/release/v2/{NESTED}",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    valid_zip: Final = repository_zip(((f"repo-release-v2/{NESTED}/SKILL.md", MANIFEST),))
+    oversized_body: Final = b"x" * (MAX_IMPORT_BYTES + 1)
+
+    def respond_oversized(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=oversized_body)
+        if str(request.url).endswith("/zip/release%2Fv2"):
+            return httpx.Response(200, content=valid_zip)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_oversized), trust_env=False) as client:
+        oversized_result: Final = await import_skill_archive(sources, client)
+    assert not isinstance(oversized_result, SkillImportError)
+    with zipfile.ZipFile(io.BytesIO(oversized_result.content)) as archive:
+        assert archive.read("SKILL.md") == MANIFEST
+
+    def respond_corrupt(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=b"not-a-zip")
+        if str(request.url).endswith("/zip/release%2Fv2"):
+            return httpx.Response(200, content=valid_zip)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_corrupt), trust_env=False) as client:
+        corrupt_result: Final = await import_skill_archive(sources, client)
+    assert not isinstance(corrupt_result, SkillImportError)
+    with zipfile.ZipFile(io.BytesIO(corrupt_result.content)) as archive:
+        assert archive.read("SKILL.md") == MANIFEST
+
+    def respond_oversized_only(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/zip/release"):
+            return httpx.Response(200, content=oversized_body)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond_oversized_only), trust_env=False) as client:
+        preserved: Final = await import_skill_archive(sources, client)
+    assert isinstance(preserved, SkillImportError)
+    assert preserved.status == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_probe_error", ("403", "500", "connect_error"))
+async def test_import_skill_archive_preserves_archive_error_over_later_non_404_probe_errors(
+    second_probe_error: str,
+) -> None:
+    sources: Final = parse_skill_sources(
+        "https://gitlab.com/team/repo/-/tree/main/skills/missing",
+        skill=None,
+        ref="HEAD",
+        path=None,
+    )
+    assert not isinstance(sources, SkillImportError)
+    main_zip: Final = repository_zip(((f"repo-main/{NESTED}/SKILL.md", MANIFEST),))
+    token: Final = SecretStr("unit-test-" + "preserve-archive-error-token")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "sha=main" in str(request.url) and "sha=main%2F" not in str(request.url):
+            return httpx.Response(200, content=main_zip)
+        if second_probe_error == "403":
+            return httpx.Response(403, text="forbidden")
+        if second_probe_error == "500":
+            return httpx.Response(500, text="server error")
+        raise httpx.ConnectTimeout("timed out")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        result: Final = await import_skill_archive(sources, client, token)
+    assert isinstance(result, SkillImportError)
+    assert result.status == 422
+    assert "Select exactly one skill" in result.message
