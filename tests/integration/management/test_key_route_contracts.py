@@ -79,6 +79,19 @@ def test_key_info_serves_admin_and_self_and_hides_unknown_keys(gateway: Gateway)
         assert unknown.status_code == 404, unknown.text
 
 
+def test_fleet_key_info_returns_only_limits_and_stable_id_for_an_exact_alias(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        alias: Final = f"fleet-{uuid.uuid4().hex}"
+        scenario.key(key_alias=alias, tpm_limit=47, rpm_limit=13, max_budget=17)
+        [row] = read_rows('SELECT key_id FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,))
+        identity: Final = string_value(row["key_id"])
+        expected: Final = {"key_id": identity, "models": [], "tpm_limit": 47, "rpm_limit": 13, "max_budget": 17}
+        assert gateway.get("/key/fleet/info", {"key_alias": alias}) == expected
+        assert gateway.get("/key/fleet/info", {"key_id": identity}) == expected
+        partial: Final = gateway.request("GET", "/key/fleet/info", params={"key_alias": alias[:-1]})
+        assert partial.status_code == 404, partial.text
+
+
 def test_model_info_is_filtered_to_the_models_a_key_can_use(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()

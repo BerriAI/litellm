@@ -5,7 +5,6 @@ from ipaddress import ip_network
 from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
-from fastapi import HTTPException
 from pydantic import Field, PositiveInt, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
@@ -54,7 +53,12 @@ class KeyRequestBase(GenerateRequestBase):
             for entry in entries or ():
                 ip_network(entry, strict=False)
         except (ValidationError, ValueError) as exc:
-            raise HTTPException(400, "allowed_ips must be a list of valid IP addresses or CIDR ranges") from exc
+            message: Final = "allowed_ips must be a list of valid IP addresses or CIDR ranges"
+            try:
+                from fastapi import HTTPException
+            except ImportError:
+                raise ValueError(message) from exc
+            raise HTTPException(400, message) from exc
         return entries
 
     allowed_passthrough_routes: list[object] | None = None
@@ -123,6 +127,7 @@ def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: 
 
 
 class UpdateKeyRequest(KeyRequestBase):
+    fleet_key_id: str | None = Field(default=None, min_length=1, exclude=True)
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     # Note: the defaults of all Params here MUST BE NONE
@@ -173,8 +178,8 @@ class UpdateKeyRequest(KeyRequestBase):
 
     @model_validator(mode="after")
     def validate_key_identifier(self) -> "UpdateKeyRequest":
-        if self.key is None and self.key_alias is None:
-            raise ValueError("either key or key_alias must be provided")
+        if self.key is None and self.key_alias is None and self.fleet_key_id is None:
+            raise ValueError("one of key, key_alias, or fleet_key_id must be provided")
         return self
 
 

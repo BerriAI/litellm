@@ -5321,6 +5321,34 @@ class TestGetRequestRouteTemplate:
         assert get_request_route_template(req) is None
 
 
+@pytest.mark.parametrize(
+    ("root_path", "dispatched"),
+    [
+        ("/v1/", "/v1/messages"),
+        ("/v1", "/messages"),
+        ("/", "/v1/messages"),
+        ("", "/v1/messages"),
+    ],
+)
+def test_request_route_is_the_route_the_request_is_dispatched_to(root_path: str, dispatched: str) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    app: Final = FastAPI(root_path=root_path)
+
+    def seen(request: Request) -> dict[str, str]:
+        return {"dispatched": request.scope["route"].path, "auth": get_request_route(request)}
+
+    app.add_api_route("/v1/messages", seen, methods=["POST"])
+    app.add_api_route("/messages", seen, methods=["POST"])
+
+    response: Final = TestClient(app).post("/v1/messages")
+
+    assert response.json() == {"dispatched": dispatched, "auth": dispatched}
+
+
 class TestIsRequestBodySafeBlocksModelList:
     """model_list is an SDK-only field with no proxy API meaning; it must
     be rejected from the request body regardless of any opt-in."""

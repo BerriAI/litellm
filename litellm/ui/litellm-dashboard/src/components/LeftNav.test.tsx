@@ -122,7 +122,7 @@ vi.mock("@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails", () 
   useHealthReadinessDetails: () => ({ data: health.version ? { litellm_version: health.version } : undefined }),
 }));
 const lensService = vi.hoisted(() => ({ connected: true }));
-vi.mock("@/components/lens/LensProductLink", () => ({
+vi.mock("@/components/lens/useLensService", () => ({
   useLensService: () => ({ data: { connected: lensService.connected } }),
 }));
 

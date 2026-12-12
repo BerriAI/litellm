@@ -361,8 +361,11 @@ def create_cache_write_task(write_factory: Callable[[], Awaitable[None]]) -> "as
 
 
 def _request_cache_key(request_kwargs: Mapping[str, object]) -> object:
-    """Read the caller-supplied ``cache_key`` off the request kwargs."""
-    return request_kwargs.get("cache_key", None)
+    """Read the caller-supplied ``cache_key`` off the request kwargs, inside the caller's exact-cache partition."""
+    caller_key: Final = request_kwargs.get("cache_key", None)
+    if caller_key is None or litellm.cache is None:
+        return caller_key
+    return litellm.cache.scoped_cache_key(str(caller_key), request_kwargs)
 
 
 def _is_cache_miss(cached_result: object) -> bool:

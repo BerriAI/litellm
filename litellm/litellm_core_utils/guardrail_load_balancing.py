@@ -27,6 +27,9 @@ def proxy_load_balanced_callbacks(
     proxy_server: Final = sys.modules.get("litellm.proxy.proxy_server")
     if proxy_server is None or not hasattr(proxy_server, "llm_router"):
         return tuple(callbacks)
-    from litellm.proxy.utils import load_balanced_callbacks
+    try:
+        from litellm.proxy.utils import load_balanced_callbacks
+    except ImportError:
+        return tuple(callbacks)
 
     return load_balanced_callbacks(tuple(callbacks), eligible, eligible_only=eligible_only, picks=picks)

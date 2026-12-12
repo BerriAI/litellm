@@ -813,6 +813,8 @@ async def get_plugin(
             "homepage": manifest.get("homepage"),
             "keywords": manifest.get("keywords"),
             "category": manifest.get("category"),
+            "domain": manifest.get("domain"),
+            "namespace": manifest.get("namespace"),
             "installation_preference": get_installation_preference(manifest),
             "enabled": plugin.enabled,
             "created_at": plugin.created_at.isoformat() if plugin.created_at else None,

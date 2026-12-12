@@ -289,7 +289,7 @@ pub fn router(state: AppState, config: &Config) -> Router {
     )
     .route_layer(axum::middleware::from_fn_with_state(
         state.auth(config),
-        litellm_gateway_auth::authenticate::<host::RustRows>,
+        middleware::authenticate,
     ));
     let inference = middleware::add_allowlist_layer(
         inference,

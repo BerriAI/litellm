@@ -9,6 +9,7 @@ from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustOrganizationRepository
 
@@ -40,6 +41,12 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         self, organization_id: str, *, include_budget_table: bool = False
     ) -> LiteLLM_OrganizationTable | None:
         """An organization, with its budget row when asked."""
+        if strict_cache_refill():
+            row: Final = await _OrganizationTable(self._prisma_client, use_writer=True).table.find_unique(
+                where={"organization_id": organization_id},
+                include={"litellm_budget_table": True} if include_budget_table else None,
+            )
+            return self._to_model(row)
         found: Final = await rust_database.required_repository(RustOrganizationRepository).find_with_optional_budget(
             organization_id, include_budget_table=include_budget_table
         )
@@ -47,6 +54,12 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
 
     async def find_up_to_two_by_alias(self, organization_alias: str) -> tuple[LiteLLM_OrganizationTable, ...]:
         """At most two organizations with this alias, so the caller can refuse an ambiguous alias."""
+        if strict_cache_refill():
+            rows: Final = await _OrganizationTable(self._prisma_client, use_writer=True).table.find_many(
+                where={"organization_alias": organization_alias},
+                take=2,
+            )
+            return tuple(self._to_model_list(rows))
         found: Final = await rust_database.required_repository(RustOrganizationRepository).find_up_to_two_by_alias(
             organization_alias
         )

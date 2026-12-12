@@ -6,7 +6,7 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { isAdminRole, isUserTeamAdminForAnyTeam } from "@/utils/roles";
-import { useLensService } from "@/components/lens/LensProductLink";
+import { useLensService } from "@/components/lens/useLensService";
 import { menuGroups, visibleMenuGroups, type MenuVisibilityContext } from "@/components/LeftNav";
 
 export const useVisibleMenuGroups = () => {

@@ -290,12 +290,25 @@ class OptionalChecks:
         if self.optional_callbacks is None:
             self.optional_callbacks = []
         self.optional_callbacks.append(callback)
+        self._sync_affinity_settings()
+
+    def _existing_affinity(self) -> DeploymentAffinityCheck | None:
+        return next((cb for cb in self.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck)), None)
+
+    def _sync_affinity_settings(self) -> None:
+        existing: Final = self._existing_affinity()
+        if existing is None:
+            return
+        existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
+        existing.session_affinity_repin_on_failover = self.session_affinity_repin_on_failover  # pyright: ignore[reportAttributeAccessIssue]  # same
+        existing.session_pin_admits = self._session_pin_admits
+        if self.model_group_affinity_config:
+            existing.model_group_affinity_config = self.model_group_affinity_config
 
     def ensure_deployment_affinity_callback(self) -> None:
         """``_ensure_deployment_affinity_callback``: the affinity check with every global flag off."""
-        if any(isinstance(cb, DeploymentAffinityCheck) for cb in self.optional_callbacks or ()):
-            return
-        self._own(self._affinity_check(False, False, False))
+        if self._existing_affinity() is None:
+            self._own(self._affinity_check(False, False, False))
 
     def _add_affinity(self, checks: Sequence[object]) -> None:
         user_key: Final = "deployment_affinity" in checks
@@ -303,21 +316,14 @@ class OptionalChecks:
         session_id: Final = "session_affinity" in checks
         if not (user_key or responses_api or session_id):
             return
-        if self.optional_callbacks is None:
-            self.optional_callbacks = []
-        existing: Final = next(
-            (cb for cb in self.optional_callbacks if isinstance(cb, DeploymentAffinityCheck)),
-            None,
-        )
+        existing: Final = self._existing_affinity()
         if existing is None:
             self._own(self._affinity_check(user_key, responses_api, session_id))
             return
         existing.enable_user_key_affinity = existing.enable_user_key_affinity or user_key
         existing.enable_responses_api_affinity = existing.enable_responses_api_affinity or responses_api
         existing.enable_session_id_affinity = existing.enable_session_id_affinity or session_id
-        existing.ttl_seconds = self.deployment_affinity_ttl_seconds  # pyright: ignore[reportAttributeAccessIssue]  # the argument as passed
-        if self.model_group_affinity_config:
-            existing.model_group_affinity_config = self.model_group_affinity_config
+        self._sync_affinity_settings()
 
     def _add_encrypted_content_affinity(self, enable_global_affinity: bool) -> None:
         """``_add_encrypted_content_affinity_check``."""

@@ -2,11 +2,13 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, TypeAlias
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, SecretStr
 
 from litellm.models.skill_submission import SubmissionOperation, SubmissionStatus
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.claude_code_endpoints import PluginAuthor
+
+SkillHostKind: TypeAlias = Literal["github", "gitlab"]
 
 SkillSortField: TypeAlias = Literal[
     "name",
@@ -76,10 +78,27 @@ class SkillHubRegistration(SkillHubUpload):
 class ImportSkillRequest(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    url: str = Field(description="Public skills.sh skill URL or GitHub repository URL")
+    url: str = Field(
+        description="HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL"
+    )
     skill: str | None = Field(None, description="Skill name to select when a repository contains several skills")
     ref: str = Field("HEAD", description="Git commit, tag or branch to import")
     path: str | None = Field(None, description="Repository-relative skill directory")
+    git_host: SkillHostKind | None = Field(
+        None,
+        description=(
+            "Archive API for a host other than github.com or gitlab.com. "
+            "Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts)."
+        ),
+    )
+    access_token: SecretStr | None = Field(
+        None,
+        description=(
+            "Optional read-only access token used only for this import download. "
+            "Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned."
+        ),
+        json_schema_extra={"format": "password", "writeOnly": True},
+    )
     version: str | None = Field(None, description="Semantic version, or omit/null to start at 1.0.0")
     metadata: SkillHubUpload | None = Field(None, description="Optional registry name and metadata overrides")
 

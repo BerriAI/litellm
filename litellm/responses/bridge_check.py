@@ -3,18 +3,26 @@ from dataclasses import dataclass
 from typing import Final, cast  # noqa: TID251  # moved unchanged from litellm/main.py
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter, ValidationError
+
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    deployment_reasoning_effort_levels,
+    model_group_from_metadata,
+    resolve_chat_reasoning,
+)
+from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config, AzureAIStudioConfig
 from litellm.llms.azure_ai.common_utils import (
     azure_ai_supports_native_responses,
@@ -26,6 +34,7 @@ from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_a
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_helper, model_cost_registration_row
@@ -662,6 +671,78 @@ def chat_completion_ends_in_responses_api(
         base_model=base_model or (declared_base_model if isinstance(declared_base_model, str) else None),
     )
     return model_info.get("mode") == "responses"
+
+
+_THINKING: Final[TypeAdapter[AnthropicThinkingParam]] = TypeAdapter(AnthropicThinkingParam)
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
+    if thinking is None:
+        return None
+    try:
+        return _THINKING.validate_python(thinking)
+    except ValidationError:
+        return None
+
+
+def _chat_tools(tools: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(tool for item in as_object_list(tools) or () if (tool := str_keyed_mapping(item)) is not None)
+
+
+def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> bool:
+    model: Final = _optional_str(chat_kwargs.get("model"))
+    custom_llm_provider: Final = _optional_str(chat_kwargs.get("custom_llm_provider"))
+    model_info: Final = str_keyed_mapping(chat_kwargs.get("model_info"))
+    api_base: Final = _optional_str(chat_kwargs.get("api_base"))
+    base_model: Final = _optional_str(chat_kwargs.get("base_model"))
+    if model is None:
+        return False
+    if chat_completion_ends_in_responses_api(model, custom_llm_provider, model_info, api_base=api_base):
+        return True
+    try:
+        bare_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+    except litellm.BadRequestError:
+        return False
+    reasoning_effort: Final = chat_kwargs.get("reasoning_effort")
+    resolved_effort: Final = resolve_chat_reasoning(
+        _optional_str(reasoning_effort) or str_keyed_mapping(reasoning_effort),
+        _requested_thinking(chat_kwargs.get("thinking")),
+        str_keyed_mapping(chat_kwargs.get("output_config")),
+        model=bare_model,
+        custom_llm_provider=provider,
+        deployment_model_info=model_info,
+        model_group=model_group_from_metadata(chat_kwargs.get("metadata"), chat_kwargs.get("litellm_metadata")),
+        drop_params=drops_unsupported_params(chat_kwargs.get("drop_params")),
+    ).effort.value
+    return chat_completion_ends_in_responses_api(
+        model,
+        custom_llm_provider,
+        model_info,
+        tools=_chat_tools(chat_kwargs.get("tools")),
+        reasoning_effort=bridge_reasoning_effort(
+            resolved_effort, chat_kwargs.get("extra_body"), custom_llm_provider=provider, api_base=api_base
+        ),
+        reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
+        api_base=api_base,
+        base_model=base_model,
+    )
+
+
+_CHAT_INSTRUCTIONS_DROPS: Final = frozenset({"instructions", "extra_body.instructions"})
+
+
+def chat_bridge_instructions(params: Mapping[str, object]) -> str | None:
+    if drop_policy(params).additional_drop_params & _CHAT_INSTRUCTIONS_DROPS:
+        return None
+    top_level: Final = params.get("instructions")
+    instructions: Final = (
+        top_level if top_level is not None else (as_str_mapping(params.get("extra_body")) or {}).get("instructions")
+    )
+    return instructions if isinstance(instructions, str) else None
 
 
 _USER_TURN_ROLES: Final = frozenset({"user", "tool", "function"})

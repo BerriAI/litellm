@@ -11,12 +11,9 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.cost.shared.pricing_bridge import price_model
-from litellm.cost.shared.utils import (
-    generic_cost_per_token,
-    get_provider_specific_geo_multiplier,
-    get_provider_specific_speed_multiplier,
-    get_web_search_requests_from_usage,
-)
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier, get_provider_specific_speed_multiplier
+from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 from litellm.exceptions import ModelNotMappedError
 from litellm.types.llms.anthropic import advisor_iteration
 

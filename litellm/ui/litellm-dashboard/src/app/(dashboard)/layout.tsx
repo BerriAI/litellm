@@ -133,6 +133,7 @@ const FRAMED_SEGMENTS: ReadonlyMap<string, keyof typeof PAGE_FRAME_CLASS_NAMES> 
   ["alerts", "default"],
   ["api-keys", "fill"],
   ["app-groups", "default"],
+  ["artifacts", "default"],
   ["apps", "default"],
   ["budgets", "fill"],
   ["caching", "default"],

@@ -66,6 +66,8 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
     re.MULTILINE,
 )
 
+_TEXT_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text", "input_text", "output_text"})
+
 
 class _TruncatedPayloadFields(TypedDict, total=False):
     error_str: ReadOnly[str]
@@ -1192,7 +1194,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         if "file" in content:
             return False
         ctype: Final = content.get("type")
-        return not (isinstance(ctype, str) and ctype != "text")
+        return not (isinstance(ctype, str) and ctype not in _TEXT_CONTENT_TYPES)
 
     def _process_messages(
         self,
