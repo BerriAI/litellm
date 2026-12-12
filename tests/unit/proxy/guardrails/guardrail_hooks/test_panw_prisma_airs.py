@@ -613,6 +613,23 @@ class TestPanwAirsMaskingFunctionality:
         assert handler.mask_request_content is False, f"mask_on_block={raw!r} did not load as masking off"
         assert handler.mask_response_content is False, f"mask_on_block={raw!r} did not load as masking off"
 
+    @pytest.mark.parametrize(("raw", "expected"), [(" false ", False), (" Off ", False), (" true ", True), (" on ", True)])
+    @pytest.mark.parametrize("setting", ["mask_request_content", "mask_response_content"])
+    def test_mask_content_setting_with_surrounding_spaces_in_config_loads_the_guardrail(
+        self, setting: str, raw: str, expected: bool
+    ) -> None:
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="pre_call",
+            api_key="test_key",
+            profile_name="test_profile",
+            **{setting: raw},
+        )
+
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test"})
+
+        assert getattr(handler, setting) is expected
+
     @pytest.mark.parametrize("raw", ["true", "YES", " on ", "1", 1, "enabled", "disabled", 2])
     def test_true_like_or_unrecognised_non_empty_mask_on_block_in_config_turns_masking_on(self, raw: object) -> None:
         litellm_params: Final = LitellmParams(
@@ -6542,7 +6559,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         assert result["texts"] == ["XXXXXXXXX response data"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw", ["false", "False", " false "])
+    @pytest.mark.parametrize("raw", ["false", "False", " false ", "no", "off", " Off ", "0", 0])
     async def test_string_false_withholds_response_masked_data(self, raw):
         """A persisted "false" string must not be truthy on the withhold check."""
         handler = make_handler(include_masked_response_on_block=raw)
@@ -6565,7 +6582,7 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         assert error["code"] == "panw_prisma_airs_response_blocked"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("raw", ["true", "TRUE"])
+    @pytest.mark.parametrize("raw", ["true", "TRUE", "yes", " on ", "1", 1])
     async def test_string_true_includes_response_masked_data(self, raw):
         handler = make_handler(include_masked_response_on_block=raw)
         inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
@@ -6585,10 +6602,26 @@ class TestPanwAirsIncludeMaskedResponseOnBlock:
         error = exc_info.value.detail["error"]
         assert error["response_masked_data"] == self._CUSTOMER_BLOCK_RESPONSE["response_masked_data"]
 
-    @pytest.mark.parametrize("raw", ["yes", 1, ""])
+    @pytest.mark.parametrize("raw", ["maybe", "disabled", 2, ""])
     def test_non_boolean_value_fails_closed(self, raw):
         with pytest.raises(ValueError, match="include_masked_response_on_block"):
             make_handler(include_masked_response_on_block=raw)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"), [("no", False), ("off", False), (" Off ", False), ("0", False), ("yes", True), ("on", True)]
+    )
+    def test_on_off_spelling_in_config_loads_the_guardrail(self, raw: str, expected: bool) -> None:
+        litellm_params: Final = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="post_call",
+            api_key="test_key",
+            profile_name="test_profile",
+            include_masked_response_on_block=raw,
+        )
+
+        handler: Final = initialize_guardrail(litellm_params, {"guardrail_name": "test"})
+
+        assert handler.include_masked_response_on_block is expected
 
 
 class TestPanwAirsToolCallBlockMaskedDataRouting:
