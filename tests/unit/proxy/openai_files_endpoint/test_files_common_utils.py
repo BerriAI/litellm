@@ -37,7 +37,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.utils import InternalUsageCache, handle_exception_on_proxy
-from litellm.types.utils import LiteLLMBatch
+from litellm.types.utils import LiteLLMBatch, Usage
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 _RAW_MODEL_WITH_PROMPT: Final = "opus-4.6 Please summarize my medical records\nPatient has diabetes"
@@ -210,7 +210,13 @@ def test_batch_cost_poller_is_active_is_false_when_no_scheduler_exists(monkeypat
 
 class _OneUnmanagedBatchRowTable:
     def __init__(
-        self, input_file_id: str, batch_processed: bool, status: str, age: timedelta, stored_model_id: str | None
+        self,
+        input_file_id: str,
+        batch_processed: bool,
+        status: str,
+        age: timedelta,
+        stored_model_id: str | None,
+        usage: Usage | None = None,
     ):
         self.row = MagicMock()
         self.row.unified_object_id = "8823717160934178816"
@@ -226,6 +232,7 @@ class _OneUnmanagedBatchRowTable:
             input_file_id=input_file_id,
             object="batch",
             status="validating",
+            usage=usage,
         ).model_dump(mode="json")
         self.row.file_object = json.dumps(
             stored_batch if stored_model_id is None else {**stored_batch, "model_id": stored_model_id}
@@ -251,13 +258,14 @@ def _unmanaged_batch_poller_setup(
     status: str = "validating",
     age: timedelta = timedelta(0),
     stored_model_id: str | None = None,
+    usage: Usage | None = None,
 ) -> tuple[MagicMock, _OneUnmanagedBatchRowTable]:
     from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 
     import litellm.constants
     import litellm.proxy.proxy_server as proxy_server_module
 
-    table: Final = _OneUnmanagedBatchRowTable(input_file_id, batch_processed, status, age, stored_model_id)
+    table: Final = _OneUnmanagedBatchRowTable(input_file_id, batch_processed, status, age, stored_model_id, usage)
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_managedobjecttable = table
     poller: Final = CheckBatchCost(
@@ -321,6 +329,29 @@ async def test_the_cost_poller_owns_an_unmanaged_batch_it_can_route_and_has_not_
     )
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is poller_owns_it
+
+
+@pytest.mark.asyncio
+async def test_the_cost_poller_owns_an_unmanaged_batch_it_already_billed(monkeypatch: pytest.MonkeyPatch):
+    """
+    A batch_processed row whose stored response carries the usage the poller computed when it
+    billed the batch is already paid for, so a later retrieve must not log a second cost for
+    it. The billing claim is the only writer that stores usage on the response, which is what
+    sets this row apart from one the poller retired unbilled.
+    """
+    from litellm.proxy.openai_files_endpoints.common_utils import batch_cost_poller_owns_unmanaged_batch
+
+    prisma_client, _ = _unmanaged_batch_poller_setup(
+        monkeypatch,
+        track_unmanaged_batch_cost=True,
+        input_file_id=_GEMINI_BATCH_INPUT,
+        batch_processed=True,
+        status="complete",
+        deployed_model="gemini-3.5-flash-lite",
+        usage=Usage(prompt_tokens=120, completion_tokens=80, total_tokens=200),
+    )
+
+    assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is True
 
 
 _PAST_THE_GIVE_UP_AGE: Final = timedelta(days=15)
