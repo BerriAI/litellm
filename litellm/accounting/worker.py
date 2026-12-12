@@ -1,4 +1,3 @@
-import asyncio
 import os
 import time
 from datetime import timedelta
@@ -61,7 +60,7 @@ def _applies_deliveries() -> bool:
 
 
 def _drain_seconds() -> float:
-    """The longest one flush applies deliveries for, kept under the drain lock's expiry so the flush ends first."""
+    """How long one flush keeps starting batches, kept under the drain lock's expiry."""
     return min(
         float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")),
         DEFAULT_CRON_JOB_LOCK_TTL_SECONDS / 2,
@@ -73,19 +72,24 @@ async def flush_accounting_deliveries(
 ) -> None:
     if not _applies_deliveries():
         return
+    transaction_timeout: Final = timedelta(
+        seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
+    )
     repository: Final = AccountingDeliveryRepository(
         cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
             LedgerDatabase, prisma_client
         ),
         drain_lock=DrainLock(writer.pod_lock_manager.pod_id, timedelta(seconds=DEFAULT_CRON_JOB_LOCK_TTL_SECONDS)),
-        transaction_timeout=timedelta(
-            seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
-        ),
+        transaction_timeout=transaction_timeout,
     )
     started: Final = time.monotonic()
     try:
         await _apply_pending_deliveries(
-            writer, prisma_client, proxy_logging_obj, repository, started + _drain_seconds()
+            writer,
+            prisma_client,
+            proxy_logging_obj,
+            repository,
+            started + _drain_seconds(),
         )
     finally:
         await repository.release_drain_lock()
@@ -99,6 +103,10 @@ async def _apply_pending_deliveries(
     repository: AccountingDeliveryRepository,
     deadline: float,
 ) -> None:
+    """Starts no further batch once the deadline has passed. A batch already running is never cancelled, so what it
+    commits still reaches the cache refresh and the budget alerts, and one that hangs is ended by its transaction
+    timeout, which records the attempt."""
+
     async def apply(
         transaction: LedgerTransaction,
         deliveries: tuple[DeliveryProjection, ...],
@@ -150,19 +158,14 @@ async def _apply_pending_deliveries(
         return result
 
     async def drain() -> None:
-        while _filled(await run_batch(retry_only=False), batch_size):
+        while _filled(await run_batch(retry_only=False), batch_size) and time.monotonic() < deadline:
             pass
-        retry_deadline: Final = time.monotonic() + 5
+        retry_deadline: Final = min(time.monotonic() + 5, deadline)
         for _ in range(batch_size):
             if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
                 break
 
-    try:
-        await asyncio.wait_for(drain(), timeout=max(deadline - time.monotonic(), 0))
-    except asyncio.TimeoutError:
-        verbose_proxy_logger.info(
-            "Accounting delivery stopped a drain that reached its time limit, and the rest stays pending"
-        )
+    await drain()
 
 
 async def _clean_up_and_report(
