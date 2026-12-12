@@ -643,7 +643,7 @@ def admin_proxy_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     async def authenticated(request: Request) -> UserAPIKeyAuth:
         return UserAPIKeyAuth(
-            api_key="sk-test-key",
+            api_key="<API_KEY>",
             user_id="test-user-id",
             user_role=LitellmUserRoles.PROXY_ADMIN,
             request_route=normalize_request_route(get_request_route(request=request)),

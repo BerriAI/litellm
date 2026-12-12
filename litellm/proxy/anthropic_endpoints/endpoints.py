@@ -186,7 +186,7 @@ async def anthropic_response(
     )
 
     data: Final = await read_request_body(request=request)
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="anthropic_messages")
     try:
         result: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,
@@ -250,6 +250,7 @@ async def anthropic_response(
             user_api_key_dict=user_api_key_dict,
             original_exception=answered,
             request_data=base_llm_response_processor.data,
+            dispatched_call_type=base_llm_response_processor.route_type,
         )
         log_llm_api_exception(answered, base_llm_response_processor.litellm_call_id)
 
