@@ -43,23 +43,26 @@ class ModelCostVersion:
 
 
 class _Writes:
-    __slots__ = ("count",)
+    __slots__ = ("_lock", "count")
 
     def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
         self.count: int = 0
 
     def record(self) -> None:
-        self.count += 1
+        with self._lock:
+            self.count += 1
 
 
 _WRITES: Final = _Writes()
 
 
-def model_cost_version() -> ModelCostVersion:
+def model_cost_version(*, apply_due_prices: bool = True) -> ModelCostVersion:
     import litellm
 
     table: Final = litellm.model_cost
-    _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
+    if apply_due_prices:
+        _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
     return ModelCostVersion(table=id(table), size=len(table), writes=_WRITES.count)
 
 
@@ -86,7 +89,8 @@ _SCHEDULE_CHECK: Final = _ScheduleCheck()
 
 
 def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
-    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive."""
+    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive. It
+    runs inside that move's lock, so it reads the version with ``model_cost_version(apply_due_prices=False)``."""
     with _SCHEDULE_CHECK.lock:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
@@ -251,19 +255,22 @@ class _Failure(Generic[R]):
 
 
 class VersionCached(Generic[P, R]):
-    """Decorates ``function`` with an ``lru_cache`` keyed on the ``litellm.model_cost`` version each call read, and
-    exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
+    """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
+    read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
-    def __init__(self, function: Callable[P, R | FailedLookup[R]]) -> None:
+    def __init__(self, function: Callable[P, R | FailedLookup[R]], maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE) -> None:
+        clears: Final = _Writes()
+
         class Failed(Exception):
             def __init__(self, value: R) -> None:
                 super().__init__()
                 self.value: Final = value
 
         def at(
+            _generation: int,
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
@@ -273,17 +280,18 @@ class VersionCached(Generic[P, R]):
                 raise Failed(result.value)
             return result
 
-        lasting: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(at)
+        lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
-            key: Final = (version, args, tuple(sorted(kwargs.items())))
+            generation: Final = clears.count
+            key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
             if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
                 return recent.value
             try:
-                return lasting(version, *args, **kwargs)
+                return lasting(generation, version, *args, **kwargs)
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic())
@@ -292,6 +300,7 @@ class VersionCached(Generic[P, R]):
                 return failed.value
 
         def cache_clear() -> None:
+            clears.record()
             lasting.cache_clear()
             failures.clear()
 

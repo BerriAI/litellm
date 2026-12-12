@@ -172,7 +172,7 @@ def dynamic_rate_limiter_covers(model_group: str) -> bool:
 
     if llm_router is None:
         return False
-    group: Final = llm_router.registry().group(model_group)
+    group: Final = llm_router.registry().group(model_group, field="cached_info")
     if group is None or (group.tpm is None and group.rpm is None):
         return False
     return any(

@@ -107,7 +107,9 @@ class _PROXY_DynamicRateLimitHandler(CustomLogger):
         """
         try:
             # Get model info first for conversion
-            model_group_info: Final[ModelGroupInfo | None] = self.llm_router.registry().group(model)
+            model_group_info: Final[ModelGroupInfo | None] = self.llm_router.registry().group(
+                model, field="cached_info"
+            )
 
             weight: float = 1
             if litellm.priority_reservation is None or priority not in litellm.priority_reservation:
