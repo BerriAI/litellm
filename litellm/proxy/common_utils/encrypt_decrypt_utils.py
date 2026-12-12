@@ -61,6 +61,14 @@ class _KdfCtxNew(Protocol):
     def __call__(self, kdf: int | None, /) -> int | None: ...
 
 
+class _CipherFetch(Protocol):
+    def __call__(self, libctx: None, algorithm: bytes, properties: bytes, /) -> int | None: ...
+
+
+class _CipherCtxNew(Protocol):
+    def __call__(self, /) -> int | None: ...
+
+
 class _OsslParam(ctypes.Structure):
     _fields_ = (
         ("key", ctypes.c_char_p),
@@ -83,6 +91,16 @@ def _kdf_fetch_function(libcrypto: ctypes.CDLL) -> _KdfFetch:
 
 def _kdf_ctx_new_function(libcrypto: ctypes.CDLL) -> _KdfCtxNew:
     return ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("EVP_KDF_CTX_new", libcrypto))
+
+
+def _cipher_fetch_function(libcrypto: ctypes.CDLL) -> _CipherFetch:
+    return ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)(
+        ("EVP_CIPHER_fetch", libcrypto)
+    )
+
+
+def _cipher_ctx_new_function(libcrypto: ctypes.CDLL) -> _CipherCtxNew:
+    return ctypes.CFUNCTYPE(ctypes.c_void_p)(("EVP_CIPHER_CTX_new", libcrypto))
 
 
 def _kbkdf_hmac_sha256(key: bytes, label: bytes, context: bytes) -> bytes:
@@ -129,19 +147,24 @@ def derive_key_from_salt_key(label: bytes, context: bytes) -> str:
 
 
 _FIPS_AT_REST_KEY_LABEL: Final = b"litellm-at-rest:aes-256-gcm:"
+_FIPS_BEARER_TOKEN_KEY_LABEL: Final = b"litellm-bearer-token:aes-256-gcm:"
 _GCM_NONCE_BYTES: Final = 12
 _GCM_TAG_BYTES: Final = 16
 _AES_256_KEY_BYTES: Final = 32
 
 
-def _fips_at_rest_key(signing_key: str) -> bytes:
+def _fips_key(signing_key: str, label: bytes, context: bytes) -> bytes:
     key: Final = key_derivation_key(signing_key)
     if key is None:
         raise ValueError(
             f"With general_settings.fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as "
             "sk-$(openssl rand -hex 32)"
         )
-    return _kbkdf_hmac_sha256(key, _FIPS_AT_REST_KEY_LABEL, b"")
+    return _kbkdf_hmac_sha256(key, label, context)
+
+
+def _fips_at_rest_key(signing_key: str) -> bytes:
+    return _fips_key(signing_key, _FIPS_AT_REST_KEY_LABEL, b"")
 
 
 def _fips_seal_aes_gcm(key: bytes, plaintext: bytes) -> bytes | None:
@@ -154,10 +177,8 @@ def _fips_seal_aes_gcm(key: bytes, plaintext: bytes) -> bytes | None:
 
     libcrypto: Final = ctypes.CDLL(_hashlib.__file__)
     int_p: Final = ctypes.POINTER(ctypes.c_int)
-    fetch: Final = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)(
-        ("EVP_CIPHER_fetch", libcrypto)
-    )
-    ctx_new: Final = ctypes.CFUNCTYPE(ctypes.c_void_p)(("EVP_CIPHER_CTX_new", libcrypto))
+    fetch: Final = _cipher_fetch_function(libcrypto)
+    ctx_new: Final = _cipher_ctx_new_function(libcrypto)
     init: Final = ctypes.CFUNCTYPE(
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p
     )(("EVP_EncryptInit_ex2", libcrypto))
@@ -195,6 +216,22 @@ def _fips_seal_aes_gcm(key: bytes, plaintext: bytes) -> bytes | None:
     finally:
         ctx_free(ctx)
         cipher_free(cipher)
+
+
+def fips_seal_with_derived_key(signing_key: str, label: bytes, context: bytes, plaintext: bytes) -> bytes | None:
+    """nonce(12) || ciphertext || tag(16) from the FIPS provider's AES-256-GCM under the key its KBKDF derives from
+    signing_key with label and context, or None when the provider cannot encrypt. Raises ValueError when signing_key is
+    under 112 bits or the provider cannot run KBKDF."""
+    return _fips_seal_aes_gcm(_fips_key(signing_key, label, context), plaintext)
+
+
+def fips_open_with_derived_key(signing_key: str, label: bytes, context: bytes, sealed: bytes) -> bytes:
+    """The plaintext :func:`fips_seal_with_derived_key` sealed under the same signing_key, label, and context. Raises
+    InvalidTag for anything else."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    key: Final = _fips_key(signing_key, label, context)
+    return AESGCM(key).decrypt(sealed[:_GCM_NONCE_BYTES], sealed[_GCM_NONCE_BYTES:], None)
 
 
 def _get_encryption_algorithm() -> str:
@@ -278,11 +315,20 @@ def _decrypt_aes_gcm(value: str, signing_key: str) -> str:
 
 
 def encrypt_bearer_token(value: str, prefix: str) -> str:
-    """AES-256-GCM as unpadded base64url behind ``prefix``, which is also the AAD so a token can't change kind."""
+    """AES-256-GCM as unpadded base64url behind ``prefix``, which binds the token to its kind as the AAD, or with
+    general_settings.fips_mode on as the KBKDF context of the key the FIPS provider seals it under."""
     salt_key: Final = get_salt_key()
     if not isinstance(salt_key, str):
         raise ValueError("Set LITELLM_SALT_KEY or a master key to mint bearer tokens")
-    sealed: Final = _seal_aes_gcm(value=value, signing_key=salt_key, aad=prefix.encode("utf-8"))
+    sealed: Final = (
+        fips_seal_with_derived_key(
+            salt_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), value.encode("utf-8")
+        )
+        if fips_mode_active()
+        else _seal_aes_gcm(value=value, signing_key=salt_key, aad=prefix.encode("utf-8"))
+    )
+    if sealed is None:
+        raise ValueError("The FIPS provider could not encrypt the bearer token")
     return prefix + base64.urlsafe_b64encode(sealed).decode("ascii").rstrip("=")
 
 
@@ -294,12 +340,17 @@ def decrypt_bearer_token(token: str, prefix: str) -> str | None:
     encoded: Final = token.removeprefix(prefix)
     try:
         sealed: Final = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+        if fips_mode_active():
+            opened: Final = fips_open_with_derived_key(
+                salt_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed
+            )
+            return opened.decode("utf-8")
         return _open_aes_gcm(sealed=sealed, signing_key=salt_key, aad=prefix.encode("utf-8"))
     except Exception:  # noqa: BLE001  # base64 and AES-GCM each raise their own "not a token" type
         return None
 
 
-_Passthrough: Final = TypeVar("_Passthrough")
+_Passthrough = TypeVar("_Passthrough")
 
 
 @overload

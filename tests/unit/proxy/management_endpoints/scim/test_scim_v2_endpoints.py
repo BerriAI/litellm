@@ -30,6 +30,7 @@ from litellm.proxy._types import (
     TeamMemberAddRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_endpoints.scim.scim_v2 import (
     GroupMemberExtractionResult,
@@ -63,6 +64,7 @@ from litellm.proxy.management_endpoints.scim.scim_v2 import (
     user_api_key_auth,
 )
 from litellm.proxy.management_endpoints.team_endpoints import DeletedTeams
+from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
 from litellm.proxy.management_helpers.bulk_user_creation import BULK_NEW_USER_CONCURRENCY
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
@@ -833,7 +835,6 @@ async def test_handle_existing_user_by_email_existing_user_updated(mocker):
         "data": {
             "user_email": "test@example.com",
             "user_alias": "New Name",
-            "teams": ["new-team"],
             "metadata": '{"new": "data"}',
         },
     }
@@ -952,7 +953,6 @@ async def test_handle_existing_user_by_email_syncs_roster_and_dedups_teams(mocke
     update_calls = mock_prisma_client.db.litellm_usertable.update.call_args_list
     assert len(update_calls) == 1
     assert update_calls[0].kwargs["where"] == {"user_id": "same-id"}
-    assert update_calls[0].kwargs["data"]["teams"] == ["team-a", "team-b"]
 
 
 class _EmailMatchedUserRow:
@@ -986,7 +986,7 @@ async def test_handle_existing_user_by_email_keeps_record_team_order(mocker: Moc
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
         AsyncMock(return_value=None),
     )
-    mocker.patch(  # test-quality-ok: roster helpers are module-level, not injectable into the helper
+    membership: Final = mocker.patch(  # test-quality-ok: roster helpers are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2._handle_team_membership_changes",
         AsyncMock(),
     )
@@ -1003,7 +1003,12 @@ async def test_handle_existing_user_by_email_keeps_record_team_order(mocker: Moc
         ),
     )
 
-    assert user_rows.user.teams == ["team-zeta", "team-kappa", "team-mu", "team-beta"]
+    membership.assert_awaited_once_with(
+        user_id="same-id",
+        existing_teams=["team-zeta", "team-alpha", "team-kappa"],
+        new_teams=["team-zeta", "team-kappa", "team-mu", "team-beta"],
+    )
+    assert user_rows.user.teams == ["team-zeta", "team-alpha", "team-kappa"]
 
 
 @pytest.mark.asyncio
@@ -1064,7 +1069,6 @@ async def test_handle_existing_user_by_email_without_teams_preserves_memberships
     update_calls = mock_prisma_client.db.litellm_usertable.update.call_args_list
     assert len(update_calls) == 1
     assert update_calls[0].kwargs["where"] == {"user_id": "adopted-id"}
-    assert update_calls[0].kwargs["data"]["teams"] == ["team-a", "team-b"]
 
 
 @pytest.mark.asyncio
@@ -1114,9 +1118,14 @@ async def test_handle_existing_user_by_email_roster_add_failure_blocks_teams_wri
 
 
 @pytest.mark.asyncio
-async def test_handle_existing_user_by_email_roster_add_already_member_is_noop(mocker):
-    """Being already in the team is benign even under the strict path: the upsert
-    succeeds and the deduped teams array is still persisted."""
+@pytest.mark.parametrize(
+    ("roster", "repaired"),
+    [([{"user_id": "uid", "role": "user"}], True), ([], False)],
+    ids=["still-on-roster", "removed-before-the-lock"],
+)
+async def test_handle_existing_user_by_email_roster_add_already_member_repairs_user_teams(
+    mocker, roster: list[dict[str, str]], repaired: bool
+):
     existing_user = mocker.MagicMock()
     existing_user.user_id = "uid"
     existing_user.user_email = "member@example.com"
@@ -1129,6 +1138,23 @@ async def test_handle_existing_user_by_email_roster_add_already_member_is_noop(m
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
+    tx = mocker.MagicMock()
+    tx.query_raw = AsyncMock(side_effect=[[{"locked": None}], [{"members_with_roles": roster}]])
+    tx.litellm_usertable.update_many = AsyncMock(return_value=1)
+    tx_context = mocker.MagicMock()
+    tx_context.__aenter__ = AsyncMock(return_value=tx)
+    tx_context.__aexit__ = AsyncMock(return_value=False)
+    mock_prisma_client.tx = mocker.MagicMock(return_value=tx_context)
+    user_api_key_cache = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(key=AuthObject.user("uid"), value={"user_id": "uid", "teams": []})
+    mocker.patch(  # test-quality-ok: the repair reads the proxy's process-wide cache, not an injected one
+        "litellm.proxy.proxy_server.user_api_key_cache",
+        user_api_key_cache,
+    )
+    mocker.patch(  # test-quality-ok: the roster helpers resolve the proxy prisma client at module level
+        "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
+        AsyncMock(return_value=mock_prisma_client),
+    )
 
     mock_team_member_add = mocker.patch(
         "litellm.proxy.management_endpoints.scim.scim_v2.team_member_add",
@@ -1160,9 +1186,17 @@ async def test_handle_existing_user_by_email_roster_add_already_member_is_noop(m
     )
 
     mock_team_member_add.assert_awaited_once()
+    assert tx.query_raw.await_args_list[0].args == (TEAM_ADVISORY_LOCK_SQL, "team-x")
+    if repaired:
+        tx.litellm_usertable.update_many.assert_awaited_once_with(
+            where={"user_id": "uid", "NOT": {"teams": {"has": "team-x"}}},
+            data={"teams": {"push": ["team-x"]}},
+        )
+    else:
+        tx.litellm_usertable.update_many.assert_not_awaited()
+    assert (await user_api_key_cache.async_get_cache(key=AuthObject.user("uid")) is None) is repaired
     update_calls = mock_prisma_client.db.litellm_usertable.update.call_args_list
     assert len(update_calls) == 1
-    assert update_calls[0].kwargs["data"]["teams"] == ["team-x"]
 
 
 @pytest.mark.asyncio
@@ -1258,7 +1292,6 @@ async def test_handle_existing_user_by_email_roster_remove_already_absent_is_noo
     mock_team_member_delete.assert_awaited_once()
     update_calls = mock_prisma_client.db.litellm_usertable.update.call_args_list
     assert len(update_calls) == 1
-    assert update_calls[0].kwargs["data"]["teams"] == ["replacement-team"]
 
 
 @pytest.mark.asyncio
@@ -1469,7 +1502,6 @@ async def test_update_user_success(mocker):
     call_args = mock_prisma_client.db.litellm_usertable.update.call_args
     assert call_args[1]["where"] == {"user_id": "test-user"}
     assert call_args[1]["data"]["user_email"] == "updated@example.com"
-    assert call_args[1]["data"]["teams"] == ["new-team"]
 
 
 @pytest.mark.asyncio
@@ -1598,7 +1630,7 @@ async def test_update_user_put_deactivates_and_blocks_keys_when_a_group_has_no_t
     assert response.status_code == 200, response.text
     update_data: Final = mock_prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
     assert json.loads(update_data["metadata"])["scim_active"] is False
-    assert update_data["teams"] == []
+    assert "teams" not in update_data
     mock_patch_team_membership.assert_not_called()
     set_keys_blocked_mock.assert_awaited_once_with(user_id="leaver", blocked=True)
 
@@ -1660,7 +1692,7 @@ async def test_update_user_without_groups_preserves_memberships_and_role(mocker,
     assert result == response_scim_user
     patch_membership.assert_not_awaited()
     update_data = mock_prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
-    assert update_data["teams"] == ["litellm-admins", "engineering"]
+    assert "teams" not in update_data
     assert "user_role" not in update_data
 
 
@@ -1706,15 +1738,21 @@ async def test_update_user_put_keeps_the_record_order_of_teams_the_user_already_
         "litellm.proxy.management_endpoints.scim.scim_v2.ScimTransformations.transform_litellm_user_to_scim_user",
         AsyncMock(return_value=scim_user),
     )
-    mocker.patch(  # test-quality-ok: roster writes are module-level, not injectable
+    patch_membership: Final = mocker.patch(  # test-quality-ok: roster writes are module-level, not injectable
         "litellm.proxy.management_endpoints.scim.scim_v2.patch_team_membership",
         AsyncMock(),
     )
 
     await update_user(user_id="order-user", user=scim_user)
 
+    patch_membership.assert_awaited_once_with(
+        user_id="order-user",
+        teams_ids_to_add_user_to=["team-mu", "team-beta"],
+        teams_ids_to_remove_user_from=["team-alpha"],
+        raise_on_error=True,
+    )
     update_data: Final = mock_prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
-    assert update_data["teams"] == ["team-zeta", "team-kappa", "team-mu", "team-beta"]
+    assert "teams" not in update_data
 
 
 @pytest.mark.asyncio
@@ -2913,7 +2951,7 @@ async def test_update_user_keeps_the_admin_role_from_a_group_with_no_team_named_
 
     update_data: Final = mock_prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
     assert update_data["user_role"] == LitellmUserRoles.PROXY_ADMIN
-    assert update_data["teams"] == []
+    assert "teams" not in update_data
 
 
 @pytest.mark.asyncio
@@ -3911,6 +3949,37 @@ async def test_process_group_patch_operations_remove_uses_members_with_roles(moc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["members", "Members"])
+async def test_process_group_patch_operations_remove_members_without_value_or_filter_removes_every_member(
+    mocker: MockerFixture, path: str
+):
+    """RFC 7644 section 3.5.2.2: a remove on a multi-valued attribute with no
+    filter removes all of its values"""
+    existing_team: Final = LiteLLM_TeamTable(
+        team_id="team-1",
+        team_alias="Team One",
+        members=[],
+        members_with_roles=[
+            Member(user_id="member-1", role="user"),
+            Member(user_id="member-2", role="user"),
+        ],
+    )
+    patch_ops: Final = SCIMPatchOp(
+        schemas=["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        Operations=[SCIMPatchOperation(op="remove", path=path)],
+    )
+
+    _, final_members, replace_target = await _process_group_patch_operations(
+        patch_ops=patch_ops,
+        existing_team=existing_team,
+        prisma_client=mocker.MagicMock(),
+    )
+
+    assert final_members == set()
+    assert replace_target == set()
+
+
+@pytest.mark.asyncio
 async def test_get_groups_reports_members_from_members_with_roles(mocker):
     """GET /Groups must report members from members_with_roles (the source of
     truth), not the legacy ``members`` column that team creation leaves empty.
@@ -4227,6 +4296,63 @@ async def test_patch_group_replace_stays_absolute_against_concurrent_roster(mock
     group = await patch_group(group_id=group_id, patch_ops=patch_ops)
 
     assert [member.value for member in group.members or []] == ["alice"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operations, expected",
+    [
+        ([SCIMPatchOperation(op="remove", path="members")], []),
+        (
+            [
+                SCIMPatchOperation(op="remove", path="members"),
+                SCIMPatchOperation(op="add", path="members", value=[{"value": "alice"}]),
+            ],
+            ["alice"],
+        ),
+    ],
+)
+async def test_patch_group_remove_every_member_clears_the_live_roster(
+    mocker: MockerFixture, operations: list[SCIMPatchOperation], expected: list[str]
+):
+    """A ``remove`` on ``members`` with no value or filter empties the roster, so it is
+    planned as a target like ``replace``. A member the snapshot read missed (a lagging
+    replica, or a request that added it after the read) is still removed by the
+    roster write, where a delta built from the snapshot would keep it."""
+    group_id: Final = "team-remove-all-concurrent"
+    snapshot_team: Final = LiteLLM_TeamTable(
+        team_id=group_id,
+        team_alias="Group",
+        members_with_roles=[Member(user_id="zed", role="user")],
+        metadata={"externalId": "grp-ext"},
+    )
+    live_team: Final = snapshot_team.model_copy(
+        update={"members_with_roles": [Member(user_id="zed", role="user"), Member(user_id="carol", role="user")]}
+    )
+    patch_ops: Final = SCIMPatchOp(schemas=["urn:ietf:params:scim:api:messages:2.0:PatchOp"], Operations=operations)
+
+    mock_prisma_client: Final = mocker.MagicMock()
+    mock_prisma_client.db = mocker.MagicMock()
+    mock_prisma_client.db.litellm_teamtable = mocker.MagicMock()
+    mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=snapshot_team)
+    mock_prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=snapshot_team)
+    mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(side_effect=_rows_by_exact_id(_user_row_for))
+
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2._get_prisma_client_or_raise_exception",
+        AsyncMock(return_value=mock_prisma_client),
+    )
+    _stub_roster_sync(mocker, live_team)
+    mocker.patch(
+        "litellm.proxy.management_endpoints.scim.scim_v2._recompute_scim_member_roles",
+        AsyncMock(),
+    )
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    group: Final = await patch_group(group_id=group_id, patch_ops=patch_ops)
+
+    assert [member.value for member in group.members or []] == expected
 
 
 @pytest.mark.parametrize(
@@ -7640,3 +7766,174 @@ async def test_a_refused_placeholder_merge_keeps_the_proxy_error_shape(
         "404",
     )
     assert "User not found with ID: ghost-user" in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_email", "expected_emails"),
+    [
+        ("jane.doe@example.com", [{"value": "jane.doe@example.com", "type": None, "primary": True}]),
+        (None, []),
+    ],
+    ids=["with-email", "without-email"],
+)
+async def test_get_users_matched_by_user_id_returns_matching_username(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    user_email: str | None,
+    expected_emails: list[dict[str, object]],
+):
+    object_id: Final = "1b2c-object-id"
+    existing: Final = LiteLLM_UserTable(
+        user_id=object_id,
+        user_email=user_email,
+        user_alias="Jane Doe",
+        teams=[],
+        metadata={},
+    )
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": f'userName eq "{object_id}"'})
+
+    assert response.status_code == 200
+    payload: Final = response.json()
+    assert payload["totalResults"] == 1
+    resource: Final = payload["Resources"][0]
+    assert resource["id"] == object_id
+    assert resource["userName"] == object_id
+    assert resource["emails"] == expected_emails
+
+
+@pytest.mark.asyncio
+async def test_get_users_matched_by_email_keeps_email_as_username(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    existing: Final = LiteLLM_UserTable(
+        user_id="1b2c-object-id",
+        user_email="jane.doe@example.com",
+        user_alias="Jane Doe",
+        teams=[],
+        metadata={},
+    )
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": 'userName eq "jane.doe@example.com"'})
+
+    assert response.status_code == 200
+    resource: Final = response.json()["Resources"][0]
+    assert resource["id"] == "1b2c-object-id"
+    assert resource["userName"] == "jane.doe@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_size", (1, 2))
+async def test_get_users_preserves_usernames_when_email_and_id_match_different_users(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    page_size: int,
+) -> None:
+    alias: Final = "shared@example.com"
+    id_match: Final = LiteLLM_UserTable(user_id=alias, user_email="other@example.com", teams=[])
+    email_match: Final = LiteLLM_UserTable(user_id="email-match-id", user_email=alias, teams=[])
+    matches: Final = (id_match, email_match)
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=matches[:page_size])
+    users.count = AsyncMock(return_value=len(matches))
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get(
+            "/scim/v2/Users", params={"filter": f'userName eq "{alias}"', "count": page_size}
+        )
+
+    assert response.status_code == 200, response.text
+    payload: Final = response.json()
+    assert payload["totalResults"] == 2
+    assert [(row["id"], row["userName"]) for row in payload["Resources"]] == [
+        (alias, "other@example.com"),
+        ("email-match-id", alias),
+    ][:page_size]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_filter",
+    [
+        'emails[type eq "work"].value eq "jane.doe@example.com"',
+        'externalId eq "ext-1"',
+        'userName eq "a" and active eq true',
+        'userName sw "jane"',
+        'userName eq "unterminated',
+        "not a filter",
+        "userName eq Jane Doe",
+    ],
+    ids=[
+        "path-filter",
+        "unsupported-attribute",
+        "compound-and",
+        "unsupported-operator",
+        "unmatched-quote",
+        "malformed",
+        "unquoted-multiword",
+    ],
+)
+async def test_get_users_rejects_unparseable_and_unsupported_filters_with_invalid_filter(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_filter: str,
+):
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[])
+    users.count = AsyncMock(return_value=0)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": bad_filter})
+
+    assert response.status_code == 400
+    assert response.headers["content-type"] == "application/scim+json"
+    body: Final = response.json()
+    assert body["schemas"] == [_SCIM_ERROR_URN]
+    assert body["status"] == "400"
+    assert body["scimType"] == "invalidFilter"
+    assert body["detail"]
+    users.find_many.assert_not_awaited()
+    users.count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank_filter", ("", " \t "))
+async def test_get_users_lists_users_for_blank_filters(
+    proxy_scim_client: AsyncClient,
+    proxy_admin_caller: None,
+    monkeypatch: pytest.MonkeyPatch,
+    blank_filter: str,
+) -> None:
+    existing: Final = LiteLLM_UserTable(user_id="existing-user", user_email="existing@example.com", teams=[])
+    users: Final = MagicMock()
+    users.find_many = AsyncMock(return_value=[existing])
+    users.count = AsyncMock(return_value=1)
+    _proxy_database(monkeypatch, users=users, teams=MagicMock())
+
+    async with proxy_scim_client as client:
+        response: Final = await client.get("/scim/v2/Users", params={"filter": blank_filter})
+
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert body["totalResults"] == 1
+    assert [(user["id"], user["userName"]) for user in body["Resources"]] == [("existing-user", "existing@example.com")]
+    assert users.find_many.call_args.kwargs["where"] == {}
+    assert users.count.call_args.kwargs["where"] == {}

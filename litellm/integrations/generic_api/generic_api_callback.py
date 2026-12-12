@@ -12,15 +12,18 @@ import os
 import re
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from typing import Final, Literal, get_args
 
 import httpx
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
+from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -31,6 +34,8 @@ from litellm.types.utils import StandardLoggingPayload
 
 API_EVENT_TYPES = Literal["llm_api_success", "llm_api_failure"]
 LOG_FORMAT_TYPES = Literal["json_array", "ndjson", "single"]
+
+_COMPATIBLE_CALLBACKS: Final = TypeAdapter(dict[str, object])
 
 
 def load_compatible_callbacks() -> dict:
@@ -43,7 +48,7 @@ def load_compatible_callbacks() -> dict:
     try:
         json_path: Final = os.path.join(os.path.dirname(__file__), "generic_api_compatible_callbacks.json")
         with open(json_path, "r") as f:
-            return json.load(f)
+            return _COMPATIBLE_CALLBACKS.validate_python(json.load(f))
     except Exception as e:
         verbose_logger.warning("Error loading generic_api_compatible_callbacks.json: %s", e)
         return {}
@@ -89,11 +94,15 @@ def substitute_env_variables(value: str) -> str:
     """
     pattern: Final = r"\{\{environment_variables\.([A-Z_]+)\}\}"
 
-    def replace_env_var(match):
+    def replace_env_var(match: re.Match[str]) -> str:
         env_var_name: Final = match.group(1)
         return os.getenv(env_var_name, "")
 
     return re.sub(pattern, replace_env_var, value)
+
+
+class _GenericAPILoggingKwargs(TypedDict, total=False, extra_items=object):
+    standard_logging_object: ReadOnly[StandardLoggingPayload | None]
 
 
 class GenericAPILogger(CustomBatchLogger):
@@ -198,7 +207,7 @@ class GenericAPILogger(CustomBatchLogger):
         #########################################################
         self.flush_lock = asyncio.Lock()
         super().__init__(**kwargs, flush_lock=self.flush_lock)
-        self.log_queue: list[Mapping[str, object] | StandardLoggingPayload] = []
+        self.log_queue: list[Mapping[str, object] | StandardLoggingPayload | None] = []
         self._stop_flush = asyncio.Event()
         self._replacement: GenericAPILogger | None = None
         self._flush_task = asyncio.create_task(self._run_periodic_flush())
@@ -324,7 +333,9 @@ class GenericAPILogger(CustomBatchLogger):
 
         raise RuntimeError("Generic API Logger retry loop exited unexpectedly")
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: _GenericAPILoggingKwargs, response_obj, start_time: object, end_time: object
+    ):
         """
         Async Log success events to Generic API Endpoint
 
@@ -364,7 +375,9 @@ class GenericAPILogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: _GenericAPILoggingKwargs, response_obj, start_time: object, end_time: object
+    ):
         """
         Async Log failure events to Generic API Endpoint
 
@@ -424,7 +437,7 @@ class GenericAPILogger(CustomBatchLogger):
 
             if self.log_format == "single":
                 # Send each log as individual HTTP request in parallel
-                tasks: Final = []
+                tasks: Final[list[Coroutine[object, object, httpx.Response]]] = []
                 for log_entry in batch:
                     task = self._post_with_retries(data=safe_dumps(log_entry))
                     tasks.append(task)
@@ -468,7 +481,9 @@ class GenericAPILogger(CustomBatchLogger):
             del self.log_queue[: len(batch)]
             self.last_flush_time = time.time()
 
-    def _get_v1_logging_payload(self, kwargs, response_obj, start_time, end_time) -> dict:
+    def _get_v1_logging_payload(
+        self, kwargs: _GenericAPILoggingKwargs, response_obj, start_time: object, end_time: object
+    ) -> Mapping[str, object]:
         """
         Maintained for backwards compatibility with old logging payload
 
@@ -478,7 +493,7 @@ class GenericAPILogger(CustomBatchLogger):
 
         # construct payload to send custom logger
         # follows the same params as langfuse.py
-        litellm_params: Final = kwargs.get("litellm_params", {})
+        litellm_params: Final = require_get(kwargs.get("litellm_params", {}))
         metadata: Final = litellm_params.get("metadata", {}) or {}  # if litellm_params['metadata'] == None
         messages: Final = kwargs.get("messages")
         cost: Final = kwargs.get("response_cost", 0.0)
@@ -489,7 +504,7 @@ class GenericAPILogger(CustomBatchLogger):
         id: Final = response_obj.get("id", str(uuid.uuid4()))
 
         # Build the initial payload
-        payload: Final = {
+        payload: Final[dict[str, object]] = {
             "id": id,
             "call_type": call_type,
             "cache_hit": cache_hit,

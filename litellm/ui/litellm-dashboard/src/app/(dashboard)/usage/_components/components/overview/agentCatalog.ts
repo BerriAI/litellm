@@ -68,7 +68,7 @@ const FAMILIES: readonly AgentFamily[] = [
     description: "usage.agentCatalog.descriptions.claudeDesktop",
     kind: "agent",
     logo: claudeLogo.src,
-    match: /^claude[-_ ]desktop\b|^claude-cli\/[^\s]+\s+\((?:[^)]*,\s*)?claude-desktop-3p\s*[,)]/i,
+    match: /^claude[-_ ]desktop\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?claude-desktop(?:-3p)?\s*[,)]/i,
   },
   {
     id: UsageClient.ClaudeCode,
@@ -76,7 +76,7 @@ const FAMILIES: readonly AgentFamily[] = [
     description: "usage.agentCatalog.descriptions.claudeCode",
     kind: "agent",
     logo: claudeLogo.src,
-    match: /^(claude-code|claude_code|claude-user)\b|^claude-cli\/[^\s]+\s+\((?:[^)]*,\s*)?cli\s*[,)]/i,
+    match: /^(claude[-_ ]code|claude-user)\b|^claude-cli\/\S+\s+\((?:[^)]*,\s*)?cli\s*[,)]/i,
   },
   {
     id: "claude-unspecified",
@@ -92,7 +92,7 @@ const FAMILIES: readonly AgentFamily[] = [
     description: "usage.agentCatalog.descriptions.codex",
     kind: "agent",
     logo: openaiLogo.src,
-    match: /^(codex[ _-]|codex$)/i,
+    match: /^codex(?:[ _/-]|$)/i,
   },
   {
     id: "opencode",
@@ -116,7 +116,7 @@ const FAMILIES: readonly AgentFamily[] = [
     description: "usage.agentCatalog.descriptions.copilot",
     kind: "agent",
     logo: copilotLogo.src,
-    match: /^(github-?copilot|copilot)\b/i,
+    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b/i,
   },
   {
     id: "hermes",

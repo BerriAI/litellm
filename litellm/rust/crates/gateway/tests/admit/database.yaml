@@ -1,5 +1,5 @@
-# A database the config's own environment variables name sends everything to Python, since the
-# proxy writes a spend log and key spend there after every call, the master key's included.
+# The master key is checked before any key is read, but the gateway cannot read whether this
+# database defines customer apps, so the request goes to Python.
 config:
   model_list:
     - model_name: claude
@@ -17,4 +17,4 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: settings
-    over: DATABASE_URL
+    over: customer_app_definition

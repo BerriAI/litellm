@@ -1,12 +1,16 @@
+import { displayTimestamp } from "@/i18n/displayDate";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import ResourceActivity from "@/components/UsagePage/ResourceActivity";
 import { MemberRoleSelect } from "./MemberRoleSelect";
 import React, { useState } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import {
   userGetInfoV2,
   UserInfoV2Response,
@@ -37,7 +41,10 @@ import { UserEditView } from "../user_edit_view";
 import OnboardingModal, { InvitationLink } from "@/components/onboarding_link";
 import { formatNumberWithCommas, copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
 import { ArrowLeft, CheckIcon, CopyIcon, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { addTeamToMember, emptyAddTeam } from "./add_team_form/mapper";
+import { addTeamSchema } from "./add_team_form/schema";
 import { getBudgetDurationLabel } from "@/components/common_components/budget_duration_dropdown";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -88,7 +95,8 @@ export default function UserInfoView({
   initialTab = 0,
   startInEditMode = false,
 }: UserInfoViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
+  const controlPlane = useControlPlane();
   const { premiumUser, userId: signedInUserId } = useAuthorized();
   const canViewAutoRouterUsage = hasProxyWideSpendView(userRole);
   const canViewUserUsage = canViewAutoRouterUsage || (Boolean(userId.trim()) && userId === signedInUserId);
@@ -118,9 +126,10 @@ export default function UserInfoView({
   const [isAddingTeam, setIsAddingTeam] = useState(false);
   const [isRemovingTeam, setIsRemovingTeam] = useState(false);
   const [allTeams, setAllTeams] = useState<Array<{ team_id: string; team_alias: string }>>([]);
-  const [selectedTeamId, setSelectedTeamId] = useState<string>("");
-  const [selectedRole, setSelectedRole] = useState<string>("user");
-  const [isLoadingTeams, setIsLoadingTeams] = useState(false);
+  const addTeamForm = useZodForm(addTeamSchema, { defaultValues: emptyAddTeam });
+  const { field: teamIdField } = useController({ control: addTeamForm.control, name: "team_id" });
+  const { field: roleField } = useController({ control: addTeamForm.control, name: "role" });
+  const selectedTeamId = teamIdField.value;
   const { data: allMcpServers = [] } = useMCPServers();
   const { data: allMcpToolsets = [] } = useMCPToolsets();
 
@@ -176,7 +185,6 @@ export default function UserInfoView({
 
   const fetchAllTeams = async () => {
     if (!accessToken) return;
-    setIsLoadingTeams(true);
     try {
       const teams = await teamListCall(accessToken, null);
       setAllTeams(
@@ -187,14 +195,11 @@ export default function UserInfoView({
       );
     } catch (error) {
       console.error("Error fetching teams:", error);
-    } finally {
-      setIsLoadingTeams(false);
     }
   };
 
   const handleOpenAddTeamModal = () => {
-    setSelectedTeamId("");
-    setSelectedRole("user");
+    addTeamForm.reset(emptyAddTeam);
     setIsAddTeamModalOpen(true);
     fetchAllTeams();
   };
@@ -203,11 +208,7 @@ export default function UserInfoView({
     if (!accessToken || !selectedTeamId) return;
     setIsAddingTeam(true);
     try {
-      const member: Member = {
-        role: selectedRole,
-        user_id: userId,
-      };
-      await teamMemberAddCall(accessToken, selectedTeamId, member);
+      await teamMemberAddCall(accessToken, selectedTeamId, addTeamToMember(addTeamForm.getValues(), userId));
       toast.success(t("users.userInfo.toasts.addedToTeam"));
       setIsAddTeamModalOpen(false);
       // Re-fetch user data to refresh teams
@@ -374,7 +375,7 @@ export default function UserInfoView({
 
   if (isLoading) {
     return (
-      <div className="p-4">
+      <div>
         <Button variant="ghost" onClick={onClose} className="mb-4">
           <ArrowLeft />
           {t("users.userInfo.backToUsers")}
@@ -386,7 +387,7 @@ export default function UserInfoView({
 
   if (!userData) {
     return (
-      <div className="p-4">
+      <div>
         <Button variant="ghost" onClick={onClose} className="mb-4">
           <ArrowLeft />
           {t("users.userInfo.backToUsers")}
@@ -432,8 +433,14 @@ export default function UserInfoView({
   };
 
   const roleId = userData.user_role;
+  const copyUserIdButtonClass = `left-2 z-raised transition-all duration-200 ${
+    copiedStates["user-id"]
+      ? "text-success bg-success/10 border-success/20"
+      : "text-muted-foreground hover:text-foreground hover:bg-accent"
+  }`;
+
   return (
-    <div className="p-4">
+    <div>
       <div className="flex justify-between items-center mb-6">
         <div>
           <Button variant="ghost" onClick={onClose} className="mb-4">
@@ -447,11 +454,7 @@ export default function UserInfoView({
               variant="ghost"
               size="icon-xs"
               onClick={() => copyToClipboard(userData.user_id, "user-id")}
-              className={`left-2 z-raised transition-all duration-200 ${
-                copiedStates["user-id"]
-                  ? "text-success bg-success/10 border-success/20"
-                  : "text-muted-foreground hover:text-foreground hover:bg-accent"
-              }`}
+              className={copyUserIdButtonClass}
             >
               {copiedStates["user-id"] ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
             </Button>
@@ -459,10 +462,12 @@ export default function UserInfoView({
         </div>
         {userRole && rolesWithWriteAccess.includes(userRole) && (
           <div className="flex items-center space-x-2">
-            <Button variant="secondary" onClick={handleResetPassword} className="flex items-center">
-              <RefreshCw />
-              {t("users.userInfo.actions.resetPassword")}
-            </Button>
+            <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+              <Button variant="secondary" onClick={handleResetPassword} disabled={Boolean(controlPlane)}>
+                <RefreshCw />
+                {t("users.userInfo.actions.resetPassword")}
+              </Button>
+            </ControlPlaneActionTooltip>
             <Button
               variant="secondary"
               onClick={() => setIsDeleteModalOpen(true)}
@@ -650,11 +655,7 @@ export default function UserInfoView({
                       variant="ghost"
                       size="icon-xs"
                       onClick={() => copyToClipboard(userData.user_id, "user-id")}
-                      className={`left-2 z-raised transition-all duration-200 ${
-                        copiedStates["user-id"]
-                          ? "text-success bg-success/10 border-success/20"
-                          : "text-muted-foreground hover:text-foreground hover:bg-accent"
-                      }`}
+                      className={copyUserIdButtonClass}
                     >
                       {copiedStates["user-id"] ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                     </Button>
@@ -678,12 +679,20 @@ export default function UserInfoView({
 
                 <div>
                   <p className="font-medium">{t("users.userInfo.details.created")}</p>
-                  <p>{userData.created_at ? new Date(userData.created_at).toLocaleString() : unknownTimestamp}</p>
+                  <p>
+                    {userData.created_at
+                      ? displayTimestamp(new Date(userData.created_at), locale.language)
+                      : unknownTimestamp}
+                  </p>
                 </div>
 
                 <div>
                   <p className="font-medium">{t("users.userInfo.details.lastUpdated")}</p>
-                  <p>{userData.updated_at ? new Date(userData.updated_at).toLocaleString() : unknownTimestamp}</p>
+                  <p>
+                    {userData.updated_at
+                      ? displayTimestamp(new Date(userData.updated_at), locale.language)
+                      : unknownTimestamp}
+                  </p>
                 </div>
 
                 <div>
@@ -824,7 +833,7 @@ export default function UserInfoView({
                 <Combobox
                   items={availableTeamsForAdd}
                   value={selectedTeamOption}
-                  onValueChange={(team: TeamOption | null) => setSelectedTeamId(team?.team_id ?? "")}
+                  onValueChange={(team: TeamOption | null) => teamIdField.onChange(team?.team_id ?? "")}
                   itemToStringLabel={(team: TeamOption) => team.team_alias}
                   isItemEqualToValue={(team: TeamOption, value: TeamOption) => team.team_id === value.team_id}
                 >
@@ -842,7 +851,7 @@ export default function UserInfoView({
                 </Combobox>
               </Field>
 
-              <MemberRoleSelect value={selectedRole} onChange={setSelectedRole} />
+              <MemberRoleSelect value={roleField.value} onChange={roleField.onChange} />
             </FieldGroup>
 
             <div className="text-right mt-4">

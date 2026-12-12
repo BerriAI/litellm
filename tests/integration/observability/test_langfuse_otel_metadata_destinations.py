@@ -15,6 +15,7 @@ from _langfuse_otel_metadata_support import (
     langfuse_rig,
     scenario_identity,
     span_records,
+    span_response_id,
     watched_spans,
 )
 from integration._support.client import Gateway, eventually
@@ -124,32 +125,28 @@ def test_otel_v2_collector_beside_langfuse_gets_no_langfuse_request_metadata(
         assert collector.get("gen_ai.usage.input_tokens") == 3, collector
 
 
+def _completed_chat_id(rig: LangfuseRig, key: str, body: Mapping[str, object]) -> str:
+    response: Final = rig.candidate.request("POST", "/v1/chat/completions", dict(body), key=key)
+    assert response.status_code == 200, response.text
+    return str(response.json()["id"])
+
+
 def _limit_sweep(
     rig: LangfuseRig,
     key: str,
-    marker: str,
     bodies: Mapping[int, Mapping[str, object]],
 ) -> dict[int, tuple[dict[str, object], int]]:
-    """The exported span and dropped-attribute count per size; each body's prompt carries ``<marker>:<size>:``."""
+    """The exported LLM span and dropped-attribute count per size, each matched on its response id."""
     drained: list[
         tuple[dict[str, object], int]
     ] = []  # mutable-ok: drain() consumes the wire queue, so observed spans must accumulate across eventually polls
-    for body in bodies.values():
-        response = rig.candidate.request("POST", "/v1/chat/completions", dict(body), key=key)
-        assert response.status_code == 200, response.text
+    response_ids: Final = {size: _completed_chat_id(rig, key, body) for size, body in bodies.items()}
 
     def by_size() -> dict[int, tuple[dict[str, object], int] | None]:
         drained.extend(record for batch in rig.collector.drain() for record in span_records(batch.body))
         return {
-            size: next(
-                (
-                    (attrs, dropped)
-                    for attrs, dropped in drained
-                    if f"{marker}:{size}:" in str(attrs.get("langfuse.observation.input", ""))
-                ),
-                None,
-            )
-            for size in bodies
+            size: next((record for record in drained if span_response_id(record[0]) == response_id), None)
+            for size, response_id in response_ids.items()
         }
 
     observed: Final = eventually(by_size, lambda spans: None not in spans.values(), seconds=30)
@@ -178,15 +175,14 @@ def test_otel_v2_langfuse_identity_sheds_before_any_message_attribute(gateway: G
                 "model": identity["model"],
                 "messages": [
                     {"role": ("user", "assistant")[n % 2], "content": f"{marker} turn {n}"}
-                    for n in range(message_count - 1)
-                ]
-                + [{"role": "user", "content": f"{marker}:{message_count}: turn {message_count - 1}"}],
+                    for n in range(message_count)
+                ],
                 "user": identity["end_user"],
                 "cache": {"no-cache": True},
             }
 
         spans: Final = _limit_sweep(
-            rig, key, marker, {message_count: body(message_count) for message_count in (1, *range(20, 61))}
+            rig, key, {message_count: body(message_count) for message_count in (1, *range(20, 61))}
         )
 
         reference, _ = spans[1]

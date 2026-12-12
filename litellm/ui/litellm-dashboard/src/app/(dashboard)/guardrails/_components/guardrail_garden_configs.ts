@@ -399,4 +399,16 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  reco: {
+    provider: "Reco",
+    guardrailNameSuggestion: "Reco Guardrail",
+    mode: "pre_call",
+    defaultOn: false,
+  },
+  crowdstrike_aidr: {
+    provider: "CrowdstrikeAidr",
+    guardrailNameSuggestion: "CrowdStrike AIDR Guardrail",
+    mode: ["pre_call", "post_call"],
+    defaultOn: false,
+  },
 };

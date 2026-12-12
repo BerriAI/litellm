@@ -147,3 +147,23 @@ tests:
           content:
             name: PROXY_BASE_URL
             value: https://custom.example.com
+
+  - it: a user-supplied PROXY_BASE_URL in extraEnvMap wins over liteadmin.gatewayUrl
+    set:
+      liteadmin.enabled: true
+      liteadmin.existingSecret: liteadmin-secret
+      liteadmin.gatewayUrl: http://gateway.example.com
+      liteadmin.model: gpt-4o
+      backend.extraEnvMap.PROXY_BASE_URL: https://custom.example.com
+    template: backend/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PROXY_BASE_URL
+            value: http://gateway.example.com
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PROXY_BASE_URL
+            value: https://custom.example.com
