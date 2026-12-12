@@ -1547,3 +1547,60 @@ async def test_failed_requests_without_a_call_id_each_get_their_own_spend_log_ro
     assert len(request_ids) == 2
     assert len(set(request_ids)) == 2
     assert "None" not in request_ids
+
+
+@pytest.mark.asyncio
+async def test_a_failure_without_a_call_id_logs_under_the_id_its_logging_object_traced(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    hook_call_ids: Final[list[object]] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            hook_call_ids.append(request_data.get("litellm_call_id"))
+
+    spend_writer: Final = MagicMock()
+    spend_writer.update_database = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        litellm, "callbacks", [_RecordingLogger(), ProxyDBLogger(spend_writer=lambda: spend_writer)]
+    )
+    proxy_logging.alert_types = []
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        litellm_call_id="traced-tool-call",
+        model="",
+        messages=[],
+    )
+    failure: Final = litellm.APIError(status_code=502, message="tool failed", llm_provider="", model="")
+
+    await proxy_logging.post_call_failure_hook(
+        request_data={"name": "lookup", "arguments": {}, "litellm_logging_obj": logging_obj},
+        original_exception=failure,
+        user_api_key_dict=make_user_api_key_auth(request_route="/mcp/call_tool"),
+        route="/mcp/call_tool",
+    )
+
+    row_ids: Final = [
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=failure,
+            start_time=call.kwargs["start_time"],
+            end_time=call.kwargs["end_time"],
+        )["request_id"]
+        for call in spend_writer.update_database.call_args_list
+    ]
+    assert hook_call_ids == ["traced-tool-call"]
+    assert row_ids == ["traced-tool-call"]

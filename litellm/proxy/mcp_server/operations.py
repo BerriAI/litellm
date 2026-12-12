@@ -3170,7 +3170,8 @@ async def _log_mcp_tool_result(
 
     if proxy_logging_obj:
         sanitized_request_data: Final = {
-            key: value for key, value in (request_data or {}).items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS
+            **{key: value for key, value in (request_data or {}).items() if key not in _MCP_CREDENTIAL_REQUEST_FIELDS},
+            "litellm_call_id": logging_obj.litellm_call_id,
         }
         await proxy_logging_obj.post_call_failure_hook(
             request_data=sanitized_request_data,

@@ -4940,7 +4940,8 @@ class ProxyLogging:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
 
         if not request_data.get("litellm_call_id"):
-            request_data["litellm_call_id"] = str(uuid.uuid4())  # rebind-ok: failure logs and spend rows key on it
+            logged_call_id: Final = logging_obj.litellm_call_id if isinstance(logging_obj, Logging) else None
+            request_data["litellm_call_id"] = logged_call_id or str(uuid.uuid4())  # rebind-ok: spend rows key on it
 
         ### ALERTING ###
         await self.update_request_status(litellm_call_id=request_data["litellm_call_id"], status="fail")

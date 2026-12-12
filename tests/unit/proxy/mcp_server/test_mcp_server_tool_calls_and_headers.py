@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Callable, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9923,6 +9923,30 @@ async def test_fire_mcp_tool_call_logging_iserror_logs_failure():
     assert hook_kwargs["original_exception"] is tool_error
     assert hook_kwargs["user_api_key_dict"] is user_auth
     logging_obj.async_post_mcp_tool_call_hook.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_tool_error_result_without_a_call_id_is_logged_under_the_tool_calls_traced_id():
+    from litellm.proxy.mcp_server.server import (
+        _fire_mcp_tool_call_logging,
+    )
+
+    logging_obj = _mock_mcp_logging_obj()
+    logging_obj.litellm_call_id = "traced-tool-call"
+    proxy_logging_mock = _mock_mcp_proxy_logging()
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_mock):
+        await _fire_mcp_tool_call_logging(
+            logging_obj=logging_obj,
+            result=_call_tool_result(True, "upstream exploded"),
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+            user_api_key_auth=UserAPIKeyAuth(api_key="test-key", user_id="test-user"),
+            request_data=MappingProxyType({"name": "lookup", "arguments": {}}),
+        )
+
+    request_data = proxy_logging_mock.post_call_failure_hook.await_args.kwargs["request_data"]
+    assert request_data == {"name": "lookup", "arguments": {}, "litellm_call_id": "traced-tool-call"}
 
 
 @pytest.mark.asyncio
