@@ -174,6 +174,40 @@ def test_redaction_drops_citation_annotations(shape: str) -> None:
     assert result == original_result
 
 
+@pytest.mark.parametrize("shape", ["object", "dict"])
+def test_redaction_drops_citation_annotations_in_responses_api_output(shape: str) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "start_index": 0,
+        "end_index": 6,
+        "title": SECRET,
+        "url": f"https://intranet.example.com/{SECRET}",
+    }
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="us.amazon.nova-2-lite-v1:0",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [annotation]}],
+            }
+        ],
+    )
+    result: Final = response if shape == "object" else response.model_dump()
+    original_result: Final = copy.deepcopy(result)
+
+    redacted: Final = perform_redaction({}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert result == original_result
+
+
 def _reasoning_items() -> list[dict[str, object]]:
     return [{"type": "reasoning", "id": "rs_redaction", "summary": [{"type": "summary_text", "text": SECRET}]}]
 
