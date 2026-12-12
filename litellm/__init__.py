@@ -724,6 +724,7 @@ aiml_models: Set[str] = set()
 deepgram_models: Set[str] = set()
 elevenlabs_models: Set[str] = set()
 gradium_models: Final[set[str]] = set()  # mutable-ok: filled from the cost map at import time
+anex_models: Final[set[str]] = set()  # mutable-ok: filled from the cost map at import time
 dashscope_models: Set[str] = set()
 qwencloud_models: Set[str] = set()
 qwen_ai_platform_models: Set[str] = set()
@@ -907,6 +908,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "deepgram": deepgram_models,
             "elevenlabs": elevenlabs_models,
             "gradium": gradium_models,
+            "anex": anex_models,
             "heroku": heroku_models,
             "dashscope": dashscope_models,
             "qwencloud": qwencloud_models,
@@ -1211,6 +1213,7 @@ def _known_models() -> frozenset[str]:
         | zai_models
         | bigmodel_models
         | fal_ai_models
+        | anex_models
         | deepseek_models
         | modelscope_models
         | azure_ai_models
@@ -1388,6 +1391,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "deepgram": deepgram_models,
         "elevenlabs": elevenlabs_models,
         "gradium": gradium_models,
+        "anex": anex_models,
         "heroku": heroku_models,
         "dashscope": dashscope_models,
         "qwencloud": qwencloud_models,
