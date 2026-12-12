@@ -402,7 +402,7 @@ describe("control plane dashboard mode", () => {
     expect(within(account).queryByText("Could not load your Lens preference.")).not.toBeInTheDocument();
     expect(fetcher.mock.calls.some(([url]) => url.includes("/lens/privacy/me"))).toBe(false);
   });
-  it.each([true, false])("keeps a My Connections bookmark when choosing a dataplane (read access %s)", async (canRead) => {
+  it.each([true, false])("keeps My Connections open when choosing a dataplane (read access %s)", async (canRead) => {
     const scopes = ["dataplanes:read", "fleet:read", ...(canRead ? ["proxy:read"] : [])];
     const fetcher = mockApi({ scopes, bindings: null });
     const list = "/dataplanes/east/proxy/v1/mcp/server";
