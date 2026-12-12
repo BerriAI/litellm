@@ -133318,6 +133318,22 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "tensorgrid/deepseek-v4-pro": {
+        "cache_read_input_token_cost": 4.4e-08,
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://tensorgrid.space/model-api"
+    },
+    "tensorgrid/deepseek-flash": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://tensorgrid.space/model-api"
+    },
     "lyceum/z-ai/glm-5.3": {
         "cache_read_input_token_cost": 2.6e-07,
         "input_cost_per_token": 1.4e-06,
