@@ -679,6 +679,7 @@ _CONTENT_DELTA_KEYS: Final = (
     "audio",
     "images",
     "annotations",
+    "refusal",
 )
 
 

@@ -3684,7 +3684,7 @@ def _anthropic_thinking_sse(deltas: int) -> list[bytes]:
 @pytest.mark.asyncio
 async def test_record_served_stream_output_lets_the_event_loop_run_while_assembling_the_stream():
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.proxy.utils import ProxyLogging
 
     logging_obj: Final = Logging(
@@ -3712,7 +3712,7 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
     done.set()
     await counter
 
-    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == ("final answer",)
+    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText("final answer"),)
     assert turns_during > 0
 
 
@@ -3809,7 +3809,7 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
     from litellm.proxy.utils import ProxyLogging
 
@@ -3861,7 +3861,7 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
         offload_limiter.release_on_behalf_of(holder)
 
     assert served == events
-    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == ("final answer",)
+    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (ServedChoiceText("final answer"),)
 
 
 @pytest.mark.asyncio
@@ -3869,7 +3869,7 @@ async def test_streams_wait_for_their_served_output_once_background_rebuilds_hit
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
     from litellm.proxy.utils import _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS, ProxyLogging
 
