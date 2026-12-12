@@ -3245,6 +3245,47 @@ class TestTemporaryMCPSessionEndpoints:
         assert "httponly" in response.headers["set-cookie"].lower()
         assert decode_state_hash(response.cookies[cookie_name])["original_state"] == "client-state"
 
+    def test_authorize_true_missing_location_header_answers_500_not_keyerror(self, monkeypatch):
+        from fastapi.responses import RedirectResponse
+
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import _mcp_oauth_user_api_key_auth
+
+        monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-for-oauth")
+        server = generate_mock_mcp_server_config_record(server_id="server-1")
+        server.auth_type = MCPAuth.oauth2
+        server.client_id = "client-1"
+        server.authorization_url = "https://provider.example/authorize"
+        server.token_url = "https://provider.example/token"
+        locationless: Final = RedirectResponse("https://provider.example/authorize")
+        del locationless.headers["location"]
+        client = create_mcp_router_test_client()
+        client.app.dependency_overrides[_mcp_oauth_user_api_key_auth] = generate_mock_user_api_key_auth
+
+        with (
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.get_cached_temporary_mcp_server",
+                AsyncMock(return_value=server),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.authorize_with_server",
+                AsyncMock(return_value=locationless),
+            ),
+        ):
+            response = client.get(
+                "/v1/mcp/server/oauth/server-1/authorize",
+                params={
+                    "redirect_uri": "http://localhost/ui/mcp/oauth/callback",
+                    "state": "client-state",
+                    "code_challenge": "challenge",
+                    "code_challenge_method": "S256",
+                    "return_authorization_url": "true",
+                },
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 500
+        assert response.json()["detail"]["error"] == "authorization_redirect_missing_location"
+
     async def _authorize_without_client_id(
         self, server, mint_mock=None, code_challenge="chal", code_challenge_method="S256"
     ):

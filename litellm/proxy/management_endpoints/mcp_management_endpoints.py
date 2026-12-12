@@ -2515,8 +2515,21 @@ if MCP_AVAILABLE:
             )
             if not return_authorization_url or not isinstance(authorization_response, RedirectResponse):
                 return authorization_response
+
+            # RedirectResponse pins Location in __init__, so a header-less redirect is an
+            # internal invariant break: report it instead of raising KeyError.
+            authorization_url: Final = authorization_response.headers.get("location")
+            if not authorization_url:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={
+                        "error": "authorization_redirect_missing_location",
+                        "message": "The gateway could not build an authorization redirect for this MCP server.",
+                    },
+                )
+
             response: Final = JSONResponse(
-                {"authorization_url": authorization_response.headers["location"]},
+                {"authorization_url": authorization_url},
                 headers={"Cache-Control": "no-store"},
             )
             response.raw_headers.extend(
