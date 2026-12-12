@@ -4903,6 +4903,10 @@ class ProxyLogging:
                 request_data, e
             ):
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+                ProxyLogging.drop_unfinished_chat_stream_dispatch(
+                    request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+                    upstream,
+                )
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
             await ProxyLogging._bill_refused_stream(
@@ -4923,6 +4927,10 @@ class ProxyLogging:
         # its end-of-stream block (inside current_response), so by the time
         # we reach this point the metadata is fully populated.
         await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        ProxyLogging.drop_unfinished_chat_stream_dispatch(
+            request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+            upstream,
+        )
         ProxyLogging.fire_deferred_stream_logging(request_data)
 
     async def async_post_call_event_stream_iterator_hook(
@@ -5230,6 +5238,19 @@ class ProxyLogging:
         logging_obj._deferred_stream_complete_args = None
         logging_obj.refuse_stream_success()
         return True
+
+    @staticmethod
+    def drop_unfinished_chat_stream_dispatch(request_data: Mapping[str, object], provider_stream: object) -> None:
+        """A chat stream bridged to the Responses API parks its inner stream's dispatch before the chat wrapper
+        finishes, where a plain chat stream parks nothing, so a stream cut off there ends as a plain one would."""
+        if not isinstance(getattr(provider_stream, "chunks", None), list):
+            return
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch() as billed,)) as logging_obj:
+                billed.dispatch.close()
+                logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
+            case _:
+                return
 
     @staticmethod
     def _refuse_unparked_stream(

@@ -11,7 +11,7 @@ import gc
 import json
 import time
 import weakref
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from typing import Final, cast
 
@@ -551,15 +551,20 @@ async def test_a_provider_failure_while_draining_a_cut_stream_logs_no_failure_si
     )
 
 
+_TEXT_READ_WHILE_DRAINING: Final = "Once upon a time there was a stream"
+
+
 class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
     headers: dict[str, str] = {}
 
-    def __init__(self) -> None:
+    def __init__(self, usage: dict[str, int | None]) -> None:
         self.released: Final = asyncio.Event()
+        self.usage: Final = usage
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
         yield f"data: {json.dumps(_CREATED_WITH_PRIORITY_TIER)}\n\n".encode()
         await self.released.wait()
+        yield f"data: {json.dumps(_text_delta(_TEXT_READ_WHILE_DRAINING, 8))}\n\n".encode()
         failed: Final = {
             "type": "response.failed",
             "sequence_number": 9,
@@ -567,7 +572,7 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
                 **_CREATED_RESPONSE_WITH_PRIORITY_TIER,
                 "status": "failed",
                 "error": {"code": "server_error", "message": "The model had an internal error"},
-                "usage": {"input_tokens": 400, "output_tokens": 9, "total_tokens": 409},
+                "usage": self.usage,
             },
         }
         yield f"data: {json.dumps(failed)}\n\n".encode()
@@ -577,10 +582,25 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "billed_counts"),
+    (
+        ({"input_tokens": 400, "output_tokens": 9, "total_tokens": 409}, lambda estimated_output: (400, 9, 409)),
+        ({"input_tokens": 400, "output_tokens": None, "total_tokens": None}, lambda estimated_output: (400, 0, 400)),
+        ({"input_tokens": 400, "output_tokens": 0, "total_tokens": None}, lambda estimated_output: (400, 0, 400)),
+        ({"input_tokens": 400, "output_tokens": None, "total_tokens": 409}, lambda estimated_output: (400, 9, 409)),
+    ),
+    ids=("reported", "null_output_tokens", "zero_output_tokens", "null_output_tokens_with_total"),
+)
 async def test_a_response_the_provider_fails_while_draining_is_billable_with_the_usage_that_event_reports(
     monkeypatch: pytest.MonkeyPatch,
+    usage: dict[str, int | None],
+    billed_counts: Callable[[int], tuple[int, int, int]],
 ) -> None:
-    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased()
+    estimated_output: Final = litellm.token_counter(
+        model="gpt-5.4-nano", text=_TEXT_READ_WHILE_DRAINING, count_response_tokens=True
+    )
+    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased(usage)
     iterator, recorder = _recorded_stream(monkeypatch, upstream)
     iterator.outlive_consumer_until_settled()
 
@@ -594,7 +614,7 @@ async def test_a_response_the_provider_fails_while_draining_is_billable_with_the
     assert (recorder.success_payloads, recorder.failure_payloads) == ((), ())
     assert incomplete_event is not None, "no failure log bills a response that failed after its client left"
     billed: Final = incomplete_event.response.usage
-    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == (400, 9, 409)
+    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == billed_counts(estimated_output)
 
 
 class _UpstreamThatFailsOnceReleasedAfterRelayingText:

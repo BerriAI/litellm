@@ -9,10 +9,10 @@ import uuid
 from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Protocol, cast, overload, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Protocol, TypeAlias, cast, overload, runtime_checkable
 
 import anyio
 import httpx
@@ -31,7 +31,12 @@ from litellm.constants import (
 )
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, process_response_headers
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    process_response_headers,
+    set_response_cost_in_hidden_params,
+)
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
@@ -46,12 +51,17 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.thread_pool_executor import executor
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
-from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
+from litellm.responses.utils import (
+    ResponseAPILoggingUtils,
+    ResponsesAPIRequestUtils,
+    responses_api_response_keeping_valid_fields,
+)
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
@@ -350,6 +360,11 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
+_ESTIMATED_TERMINAL_EVENT_TYPES: Final = frozenset(
+    {ResponsesAPIStreamEvents.RESPONSE_COMPLETED, ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE}
+)
+_TERMINAL_EVENT_TYPES: Final = _ESTIMATED_TERMINAL_EVENT_TYPES | {ResponsesAPIStreamEvents.RESPONSE_FAILED}
+UsageEstimator: TypeAlias = Callable[[str, object, Mapping[str, object], str], ResponseAPIUsage | None]
 SEQUENCE_NUMBER_STAMPED_ON_EMISSION: Final = -1
 
 
@@ -372,6 +387,8 @@ class BaseResponsesAPIStreamingIterator:
         custom_llm_provider: str | None = None,
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
+        *,
+        usage_estimator: UsageEstimator | None = None,
     ):
         self.response = response
         self.model = model
@@ -394,6 +411,7 @@ class BaseResponsesAPIStreamingIterator:
         self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
+        self._usage_estimator: UsageEstimator = usage_estimator or _estimate_usage_safely
 
         # track request context for hooks
         self.litellm_metadata = litellm_metadata
@@ -431,6 +449,18 @@ class BaseResponsesAPIStreamingIterator:
 
     def _process_chunk(self, chunk: str) -> ResponsesAPIStreamingResponse | None:
         """Process a single chunk of data from the stream"""
+        event: Final = self._read_chunk(chunk)
+        return None if event is None else self._settle_terminal_event(event)
+
+    async def _process_chunk_estimating_off_loop(self, chunk: str) -> ResponsesAPIStreamingResponse | None:
+        event: Final = self._read_chunk(chunk)
+        if event is None:
+            return None
+        if _terminal_usage_needs_estimate(event):
+            _ = await offload_token_count(lambda: self._usage_estimate)()
+        return self._settle_terminal_event(event)
+
+    def _read_chunk(self, chunk: str) -> ResponsesAPIStreamingResponse | None:
         if not chunk:
             return None
 
@@ -478,14 +508,7 @@ class BaseResponsesAPIStreamingIterator:
 
                 # Encode container_id on streaming events so proxy/UI follow-ups route correctly
                 _event_type: Final = getattr(openai_responses_api_chunk, "type", None)
-                if _event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA:
-                    _delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_delta, str):
-                        self._generated_content += _delta
-                elif _event_type in _TOOL_ARGUMENTS_DELTA_EVENTS:
-                    _args_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
-                    if isinstance(_args_delta, str):
-                        self._generated_tool_arguments += _args_delta
+                self._record_generated_output(openai_responses_api_chunk)
                 _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
                 if _event_type in (
                     ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
@@ -552,45 +575,6 @@ class BaseResponsesAPIStreamingIterator:
                     _created: Final[object] = getattr(openai_responses_api_chunk, "response", None)
                     if isinstance(_created, ResponsesAPIResponse):
                         self._created_response = _created
-                if openai_responses_api_chunk and _chunk_type in (
-                    openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-                    openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-                    openai_types.ResponsesAPIStreamEvents.RESPONSE_FAILED,
-                ):
-                    _response_obj: Final[object] = getattr(openai_responses_api_chunk, "response", None)
-                    _estimate_wanted: Final[bool] = _chunk_type in (
-                        openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
-                        openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
-                    )
-                    _billed_response: Final[ResponsesAPIResponse | None] = _billed_terminal_response(
-                        _response_obj,
-                        (
-                            lambda: (
-                                _estimate_usage_safely(
-                                    self.model or "",
-                                    self.request_data.get("input"),
-                                    self.request_data,
-                                    self._generated_content + self._generated_tool_arguments,
-                                )
-                                if _estimate_wanted
-                                else None
-                            )
-                        ),
-                    )
-                    _terminal_chunk: Final = (
-                        openai_responses_api_chunk
-                        if _billed_response is None or _billed_response is _response_obj
-                        else openai_responses_api_chunk.model_copy(update={"response": _billed_response})
-                    )
-                    self.completed_response = _terminal_chunk
-                    stamp_responses_usage_cost(_billed_response, self.logging_obj)
-
-                    if _chunk_type == openai_types.ResponsesAPIStreamEvents.RESPONSE_FAILED:
-                        self._handle_logging_failed_response()
-                    else:
-                        self._handle_logging_completed_response()
-
-                    return _terminal_chunk
 
                 return openai_responses_api_chunk
 
@@ -604,12 +588,53 @@ class BaseResponsesAPIStreamingIterator:
             self._handle_failure(e)
             raise
 
+    def _settle_terminal_event(self, event: ResponsesAPIStreamingResponse) -> ResponsesAPIStreamingResponse:
+        _chunk_type: Final = getattr(event, "type", None)
+        if _chunk_type not in _TERMINAL_EVENT_TYPES:
+            return event
+        try:
+            _response_obj: Final[object] = getattr(event, "response", None)
+            _estimate_wanted: Final[bool] = _chunk_type in _ESTIMATED_TERMINAL_EVENT_TYPES
+            _billed_response: Final[ResponsesAPIResponse | None] = _billed_terminal_response(
+                _response_obj,
+                lambda: self._usage_estimate if _estimate_wanted else None,
+            )
+            _terminal_chunk: Final = (
+                event
+                if _billed_response is None or _billed_response is _response_obj
+                else event.model_copy(update={"response": _billed_response})
+            )
+            self.completed_response = _terminal_chunk
+            stamp_responses_usage_cost(_billed_response, self.logging_obj)
+
+            if _chunk_type == ResponsesAPIStreamEvents.RESPONSE_FAILED:
+                self._handle_logging_failed_response()
+            else:
+                self._handle_logging_completed_response()
+        except Exception as e:
+            self._handle_failure(e)
+            raise
+        return _terminal_chunk
+
+    @cached_property
+    def _usage_estimate(self) -> ResponseAPIUsage | None:
+        return self._usage_estimator(
+            self.model or "",
+            self.request_data.get("input"),
+            self.request_data,
+            self._generated_content + self._generated_tool_arguments,
+        )
+
     def _deferred_logging_dispatch(
         self, logging_coroutine: Coroutine[object, object, None], logging_response: object
     ) -> BilledRoundsDispatch | Coroutine[object, object, None]:
         response: Final[object] = getattr(logging_response, "response", None)
         if not isinstance(response, ResponsesAPIResponse):
             return logging_coroutine
+        reported_usage: Final = _usage_as_model(response.usage) or self._filled_usage(response.usage)
+        served_call_type: Final[object] = getattr(self.logging_obj, "call_type", None)
+        if served_call_type == CallTypes.aresponses.value and reported_usage is not None:
+            set_response_cost_in_hidden_params(response, reported_usage.cost)
         cost: Final = (
             0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
         )
@@ -628,7 +653,7 @@ class BaseResponsesAPIStreamingIterator:
         if self._persist_completed_response_before_logging:
             self._persist_completed_response_to_cache(is_async=is_async)
 
-        logging_response: Final[object] = _logging_copy(self.completed_response)
+        logging_response: Final[object] = self._with_missing_usage_counts_filled(_logging_copy(self.completed_response))
         self._restore_provider_response_headers(logging_response)
 
         end_time: Final = datetime.now()
@@ -666,6 +691,30 @@ class BaseResponsesAPIStreamingIterator:
             )
         self._success_handed_to_logging = True
         self._run_post_success_hooks(end_time=end_time)
+
+    def _with_missing_usage_counts_filled(self, event: object) -> object:
+        response: Final[object] = getattr(event, "response", None)
+        if not isinstance(event, BaseModel) or not isinstance(response, ResponsesAPIResponse):
+            return event
+        filled: Final = self.usage_with_missing_counts_filled(response.usage)
+        if filled is None:
+            return event
+        return event.model_copy(update={"response": response.model_copy(update={"usage": filled})})
+
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or _converts_to_chat_usage(fields):
+            return None
+        return self._filled_usage(fields)
+
+    def _filled_usage(self, usage: object) -> ResponseAPIUsage | None:
+        return ResponseAPILoggingUtils.usage_with_missing_counts_filled(usage, self._usage_estimate_for_fill)
+
+    def _usage_estimate_for_fill(self) -> ResponseAPIUsage:
+        no_usage: Final = ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+        if getattr(self.completed_response, "type", None) == ResponsesAPIStreamEvents.RESPONSE_FAILED:
+            return no_usage
+        return self._usage_estimate or no_usage
 
     def _restore_provider_response_headers(self, logging_response: object) -> None:
         """Re-apply the provider's response headers to the copy handed to logging callbacks.
@@ -721,7 +770,9 @@ class BaseResponsesAPIStreamingIterator:
     def _record_failed_response_usage(self, response_obj: ResponsesAPIResponse | None) -> None:
         if response_obj is None or self.logging_obj is None:
             return
-        usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
+        reported_usage: Final[object] = getattr(response_obj, "usage", None)
+        validated_usage: Final = _usage_as_model(reported_usage)
+        usage_obj: Final = validated_usage or self._filled_usage(reported_usage)
         if usage_obj is None:
             return
         try:
@@ -734,8 +785,11 @@ class BaseResponsesAPIStreamingIterator:
                 usage_error,
             )
             return
+        priced: Final = (
+            response_obj if validated_usage is not None else response_obj.model_copy(update={"usage": usage_obj})
+        )
         self.logging_obj.model_call_details["response_cost"] = (
-            self.logging_obj.response_cost_calculator(result=response_obj) or 0.0
+            self.logging_obj.response_cost_calculator(result=priced) or 0.0
         )
 
     def _map_error_event_exception(self, error_obj: object) -> Exception:
@@ -1060,6 +1114,16 @@ class BaseResponsesAPIStreamingIterator:
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
+    def _record_generated_output(self, event: object) -> None:
+        event_type: Final = getattr(event, "type", None)
+        delta: Final = getattr(event, "delta", None)
+        if not isinstance(delta, str):
+            return
+        if event_type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA:
+            self._generated_content += delta
+        elif event_type in _TOOL_ARGUMENTS_DELTA_EVENTS:
+            self._generated_tool_arguments += delta
+
     def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
         """
         The response.incomplete event to bill when the client went away mid-stream,
@@ -1108,7 +1172,8 @@ class BaseResponsesAPIStreamingIterator:
         if not self._failed_while_read_on():
             return None
         failed: Final[object] = getattr(self.completed_response, "response", None)
-        return _usage_as_model(getattr(failed, "usage", None))
+        reported_usage: Final[object] = getattr(failed, "usage", None)
+        return _usage_as_model(reported_usage) or self._filled_usage(reported_usage)
 
     def _note_yielded_event(self, event: ResponsesAPIStreamingResponse) -> None:
         self._yielded_first_chunk = True
@@ -1180,6 +1245,8 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         custom_llm_provider: str | None = None,
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
+        *,
+        usage_estimator: UsageEstimator | None = None,
     ):
         super().__init__(
             response,
@@ -1190,6 +1257,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             custom_llm_provider,
             request_data,
             call_type,
+            usage_estimator=usage_estimator,
         )
         self.stream_iterator = SSEDecoder().aiter_bytes(response.aiter_bytes())
         self._outlives_its_consumer = False
@@ -1296,7 +1364,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
                     raise StopAsyncIteration
 
                 self._check_max_streaming_duration()
-                result = self._process_chunk(sse.data)
+                result = await self._process_chunk_estimating_off_loop(sse.data)
 
                 if self.finished:
                     self._raise_if_ended_without_terminal_event()
@@ -1487,6 +1555,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise StopAsyncIteration
         evt: Final = self._events[self._idx]
         self._idx += 1
+        self._record_generated_output(evt)
         openai_types: Final = get_openai_response_types()
         if getattr(evt, "type", None) == openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED:
             self.completed_response = evt
@@ -1501,6 +1570,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise StopIteration
         evt: Final = self._events[self._idx]
         self._idx += 1
+        self._record_generated_output(evt)
         openai_types: Final = get_openai_response_types()
         if getattr(evt, "type", None) == openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED:
             self.completed_response = evt
@@ -1908,11 +1978,12 @@ def _billed_terminal_response(
             if response_obj.usage is not None or estimate is None
             else response_obj.model_copy(update={"usage": estimate()})
         )
-    if not isinstance(response_obj, dict):
+    fields: Final = as_str_mapping(response_obj)
+    if fields is None:
         return None
-    usage: Final[object] = response_obj.get("usage")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # a model_constructed terminal event leaves response as an untyped dict
-    return ResponsesAPIResponse.model_construct(
-        **{**response_obj, "usage": usage if usage is not None or estimate is None else estimate()}  # pyright: ignore[reportArgumentType]  # same untyped dict spread
+    usage: Final = fields.get("usage")
+    return responses_api_response_keeping_valid_fields(fields).model_copy(
+        update={"usage": usage if usage is not None or estimate is None else estimate()}
     )
 
 
@@ -1942,6 +2013,28 @@ def _detached_shallow_copy(event: BaseModel) -> BaseModel:
     if isinstance(nested, BaseModel):
         return event.model_copy(update={"response": nested.model_copy()})
     return event.model_copy()
+
+
+def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:
+    try:
+        _ = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+    except ValueError:
+        return False
+    return True
+
+
+def _usage_needs_estimate(usage: object) -> bool:
+    return usage is None or ResponseAPILoggingUtils.usage_counts_need_estimate(usage)
+
+
+def _terminal_usage_needs_estimate(event: object) -> bool:
+    if getattr(event, "type", None) not in _ESTIMATED_TERMINAL_EVENT_TYPES:
+        return False
+    response: Final[object] = getattr(event, "response", None)
+    if isinstance(response, ResponsesAPIResponse):
+        return _usage_needs_estimate(response.usage)
+    fields: Final = as_str_mapping(response)
+    return fields is not None and _usage_needs_estimate(fields.get("usage"))
 
 
 def _usage_as_model(usage: object) -> ResponseAPIUsage | None:

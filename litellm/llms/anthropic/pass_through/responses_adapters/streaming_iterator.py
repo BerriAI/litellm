@@ -29,8 +29,10 @@ from litellm.responses.streaming_iterator import (
     partial_responses_incomplete_event_on_disconnect,
     stream_error_status_and_message,
 )
+from litellm.responses.utils import FillsMissingUsageCounts
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import ResponseAPIUsage
 
 from .transformation import (
     REASONING_SUMMARY_PART_SEPARATOR,
@@ -509,7 +511,7 @@ class AnthropicResponsesStreamWrapper:
             )
             anthropic_usage: Final[AnthropicUsage] = (
                 LiteLLMAnthropicToResponsesAPIAdapter.translate_responses_api_usage_to_anthropic_usage(
-                    getattr(response_obj, "usage", None)
+                    self._usage_with_missing_counts_filled(getattr(response_obj, "usage", None))
                 )
                 if response_obj is not None
                 else AnthropicUsage(input_tokens=0, output_tokens=0)
@@ -531,6 +533,11 @@ class AnthropicResponsesStreamWrapper:
             self._chunk_queue.append({"type": "message_stop"})
             self._sent_message_stop = True
             return
+
+    def _usage_with_missing_counts_filled(self, usage: ResponseAPIUsage | None) -> ResponseAPIUsage | None:
+        if not isinstance(self.responses_stream, FillsMissingUsageCounts):
+            return usage
+        return self.responses_stream.usage_with_missing_counts_filled(usage) or usage
 
     def _fail_stream(self, status_code: int, message: str) -> None:
         self._stream_failed = True
