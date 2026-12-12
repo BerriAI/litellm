@@ -105,13 +105,20 @@ class BackendClose:
     code: int
     reason: str
     ended_by_token_limit: bool = False
+    refused_request: bool = False
 
     @property
     def ended_cleanly(self) -> bool:
         return self.code == 1000 or self.ended_by_token_limit
 
     @property
+    def error_type(self) -> str:
+        return "invalid_request_error" if self.refused_request else "server_error"
+
+    @property
     def message(self) -> str:
+        if self.refused_request:
+            return self.reason
         if not self.reason:
             return f"upstream websocket closed with code {self.code}"
         return f"upstream websocket closed with code {self.code}: {self.reason}"
@@ -2264,6 +2271,10 @@ class RealTimeStreaming:
         except asyncio.CancelledError:
             await self._end_backend_session(self._refusal_before_relay_ended())
             raise
+        except RealtimeTranscriptionProtocolError as e:
+            verbose_logger.warning("Ended a realtime session the provider cannot serve as asked: %s", e)
+            await self._end_backend_session(self._refusal_before_relay_ended())
+            return BackendClose(code=1008, reason=str(e), refused_request=True)
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
             await self._end_backend_session(self._refusal_before_relay_ended())
@@ -2821,7 +2832,7 @@ class RealTimeStreaming:
         redacted_reason: Final = redact_internal_details_from_client_message(close.reason)
         try:
             if not close.ended_cleanly:
-                await self.websocket.send_text(realtime_error_event(redacted_message, error_type="server_error"))
+                await self.websocket.send_text(realtime_error_event(redacted_message, error_type=close.error_type))
             await self.websocket.close(
                 code=client_close_code(close.code),
                 reason=websocket_close_reason(redacted_reason, fallback=redacted_message),

@@ -1131,6 +1131,28 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
 
 
 @pytest.mark.asyncio
+async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_its_reason_and_close_1008() -> None:
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own"))
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+
+    await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert sent == [
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"}}
+    ]
+    assert client_ws.close.await_args.kwargs["code"] == 1008
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("listens_only", "sent_into_the_call"), [(True, []), (False, ["session.update", "response.create"])]
 )
