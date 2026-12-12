@@ -469,6 +469,48 @@ def test_openai_prompt_cache_breakpoint_support_reads_both_flag_names_with_false
     assert openai_prompt_cache_breakpoint_support(model, "bedrock") is expected
 
 
+def test_registered_bedrock_entry_still_trims_breakpoints_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
+
+    model: Final = "vendor.registered-bedrock-model-v1:0"
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {model: {"litellm_provider": "bedrock", "supports_openai_prompt_cache_breakpoint": True}},
+    )
+    assert AnthropicCacheControlHook.targets_openai_prompt_cache_breakpoint(model, "bedrock") is False
+
+    body: Final = AmazonBedrockRuntimeChatCompletionsConfig().transform_request(
+        model=model,
+        messages=[
+            {
+                "role": "user",
+                "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "stable prefix",
+                        "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"},
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        ],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "bedrock", "drop_params": True},
+        headers={},
+    )
+
+    assert body["messages"] == [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "stable prefix", "prompt_cache_breakpoint": EXPLICIT_BREAKPOINT}],
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "breakpoint, sent",
     [

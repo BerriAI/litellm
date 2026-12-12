@@ -394,7 +394,9 @@ def openai_prompt_cache_breakpoint_support(model: str, custom_llm_provider: str 
     hosted_flag: Final = (
         None
         if custom_llm_provider is None
-        else _hosted_openai_dialect_flag(model, custom_llm_provider, _served_provider_for_model)
+        else _hosted_openai_dialect_flag(
+            model, custom_llm_provider, _served_provider_for_model, exclude_providers=frozenset()
+        )
     )
     if hosted_flag is not None:
         return hosted_flag
@@ -439,6 +441,7 @@ def _hosted_openai_dialect_flag(
     custom_llm_provider: str | None,
     resolve_provider: Callable[[str], str | None],
     model_cost: Mapping[str, Mapping[str, object]] | None = None,
+    exclude_providers: frozenset[str] = frozenset({"bedrock"}),
 ) -> bool | None:
     """
     Explicit opt-in for an OpenAI-shaped deployment served by another provider.
@@ -467,7 +470,7 @@ def _hosted_openai_dialect_flag(
     if custom_llm_provider is None and (exact_provider == "openai" or ("/" not in model and exact_provider is None)):
         return None
     provider: Final = custom_llm_provider or resolve_provider(model)
-    if provider is None or provider == "openai":
+    if provider is None or provider == "openai" or provider in exclude_providers:
         return None
     if isinstance(exact_entry, Mapping) and exact_provider == provider:
         return _hosted_entry_flag(exact_entry, lambda: provider)
