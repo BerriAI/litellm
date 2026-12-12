@@ -222,6 +222,11 @@ def _is_media_instance(value: object) -> bool:
     return part is not None and "type" not in part and not _EMBEDDING_MEDIA_KINDS.isdisjoint(part)
 
 
+def embedding_input_type(request: Mapping[str, object] | None) -> str | None:
+    input_type: Final = (request.get("inputType") or request.get("input_type")) if request is not None else None
+    return input_type if isinstance(input_type, str) else None
+
+
 def embedding_input_holds_media_read_as_text(value: object, input_type: str | None) -> bool:
     items: Final = cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON arrays
     reads_strings_as_media: Final = input_type in _EMBEDDING_MEDIA_KINDS

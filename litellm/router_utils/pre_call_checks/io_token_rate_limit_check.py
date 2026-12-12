@@ -20,6 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -34,6 +35,7 @@ from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
 from litellm.litellm_core_utils.core_helpers import coerce_token_limit
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -43,7 +45,13 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
 )
-from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_type
+from litellm.litellm_core_utils.token_counter import (
+    count_pretokenized_input,
+    deployment_openai_model,
+    offload_token_count,
+    split_embedding_input_tokens,
+)
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
@@ -193,19 +201,29 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
-def _estimate_input_tokens(request_kwargs: Mapping[str, Any] | None, model: str = "") -> int:
+def _estimate_input_tokens(
+    request_kwargs: Mapping[str, Any] | None, deployment: Mapping[str, object], model: str = ""
+) -> int:
     if not request_kwargs:
         return 0
-    messages: Final = request_kwargs.get("messages")
-    prompt: Final = request_kwargs.get("prompt")
-    input_text: Final = request_kwargs.get("input")
+    request_input: Final = request_kwargs.get("prompt") or request_kwargs.get("input")
+    pretokenized: Final = count_pretokenized_input(request_input)
+    if pretokenized is not None:
+        return pretokenized
     # token_counter can raise from any of its tokenizer backends; this is a
     # best-effort estimate for the ITPM reservation and must never fail the
     # underlying request. Passing the deployment model name uses a model-specific
     # tokenizer when available, reducing the reservation over/under-estimate window
     # between pre-call and post-call reconcile.
     with contextlib.suppress(Exception):
-        return max(0, int(token_counter(model=model, messages=messages, text=prompt or input_text)))
+        text, media_tokens = split_embedding_input_tokens(
+            request_input,
+            partial(deployment_backend_models, (deployment,)),
+            input_type=embedding_input_type(request_kwargs),
+        )
+        return max(
+            0, int(token_counter(model=model, messages=request_kwargs.get("messages"), text=text)) + media_tokens
+        )
     return 0
 
 
@@ -694,7 +712,7 @@ def io_token_pre_call_check(
     request: Final = _io_token_rate_limit_request.get()
     request_kwargs: Final = None if request is None else request.kwargs
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = _estimate_input_tokens(request_kwargs, model=_model)
+    estimated_input: Final = _estimate_input_tokens(request_kwargs, deployment, model=_model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -764,7 +782,7 @@ async def async_io_token_pre_call_check(
         )
         return deployment
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, model=_model)
+    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, deployment, model=_model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -868,7 +886,9 @@ async def _turn_itpm_tokens(
         if turn_params and turn_params.get("generate") is not False
         else None
     )
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(turn_input, model=tokenizer_model)
+    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(
+        turn_input, deployment, model=tokenizer_model
+    )
     return _reservation_value(estimated_input, limit)
 
 

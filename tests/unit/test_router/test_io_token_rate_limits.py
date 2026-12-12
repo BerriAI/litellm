@@ -3,6 +3,7 @@ Tests for separate ITPM/OTPM deployment rate limits (enforce_model_rate_limits).
 """
 
 import asyncio
+import base64
 import contextvars
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -2030,6 +2032,86 @@ async def test_an_extra_frame_field_does_not_shrink_a_socket_turn_s_input_estima
         )
 
     assert str(turn_refusal.value) == http_refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_ids", [[7] * 400, [[7] * 150, [8] * 250]], ids=["token_ids", "token_id_batch"])
+async def test_an_embedding_of_token_ids_counts_each_id_toward_itpm(token_ids: list[int] | list[list[int]]) -> None:
+    refusal: Final = await _itpm_350_refusal(_memory_usage(), {"input": token_ids}, opens_responses_socket=False)
+
+    assert refusal.endswith("ITPM limit=350, current usage=400")
+
+
+_IMAGE_EMBEDDING_MODEL: Final = next(
+    model
+    for model, info in litellm.model_cost.items()
+    if model.startswith("gemini/") and info.get("supports_embedding_image_input")
+)
+
+
+def _png_data_uri(padding_bytes: int) -> str:
+    header: Final = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (512).to_bytes(4, "big") * 2
+    return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00" + bytes(padding_bytes)).decode()
+
+
+@pytest.mark.asyncio
+async def test_an_image_embedding_counts_as_an_image_only_on_a_deployment_whose_model_embeds_images() -> None:
+    def deployment(model: str) -> dict[str, object]:
+        return {"litellm_params": {"model": model, "itpm": 350}, "model_info": {"id": f"image-itpm-{model}"}}
+
+    def embed_image(metadata: dict[str, object]) -> None:
+        set_io_token_rate_limit_request_kwargs(
+            {"input": [_png_data_uri(30_000)], "metadata": metadata},
+            opens_responses_socket=False,
+            metadata_channel="metadata",
+        )
+
+    image_model_metadata: Final[dict[str, object]] = {}
+    embed_image(image_model_metadata)
+    await async_io_token_pre_call_check(_memory_usage(), deployment(_IMAGE_EMBEDDING_MODEL))
+    embed_image({})
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=350"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment(UNMAPPED_MODEL))
+
+    assert image_model_metadata[ITPM_RESERVED_KEY] in range(1, 350)
+
+
+def _router_with_itpm_100() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "sk-test", "itpm": 100},
+                "model_info": {"id": f"itpm-100-{uuid4().hex}"},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+
+async def _aembedding(router: Router, text: str) -> object:
+    return await router.aembedding(model="limited", input=[text], mock_response=[0.1])
+
+
+async def _embedding(router: Router, text: str) -> object:
+    return await asyncio.to_thread(router.embedding, model="limited", input=text, mock_response=[0.1])
+
+
+async def _atext_completion(router: Router, text: str) -> object:
+    return await router.atext_completion(model="limited", prompt=text, mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_aembedding, _embedding, _atext_completion], ids=lambda call: call.__name__)
+async def test_a_routed_embedding_or_text_completion_past_the_deployment_itpm_is_refused_before_the_call(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    router: Final = _router_with_itpm_100()
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await call(router, "word " * 400)
+
+    assert await call(router, "hi") is not None
 
 
 _TURN_WITH_A_LARGE_INPUT_AND_OUTPUT_CAP: Final[Mapping[str, object]] = MappingProxyType(

@@ -744,6 +744,16 @@ def count_embedding_input_tokens(
     return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
 
 
+def count_pretokenized_input(value: object) -> int | None:
+    if not isinstance(value, list):
+        return None
+    if all(isinstance(token, int) for token in value):
+        return len(value)
+    if all(isinstance(token_ids, list) and all(isinstance(token, int) for token in token_ids) for token_ids in value):
+        return sum(len(token_ids) for token_ids in value)
+    return None
+
+
 def split_embedding_input_tokens(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
