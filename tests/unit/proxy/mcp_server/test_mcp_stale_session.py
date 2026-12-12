@@ -9,7 +9,7 @@ they may send a stale `mcp-session-id` header. This test verifies that:
 
 import asyncio
 import json
-from typing import Final
+from typing import Final, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1827,9 +1827,7 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
         "tp_server",
         extra_headers=request_headers,
     )
-    body: Final[bytes] = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    ).encode()
+    body: Final[bytes] = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     receive: Final = AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False})
     send: Final = AsyncMock()
     user_auth: Final = UserAPIKeyAuth()
@@ -1888,8 +1886,24 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
     assert mock_handle_request.await_count == 1
 
 
-async def _drive_bound_session(method: str, bound_owner_auth, bound_owner_headers, caller_auth, caller_headers):
+class _BoundSessionRun(NamedTuple):
+    scope: dict[str, object]
+    stateful: AsyncMock
+    stateless: AsyncMock
+    statuses: list[int]
+    session_survives: bool
+    dispatched_raw_headers: list[dict[str, str] | None]
+
+
+async def _drive_bound_session(
+    method: str,
+    bound_owner_auth: UserAPIKeyAuth,
+    bound_owner_headers: dict[str, str] | None,
+    caller_auth: UserAPIKeyAuth,
+    caller_headers: dict[str, str] | None,
+) -> _BoundSessionRun:
     """Send one request for a live session bound to one caller while presenting another caller."""
+    from litellm.proxy.mcp_server import server as mcp_server_module
     from litellm.proxy.mcp_server.server import (
         _owner_fingerprint_for,
         _stateful_session_owners,
@@ -1898,37 +1912,53 @@ async def _drive_bound_session(method: str, bound_owner_auth, bound_owner_header
         session_manager_stateless,
     )
 
-    session_id = "bound-session"
-    bound_owner = _owner_fingerprint_for(bound_owner_auth, bound_owner_headers)
-    scope = {
+    session_id: Final = "bound-session"
+    bound_owner: Final = _owner_fingerprint_for(bound_owner_auth, bound_owner_headers)
+    scope: Final[dict[str, object]] = {
         "type": "http",
         "method": method,
         "path": "/mcp",
         "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", session_id.encode())],
     }
-    send = AsyncMock()
+    raw_headers: Final = {"content-type": "application/json", "Mcp-Session-Id": session_id}
+    send: Final = AsyncMock()
     _stateful_session_owners[session_id] = bound_owner
     try:
         with (
             patch(
                 "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
                 new_callable=AsyncMock,
-                return_value=(caller_auth, None, None, None, caller_headers, None),
+                return_value=(caller_auth, None, None, None, caller_headers, raw_headers),
             ),
             patch("litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True),
+            patch.object(
+                mcp_server_module,
+                "_set_or_update_auth_context",
+                wraps=mcp_server_module._set_or_update_auth_context,
+            ) as auth_context,
             patch.object(session_manager_stateful, "handle_request", new_callable=AsyncMock) as stateful,
             patch.object(session_manager_stateless, "handle_request", new_callable=AsyncMock) as stateless,
             patch.object(session_manager_stateful, "_server_instances", {session_id: MagicMock()}) as instances,
         ):
             await handle_streamable_http_mcp(scope, AsyncMock(), send)
-            session_survives = session_id in instances and _stateful_session_owners.get(session_id) == bound_owner
+            session_survives: Final = (
+                session_id in instances and _stateful_session_owners.get(session_id) == bound_owner
+            )
     finally:
         _stateful_session_owners.pop(session_id, None)
-    statuses = [call.args[0]["status"] for call in send.await_args_list if call.args[0].get("type") == "http.response.start"]
-    return scope, stateful, stateless, statuses, session_survives
+    return _BoundSessionRun(
+        scope=scope,
+        stateful=stateful,
+        stateless=stateless,
+        statuses=[
+            call.args[0]["status"] for call in send.await_args_list if call.args[0].get("type") == "http.response.start"
+        ],
+        session_survives=session_survives,
+        dispatched_raw_headers=[call.kwargs["raw_headers"] for call in auth_context.call_args_list],
+    )
 
 
-def _bearer_headers(token_name: str):
+def _bearer_headers(token_name: str) -> dict[str, str]:
     return {"Authorization": "Bearer " + token_name}
 
 
@@ -1936,27 +1966,38 @@ def _bearer_headers(token_name: str):
 async def test_rotated_upstream_bearer_is_served_without_the_bound_session():
     """A true_passthrough caller whose upstream bearer rotated must not be locked out with a 403:
     the request is served as for an unknown session id and the bound session is left untouched."""
-    scope, stateful, stateless, statuses, session_survives = await _drive_bound_session(
+    run: Final = await _drive_bound_session(
         "POST", UserAPIKeyAuth(), _bearer_headers("upstream-one"), UserAPIKeyAuth(), _bearer_headers("upstream-two")
     )
 
-    assert statuses == []
-    assert stateful.await_count == 0
-    assert stateless.await_count == 1
-    assert all(name.lower() != b"mcp-session-id" for name, _ in scope["headers"])
-    assert session_survives
+    assert run.statuses == []
+    assert run.stateful.await_count == 0
+    assert run.stateless.await_count == 1
+    assert all(name.lower() != b"mcp-session-id" for name, _ in run.scope["headers"])
+    assert run.session_survives
+
+
+@pytest.mark.asyncio
+async def test_rotated_upstream_bearer_does_not_carry_the_bound_session_id_upstream():
+    """The upstream session registry keys on the mcp-session-id in the raw headers. A caller with
+    another bearer must not carry the bound id there, or it would retire the owner's upstream session."""
+    run: Final = await _drive_bound_session(
+        "POST", UserAPIKeyAuth(), _bearer_headers("upstream-one"), UserAPIKeyAuth(), _bearer_headers("upstream-two")
+    )
+
+    assert run.dispatched_raw_headers == [{"content-type": "application/json"}]
 
 
 @pytest.mark.asyncio
 async def test_delete_with_a_different_upstream_bearer_does_not_terminate_the_bound_session():
-    _, stateful, stateless, statuses, session_survives = await _drive_bound_session(
+    run: Final = await _drive_bound_session(
         "DELETE", UserAPIKeyAuth(), _bearer_headers("upstream-one"), UserAPIKeyAuth(), _bearer_headers("upstream-two")
     )
 
-    assert statuses == [200]
-    assert stateful.await_count == 0
-    assert stateless.await_count == 0
-    assert session_survives
+    assert run.statuses == [200]
+    assert run.stateful.await_count == 0
+    assert run.stateless.await_count == 0
+    assert run.session_survives
 
 
 @pytest.mark.parametrize(
@@ -1971,13 +2012,15 @@ async def test_delete_with_a_different_upstream_bearer_does_not_terminate_the_bo
 @pytest.mark.parametrize("method", ["POST", "DELETE"])
 @pytest.mark.asyncio
 async def test_session_bound_to_an_admitted_principal_still_rejects_other_callers(
-    method, bound_auth, bound_headers, caller_auth, caller_headers
+    method: str,
+    bound_auth: UserAPIKeyAuth,
+    bound_headers: dict[str, str] | None,
+    caller_auth: UserAPIKeyAuth,
+    caller_headers: dict[str, str] | None,
 ):
-    _, stateful, stateless, statuses, session_survives = await _drive_bound_session(
-        method, bound_auth, bound_headers, caller_auth, caller_headers
-    )
+    run: Final = await _drive_bound_session(method, bound_auth, bound_headers, caller_auth, caller_headers)
 
-    assert statuses == [403]
-    assert stateful.await_count == 0
-    assert stateless.await_count == 0
-    assert session_survives
+    assert run.statuses == [403]
+    assert run.stateful.await_count == 0
+    assert run.stateless.await_count == 0
+    assert run.session_survives

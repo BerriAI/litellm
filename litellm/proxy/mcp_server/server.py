@@ -1504,6 +1504,11 @@ if MCP_AVAILABLE:
                 return header_value.decode() if isinstance(header_value, bytes) else str(header_value)
         return None
 
+    def _without_session_header(raw_headers: Mapping[str, str] | None) -> Mapping[str, str] | None:
+        if raw_headers is None:
+            return None
+        return {name: value for name, value in raw_headers.items() if name.lower() != "mcp-session-id"}
+
     def _is_bound_to_another_bearer(session_id: str, request_owner: str) -> bool:
         """
         Whether the session and the caller are both identified only by a forwarded upstream bearer,
@@ -2711,7 +2716,7 @@ if MCP_AVAILABLE:
                 mcp_servers,
                 mcp_server_auth_headers,
                 oauth2_headers,
-                raw_headers,
+                admitted_raw_headers,
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
@@ -2726,6 +2731,15 @@ if MCP_AVAILABLE:
 
             # Extract client IP for MCP access control
             _client_ip: Final = IPAddressUtils.get_mcp_client_ip(StarletteRequest(scope))
+            bound_to_another_bearer: Final = _is_bound_to_another_bearer(
+                _get_session_id_from_scope(scope) or "",
+                _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
+            )
+            # The upstream session registry keys on the mcp-session-id in the raw headers, so a
+            # caller that may not drive the bound session must not carry its id upstream either.
+            raw_headers: Final = (
+                _without_session_header(admitted_raw_headers) if bound_to_another_bearer else admitted_raw_headers
+            )
 
             verbose_logger.debug("MCP request mcp_servers (header/path): %s", mcp_servers)
             verbose_logger.debug(
@@ -2804,11 +2818,7 @@ if MCP_AVAILABLE:
             if session_id:
                 expected_owner: Final = _stateful_session_owners.get(session_id)
                 request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
-                if (
-                    expected_owner is not None
-                    and expected_owner != request_owner
-                    and not _is_bound_to_another_bearer(session_id, request_owner)
-                ):
+                if expected_owner is not None and expected_owner != request_owner and not bound_to_another_bearer:
                     verbose_logger.warning(
                         "Rejecting MCP request: session '%s' owner mismatch.",
                         session_id,
@@ -2832,9 +2842,7 @@ if MCP_AVAILABLE:
                     receive,
                     send,
                     session_manager_stateful,
-                    bound_to_another_bearer=_is_bound_to_another_bearer(
-                        session_id, _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
-                    ),
+                    bound_to_another_bearer=bound_to_another_bearer,
                 )
                 if handled:
                     # Request was fully handled (e.g., DELETE on non-existent session)
