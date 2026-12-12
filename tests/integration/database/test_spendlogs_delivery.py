@@ -1041,6 +1041,10 @@ async def test_one_pod_drains_at_a_time_and_the_next_pod_drains_as_soon_as_the_f
     assert (await first.apply_pending(_charge_total, batch_size=1)).applied == 1
     assert _drain_lock(delivery_database) == ("first", 1, True), "a flush never extends the lock it took"
 
+    assert await _draining(delivery_client, "first").apply_pending(_charge_total) == DeliveryBatchResult(), (
+        "a second flush of the pod that holds the lock does not drain alongside the first"
+    )
+    assert _drain_lock(delivery_database) == ("first", 1, True), "and does not extend the lock"
     await _draining(delivery_client, "second").release_drain_lock()
     assert _drain_lock(delivery_database) == ("first", 1, True), "only the holder can end the lock"
     await first.release_drain_lock()
