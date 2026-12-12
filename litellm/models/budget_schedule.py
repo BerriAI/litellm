@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, pairwise
-from typing import Annotated, Final, Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ConfigDict, WithJsonSchema, field_serializer, field_validator
@@ -16,7 +16,10 @@ Weekday: TypeAlias = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 LocalTime: TypeAlias = Annotated[time, WithJsonSchema({"type": "string", "format": "time"})]
 
 WEEKDAYS: Final[tuple[Weekday, ...]] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_Window = TypeVar("_Window")
+
 SCHEDULE_PREFIX: Final = "sched:"
+_PERIOD_SEPARATOR: Final = "@"
 SCHEDULE_PERIOD_RETENTION: Final = timedelta(days=8)
 _DAY_MINUTES: Final = 24 * 60
 _WEEK_MINUTES: Final = 7 * _DAY_MINUTES
@@ -171,9 +174,56 @@ def is_scheduled_duration(budget_duration: object) -> bool:
 
 def window_counter_name(budget_duration: str, window_start: datetime | None) -> str:
     """Scheduled windows get one counter per period, so a new period never inherits the last one's spend."""
-    if window_start is None or not is_scheduled_duration(budget_duration):
+    if window_start is None or not is_scheduled_duration(budget_duration) or is_resolved_period(budget_duration):
         return budget_duration
-    return f"{budget_duration}@{window_start.astimezone(timezone.utc).isoformat()}"
+    return f"{budget_duration}{_PERIOD_SEPARATOR}{window_start.astimezone(timezone.utc).isoformat()}"
+
+
+def is_resolved_period(budget_duration: object) -> bool:
+    return is_scheduled_duration(budget_duration) and _PERIOD_SEPARATOR in str(budget_duration)
+
+
+def window_label(budget_duration: str) -> str:
+    return budget_duration.partition(_PERIOD_SEPARATOR)[0] if is_resolved_period(budget_duration) else budget_duration
+
+
+def resolve_scheduled_windows(windows: Sequence[_Window]) -> Sequence[_Window | Mapping[str, object]]:
+    """Turn each scheduled window into the ordinary window of the period open at the request's clock.
+
+    A schedule with no open period is dropped, so every reader downstream sees only windows that apply."""
+    if not any(_is_unresolved_schedule(_window_duration(window)) for window in windows):
+        return windows
+    return [resolved for resolved in map(_resolved_window, windows) if resolved is not None]
+
+
+def _is_unresolved_schedule(budget_duration: object) -> bool:
+    return is_scheduled_duration(budget_duration) and not is_resolved_period(budget_duration)
+
+
+def _window_fields(window: object) -> Mapping[str, object]:
+    if isinstance(window, LiteLLMPydanticObjectBase):
+        return window.model_dump()
+    return as_str_mapping(window) or {}
+
+
+def _window_duration(window: object) -> object:
+    return _window_fields(window).get("budget_duration")
+
+
+def _resolved_window(window: _Window) -> _Window | Mapping[str, object] | None:
+    duration: Final = _window_duration(window)
+    if not _is_unresolved_schedule(duration):
+        return window
+    period: Final = scheduled_period(str(duration), schedule_clock())
+    if period is None:
+        return None
+    start, end = period
+    return {
+        **_window_fields(window),
+        "budget_duration": window_counter_name(str(duration), start),
+        "window_start": start.isoformat(),
+        "reset_at": end.isoformat(),
+    }
 
 
 def validate_schedules(schedules: Sequence[BudgetSchedule]) -> None:

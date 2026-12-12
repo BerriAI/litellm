@@ -146,7 +146,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
-from litellm.models.budget_schedule import resolve_schedules_at
+from litellm.models.budget_schedule import resolve_scheduled_windows, resolve_schedules_at
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -1668,6 +1668,7 @@ _ANTHROPIC_BETA_HEADERS_RELOAD_CONFIG: Final = TypeAdapter(_AnthropicBetaHeaders
 _LITELLM_PARAMS_COPY: Final = TypeAdapter(dict[str, object])
 _WEBSEARCH_INTERCEPTION_LITELLM_SETTINGS: Final = TypeAdapter(_WebsearchInterceptionLitellmSettings)
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+_UNTYPED_WINDOWS: Final = TypeAdapter(tuple[object, ...])
 
 
 class _CacheConstructorKwargs(TypedDict, total=False, extra_items=object):
@@ -3768,6 +3769,16 @@ async def increment_spend_counters(
 
 
 def _cached_budget_limits(cached: object) -> object:
+    return _applicable_budget_limits(_saved_budget_limits(cached))
+
+
+def _applicable_budget_limits(budget_limits: object) -> object:
+    if not isinstance(budget_limits, (list, tuple)):
+        return budget_limits
+    return resolve_scheduled_windows(_UNTYPED_WINDOWS.validate_python(budget_limits))
+
+
+def _saved_budget_limits(cached: object) -> object:
     from_attribute: Final[object] = _UNTYPED_VALUE.validate_python(getattr(cached, "budget_limits", None))
     cached_mapping: Final = as_str_mapping(cached)
     stored: Final[object] = from_attribute or (
@@ -3924,9 +3935,9 @@ async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str)
         )
         _finish_pending_read(absent_key, pending_read, remember_absent=False)
         return None
-    budget_limits: Final[object] = None if row is None else _cached_budget_limits(row)
+    budget_limits: Final[object] = None if row is None else _saved_budget_limits(row)
     _finish_pending_read(absent_key, pending_read, remember_absent=not _has_budget_windows(budget_limits))
-    return budget_limits
+    return _applicable_budget_limits(budget_limits)
 
 
 async def ensure_spend_counter_initialized(

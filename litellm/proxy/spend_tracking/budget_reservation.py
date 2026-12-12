@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit
-from litellm.models.budget_schedule import is_scheduled_duration, schedule_clock, scheduled_period, window_counter_name
+from litellm.models.budget_schedule import is_resolved_period, is_scheduled_duration, resolve_scheduled_windows
 from litellm.proxy._types import (
     CLAUDE_CODE_GATEWAY_PREFIX,
     LiteLLM_TeamMembership,
@@ -1122,15 +1122,13 @@ def _get_budget_limit_counters(
     if not budget_limits:
         return counters
 
-    for window in budget_limits:
+    for window in resolve_scheduled_windows(budget_limits):
         window_dict = _coerce_window(window)
         budget_duration = window_dict.get("budget_duration")
         max_budget = _to_float(window_dict.get("max_budget"))
         if not budget_duration or max_budget is None or max_budget <= 0:
             continue
         window_start = get_budget_window_start(window_dict)
-        if window_start is None and is_scheduled_duration(budget_duration):
-            continue
         if window_start is None:
             verbose_proxy_logger.warning(
                 "Skipping budget window with invalid duration for %s=%s: %s",
@@ -1139,16 +1137,15 @@ def _get_budget_limit_counters(
                 budget_duration,
             )
             continue
-        window_name = window_counter_name(str(budget_duration), window_start)
         counters.append(
             _BudgetCounter(
-                counter_key=window_counter(window_name),
+                counter_key=window_counter(str(budget_duration)),
                 max_budget=float(max_budget),
                 fallback_spend=0.0,
                 entity_type=entity_type,
-                entity_id=f"{entity_id}:{window_name}",
+                entity_id=f"{entity_id}:{budget_duration}",
                 spend_log_entity_id=entity_id,
-                window_duration=window_name,
+                window_duration=str(budget_duration),
                 window_start=window_start,
             )
         )
@@ -1277,7 +1274,7 @@ def fixed_budget_window(window: object) -> tuple[str, datetime] | None:
     duration: Final = fields.get("budget_duration")
     if not fields.get("reset_at") or not isinstance(duration, str) or start is None:
         return None
-    return window_counter_name(duration, start), start
+    return duration, start
 
 
 def get_budget_window_start(window: object, reset_settings: BudgetResetSettings | None = None) -> datetime | None:
@@ -1285,9 +1282,8 @@ def get_budget_window_start(window: object, reset_settings: BudgetResetSettings 
     budget_duration: Final = window_dict.get("budget_duration")
     if budget_duration is None:
         return None
-    if is_scheduled_duration(budget_duration):
-        period: Final = scheduled_period(str(budget_duration), schedule_clock())
-        return None if period is None else period[0]
+    if is_scheduled_duration(budget_duration) and not is_resolved_period(budget_duration):
+        return None
     saved_start: Final = _coerce_datetime(window_dict.get("window_start"))
     if saved_start is not None:
         start: Final = saved_start if saved_start.tzinfo is not None else saved_start.replace(tzinfo=timezone.utc)
