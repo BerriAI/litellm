@@ -454,6 +454,7 @@ async def _start_realtime_billing_sideband(
     path: Final = "/v1/realtime/translations" if is_translation else "/v1/realtime"
     return await join_sideband(
         path,
+        call_id,
         lambda client, _metered_seconds: _route_realtime_websocket_session(
             client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
             caller_auth.model_copy(),
