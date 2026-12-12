@@ -10,7 +10,10 @@ routes that already exist are only ever allowed to shrink.
 
 The merge-base counts come from litellm/scripts/lint_base_counts.py: the disk cache, then the
 CI artifact published for that commit, then a pass of the current checker over a
-detached worktree at the merge-base with that tree first on PYTHONPATH.
+detached worktree at the merge-base with that tree first on PYTHONPATH. When the checker
+cannot run at the merge-base, because the base branch itself stopped importing, the ceiling
+comes from the newest first-parent ancestor it can measure, with a warning, so the change
+that repairs the base is not blocked by the breakage it fixes. HEAD failing still fails.
 """
 
 from __future__ import annotations
@@ -30,11 +33,18 @@ from types import FrameType, MappingProxyType
 from typing import Final, NamedTuple
 
 from lint_base_counts import (
+    BASE_FALLBACK_DEPTH,
     Checker,
-    base_counts_cached,
+    Counts,
+    Fetch,
+    MeasuredBase,
     emit_counts,
     evaluate,
+    fetch_ci_base_counts,
+    first_parent_ancestors,
+    git_in,
     head_sha,
+    newest_measurable_base,
     resolve_base_point,
     sha256_of,
 )
@@ -76,7 +86,7 @@ def parse_violations(out: str) -> tuple[Violation, ...]:
     )
 
 
-def _check(root: Path, checker: Path) -> tuple[Violation, ...]:
+def _checker_run(root: Path, checker: Path) -> subprocess.CompletedProcess[str]:
     resolved: Final = root.resolve()
     env: Final = {
         **os.environ,
@@ -84,11 +94,15 @@ def _check(root: Path, checker: Path) -> tuple[Violation, ...]:
             (str(resolved), str(resolved / "litellm" / "enterprise"), os.environ.get("PYTHONPATH", ""))
         ),
     }
-    return parse_violations(_run([sys.executable, str(checker)], cwd=resolved, env=env))
+    return subprocess.run([sys.executable, str(checker)], cwd=resolved, capture_output=True, text=True, env=env)
 
 
-def head_violations() -> tuple[Violation, ...]:
-    return _check(REPO_ROOT, CHECKER)
+def head_violations(root: Path = REPO_ROOT, checker: Path = CHECKER) -> tuple[Violation, ...]:
+    proc: Final = _checker_run(root, checker)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        raise SystemExit(f"the OpenAPI checker failed at HEAD (exit {proc.returncode}), so HEAD cannot be measured")
+    return parse_violations(proc.stdout)
 
 
 def count_by_rule(violations: Sequence[Violation]) -> Mapping[str, int]:
@@ -142,8 +156,9 @@ def _provide_base_native(worktree: Path, repo_root: Path, ref: str) -> None:
     _install_base_native(worktree, repo_root)
 
 
-def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) -> Mapping[str, int]:
-    """Rule counts at `ref`, measured with the *current* checker over the base tree."""
+def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) -> Counts | None:
+    """Rule counts at `ref`, measured with the *current* checker over the base tree, or
+    None when the checker cannot run there (the base tree no longer imports)."""
     _install_termination_handlers()
     parent: Final = Path(tempfile.mkdtemp(prefix="oa_base_"))
     worktree: Final = parent / "wt"
@@ -153,7 +168,12 @@ def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) 
         base_checker: Final = worktree / "litellm/scripts" / "check_openapi_docs.py"
         shutil.copy(checker, base_checker)
         _provide_base_native(worktree, repo_root, ref)
-        return count_by_rule(_check(worktree, base_checker))
+        proc: Final = _checker_run(worktree, base_checker)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            sys.stderr.write(f"the OpenAPI checker failed at {ref} (exit {proc.returncode})\n")
+            return None
+        return count_by_rule(parse_violations(proc.stdout))
     finally:
         # Teardown must never raise, or it masks the real error when the body failed.
         subprocess.run(
@@ -176,10 +196,44 @@ def introduced(violations: Sequence[Violation], added: str) -> tuple[Violation, 
     return tuple(v for v in violations if f'"{v.path}"' in added or f"'{v.path}'" in added)
 
 
+def measure_base(
+    base_point: str,
+    repo_root: Path = REPO_ROOT,
+    checker: Path = CHECKER,
+    cache_dir: Path | None = None,
+    fetch: Fetch = fetch_ci_base_counts,
+) -> MeasuredBase | None:
+    git: Final = git_in(repo_root)
+    return newest_measurable_base(
+        checker_identity(checker),
+        base_point,
+        lambda ref: base_counts(ref, repo_root, checker),
+        lambda point: first_parent_ancestors(point, BASE_FALLBACK_DEPTH, git),
+        cache_dir,
+        fetch,
+    )
+
+
+def _warn(message: str) -> None:
+    print(f"::warning title=OpenAPI gate base fallback::{message}" if os.environ.get("GITHUB_ACTIONS") else message)
+
+
 def cmd_check(base: str) -> None:
     head: Final = head_violations()
     base_point: Final = resolve_base_point(base)
-    breaches: Final = evaluate(count_by_rule(head), base_counts_cached(checker_identity(), base_point, base_counts))
+    measured: Final = measure_base(base_point)
+    if measured is None:
+        print(
+            f"FAIL: the OpenAPI checker could not run at the merge-base {base_point[:12]} or any of its "
+            f"{BASE_FALLBACK_DEPTH} newest first-parent ancestors, so there is no ceiling to compare against."
+        )
+        raise SystemExit(1)
+    if measured.point != base_point:
+        _warn(
+            f"WARNING: the merge-base {base_point[:12]} cannot be measured (the checker failed there, see above), "
+            f"so the ceiling comes from its newest measurable ancestor {measured.point[:12]}. Fix the base branch."
+        )
+    breaches: Final = evaluate(count_by_rule(head), measured.counts)
     if not breaches:
         print(f"OK: no OA rule grew past its merge-base count (base {base})")
         return

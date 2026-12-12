@@ -262,6 +262,7 @@ def test_input_rewrite_preserves_caller_input(input_value: object, expected: boo
     assert input_value == original
 
 
+@pytest.mark.parametrize("as_tuple", [False, True])
 @pytest.mark.parametrize(
     ("model", "custom_llm_provider", "expected"),
     (
@@ -271,7 +272,7 @@ def test_input_rewrite_preserves_caller_input(input_value: object, expected: boo
     ),
 )
 def test_input_rewrite_matches_the_gemini_thought_signature_strip(
-    model: str, custom_llm_provider: str | None, expected: bool
+    model: str, custom_llm_provider: str | None, expected: bool, as_tuple: bool
 ) -> None:
     signed_call: Final = {
         "type": "function_call",
@@ -282,7 +283,7 @@ def test_input_rewrite_matches_the_gemini_thought_signature_strip(
     }
     request: Final = NativeCall(
         args=(),
-        kwargs={"input": [signed_call], "custom_llm_provider": custom_llm_provider},
+        kwargs={"input": (signed_call,) if as_tuple else [signed_call], "custom_llm_provider": custom_llm_provider},
         base={"model": model},
     )
     assert responses_detectors.input_rewrite(request) is expected

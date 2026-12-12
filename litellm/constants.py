@@ -1,5 +1,6 @@
 import os
 import sys
+from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
@@ -31,6 +32,7 @@ RESPONSE_CACHE_EXCLUDED_PROVIDERS: Final = frozenset({"microsoft_365_copilot", "
 GATEWAY_CLIENT_HEADER: Final = "x-gateway-client"
 CONTROL_PLANE_FLEET_RECONCILE_SECONDS: Final = 5
 CONTROL_PLANE_FLEET_CONCURRENCY: Final = 4
+FLEET_MODEL_OWNERSHIP_FIELD: Final = "fleet_ownership_marker"
 CLAUDE_CODE_CLIENT: Final = "claude-code"
 MICROSOFT_365_COPILOT_DEFAULT_TIME_ZONE: Final = "UTC"
 GITHUB_COPILOT_PER_USER_AUTH_TYPE: Final = "per_user_oauth"
@@ -60,7 +62,56 @@ KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS: Final = get_env_float(
     "KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS", 300.0
 )
 KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS: Final = 2.0
+KUBERNETES_POD_SESSION_TTL_SECONDS: Final = 3600
+KUBERNETES_POD_ATTEMPT_TTL_SECONDS: Final = 3600
 KUBERNETES_POD_ROUTING_KEY: Final = "kubernetes_pod_routing"
+PROXY_STAMPED_AGENT_METADATA_KEYS: Final = (
+    "actor_agent_id",
+    "target_agent_id",
+    "billing_agent_id",
+    "agent_execution_mode",
+    "verified_human_user_id",
+    "agent_actor_chain",
+)
+AGENT_ATTRIBUTION_METADATA_KEYS: Final = ("agent_id", *PROXY_STAMPED_AGENT_METADATA_KEYS)
+LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
+    {
+        "mask_input",
+        "mask_output",
+        "session_id",
+        "trace_id",
+        "trace_metadata",
+        "trace_name",
+        "trace_release",
+        "trace_user_id",
+        "trace_version",
+    }
+)
+LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
+    {
+        "conversation_id",
+        "dotted_order",
+        "existing_trace_id",
+        "external_reference_id",
+        "gcs_log_id",
+        "generation_id",
+        "id",
+        "literalai_parent_id",
+        "literalai_root_run_id",
+        "literalai_thread_id",
+        "parent_id",
+        "parent_observation_id",
+        "parent_run_id",
+        "root_span_id",
+        "run_id",
+        "span_id",
+        "span_parents",
+        "step_id",
+        "thread_id",
+    }
+)
+LITELLM_CALL_ID_METADATA_KEYS: Final = frozenset({"litellm_call_id", "litellm_session_id", "litellm_trace_id"})
+END_USER_IP_METADATA_KEYS: Final = frozenset({"requester_ip_address", "user_ip"})
 AZURE_DEFAULT_RESPONSES_API_VERSION: Final = str(os.getenv("AZURE_DEFAULT_RESPONSES_API_VERSION", "preview"))
 AZURE_OPENAI_AUDIO_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 ROUTER_MAX_FALLBACKS: Final = get_env_int("ROUTER_MAX_FALLBACKS", 5)
@@ -388,6 +439,17 @@ MAX_TOKEN_TRIMMING_ATTEMPTS: Final = get_env_int(
 )  # Maximum number of attempts to trim the message
 
 RUNWAYML_DEFAULT_API_VERSION: Final = str(os.getenv("RUNWAYML_DEFAULT_API_VERSION", "2024-11-06"))
+RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
+RUNWAYML_IMAGE_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
+    {
+        "1024x1024": "1024:1024",
+        "1792x1024": "1920:1080",
+        "1024x1792": "1080:1920",
+        "1920x1080": "1920:1080",
+        "1080x1920": "1080:1920",
+    }
+)
+RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM: Final = "runwayml_rendered_ratio"
 RUNWAYML_POLLING_TIMEOUT = get_env_int("RUNWAYML_POLLING_TIMEOUT", 600)  # 10 minutes default for image generation
 
 ########## Networking constants ##############################################################
@@ -517,6 +579,8 @@ REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY: Final = "litellm_daily_tag_spend_update
 REDIS_WINDOW_SPEND_UPDATE_BUFFER_KEY: Final = "litellm_window_spend_update_buffer"
 REDIS_TOOL_DISCOVERY_BUFFER_KEY: Final = "litellm_tool_discovery_buffer"
 MAX_REDIS_BUFFER_DEQUEUE_COUNT: Final = get_env_int("MAX_REDIS_BUFFER_DEQUEUE_COUNT", 100)
+REDIS_TRANSACTION_BUFFER_TTL_SECONDS: Final = get_env_int("REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 24 * 60 * 60)
+REDIS_TRANSACTION_BUFFER_MAX_LEN: Final = get_env_int("REDIS_TRANSACTION_BUFFER_MAX_LEN", 10000)
 REDIS_SPEND_LOGS_BUFFER_KEY: Final = "litellm_spend_logs_buffer"
 REDIS_SPEND_LOGS_BUFFER_MAX_ROWS: Final = 100000
 REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT: Final = 1000
@@ -736,10 +800,14 @@ VLLM_FINISH_CHOICE_FIELDS: Final = ("stop_reason",)
 STREAM_FINISH_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, "provider_specific_fields")
 STREAM_CHUNK_CHOICE_FIELDS: Final = ("token_ids",)
 PROVIDER_FINISH_REASONS_HIDDEN_PARAM: Final = "provider_finish_reasons"
+LITELLM_MODEL_PREFIX_HIDDEN_PARAM: Final = "litellm_model_prefix"
 VLLM_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, *STREAM_CHUNK_CHOICE_FIELDS)
 VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
+STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
+CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
+CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -1165,6 +1233,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://api.morphllm.com/v1",
     "https://api.lambda.ai/v1",
     "https://api.inceptionlabs.ai/v1",
+    "https://api.hyperbolic.ai/inference/v1",
     "https://api.hyperbolic.xyz/v1",
     "https://ai-gateway.helicone.ai/",
     "https://ai-gateway.vercel.sh/v1",
@@ -1747,6 +1816,7 @@ OPENAI_FINISH_REASONS: Final = [
 ]
 HUMANLOOP_PROMPT_CACHE_TTL_SECONDS: Final = get_env_int("HUMANLOOP_PROMPT_CACHE_TTL_SECONDS", 60)  # 1 minute
 RESPONSE_FORMAT_TOOL_NAME = "json_tool_call"  # default tool name used when converting response format to tool call
+JSON_MODE_PREAMBLE_TEXT_KEY: Final = "json_mode_preamble_text"
 RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION: Final = (
     "When you are ready to answer, call this tool with your final answer as its input. Do not reply in plain text."
 )
@@ -1777,6 +1847,7 @@ REDACTED_HEADER_VALUE: Final = "***REDACTED***"
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
 CONSUMED_REQUEST_TAGS_METADATA_KEY: Final = "_consumed_request_tags"
+SYSTEM_TAG_PREFIXES: Final = ("litellm:", "LITELLM_AI_TOOL:")
 ROUTING_REQUEST_TAGS_METADATA_KEY: Final = "_routing_request_tags"
 BAGGAGE_MAPPED_TAGS_METADATA_KEY: Final = "_baggage_mapped_tags"
 VECTOR_STORE_CALLER_METADATA_KWARG: Final = "litellm_vector_store_caller_metadata"
@@ -1788,6 +1859,7 @@ RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
 UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
+UNPOLLED_BATCH_STATUSES: Final[tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
@@ -1951,6 +2023,15 @@ LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS: Final = get_env_int(
     "LITELLM_KEY_ROTATION_LOCK_TTL_SECONDS", 600
 )  # 10 minutes default — caps the deadlock window if a pod crashes mid-rotation
 UI_SESSION_TOKEN_TEAM_ID: Final = "litellm-dashboard"
+UI_THEME_ASSET_REFERENCE_SCHEME: Final = "litellm-ui-asset"
+UI_THEME_ASSET_S3_PREFIX: Final = "ui_theme_assets"
+UI_THEME_ASSET_MAX_SIZE_BYTES: Final = 1024 * 1024
+UI_THEME_ASSET_CACHE_MAX_ITEMS: Final = 8
+UI_THEME_ASSET_CACHE_TTL_SECONDS: Final = 3600
+UI_THEME_ASSET_MISS_CACHE_TTL_SECONDS: Final = 60
+EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
+# Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
+EXACT_CACHE_NO_PARTITION: Final = ""
 LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_ENABLED = os.getenv("LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_ENABLED", "false")
 LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS: Final = get_env_int(
     "LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_INTERVAL_SECONDS", 86400
@@ -2139,6 +2220,7 @@ LENGTH_OF_LITELLM_GENERATED_KEY: Final = get_env_int("LENGTH_OF_LITELLM_GENERATE
 MINIMUM_CUSTOM_KEY_LENGTH: Final = get_env_int("MINIMUM_CUSTOM_KEY_LENGTH", 16)
 SECRET_MANAGER_REFRESH_INTERVAL: Final = get_env_int("SECRET_MANAGER_REFRESH_INTERVAL", 86400)
 OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS: Final = frozenset({"openai", "azure"})
+GEMINI_FILE_INSPECTION_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
@@ -2319,6 +2401,11 @@ DEFAULT_COMPETITOR_DISCOVERY_MODEL: Final = "gpt-4o-mini"
 ADVISOR_NATIVE_PROVIDERS: Final[frozenset] = frozenset({"anthropic"})
 # Hard cap on advisor iterations per request to prevent runaway loops.
 ADVISOR_MAX_USES: Final[int] = 5
+# Generic-router call types (non chat-completion) that are safe to mirror to a
+# `silent_model`. Only side-effect-free inference endpoints belong here: the same
+# router helper also serves file/fine-tuning/passthrough calls that must never be
+# replayed against a second deployment.
+SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES: Final[frozenset[str]] = frozenset({"aresponses", "anthropic_messages"})
 # Description injected into the synthetic advisor tool definition sent to non-native providers.
 ADVISOR_TOOL_DESCRIPTION: Final[str] = (
     "Consult a highly intelligent advisor model when you need expert guidance, "
@@ -2487,6 +2574,8 @@ PTU_ROLLUP_JOB_ID: Final[str] = "ptu_flat_cost_rollup_job"
 PTU_ROLLUP_LOCK_TTL_SECONDS: Final[int] = 900
 USAGE_TOP_API_KEYS_DEFAULT: Final[int] = 100
 USAGE_TOP_API_KEYS_MAX: Final[int] = 1000
+USAGE_AGGREGATE_PAGE_DAYS: Final[int] = 7
+USAGE_AGGREGATE_PAGE_MAX_DAYS: Final[int] = 31
 USAGE_KEY_PAGE_DEFAULT: Final[int] = 50
 USAGE_KEY_PAGE_MAX: Final[int] = 100
 USAGE_USER_PAGE_DEFAULT: Final[int] = 50

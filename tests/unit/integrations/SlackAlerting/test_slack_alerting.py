@@ -7,13 +7,13 @@ import os
 import time
 import unittest
 from typing import Final, Literal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import pytest_asyncio
-from time_machine import travel
+from time_machine import TimeMachineFixture, travel
 from openai import APIError
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -46,6 +46,9 @@ class _BudgetIO:
         self.lookups: Final[asyncio.Queue[str | None]] = asyncio.Queue()
         self.release: Final = asyncio.Event()
         self.blocked: str | None = None
+        self.status: int = 200
+        self.response_headers: dict[str, str] = {}
+        self.status_by_path: dict[str, int] = {}
         self.recipients: Final = AsyncMock(return_value=())
         self.handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self.receive)))
 
@@ -55,7 +58,7 @@ class _BudgetIO:
             await self.release.wait()
         self.requests.append(request)
         self.posts.put_nowait(request)
-        return httpx.Response(200)
+        return httpx.Response(self.status_by_path.get(request.url.path, self.status), headers=self.response_headers)
 
     async def resolve(self, event: WebhookEvent) -> tuple[str, ...]:
         self.lookups.put_nowait(event.team_id)
@@ -63,9 +66,13 @@ class _BudgetIO:
             await self.release.wait()
         return await self.recipients(event)
 
-    def alerts(self, transports: list[str]) -> SlackAlerting:
+    def alerts(
+        self, transports: list[str], cache: DualCache | None = None, capacity: int | None = None
+    ) -> SlackAlerting:
         alerts: Final = SlackAlerting(
             alerting=transports,
+            internal_usage_cache=cache,
+            max_queue_size=capacity,
             async_http_handler=self.handler,
             budget_email_recipient_resolver=self.resolve,
             budget_recipient_cache_timer=time.time,
@@ -161,13 +168,8 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
         alerts.alert_to_webhook_url = {AlertType.budget_alerts: endpoints}
         await alerts.budget_alerts(policy, info.model_copy(update={"token": "another-caller"}))
     if digest:
-        assert len(alerts.digest_buckets) == 2 * len(events)
-        assert all(bucket["count"] == 1 for bucket in alerts.digest_buckets.values())
         assert all(post.url.path == "/webhook" for post in budget_io.requests)
-        await alerts._flush_digest_buckets()
-        assert not alerts.digest_buckets
-        assert len(alerts.log_queue) == 2 * len(events)
-        await alerts.async_send_batch()
+        await alerts.flush_queue()
     webhooks: Final = tuple(
         WebhookEvent.model_validate_json(post.content) for post in budget_io.requests if post.url.path == "/webhook"
     )
@@ -191,6 +193,152 @@ async def test_budget_delivery_preserves_endpoint_entity_and_event_identity(budg
             assert sum(f"*{field}:* `{name}`" in text and message in text for text in texts) == 1
 
 
+@pytest.mark.parametrize("flush,posts", [("accepted", 1), ("rejected", 3), ("restart", 1)])
+async def test_a_digest_is_receipted_only_when_slack_accepts_it_and_is_retried_until_then(
+    budget_io: _BudgetIO, time_machine: TimeMachineFixture, flush: str, posts: int
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    cache: Final = DualCache()
+    budget_io.status = 500 if flush == "rejected" else 200
+    alerts = budget_io.alerts(["slack"], cache)
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    for attempt in range(2):
+        await alerts.budget_alerts("team_budget", _TEAM)
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 3}))
+        if flush == "restart" and attempt == 0:
+            alerts = budget_io.alerts(["slack"], cache)
+            alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+        await alerts.flush_queue()
+        time_machine.shift(12)
+    budget_io.status = 200
+    await alerts.flush_queue()
+    await alerts.flush_queue()
+    assert [json.loads(post.content)["text"].count("Count: `1`") for post in budget_io.requests] == [1] * posts
+    assert not alerts.log_queue
+
+
+@pytest.mark.parametrize("interval,posted", [(0, [0, 24, 48, 72]), (3600, [1, 25, 49]), (86400, [24, 49])])
+async def test_a_key_refused_every_hour_gets_one_digest_per_reminder_window(
+    budget_io: _BudgetIO, time_machine: TimeMachineFixture, interval: int, posted: list[int]
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=interval)
+    hours: Final[list[int]] = []  # mutable-ok: the hour each digest was posted
+    for hour in range(73):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"spend": 2 + hour}))
+        await alerts._flush_digest_buckets()
+        await alerts.flush_queue()
+        hours.extend([hour] * (len(budget_io.requests) - len(hours)))
+        time_machine.shift(3600)
+    assert hours == posted
+
+
+async def test_digests_beyond_the_delivery_bound_wait_for_the_next_flush(budget_io: _BudgetIO) -> None:
+    budget_io.blocked = "slack"
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    for index in range(130):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": f"team-{index}"}))
+    await alerts._flush_digest_buckets()
+    for delivered in (128, 130):
+        sending = asyncio.create_task(alerts.flush_queue())
+        await budget_io.slack_started.get()
+        budget_io.release.set()
+        await sending
+        assert len({post.content for post in budget_io.requests}) == delivered
+    assert not alerts.log_queue
+
+
+async def test_an_alert_queued_while_rejected_digests_are_retried_is_still_posted(
+    budget_io: _BudgetIO, time_machine: TimeMachineFixture
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    budget_io.status = 500
+    budget_io.blocked = "slack"
+    alerts: Final = budget_io.alerts(["slack"], capacity=1)
+    alerts.alert_type_config[AlertType.budget_alerts.value] = AlertTypeConfig(digest=True, digest_interval=0)
+    await alerts.budget_alerts("team_budget", _TEAM)
+    await alerts._flush_digest_buckets()
+    retrying: Final = asyncio.create_task(alerts.flush_queue())
+    await budget_io.slack_started.get()
+    await alerts.send_alert("outage", "High", AlertType.outage_alerts, alerting_metadata={})
+    budget_io.release.set()
+    await retrying
+    budget_io.status = 200
+    time_machine.shift(12)
+    await alerts.flush_queue()
+    assert sorted("outage" in post.content.decode() for post in budget_io.requests) == [False, False, True]
+    assert not alerts.log_queue
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 410])
+async def test_permanent_slack_rejection_finishes_only_that_destination(
+    budget_io: _BudgetIO, status: int, time_machine: TimeMachineFixture
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config["budget_alerts"] = AlertTypeConfig(digest=True, digest_interval=0)
+    alerts.alert_to_webhook_url = {
+        AlertType.budget_alerts: ["https://alerts.example.test/old", "https://alerts.example.test/new"]
+    }
+    budget_io.status_by_path["/old"] = status
+    await alerts.budget_alerts("team_budget", _TEAM)
+    await alerts.flush_queue()
+    time_machine.shift(600)
+    await alerts.flush_queue()
+    assert sorted(request.url.path for request in budget_io.requests) == ["/new", "/old"]
+
+
+async def test_slack_retry_after_applies_to_new_digests_sharing_the_destination(
+    budget_io: _BudgetIO, time_machine: TimeMachineFixture
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    cache: Final = DualCache()
+    first, peer = tuple(budget_io.alerts(["slack"], cache) for _ in range(2))
+    for alerts in (first, peer):
+        alerts.alert_type_config["budget_alerts"] = AlertTypeConfig(digest=True, digest_interval=0)
+    budget_io.status = 429
+    budget_io.response_headers = {"Retry-After": "90"}
+    await first.budget_alerts("team_budget", _TEAM)
+    await first.flush_queue()
+    await peer.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": "another-team"}))
+    budget_io.status = 200
+    time_machine.shift(89)
+    await asyncio.gather(first.flush_queue(), peer.flush_queue())
+    assert len(budget_io.requests) == 1
+    time_machine.shift(1)
+    await asyncio.gather(first.flush_queue(), peer.flush_queue())
+    assert len(budget_io.requests) == 3
+
+
+async def test_a_removed_webhook_never_receives_the_pending_retry(
+    budget_io: _BudgetIO, time_machine: TimeMachineFixture
+) -> None:
+    time_machine.move_to("2026-12-01T12:00:00Z", tick=False)
+    alerts: Final = budget_io.alerts(["slack"])
+    alerts.alert_type_config["budget_alerts"] = AlertTypeConfig(digest=True, digest_interval=0)
+    budget_io.status = 500
+    await alerts.budget_alerts("team_budget", _TEAM)
+    await alerts.flush_queue()
+    alerts.alert_to_webhook_url = {AlertType.budget_alerts: "https://alerts.example.test/new"}
+    budget_io.status = 200
+    time_machine.shift(600)
+    await alerts.budget_alerts("team_budget", _TEAM)
+    await alerts.flush_queue()
+    assert [request.url.path for request in budget_io.requests] == ["/slack", "/new"]
+
+
+async def test_pending_digests_keep_only_the_newest_when_the_destination_is_over_capacity(budget_io: _BudgetIO) -> None:
+    alerts: Final = budget_io.alerts(["slack"], capacity=2)
+    alerts.alert_type_config["budget_alerts"] = AlertTypeConfig(digest=True, digest_interval=0)
+    for name in ("oldest", "middle", "newest"):
+        await alerts.budget_alerts("team_budget", _TEAM.model_copy(update={"team_id": name}))
+    await alerts.flush_queue()
+    assert len(budget_io.requests) == 2
+    assert b"middle" in budget_io.requests[0].content and b"newest" in budget_io.requests[1].content
+
+
 @pytest.mark.parametrize(
     "group,failure",
     [
@@ -212,10 +360,12 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
     import smtplib
 
     accepted: Final[list[str]] = []  # mutable-ok: SMTP transport receipts
+    ids: Final[set[tuple[str, str]]] = set()  # mutable-ok: Message-ID of every SMTP attempt
     rejecting: Final = asyncio.Event()
     rejecting.set()
 
-    def accept(msg: object, from_addr: str, to_addrs: str) -> None:
+    def accept(msg: Mapping[str, str], from_addr: str, to_addrs: str) -> None:
+        ids.add((to_addrs, msg["Message-ID"]))
         if failure == "recipient_rejection" and rejecting.is_set() and to_addrs == "second@example.test":
             raise smtplib.SMTPRecipientsRefused({to_addrs: (451, b"retry")})
         accepted.append(to_addrs)
@@ -234,13 +384,15 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
     alerts: Final = budget_io.alerts(["webhook", "email"])
     info: Final = _TEAM.model_copy(update={"event_group": group, "token": "key-1"})
     team: Final = group == Litellm_EntityType.TEAM
-    with travel("2026-12-03T12:00:00Z", tick=False) as clock:
+    with travel("2026-12-03T23:59:59Z", tick=False) as clock:
         await alerts.budget_alerts("team_budget", info)
         assert sorted(accepted) == {
             "recipient_rejection": ["first@example.test"],
             "none": ["first@example.test", "second@example.test"],
         }.get(failure, [])
         assert (len(budget_io.requests), budget_io.lookups.qsize()) == (1, 1)
+        if failure == "recipient_rejection":
+            clock.shift(2)
         rejecting.clear()
         monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
         budget_io.recipients.side_effect = None
@@ -251,6 +403,7 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
             recovered,
             ["first@example.test", "second@example.test"],
         )
+        assert len({message_id for _, message_id in ids}) == len(ids) == 2
         budget_io.recipients.return_value = ("first@example.test", "new@example.test")
         for shift, expected_lookups, expected_emails in (
             (
@@ -262,7 +415,7 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
             ),
             (2, recovered + 1 if team else 5, ["first@example.test", "new@example.test", "second@example.test"]),
         ):
-            clock.shift(shift)
+            clock.shift(shift - 2 if shift == 4 and failure == "recipient_rejection" else shift)
             await alerts.budget_alerts("team_budget", info)
             assert (budget_io.lookups.qsize(), sorted(accepted)) == (expected_lookups, expected_emails)
         assert len(budget_io.requests) == 1
@@ -276,6 +429,10 @@ async def test_email_retries_and_membership_snapshots_follow_recipient_scope(
         assert budget_io.lookups.qsize() == before + (1 if team else 2)
         await budget_io.alerts(["email"]).budget_alerts("team_budget", info)
         assert budget_io.lookups.qsize() == before + (2 if team else 3)
+        budget_io.recipients.return_value = ("first@example.test",)
+        clock.shift(alerts.alerting_args.budget_alert_ttl)
+        await alerts.budget_alerts("team_budget", info)
+        assert len({message_id for address, message_id in ids if address == "first@example.test"}) == 2
 
 
 @pytest.mark.asyncio
@@ -812,7 +969,7 @@ async def test_async_send_batch_delivers_every_distinct_alert_queued_in_one_flus
     await _send_budget_alert(slack_alerting, THRESHOLD_ALERT)
     await _send_budget_alert(slack_alerting, CROSSED_ALERT)
 
-    await slack_alerting.async_send_batch()
+    await slack_alerting.flush_queue()
 
     posted_texts: Final = tuple(body["text"] for body in _posted_slack_bodies(http_handler))
     assert len(posted_texts) == 2

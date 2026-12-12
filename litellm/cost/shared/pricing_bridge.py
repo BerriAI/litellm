@@ -11,11 +11,8 @@ from typing import Final, Literal
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._internal_context import current_billing_time
-from litellm.cost.shared.utils import (
-    BilledTokenRates,
-    BilledUsage,
-    billed_usage,
-)
+from litellm.cost.shared.billed_usage import BilledUsage, billed_usage
+from litellm.cost.shared.token_cost import BilledTokenRates
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.rust_bridge._rust import AdjustedCost, RateCard, RustReceipt
 from litellm.types.utils import Usage

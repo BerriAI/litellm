@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, NoReturn
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
@@ -35,6 +35,7 @@ from litellm.repositories.project_repository import ProjectRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.router import Router
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
+    StrategyRouterDependencyFailure,
     classify_strategy_router_model,
     strategy_router_dependencies,
 )
@@ -184,14 +185,24 @@ def _validate_member_auto_router_config_write(write: ComplexityRouterConfigWrite
         raise HTTPException(status_code=400, detail=f"Invalid member auto-router configuration at {location}.") from exc
 
 
-async def authorize_member_auto_router_dependencies(
+def _raise_auto_router_dependency_failure(failure: StrategyRouterDependencyFailure) -> NoReturn:
+    match failure.reason:
+        case "file_backed_config":
+            raise HTTPException(status_code=403, detail="File-backed auto-router configs require a proxy admin.")
+        case "invalid_config":
+            raise HTTPException(status_code=403, detail="Auto-router dependencies could not be enumerated.")
+        case _:
+            assert_never(failure.reason)
+
+
+async def authorize_auto_router_dependencies(
     *,
-    config: RequestComplexityRouterConfig,
-    default_model: str | None,
+    litellm_params: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     team: LiteLLM_TeamTable,
     prisma_client: DatabaseClient | None,
     llm_router: Router,
+    enforce_member_access: bool = False,
     dependency_objects: MemberAutoRouterDependencyObjects | None = None,
 ) -> None:
     from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
@@ -205,26 +216,29 @@ async def authorize_member_auto_router_dependencies(
     )
     objects: Final = (
         dependency_objects
-        if dependency_objects is not None
-        else await _load_member_auto_router_dependency_objects(
-            user_api_key_dict=scoped_actor, team=team, prisma_client=prisma_client
+        or await _load_auto_router_dependency_objects(
+            user_api_key_dict=scoped_actor,
+            team=team,
+            prisma_client=prisma_client,
+            enforce_member_access=enforce_member_access,
         )
+        if enforce_member_access or team.organization_id or scoped_actor.project_id
+        else None
     )
-    if team.organization_id and objects.organization is None:
-        raise HTTPException(status_code=403, detail="The auto router's organization is unavailable.")
-    if scoped_actor.project_id and (
-        objects.project is None or objects.project.team_id != team.team_id or objects.project.blocked
-    ):
-        raise HTTPException(status_code=403, detail="The auto router's project is unavailable.")
+    if objects is not None:
+        if team.organization_id and objects.organization is None:
+            raise HTTPException(status_code=403, detail="The auto router's organization is unavailable.")
+        if scoped_actor.project_id and (
+            objects.project is None or objects.project.team_id != team.team_id or objects.project.blocked
+        ):
+            raise HTTPException(status_code=403, detail="The auto router's project is unavailable.")
+
     dependencies: Final = strategy_router_dependencies(
-        MappingProxyType(
-            {
-                "model": "auto_router/complexity_router",
-                "complexity_router_config": config.model_dump(exclude_none=True),
-                "complexity_router_default_model": default_model,
-            }
-        )
+        litellm_params,
+        include_inline_targets=not enforce_member_access,
     )
+    if isinstance(dependencies, StrategyRouterDependencyFailure):
+        _raise_auto_router_dependency_failure(dependencies)
     for dependency, model, deployments in (
         (
             dependency,
@@ -258,25 +272,56 @@ async def authorize_member_auto_router_dependencies(
             llm_router=llm_router,
             prisma_client=prisma_client,
         )
-        await check_team_member_model_access(
-            model=model,
-            team_object=team,
-            valid_token=scoped_actor,
-            llm_router=llm_router,
-            prisma_client=None,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-            team_membership=objects.membership,
-            team_membership_loaded=True,
-        )
-        if objects.organization is not None:
-            can_org_access_model(model=model, org_object=objects.organization, llm_router=llm_router)
-        if objects.project is not None:
-            can_project_access_model(model=model, project_object=objects.project, llm_router=llm_router)
+        if enforce_member_access and objects is not None:
+            await check_team_member_model_access(
+                model=model,
+                team_object=team,
+                valid_token=scoped_actor,
+                llm_router=llm_router,
+                prisma_client=None,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+                team_membership=objects.membership,
+                team_membership_loaded=True,
+            )
+        if objects is not None:
+            if objects.organization is not None:
+                can_org_access_model(model=model, org_object=objects.organization, llm_router=llm_router)
+            if objects.project is not None:
+                can_project_access_model(model=model, project_object=objects.project, llm_router=llm_router)
 
 
-async def _load_member_auto_router_dependency_objects(
-    *, user_api_key_dict: UserAPIKeyAuth, team: LiteLLM_TeamTable, prisma_client: DatabaseClient | None
+async def authorize_member_auto_router_dependencies(
+    *,
+    config: RequestComplexityRouterConfig,
+    default_model: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    team: LiteLLM_TeamTable,
+    prisma_client: DatabaseClient | None,
+    llm_router: Router,
+    dependency_objects: MemberAutoRouterDependencyObjects | None = None,
+) -> None:
+    await authorize_auto_router_dependencies(
+        litellm_params={
+            "model": "auto_router/complexity_router",
+            "complexity_router_config": config.model_dump(exclude_none=True),
+            "complexity_router_default_model": default_model,
+        },
+        user_api_key_dict=user_api_key_dict,
+        team=team,
+        prisma_client=prisma_client,
+        llm_router=llm_router,
+        enforce_member_access=True,
+        dependency_objects=dependency_objects,
+    )
+
+
+async def _load_auto_router_dependency_objects(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    team: LiteLLM_TeamTable,
+    prisma_client: DatabaseClient | None,
+    enforce_member_access: bool,
 ) -> MemberAutoRouterDependencyObjects:
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Cannot verify auto-router model access without a database")
@@ -288,7 +333,7 @@ async def _load_member_auto_router_dependency_objects(
         await TeamMembershipRepository(prisma_client).table.find_unique(
             where=membership_where, include=membership_include
         )
-        if user_api_key_dict.user_id
+        if enforce_member_access and user_api_key_dict.user_id
         else None
     )
     membership: Final = (

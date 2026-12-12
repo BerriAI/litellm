@@ -641,6 +641,7 @@ async def test_pipeline(
             user_api_key_dict=user_api_key_dict,
             call_type="completion",
             policy_name="test-pipeline",
+            record_metrics=False,
         )
         return result.model_dump()
     except Exception as e:
