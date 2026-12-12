@@ -1293,19 +1293,19 @@ async def test_backlog_reads_a_bounded_part_of_a_large_pending_backlog_and_caps_
         "LATERAL (SELECT (NOW() AT TIME ZONE 'UTC') - make_interval(secs => 86400 - n) AS moment) AS created"
     )
     delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
-    explained = delivery_database.execute(
+    explained: Final = delivery_database.execute(
         f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_BACKLOG.replace('$1', '100').replace('$2', '100')}"
     ).fetchone()
     assert explained is not None
-    plan = explained[0][0]["Plan"]
-    table_pages = delivery_database.execute(
+    plan: Final = explained[0][0]["Plan"]
+    table_pages: Final = delivery_database.execute(
         "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
     ).fetchone()
     assert table_pages is not None and table_pages[0] > 1000
     assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
 
-    repository = AccountingDeliveryRepository(delivery_client)
-    capped = await repository.backlog(count_cap=100, backoff_sample=100)
+    repository: Final = AccountingDeliveryRepository(delivery_client)
+    capped: Final = await repository.backlog(count_cap=100, backoff_sample=100)
     assert capped.pending_count == 100
     assert capped.oldest_pending_seconds == pytest.approx(86399, abs=60)
     assert (await repository.backlog()).pending_count == 20000
@@ -1322,7 +1322,7 @@ async def test_backlog_age_follows_an_old_delivery_waiting_in_backoff_behind_new
         "UNION ALL SELECT 'retried', 'retried', '{}'::jsonb, false, 3, "
         "(NOW() AT TIME ZONE 'UTC') + INTERVAL '4 minutes', (NOW() AT TIME ZONE 'UTC') - INTERVAL '2 days'"
     )
-    backlog = await AccountingDeliveryRepository(delivery_client).backlog(count_cap=3)
+    backlog: Final = await AccountingDeliveryRepository(delivery_client).backlog(count_cap=3)
     assert backlog.pending_count == 3
     assert backlog.oldest_pending_seconds == pytest.approx(2 * 86400, abs=60)
 
