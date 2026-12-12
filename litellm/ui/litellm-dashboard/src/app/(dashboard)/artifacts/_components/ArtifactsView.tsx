@@ -2,7 +2,7 @@
 
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Compass, Search } from "lucide-react";
+import { ArrowLeft, Search } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryState } from "nuqs";
 import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -14,6 +14,7 @@ import {
   ArtifactSection,
   ArtifactVisibility,
   deleteArtifact,
+  enableArtifacts,
   fetchArtifactList,
   updateArtifactSharing,
 } from "../api";
@@ -27,6 +28,8 @@ import { toast } from "@/lib/toast";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
 import { ArtifactShareDialog } from "./ArtifactShareDialog";
+import { ARTIFACT_PREVIEW_KEY } from "./ArtifactCover";
+import { ArtifactLibrary, LibraryGallery, libraryViews } from "./ArtifactLibrary";
 import { ArtifactsTable } from "./ArtifactsTable";
 
 interface ArtifactsViewProps {
@@ -39,56 +42,35 @@ interface ArtifactsViewProps {
 const ARTIFACT_LIST_KEY = "artifactList" as const;
 
 const sectionTitles = {
-  library: "artifacts.view.title",
   explore: "artifacts.browse.explore",
   manage: "artifacts.browse.manage",
 } as const;
 
-const libraryViews = ["all", "shared"] as const;
+const sectionStyles = { library: "mx-auto w-full max-w-[84rem]", explore: styles.explore, manage: undefined };
+
 const libraryFilter = parseAsStringLiteral(libraryViews).withDefault("all");
 
 function ArtifactHeader({
   section,
-  isAdmin,
   search,
-  filter,
   onSearch,
-  onFilter,
 }: {
-  section: ArtifactSection;
-  isAdmin: boolean;
+  section: Exclude<ArtifactSection, "library">;
   search: string;
-  filter: "shared" | "all";
   onSearch: (value: string) => void;
-  onFilter: (value: "shared" | "all") => void;
 }) {
   const { t } = useTranslation();
   return (
     <>
-      {section !== "library" && (
-        <a href={uiHref("artifacts")} className={styles.back}>
-          <ArrowLeft size={14} />
-          {t("artifacts.view.title")}
-        </a>
-      )}
+      <a href={uiHref("artifacts")} className={styles.back}>
+        <ArrowLeft size={14} />
+        {t("artifacts.view.title")}
+      </a>
       <div className={section === "explore" ? styles.galleryHeading : styles.heading}>
         <div>
           <h1>{t(sectionTitles[section])}</h1>
           {section === "explore" && <p>{t("artifacts.browse.audience")}</p>}
         </div>
-        {section === "library" && (
-          <nav aria-label={t("artifacts.view.title")} className={styles.actions}>
-            {isAdmin && (
-              <a className={styles.manage} href={uiHref("artifacts/manage")}>
-                {t("artifacts.browse.manage")}
-              </a>
-            )}
-            <a className={styles.exploreLink} href={uiHref("artifacts/explore")}>
-              <Compass size={16} aria-hidden="true" />
-              {t("artifacts.browse.explore")}
-            </a>
-          </nav>
-        )}
         {section === "explore" && (
           <label className={styles.search}>
             <Search size={16} aria-hidden="true" />
@@ -102,16 +84,31 @@ function ArtifactHeader({
           </label>
         )}
       </div>
-      {section === "library" && (
-        <div role="group" aria-label={t("artifacts.browse.library")} className={styles.filters}>
-          {libraryViews.map((value) => (
-            <button type="button" key={value} aria-pressed={value === filter} onClick={() => onFilter(value)}>
-              {t(value === "shared" ? "artifacts.browse.shared" : "artifacts.browse.allLibrary")}
-            </button>
-          ))}
-        </div>
-      )}
     </>
+  );
+}
+
+function ArtifactLoadError({ error, isAdmin, onEnabled }: { error: Error; isAdmin: boolean; onEnabled: () => void }) {
+  const { t } = useTranslation();
+  const enable = useMutation({ mutationFn: enableArtifacts, onSuccess: onEnabled });
+  const reason = error instanceof ApiError && error.status === 404 ? error.message : undefined;
+  const disabled = reason === "artifacts_disabled" || reason === "artifacts_disabled_by_config";
+  const canEnable = reason === "artifacts_disabled" && isAdmin;
+  const description = isAdmin ? t("artifacts.view.off.description") : t("artifacts.view.off.askAdmin");
+  const disabledMessage = reason === "artifacts_disabled_by_config" ? t("artifacts.view.off.config") : description;
+  return (
+    <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
+      <div className="font-medium text-foreground">
+        {disabled ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
+      </div>
+      <div className="text-muted-foreground">{disabled ? disabledMessage : error.message}</div>
+      {canEnable && (
+        <Button className="mt-4" disabled={enable.isPending} onClick={() => enable.mutate()}>
+          {t("artifacts.view.off.enable")}
+        </Button>
+      )}
+      {enable.error && <p role="alert">{enable.error.message}</p>}
+    </div>
   );
 }
 
@@ -164,6 +161,10 @@ function useArtifactList(scope: string, collection: ArtifactSection | "shared", 
   return useInfiniteQuery(listQuery);
 }
 
+function shouldRecommendObjectStorage(page: ArtifactListResponse | undefined, enabled: boolean, error: Error | null) {
+  return enabled && !error && page?.recommend_object_storage === true;
+}
+
 export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsViewProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useQueryState("q", parseAsString.withDefault(""));
@@ -183,7 +184,6 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
     titleSearch,
     enabled && permitted,
   );
-  const turnedOff = error instanceof ApiError && error.status === 404;
   const invalidateList = useCallback(
     () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY, scope] }),
     [queryClient, scope],
@@ -228,15 +228,7 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
 
   function renderContent() {
     if (!permitted) return <p role="status">{t("artifacts.browse.adminOnly")}</p>;
-    if (error)
-      return (
-        <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
-          <div className="font-medium text-foreground">
-            {turnedOff ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
-          </div>
-          <div className="text-muted-foreground">{turnedOff ? t("artifacts.view.off.description") : error.message}</div>
-        </div>
-      );
+    if (error) return <ArtifactLoadError error={error} isAdmin={isAdmin} onEnabled={invalidateList} />;
     if (section === "explore")
       return (
         <ExploreGallery
@@ -245,6 +237,18 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
           loading={isLoading}
           hasMore={!!hasNextPage}
           searching={Boolean(search)}
+        />
+      );
+    if (section === "library")
+      return (
+        <LibraryGallery
+          artifacts={rows}
+          scope={scope}
+          loading={isLoading}
+          searching={Boolean(titleSearch)}
+          hasMore={!!hasNextPage}
+          onShareClick={setSharing}
+          onDeleteClick={setArtifactToDelete}
         />
       );
     return (
@@ -265,16 +269,29 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
 
   return (
     <>
-      <PageContent className={section === "explore" ? styles.explore : undefined}>
-        <ArtifactHeader
-          section={section}
-          isAdmin={isAdmin}
-          search={search}
-          filter={filter}
-          onSearch={(value) => void setSearch(value || null)}
-          onFilter={(value) => void setFilter(value === "all" ? null : value)}
-        />
-        {renderContent()}
+      <PageContent className={sectionStyles[section]}>
+        {section === "library" ? (
+          <ArtifactLibrary
+            filter={filter}
+            onFilter={(value) => void setFilter(value === "all" ? null : value)}
+            search={search}
+            onSearch={(value) => void setSearch(value || null)}
+            isAdmin={isAdmin}
+            recommendObjectStorage={shouldRecommendObjectStorage(firstPage, enabled, error)}
+            onRefresh={() => {
+              void invalidateList();
+              void queryClient.invalidateQueries({ queryKey: [ARTIFACT_PREVIEW_KEY, scope] });
+            }}
+            refreshing={isFetching}
+          >
+            {renderContent()}
+          </ArtifactLibrary>
+        ) : (
+          <>
+            <ArtifactHeader section={section} search={search} onSearch={(value) => void setSearch(value || null)} />
+            {renderContent()}
+          </>
+        )}
         {section === "library" && emptySearch && (
           <a className={styles.crossSearch} href={exploreHref}>
             {t("artifacts.browse.searchExplore")}

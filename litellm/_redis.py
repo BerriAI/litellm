@@ -836,7 +836,9 @@ def _credential_provider_auth_kwargs(redis_kwargs: dict[str, object]) -> dict:
     return dict(kept, credential_provider=credential_provider)
 
 
-def get_redis_client(**env_overrides: object):
+def get_redis_client(
+    **env_overrides: object,
+) -> "redis.Redis[bytes] | redis.Redis[str] | redis.RedisCluster[bytes] | redis.RedisCluster[str]":
     redis_kwargs: Final = _get_redis_client_logic(**env_overrides)
 
     if "startup_nodes" in redis_kwargs:

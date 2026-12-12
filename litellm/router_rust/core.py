@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.total_deadline import (
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
+from litellm.redis.stores.router_pod_sessions import PodAttemptLease
 from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.redis.stores.router_usage import RouterUsage
 from litellm.router_api import (
@@ -144,10 +145,13 @@ from litellm.router_rust.invoke.streaming import (
     FirstOutputMissed,
     StreamAttempt,
     answered_before,
+    close_unclaimed_attempt_stream,
+    close_unclaimed_attempt_stream_sync,
     continuation_flag,
     continuation_routing,
     first_output_deadline,
     first_output_expiry,
+    is_cached_stream_response,
     open_attempt_stream,
     open_attempt_stream_sync,
     provider_error,
@@ -2724,17 +2728,38 @@ class RustCore(
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: the legacy signature
     ) -> Mapping[str, object]:
         """The sync pick: no pre-routing, the sync strategies."""
+        return self.pick_sync_deployment(model, messages, input, specific_deployment, request_kwargs)
+
+    def pick_sync_deployment(
+        self,
+        model: str,
+        messages: object,
+        input: object,
+        specific_deployment: bool | None,
+        request_kwargs: Mapping[str, object] | None,
+        *,
+        resolve_pods: bool = True,
+    ) -> Mapping[str, object]:
         selection: Final = _Selection(
             self,
             model,
-            request_kwargs if request_kwargs is not None else {},
+            {} if request_kwargs is None else dict(request_kwargs),
             "sync_pick",
             specific_deployment,
             messages,
             input,
         )
-        picked: Final = selection.run_sync()
+        picked: Final = selection.run_sync(resolve_pods=resolve_pods)
         return picked if isinstance(picked, Mapping) else {}
+
+    def reserve_pod_sync(
+        self, deployment: object, request: Mapping[str, object], attempt_id: str
+    ) -> tuple[object, PodAttemptLease | None]:
+        discovery: Final = self._pick_discovery(sync=True)
+        if discovery is None:
+            return deployment, None
+        resolved, reservation = discovery.resolve_attempt(deployment, request, attempt_id, self._cache.redis_cache)
+        return resolved, None if reservation is None else PodAttemptLease(discovery.pod_sessions, reservation)
 
     def get_available_deployment_for_pass_through(
         self,
@@ -3179,6 +3204,7 @@ class RustCore(
         except BaseException:
             driver.clear_errors()
             driver.close_route_phase()
+            await driver.discard_pending_pod_stream()
             raise
 
     async def _run_steps(
@@ -3214,6 +3240,8 @@ class RustCore(
                     outcome = await driver.pre_route(step)
                 case "done" | "failed":
                     driver.close_route_phase()
+                    if step["kind"] == "failed":
+                        await driver.discard_pending_pod_stream()
                     return driver, step
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
@@ -3258,6 +3286,7 @@ class RustCore(
             return self._run_sync_steps(driver, call)
         except BaseException:
             driver.clear_errors()
+            driver.discard_pending_pod_stream_sync()
             raise
 
     def _run_sync_steps(
@@ -3288,6 +3317,8 @@ class RustCore(
                 case "pre_route":
                     outcome = driver.pre_route_sync(step)
                 case "done" | "failed":
+                    if step["kind"] == "failed":
+                        driver.discard_pending_pod_stream_sync()
                     return driver, step
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
@@ -3404,10 +3435,13 @@ class RustCore(
             attempted: Final = step.get("attempted_retries")
             budget: Final = step.get("max_retries")
             return (
-                driver.response,
+                driver.take_response(),
                 attempted if isinstance(attempted, int) else 0,
                 budget if isinstance(budget, int) else 0,
             )
+        except BaseException:
+            await driver.discard_pending_pod_stream()
+            raise
         finally:
             driver.clear_errors()
 
@@ -4493,7 +4527,7 @@ class _Selection:
         discovery: Final = core._pick_discovery(sync=True)  # pyright: ignore[reportPrivateUsage]  # see _resolved_pod
         return done if discovery is None else discovery.resolve_deployment(done, self._request)
 
-    def run_sync(self) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
+    def run_sync(self, *, resolve_pods: bool = True) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         core: Final = self._core
         outcome: object = None  # rebind-ok: the answer to the last step
         while True:
@@ -4509,7 +4543,7 @@ class _Selection:
                     )
                 case "done":
                     done = self._done(step)
-                    if self._kind != "sync_pick" or not isinstance(done, Mapping):
+                    if not resolve_pods or self._kind != "sync_pick" or not isinstance(done, Mapping):
                         return done
                     # `get_available_deployment` resolves its pick to a pod.
                     return self._resolved_pod_sync(core, done)
@@ -4767,6 +4801,7 @@ class _Driver:
         self._request: Final = request
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
+        self._pending_pod_stream: tuple[object, StreamAttempt] | None = None
         self._caller_key_origin: str | None = caller_key_origin
         self._last_error: BaseException | None = None
         # The level the call raises from: a fallback walk re-entered from a failed stream starts at
@@ -5422,10 +5457,6 @@ class _Driver:
         )
 
     @property
-    def response(self) -> object:
-        return self._last_response
-
-    @property
     def last_error(self) -> BaseException | None:
         return self._last_error
 
@@ -5434,7 +5465,11 @@ class _Driver:
         return self._raises_stream_origin
 
     def _stream_attempt(
-        self, step: Mapping[str, object], kwargs: Mapping[str, object], slot: "contextlib.ExitStack | None" = None
+        self,
+        step: Mapping[str, object],
+        kwargs: Mapping[str, object],
+        slot: "contextlib.ExitStack | None" = None,
+        pod_lease: PodAttemptLease | None = None,
     ) -> StreamAttempt:
         def number(key: str) -> int:
             value: Final = step.get(key)
@@ -5458,6 +5493,7 @@ class _Driver:
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
             slot=slot,
+            pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
         )
@@ -5672,29 +5708,34 @@ class _Driver:
     def _with_deployment(self, step: Mapping[str, object], resolved: object) -> Mapping[str, object]:
         return step if resolved is step.get("deployment") else {**step, "deployment": resolved}
 
-    async def _resolve_pods(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    async def _resolve_pods(
+        self, step: Mapping[str, object], attempt_id: str
+    ) -> tuple[Mapping[str, object], PodAttemptLease | None]:
         """``async_resolve_pods_after``: a picked deployment with Kubernetes pod discovery on is
         sent to one of its service's pods."""
         if self._plan.kind in _UNPICKED_KINDS or step.get("deployment") is None:
-            return step
+            return step, None
         discovery: Final = self._core._pick_discovery(sync=False)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         if discovery is None:
-            return step
-        resolved: Final[object] = await discovery.async_resolve_deployment(
-            step.get("deployment"), self._pick_kwargs(step)
+            return step, None
+        resolved, reservation = await discovery.async_resolve_attempt(
+            step.get("deployment"),
+            self._pick_kwargs(step),
+            attempt_id,
+            self._core._cache.redis_cache,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         )
-        return self._with_deployment(step, resolved)
+        return self._with_deployment(step, resolved), (
+            None if reservation is None else PodAttemptLease(discovery.pod_sessions, reservation)
+        )
 
-    def _resolve_pods_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    def _resolve_pods_sync(
+        self, step: Mapping[str, object], attempt_id: str
+    ) -> tuple[Mapping[str, object], PodAttemptLease | None]:
         """``resolve_pods_after``, on the sync pick."""
         if self._plan.kind in _UNPICKED_KINDS or step.get("deployment") is None:
-            return step
-        discovery: Final = self._core._pick_discovery(sync=True)  # pyright: ignore[reportPrivateUsage]  # see _resolve_pods
-        if discovery is None:
-            return step
-        return self._with_deployment(
-            step, discovery.resolve_deployment(step.get("deployment"), self._pick_kwargs(step))
-        )
+            return step, None
+        resolved, lease = self._core.reserve_pod_sync(step.get("deployment"), self._pick_kwargs(step), attempt_id)
+        return self._with_deployment(step, resolved), lease
 
     def _default_copy(self, step: Mapping[str, object]) -> Mapping[str, object]:
         """The default deployment as Python copied it for the call that fails on it: the error is
@@ -5732,7 +5773,12 @@ class _Driver:
         if self._passthrough is not None and not step.get("deployment_id"):
             return await self._passthrough_attempt(step)
         with routed_attempt() as attempt:
-            return await self._routed_attempt(step, attempt)
+            resolved, lease = await self._resolve_pods(step, attempt.attempt_id)
+            try:
+                return await self._routed_attempt(resolved, attempt, lease)
+            finally:
+                if lease is not None and not lease.transferred:
+                    await lease.aclose()
 
     def _release(
         self, call: AttemptCall, attempt: RoutedAttempt, *, refund_io_tokens: bool
@@ -5882,8 +5928,9 @@ class _Driver:
         reading_stream.report_first_chunk_failure(error)
         return {**failed, "recorded": True}
 
-    async def _routed_attempt(self, step: Mapping[str, object], attempt: RoutedAttempt) -> Mapping[str, object]:
-        step = await self._resolve_pods(step)  # rebind-ok: the picked deployment, resolved to a pod
+    async def _routed_attempt(
+        self, step: Mapping[str, object], attempt: RoutedAttempt, lease: PodAttemptLease | None
+    ) -> Mapping[str, object]:
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: the picked one
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
@@ -5938,11 +5985,17 @@ class _Driver:
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
-                stream: Final = self._stream_attempt(step, call.kwargs, slot)
+                stream: Final = self._stream_attempt(
+                    step,
+                    call.kwargs,
+                    slot,
+                    None if lease is not None and is_cached_stream_response(answered) else lease,
+                )
                 logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                 in_call = True  # rebind-ok: see above
                 reading_stream = stream  # rebind-ok: None until the attempt opens a stream
                 response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                self._track_pod_stream(response, stream)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
@@ -5961,6 +6014,7 @@ class _Driver:
         except TotalTimeoutNotApplicable:
             raise
         except Exception as error:  # noqa: BLE001  # every attempt failure is classified and handed to the Rust call loop
+            await self.discard_pending_pod_stream()
             if call is not None:
                 try:
                     await released(self._release(call, attempt, refund_io_tokens=True))
@@ -5991,7 +6045,14 @@ class _Driver:
             )
 
     def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
-        step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
+        resolved, lease = self._resolve_pods_sync(step, RoutedAttempt().attempt_id)
+        try:
+            return self._routed_attempt_sync(resolved, lease)
+        finally:
+            if lease is not None and not lease.transferred:
+                lease.close()
+
+    def _routed_attempt_sync(self, step: Mapping[str, object], lease: PodAttemptLease | None) -> Mapping[str, object]:
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: see attempt
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
@@ -6021,11 +6082,16 @@ class _Driver:
             if inspect.isawaitable(answered):
                 raise _NotSynchronous(f"the host's {call.host_op} endpoint is not synchronous")
             self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage]  # see above
-            stream: Final = self._stream_attempt(step, call.kwargs)
+            stream: Final = self._stream_attempt(
+                step,
+                call.kwargs,
+                pod_lease=None if lease is not None and is_cached_stream_response(answered) else lease,
+            )
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             self._reading_first_chunk = True
             response: Final = open_attempt_stream_sync(stream, answered)
+            self._track_pod_stream(response, stream)
             self._reading_first_chunk = False
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
@@ -6033,6 +6099,7 @@ class _Driver:
         except _NotSynchronous:
             raise
         except Exception as error:  # noqa: BLE001  # see attempt
+            self.discard_pending_pod_stream_sync()
             failed: Final = self._failed(step, deployment, call, error)
             return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
         return self._succeeded(call, response, "", stream)
@@ -6159,6 +6226,15 @@ class _Driver:
             asyncify.run_async_function(await_all, pending)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
 
     def finish(self, step: Mapping[str, object]) -> object:
+        try:
+            response: Final = self._finish_sync(step)
+        except BaseException:
+            self.discard_pending_pod_stream_sync()
+            raise
+        self._pending_pod_stream = None
+        return response
+
+    def _finish_sync(self, step: Mapping[str, object]) -> object:
         """The response with the router's headers, in the order ``make_call`` and the wrappers above it
         stamp them: a usage read that raises leaves the counts off."""
         self.clear_errors()
@@ -6180,7 +6256,41 @@ class _Driver:
         self.log_outcomes_sync()
         return counted
 
+    def _track_pod_stream(self, response: object, stream: StreamAttempt) -> None:
+        if stream.pod_lease is not None and stream.pod_lease.transferred:
+            self._pending_pod_stream = (response, stream)
+
+    def take_response(self) -> object:
+        self._pending_pod_stream = None
+        return self._last_response
+
+    def _take_pending_pod_stream(self) -> tuple[object, StreamAttempt] | None:
+        pending: Final = self._pending_pod_stream
+        self._pending_pod_stream = None
+        return pending
+
+    def discard_pending_pod_stream_sync(self) -> None:
+        pending: Final = self._take_pending_pod_stream()
+        if pending is not None:
+            response, stream = pending
+            close_unclaimed_attempt_stream_sync(response, stream)
+
+    async def discard_pending_pod_stream(self) -> None:
+        pending: Final = self._take_pending_pod_stream()
+        if pending is not None:
+            response, stream = pending
+            await close_unclaimed_attempt_stream(response, stream)
+
     async def finish_async(self, step: Mapping[str, object]) -> object:
+        try:
+            response: Final = await self._finish_async(step)
+        except BaseException:
+            await self.discard_pending_pod_stream()
+            raise
+        self._pending_pod_stream = None
+        return response
+
+    async def _finish_async(self, step: Mapping[str, object]) -> object:
         """``finish``, with the usage read on the call's own loop."""
         self.clear_errors()
         if not self._plan.sets_headers:

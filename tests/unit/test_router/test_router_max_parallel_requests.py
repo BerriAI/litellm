@@ -246,6 +246,38 @@ async def test_hold_slot_until_closed_keys_off_whether_the_body_is_still_arrivin
         assert released == ["released"]
 
 
+@pytest.mark.asyncio
+async def test_cancelled_audio_body_closes_upstream_and_releases_its_attempt_once() -> None:
+    reading: Final = asyncio.Event()
+    closed: Final = asyncio.Event()
+    released: Final[list[str]] = []
+
+    class AudioBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            reading.set()
+            await closed.wait()
+            yield b"audio"
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    async def release() -> None:
+        released.append("released")
+
+    response: Final = HttpxBinaryResponseContent(httpx.Response(200, stream=AudioBody()))
+    with contextlib.ExitStack() as attempt_slot:
+        assert hold_slot_until_closed(response, attempt_slot, lambda _end: None, release)
+    pending: Final = asyncio.create_task(response.aread())
+    await asyncio.wait_for(reading.wait(), 5)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert closed.is_set()
+    assert released == ["released"]
+    await response.aclose()
+    assert released == ["released"]
+
+
 class _AudioStalledMidClip(httpx.AsyncByteStream):
     async def __aiter__(self):
         yield b"audio"

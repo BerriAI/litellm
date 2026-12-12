@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import Explore from "./explore/page";
+import Manage from "./manage/page";
 import Artifacts from "./page";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 
@@ -78,7 +79,11 @@ const respond = async (request: Request): Promise<Response> => {
     const search = (url.searchParams.get("search") ?? "").toLowerCase();
     return json(USERS.filter((user) => `${user.user_id} ${user.user_email ?? ""}`.includes(search)));
   }
-  if (artifactsOff) return json({ detail: "Artifact not found" }, 404);
+  if (request.method === "PATCH" && url.pathname === "/update/ui_settings") {
+    artifactsOff = false;
+    return json({ status: "success" });
+  }
+  if (artifactsOff) return json({ detail: "artifacts_disabled" }, 404);
   const sharing = { allow_public_links: false, allow_sharing_with_everyone: true };
   if (request.method === "GET") {
     const term = url.searchParams.get("search")?.toLowerCase() ?? "";
@@ -111,6 +116,50 @@ describe("Artifacts page", () => {
     userSearchRefusal = null;
     sharingTurnedOff = false;
     vi.stubGlobal("fetch", vi.fn(respond));
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+  });
+
+  it.each([
+    ["Admin", true, true],
+    ["Admin", false, false],
+    ["Admin", undefined, false],
+    ["Internal User", true, false],
+  ] as const)(
+    "shows storage setup for role %s and recommendation %s: %s",
+    async (userRole, recommendation, visible) => {
+      useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => json({ artifacts: [], has_more: false, recommend_object_storage: recommendation })),
+      );
+      renderPage();
+
+      await screen.findByText("No artifacts yet");
+      const link = screen.queryByRole("link", { name: "Set up S3 or Azure Blob Storage" });
+      if (visible) {
+        expect(link).toHaveAttribute("href", "https://docs.litellm.ai/docs/mcp_artifacts#storage");
+      } else {
+        expect(link).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it("opens the Artifacts feedback discussion in a new tab without sending the gateway URL", async () => {
+    renderPage();
+
+    const feedback = await screen.findByRole("link", { name: "Share feedback" });
+    expect(feedback).toHaveAttribute(
+      "href",
+      "https://github.com/BerriAI/litellm/discussions/58344#discussion-11540951",
+    );
+    expect(feedback).toHaveAttribute("target", "_blank");
+    expect(feedback).toHaveAttribute("rel", "noreferrer");
   });
 
   it("lists artifacts as links to the viewer page, with model-written titles as text and never as markup", async () => {
@@ -125,7 +174,7 @@ describe("Artifacts page", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
-  it("shows the owner's email in the table and delete confirmation, falling back to user ID when no email is set", async () => {
+  it("shows the owner's email on the card and delete confirmation, falling back to user ID when no email is set", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -145,18 +194,32 @@ describe("Artifacts page", () => {
     renderPage();
 
     expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enable Artifacts" })).not.toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list?scope=library"]);
   });
 
+  it("lets a proxy admin enable artifacts and enter the library in one click", async () => {
+    artifactsOff = true;
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Admin" });
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText(/Anyone using a shared key/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Enable Artifacts" }));
+    expect(await screen.findByRole("link", { name: "Roadmap" })).toBeInTheDocument();
+    expect(requests("PATCH")).toEqual([
+      { method: "PATCH", path: "/update/ui_settings", body: { artifacts_enabled: true } },
+    ]);
+  });
+
   it("finds a title on an unloaded page without requiring Load more", async () => {
     pagedListing = true;
-    const user = userEvent.setup();
     renderPage();
     await screen.findByRole("link", { name: "Roadmap" });
 
-    await user.type(screen.getByPlaceholderText("Search titles…"), "OLDER");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "OLDER" } });
 
     expect(await screen.findByRole("link", { name: "Older plan" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Roadmap" })).not.toBeInTheDocument();
@@ -291,15 +354,37 @@ describe("Artifacts page", () => {
   it("lists only personal shares when Shared with me is selected", async () => {
     const user = userEvent.setup();
     renderPage();
-    await screen.findByRole("table");
-    await user.click(screen.getByRole("button", { name: "Shared with me" }));
+    await screen.findByRole("link", { name: "Roadmap" });
+    await user.click(screen.getByRole("tab", { name: "Shared with me" }));
     await waitFor(() => expect(requests("GET").at(-1)?.path).toBe("/artifact/list?scope=shared"));
-    expect(screen.getByRole("link", { name: "Explore" })).toHaveAttribute("href", "/ui/artifacts/explore");
-    expect(screen.queryByRole("link", { name: "Manage all artifacts" })).not.toBeInTheDocument();
+    const explore = screen.getByRole("link", { name: "Explore Open gallery" });
+    expect(explore).toHaveAccessibleDescription("Browse artifacts shared across your gateway.");
+    expect(explore).toHaveAttribute("href", "/ui/artifacts/explore");
+    await user.click(screen.getByRole("button", { name: "Library options" }));
+    expect(await screen.findByRole("menuitem", { name: "Refresh" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Manage all artifacts" })).not.toBeInTheDocument();
   });
 
-  it("reuses the downloaded preview when a card scrolls back into view", async () => {
-    const artifact = { ...SHARED, in_explore: true };
+  it("links admins from library options to the gateway-wide table", async () => {
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Admin" });
+    const user = userEvent.setup();
+    const page = renderPage();
+    await user.click(await screen.findByRole("button", { name: "Library options" }));
+    expect(await screen.findByRole("menuitem", { name: "Manage all artifacts" })).toHaveAttribute(
+      "href",
+      "/ui/artifacts/manage",
+    );
+
+    page.rerender(<Manage />);
+    expect(await screen.findByRole("table")).toBeInTheDocument();
+    await waitFor(() => expect(requests("GET").map((r) => r.path)).toContain("/artifact/list?scope=manage"));
+  });
+
+  it.each([
+    { Page: Artifacts, collection: "a private library", inExplore: false },
+    { Page: Explore, collection: "Explore", inExplore: true },
+  ])("shows and reuses a visible preview in $collection", async ({ Page, inExplore }) => {
+    const artifact = { ...SHARED, in_explore: inExplore };
     const download = vi.fn(() => json({ ...artifact, source: { format: "markdown", content: "Preview text" } }));
     vi.stubGlobal("fetch", (request: Request) =>
       new URL(request.url).pathname === "/artifact/art-2"
@@ -320,7 +405,7 @@ describe("Artifacts page", () => {
     const client = new QueryClient();
     const view = renderWithProviders(
       <QueryClientProvider client={client}>
-        <Explore />
+        <Page />
       </QueryClientProvider>,
     );
     try {
@@ -337,6 +422,35 @@ describe("Artifacts page", () => {
       client.clear();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("retries a failed card preview when the library is refreshed", async () => {
+    const user = userEvent.setup();
+    const artifact = { ...SHARED, in_explore: false };
+    let previewAvailable = false;
+    vi.stubGlobal("fetch", (request: Request) => {
+      if (new URL(request.url).pathname === "/artifact/list") return json({ artifacts: [artifact], has_more: false });
+      return previewAvailable
+        ? json({ ...artifact, source: { format: "markdown", content: "Recovered preview" } })
+        : json({ detail: "Preview unavailable" }, 503);
+    });
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe() {
+          this.notify([{ isIntersecting: true }]);
+        }
+        disconnect() {}
+      },
+    );
+    renderPage();
+
+    await screen.findByText("Preview unavailable");
+    previewAvailable = true;
+    await user.click(screen.getByRole("button", { name: "Library options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Refresh" }));
+    expect(await screen.findByText("Recovered preview")).toBeInTheDocument();
   });
 
   it("loads the next page after the rows already shown", async () => {

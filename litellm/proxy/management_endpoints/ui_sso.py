@@ -28,7 +28,6 @@ from typing import (
     Optional,
     Protocol,
     TypeAlias,
-    Union,
     cast,
     overload,
     runtime_checkable,
@@ -75,6 +74,9 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import (
+    CLI_SSO_AUTO_ENROLL,
+    CLI_SSO_DEFAULT_TEAM_ID,
+    DB_CONNECTION_ERROR_TYPES,
     CommonProxyErrors,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -91,6 +93,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     email_belongs_to_another_user,
+    find_sso_user_read_only,
     get_team_object,
     get_user_object,
     read_email_verified,
@@ -160,6 +163,7 @@ from litellm.proxy.utils import (
     get_server_root_path,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import SSOConfigRepository
@@ -880,6 +884,10 @@ async def cli_sso_complete(request: Request, login_id: str):
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
     team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
+    default_team_id: Final = team_choice_flow.default_team_id
+    if default_team_id is not None and default_team_id not in team_choice_flow.teams:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(default_team_id))
+
     chosen_team_id: Final = _browser_chosen_team_id(team_choice_flow, form_values)
     if chosen_team_id is not None and chosen_team_id not in team_choice_flow.teams:
         raise HTTPException(status_code=400, detail="Choose one of the teams you belong to")
@@ -906,14 +914,22 @@ async def cli_sso_complete(request: Request, login_id: str):
     return HTMLResponse(content=html_content, status_code=200)
 
 
+def cli_sso_default_team_access_message(team_id: str) -> str:
+    return f"Ask your administrator for access to team {team_id} to sign in with the Claude gateway."
+
+
 class _CliSsoTeamChoiceFlow(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     browser_team_choice: bool = Field(default=False, validation_alias=CLI_SSO_BROWSER_TEAM_CHOICE)
+    default_team_id: str | None = Field(default=None, validation_alias=CLI_SSO_DEFAULT_TEAM_ID)
+    auto_enroll: bool = Field(default=False, strict=True, validation_alias=CLI_SSO_AUTO_ENROLL)
     teams: tuple[str, ...] = Field(default=(), validation_alias=AliasPath("session_data", "teams"))
 
 
 def _browser_chosen_team_id(flow: _CliSsoTeamChoiceFlow, form_values: Mapping[str, Sequence[str]]) -> str | None:
+    if flow.default_team_id is not None:
+        return flow.default_team_id
     if not flow.browser_team_choice:
         return None
     return (form_values.get("team_id") or [""])[0] or None
@@ -2329,7 +2345,7 @@ def _get_sso_user_alias(result: _SsoUserNames | Mapping[str, object] | None) -> 
 
 
 def _build_sso_user_update_data(
-    result: Union["CustomOpenID", OpenID, Mapping[str, object]] | None,
+    result: CustomOpenID | _SsoUserNames | Mapping[str, object] | None,
     user_email: str | None,
     user_id: str | None,
     existing_user_alias: str | None = None,
@@ -2364,6 +2380,98 @@ def _build_sso_user_update_data(
             verbose_proxy_logger.info("Updating user %s role from SSO: %s", user_id, sso_role_str)
 
     return update_data
+
+
+async def _sync_admitted_cli_sso_user(
+    prisma_client: PrismaClient,
+    result: CustomOpenID | _SsoUserNames | Mapping[str, object],
+    user_info: LiteLLM_UserTable,
+    sso_user_id: str,
+    user_email: str | None,
+    team_id: str,
+) -> LiteLLM_UserTable:
+    user_id: Final = _require_sso_user_id(user_info.user_id)
+    stored_email: Final = user_info.user_email
+    email_taken: Final = await _sso_email_taken(prisma_client, user_email, user_id, stored_email)
+    update_data: Final = _build_sso_user_update_data(
+        result=result,
+        user_email=stored_email if email_taken else user_email,
+        user_id=user_id,
+        existing_user_alias=user_info.user_alias,
+    )
+    repository: Final = UserRepository(prisma_client, use_writer=True)
+    stored_sso_id: Final = user_info.sso_user_id
+    try:
+        changed: Final = await repository.table.update_many(
+            where={"user_id": user_id, "sso_user_id": stored_sso_id},
+            data={**update_data, "sso_user_id": sso_user_id} if stored_sso_id is None else update_data,
+        )
+        current: Final = await repository.find_by_id(user_id) if changed == 0 and stored_sso_id is None else None
+        retried: Final = (
+            await repository.table.update_many(
+                where={"user_id": user_id, "sso_user_id": sso_user_id},
+                data=update_data,
+            )
+            if current is not None and current.sso_user_id == sso_user_id
+            else 0
+        )
+        updated_user: Final = await repository.find_by_id(user_id) if changed or retried else None
+    except Exception as error:
+        if is_unique_violation(error):
+            raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id)) from error
+        if PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(error):
+            raise HTTPException(status_code=503, detail="User information is temporarily unavailable") from error
+        raise
+    if updated_user is None:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
+    return updated_user
+
+
+async def _find_cli_sso_user_for_admission(
+    prisma_client: PrismaClient,
+    result: object,
+    alternate_user_id: str | None,
+) -> tuple[LiteLLM_UserTable, str] | None:
+    claims: Final[Mapping[str, object]] = (
+        cast(Mapping[str, object], result)  # cast-ok: read known keys from the IdP result
+        if isinstance(result, dict)
+        else {
+            "id": getattr(result, "id", None),
+            "email": getattr(result, "email", None),
+            "email_verified": getattr(result, "email_verified", None),
+        }
+    )
+    provider_id: Final = claims.get("id")
+    email: Final = claims.get("email")
+    email_verified: Final = read_email_verified(claims.get("email_verified"))
+    for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None):
+        try:
+            user: LiteLLM_UserTable | None = await find_sso_user_read_only(
+                prisma_client, sso_id, normalize_email(email) if isinstance(email, str) else None, email_verified
+            )
+        except Exception as error:
+            raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from error
+        if user is not None:
+            return user, sso_id
+    return None
+
+
+async def _admit_cli_sso_user(
+    prisma_client: PrismaClient,
+    result: CustomOpenID | Mapping[str, object],
+    alternate_user_id: str | None,
+    user_email: str | None,
+    team_id: str,
+) -> tuple[LiteLLM_UserTable, CliSsoTeamDetail]:
+    matched: Final = await _find_cli_sso_user_for_admission(prisma_client, result, alternate_user_id)
+    if matched is None:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
+    matched_user: Final = matched[0]
+    team: Final = await _require_claude_sso_team(prisma_client, _require_sso_user_id(matched_user.user_id), team_id)
+    user: Final = await _sync_admitted_cli_sso_user(
+        prisma_client, result, matched_user, matched[1], user_email, team_id
+    )
+    return user, team
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
@@ -2754,12 +2862,14 @@ def _cli_sso_team_detail(team_row: Mapping[str, object]) -> CliSsoTeamDetail:
 async def fetch_cli_sso_team_details(
     prisma_client: PrismaClient,
     teams: Sequence[str],
+    *,
+    use_writer: bool = False,
 ) -> tuple[CliSsoTeamDetail, ...] | None:
     """``None`` means the lookup itself failed, which is not the same as the user having no teams."""
     if not teams:
         return ()
     try:
-        prisma_teams: Final = await _team_detail_db(TeamRepository(prisma_client)).find_many(
+        prisma_teams: Final = await _team_detail_db(TeamRepository(prisma_client, use_writer=use_writer)).find_many(
             where={"team_id": {"in": teams}},
             include={"litellm_model_table": True},
         )
@@ -2805,6 +2915,23 @@ def selected_cli_sso_team_detail(team_details: object, team_id: str | None) -> C
     return next((detail for detail in details if detail.team_id == team_id), None)
 
 
+async def resolve_claude_sso_team(
+    *, prisma_client: PrismaClient, user_id: str, team_id: str
+) -> CliSsoTeamDetail | None:
+    from prisma.errors import PrismaError
+
+    try:
+        user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+    except (OSError, PrismaError, *DB_CONNECTION_ERROR_TYPES) as exc:
+        raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from exc
+    if user is None or team_id not in user.teams:
+        return None
+    details: Final = await _cli_sso_team_details_or_raise(
+        prisma_client=prisma_client, teams=(team_id,), use_writer=True
+    )
+    return next(iter(details), None)
+
+
 async def _complete_cli_sso_callback_session(
     *,
     request: Request,
@@ -2823,15 +2950,38 @@ async def _complete_cli_sso_callback_session(
     user_id: Final = parsed_openid_result.get("user_id")
     if _configured_custom_sso() is None:
         _require_sso_user_id(user_id)
+    team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
+    default_team_id: Final = team_choice_flow.default_team_id
+    require_existing_membership: Final = default_team_id is not None and not team_choice_flow.auto_enroll
+    if default_team_id is not None and not await _cli_sso_team_details_or_raise(
+        prisma_client=prisma_client, teams=(default_team_id,), use_writer=True
+    ):
+        detail: Final = (
+            cli_sso_default_team_access_message(default_team_id)
+            if require_existing_membership
+            else f"Ask your administrator to configure an existing team: {default_team_id}"
+        )
+        raise HTTPException(status_code=403, detail=detail)
     user_email: Final = parsed_openid_result.get("user_email")
-    user_info: Final = await get_user_info_from_db(
-        result=result,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        user_email=user_email,
-        user_defined_values=user_defined_values,
-        alternate_user_id=user_id,
+    typed_result: Final = cast(CustomOpenID | Mapping[str, object], result)  # cast-ok: OpenID is untyped in lint
+    admission: Final = (
+        await _admit_cli_sso_user(prisma_client, typed_result, user_id, user_email, default_team_id)
+        if default_team_id is not None and require_existing_membership
+        else None
+    )
+    existing_team: Final = None if admission is None else admission[1]
+    user_info: Final = (
+        admission[0]
+        if admission is not None
+        else await get_user_info_from_db(
+            result=result,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            user_email=user_email,
+            user_defined_values=user_defined_values,
+            alternate_user_id=user_id,
+        )
     )
     if user_info is None:
         if user_defined_values is not None:
@@ -2847,7 +2997,15 @@ async def _complete_cli_sso_callback_session(
     if hasattr(user_info, "teams") and user_info.teams:
         teams = user_info.teams if isinstance(user_info.teams, list) else []
 
-    team_details: Final = await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=teams)
+    team_details: Final = (
+        (existing_team,)
+        if existing_team is not None
+        else await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=teams)
+        if default_team_id is None
+        else await _enroll_claude_sso_team(
+            prisma_client, user_api_key_cache, proxy_logging_obj, resolved_user_id, default_team_id
+        )
+    )
     from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
 
     await enroll_microsoft_subject(
@@ -2877,15 +3035,40 @@ async def _complete_cli_sso_callback_session(
 
 
 async def _cli_sso_team_details_or_raise(
-    *, prisma_client: PrismaClient, teams: Sequence[str]
+    *, prisma_client: PrismaClient, teams: Sequence[str], use_writer: bool = False
 ) -> tuple[CliSsoTeamDetail, ...]:
-    team_details: Final = await fetch_cli_sso_team_details(prisma_client=prisma_client, teams=teams)
+    team_details: Final = await fetch_cli_sso_team_details(
+        prisma_client=prisma_client, teams=teams, use_writer=use_writer
+    )
     if team_details is None:
         raise HTTPException(
-            status_code=500,
+            status_code=503 if use_writer else 500,
             detail="Could not resolve team model grants for this login. Please try again",
         )
     return team_details
+
+
+async def _enroll_claude_sso_team(
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    user_id: str,
+    team_id: str,
+) -> tuple[CliSsoTeamDetail, ...]:
+    from litellm.proxy.management_helpers.team_membership_add import add_team_member
+    from litellm.proxy.proxy_server import litellm_proxy_admin_name
+
+    await add_team_member(
+        prisma_client, user_api_key_cache, proxy_logging_obj, litellm_proxy_admin_name, user_id, team_id
+    )
+    return (await _require_claude_sso_team(prisma_client, user_id, team_id),)
+
+
+async def _require_claude_sso_team(prisma_client: PrismaClient, user_id: str, team_id: str) -> CliSsoTeamDetail:
+    detail: Final = await resolve_claude_sso_team(prisma_client=prisma_client, user_id=user_id, team_id=team_id)
+    if detail is None:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
+    return detail
 
 
 async def _complete_cli_sso_from_browser_session(
@@ -2942,8 +3125,16 @@ def _store_cli_sso_session(
     cli_sso_session_cache: DualCache,
     prefill_user_code: str | None,
 ) -> HTMLResponse:
-    resolved_teams: Final = _cli_sso_session_teams(team_details)
-    team_choices: Final = _browser_team_choices(_CliSsoTeamChoiceFlow.model_validate(flow), team_details)
+    team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
+    default_team_id: Final = team_choice_flow.default_team_id
+    eligible_details: Final = (
+        team_details if default_team_id is None else tuple(t for t in team_details if t.team_id == default_team_id)
+    )
+    if default_team_id is not None and not eligible_details:
+        raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(default_team_id))
+
+    resolved_teams: Final = _cli_sso_session_teams(eligible_details)
+    team_choices: Final = _browser_team_choices(team_choice_flow, eligible_details)
     browser_complete_token: Final = secrets.token_urlsafe(32)
     _set_cli_sso_flow(
         login_id=key,
@@ -2956,7 +3147,7 @@ def _store_cli_sso_session(
                 "models": models,
                 "user_email": user_email,
                 "teams": resolved_teams,
-                "team_details": [detail.model_dump() for detail in team_details],
+                "team_details": [detail.model_dump() for detail in eligible_details],
                 "attribution_metadata": attribution_metadata,
             },
             "sso_complete": True,
@@ -3085,6 +3276,8 @@ async def cli_poll_key(
         flow: Final = _get_cli_sso_flow_or_raise(login_id=key_id, cache=cli_sso_session_cache)
         if not _verify_cli_sso_poll_secret(flow=flow, poll_secret=x_litellm_cli_poll_secret):
             raise HTTPException(status_code=403, detail="Invalid CLI polling secret")
+        if flow.get(CLI_SSO_DEFAULT_TEAM_ID) is not None:
+            raise HTTPException(status_code=400, detail="Complete this login through the Claude gateway token endpoint")
 
         if not flow.get("sso_complete") or not flow.get("user_code_verified"):
             return {"status": "pending"}

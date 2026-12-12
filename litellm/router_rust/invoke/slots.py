@@ -10,7 +10,7 @@ core's routing cache under the same key, so its in-flight count is shared by eve
 """
 
 import contextlib
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -108,7 +108,10 @@ def deployment_slot(
 
 
 def hold_slot_until_closed(
-    response: object, attempt_slot: contextlib.ExitStack, on_end: Callable[[StreamEnd], None]
+    response: object,
+    attempt_slot: contextlib.ExitStack,
+    on_end: Callable[[StreamEnd], None],
+    release_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Whether ``response`` took the attempt's slot. A body already in hand leaves the slot with the
     attempt. A body still arriving from the provider takes it, or the deployment's
@@ -124,8 +127,16 @@ def hold_slot_until_closed(
     held: Final = attempt_slot.pop_all()
 
     async def release(end: StreamEnd) -> None:
-        held.close()
-        on_end(end)
+        try:
+            try:
+                if not raw.is_closed:
+                    await raw.aclose()
+            finally:
+                held.close()
+                on_end(end)
+        finally:
+            if release_attempt is not None:
+                await release_attempt()
 
     raw.stream = OnEndAsyncByteStream(raw.stream, map_error=lambda error: error, on_end=release)
     return True

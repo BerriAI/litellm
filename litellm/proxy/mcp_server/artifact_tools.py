@@ -1,15 +1,16 @@
-"""Gateway-native MCP tools that publish, list, find, share and delete artifact pages. Offered unless ``artifacts_enabled``
-is false (or no database is connected), and always acting as the authenticated caller."""
+"""Gateway-native MCP tools that publish, list, find, share and delete artifact pages. Discoverable on database-backed
+gateways. Calls require gateway-wide activation and act as the authenticated caller."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, get_args
 from urllib.parse import quote
 
+from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.service import (
     Artifact,
@@ -92,9 +93,8 @@ _SHARE_DESCRIPTION: Final = (
     "same. Use this when the user asks to share a page with their team, with everyone, or with particular "
     "people, or to stop sharing it. add_users and remove_users change the invited people one at a time and "
     "leave everyone else as they are. Name each person by their exact email address or user ID. When you only "
-    "have a name, pass it: nothing is changed, and you get back the people it could be. Ask the user which "
-    "person they mean before calling again with that person's email address or user ID, and never pick one "
-    "yourself."
+    "have a name, keys with directory search access can get suggestions. Ask the user to confirm the exact "
+    "email address or user ID before sharing with a suggested person."
 )
 
 
@@ -287,16 +287,14 @@ class BuiltinArtifactsServer(MCPServer):
     model_config = ConfigDict(frozen=True)
 
 
-def artifact_settings() -> ArtifactSettings | None:
+def artifact_database_connected() -> bool:
     from litellm.proxy import proxy_server
 
-    if proxy_server.prisma_client is None:
-        return None
-    return service.load_artifact_settings(proxy_server.general_settings_view())
+    return proxy_server.prisma_client is not None
 
 
 def configured_artifacts_server() -> BuiltinArtifactsServer | None:
-    if artifact_settings() is None:
+    if not artifact_database_connected():
         return None
     return BuiltinArtifactsServer(
         server_id=ARTIFACTS_MCP_ID,
@@ -380,7 +378,7 @@ async def caller_may_use_artifacts(
     """Artifact tools act as the key's user across the gateway, so they require a caller with a user_id
     and access to the built-in ``artifacts`` MCP server (respecting server scoping, toolsets, OAuth
     resource scopes, and ``no_mcp_servers`` opt-outs)."""
-    if artifact_settings() is None or user_api_key_auth is None or not user_api_key_auth.user_id:
+    if user_api_key_auth is None or not user_api_key_auth.user_id or not artifact_database_connected():
         return False
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
         MCPRequestHandler,
@@ -414,7 +412,7 @@ async def caller_may_use_artifacts(
 async def artifact_tool_definitions(
     user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
 ) -> tuple[Tool, ...]:
-    """The artifact tools to add to this caller's listing, empty unless artifacts are on and the caller may use them."""
+    """The artifact tools to add to this caller's listing, subject to the caller's MCP grants."""
     return _ARTIFACT_TOOLS if await caller_may_use_artifacts(user_api_key_auth, scoped_to) else ()
 
 
@@ -463,8 +461,23 @@ def _logged(arguments: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def _can_suggest_recipients(key: UserAPIKeyAuth) -> bool:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    route: Final = "/user/filter/ui"
+    if not RouteChecks.is_allowed_on_proxy(route):
+        return False
+    try:
+        RouteChecks.should_call_route(route, key)
+        if key.user_role != LitellmUserRoles.PROXY_ADMIN:
+            RouteChecks.custom_admin_only_route_check(route)
+    except HTTPException:
+        return False
+    return True
+
+
 async def _run(
-    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer
+    call: _ToolCall, prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, key: UserAPIKeyAuth
 ) -> "GatewayNativeToolRun":
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun
 
@@ -538,6 +551,7 @@ async def _run(
                 viewer,
                 call.artifact_id,
                 visibility=call.visibility,
+                suggest_recipients=_can_suggest_recipients(key),
                 add=call.add_users,
                 remove=call.remove_users,
             )
@@ -584,25 +598,27 @@ async def dispatch_artifact_tool(
         return None
     given: Final = arguments or {}
     targeted: Final = given.get(_TARGET) == ARTIFACT_SERVER_NAME
-    settings: Final = artifact_settings()
-    if (
-        settings is None
-        or user_api_key_auth is None
-        or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
-    ):
+    if user_api_key_auth is None or not await caller_may_use_artifacts(user_api_key_auth, scoped_to):
         return _result("Gateway artifact tools are unavailable for this request", is_error=True) if targeted else None
+    from litellm.proxy import proxy_server
+
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
+        return _result("Artifacts need a connected database", is_error=True) if targeted else None
+    settings: Final = await service.resolve_artifact_settings(prisma_client, proxy_server.current_general_settings())
+    if not targeted and isinstance(settings, service.ArtifactSettingsError):
+        return None
     if not await _caller_may_use_artifact_tool(user_api_key_auth, bare_name, builtin):
         return _result("Gateway artifact tools are unavailable for this request", is_error=True)
+    if isinstance(settings, service.ArtifactSettingsError):
+        return _result(settings.message, is_error=True)
     if not targeted:
         return _result(
             f"Use tools/list for the current {bare_name} arguments. Expected {_TARGET}={ARTIFACT_SERVER_NAME}",
             is_error=True,
         )
     from litellm.proxy.mcp_server.operations import GatewayNativeToolRun, call_gateway_native_tool
-    from litellm.proxy.proxy_server import prisma_client
 
-    if prisma_client is None:
-        return _result("Artifacts need a connected database", is_error=True)
     payload: Final = {key: value for key, value in given.items() if key != _TARGET}
     try:
         requested: Final = _parsed(bare_name, payload)
@@ -622,7 +638,7 @@ async def dispatch_artifact_tool(
                 if manage_requested and isinstance(call, _FindArguments) and call.scope == "manage"
                 else replace(caller, is_admin=False)
             )
-            return await _run(call, prisma_client, settings, viewer)
+            return await _run(call, prisma_client, settings, viewer, user_api_key_auth)
         except ValidationError as error:
             return GatewayNativeToolRun(_invalid(bare_name, error))
 
