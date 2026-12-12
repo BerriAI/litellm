@@ -2,6 +2,10 @@
 
 import importlib
 import importlib.util
+import os
+import sys
+import threading
+import traceback
 from collections.abc import Mapping
 from types import MappingProxyType, ModuleType
 from typing import Final
@@ -80,10 +84,60 @@ def missing_provider_error(error: BaseException, provider: str | None = None) ->
     return ProviderNotInstalledError(provider, error.name)
 
 
+class _FirstUseLock:
+    __slots__ = ("_lock",)
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    @property
+    def held(self) -> threading.RLock:
+        return self._lock
+
+    def drop_owner_lost_in_fork(self) -> None:
+        if self._lock.acquire(blocking=False):
+            self._lock.release()
+        else:
+            self._lock = threading.RLock()
+
+
+_first_use_lock: Final = _FirstUseLock()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_first_use_lock.drop_owner_lost_in_fork)
+
+
+def _is_initializing(spec: object) -> bool:
+    return bool(getattr(spec, "_initializing", False))
+
+
+def _is_importing() -> bool:
+    return any(
+        frame.f_code.co_name == "<module>" and _is_initializing(frame.f_globals.get("__spec__"))
+        for frame, _ in traceback.walk_stack(None)
+    )
+
+
+def import_on_first_use(module_path: str) -> ModuleType:
+    """Import `module_path` for a lazy name, one thread at a time.
+
+    Python locks each module separately, and a package that imports its own submodules is entered
+    through whichever of them a thread asked for, so two threads starting the same modules cold from
+    different ends fail on each other's half-initialized module. A thread that is already running a
+    module body never waits here, because it holds module locks the owner of this lock may need.
+    """
+    loaded: Final = sys.modules.get(module_path)
+    if loaded is not None and not _is_initializing(getattr(loaded, "__spec__", None)):
+        return loaded
+    if _is_importing():
+        return importlib.import_module(module_path)
+    with _first_use_lock.held:
+        return importlib.import_module(module_path)
+
+
 def import_provider_module(module_path: str) -> ModuleType:
     """Import `module_path`, naming the provider to install when its code is absent."""
     try:
-        return importlib.import_module(module_path)
+        return import_on_first_use(module_path)
     except ModuleNotFoundError as error:
         missing: Final = missing_provider_error(error)
         if missing is None or missing is error:
