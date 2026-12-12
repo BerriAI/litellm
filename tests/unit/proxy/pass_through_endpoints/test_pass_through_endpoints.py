@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
 from types import MappingProxyType, ModuleType, SimpleNamespace
-from typing import Final, Optional, cast
+from typing import Final, Literal, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID
 
@@ -101,7 +101,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import CallTypes, StandardLoggingPayload
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
@@ -7041,6 +7041,7 @@ async def _relay_through_pass_through(
     target: str,
     guardrails_config: dict[str, object] | None,
     custom_body: dict[str, object] | None = None,
+    strip_litellm_params: bool = True,
 ) -> Mapping[str, object]:
     async def receive() -> Mapping[str, object]:
         return {"type": "http.request", "body": json.dumps(dict(client_body)).encode()}
@@ -7071,6 +7072,7 @@ async def _relay_through_pass_through(
                 user_api_key_dict=UserAPIKeyAuth(api_key="sk-relay-test"),
                 custom_body=custom_body,
                 guardrails_config=guardrails_config,
+                strip_litellm_params=strip_litellm_params,
             )
             relayed: Final = await _relayed_body(response)
     finally:
@@ -7258,6 +7260,76 @@ async def test_pass_through_keeps_the_user_id_from_routes_a_guardrail_scans(
     assert relayed == (
         {**body_without_client_fields, "metadata": {"user_id": "user-1"}} if forwarded else body_without_client_fields
     )
+
+
+_SERVICE_BODY: Final = MappingProxyType(
+    {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "metadata": {"source": "checkout", "tags": ["svc"]},
+        "litellm_metadata": {"note": "kept"},
+        "tags": ["billing"],
+        "user": "u1",
+        "order": {"sku": "a-1"},
+        "client_id": "svc",
+        "timeout": 5,
+        "params": {"q": "hi"},
+    }
+)
+_SERVICE_TARGET: Final = "http://orders.test/v1/orders"
+
+
+class _BlockedWordGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any("forbiddenword" in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail="blocked")
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip_litellm_params", [True, False], ids=["default", "opted-out"])
+async def test_pass_through_forwards_litellm_named_body_keys_only_when_the_route_opts_out(
+    strip_litellm_params: bool,
+) -> None:
+    relayed: Final = await _relay_through_pass_through(
+        _SERVICE_BODY, _SERVICE_TARGET, guardrails_config=None, strip_litellm_params=strip_litellm_params
+    )
+
+    stripped: Final = {k: v for k, v in _SERVICE_BODY.items() if k not in types_utils.all_litellm_params}
+    assert relayed == (stripped if strip_litellm_params else _SERVICE_BODY)
+    assert stripped != _SERVICE_BODY
+
+
+@pytest.mark.asyncio
+async def test_opted_out_pass_through_keeps_route_guardrail_data_out_of_the_forwarded_metadata() -> None:
+    guardrail: Final = _BlockedWordGuardrail(guardrail_name="route-guard", event_hook=GuardrailEventHooks.pre_call)
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        relayed: Final = await _relay_through_pass_through(
+            _SERVICE_BODY, _SERVICE_TARGET, guardrails_config={"route-guard": {}}, strip_litellm_params=False
+        )
+
+    assert relayed == _SERVICE_BODY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_opted_out_pass_through_scans_the_forwarded_metadata(field: str) -> None:
+    guardrail: Final = _BlockedWordGuardrail(guardrail_name="route-guard", event_hook=GuardrailEventHooks.pre_call)
+    client_body: Final = MappingProxyType({**_SERVICE_BODY, field: {"note": "forbiddenword"}})
+
+    with patch.object(litellm, "callbacks", [guardrail]), pytest.raises(ProxyException) as blocked:
+        await _relay_through_pass_through(
+            client_body, _SERVICE_TARGET, guardrails_config={"route-guard": {}}, strip_litellm_params=False
+        )
+
+    assert blocked.value.code == "400"
 
 
 _MISTRAL_CHAT_BODY: Final = MappingProxyType(

@@ -62,6 +62,7 @@ class PassThroughEndpointHandler(BaseTranslation):
         self,
         data: dict[str, object],
         field_expressions: list[str] | None,
+        forwarded_client_params: Mapping[str, object] | None = None,
     ) -> str:
         """
         Extract text from data for guardrail processing.
@@ -88,9 +89,12 @@ class PassThroughEndpointHandler(BaseTranslation):
         from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
         payload_to_check: Final = {
-            k: v
-            for k, v in without_server_streaming_classification(data).items()
-            if not k.startswith("_") and k not in ("metadata", "litellm_metadata", "litellm_logging_obj")
+            **{
+                k: v
+                for k, v in without_server_streaming_classification(data).items()
+                if not k.startswith("_") and k not in ("metadata", "litellm_metadata", "litellm_logging_obj")
+            },
+            **(forwarded_client_params or {}),
         }
         verbose_proxy_logger.debug("PassThroughEndpointHandler: Using full payload for guardrail")
         return safe_dumps(payload_to_check)
@@ -115,7 +119,11 @@ class PassThroughEndpointHandler(BaseTranslation):
         field_expressions: Final = settings.request_fields if settings else None
 
         # Extract text to check
-        text_to_check: Final = self._extract_text_for_guardrail(data, field_expressions)
+        text_to_check: Final = self._extract_text_for_guardrail(
+            data,
+            field_expressions,
+            litellm_logging_obj.passthrough_forwarded_client_params if litellm_logging_obj is not None else None,
+        )
 
         if not text_to_check:
             verbose_proxy_logger.debug("PassThroughEndpointHandler: No text to check, skipping guardrail")

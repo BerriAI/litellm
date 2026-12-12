@@ -46420,6 +46420,12 @@ export interface components {
              */
             show_in_model_hub: boolean;
             /**
+             * Strip Litellm Params
+             * @description Remove top-level request body keys that share a name with a LiteLLM parameter (litellm.types.utils.all_litellm_params, e.g. metadata, tags, order, id) before forwarding. Set to False to send the target those keys as the client sent them. LiteLLM reads them for its own use either way.
+             * @default true
+             */
+            strip_litellm_params: boolean;
+            /**
              * Target
              * @description The URL to which requests for this path should be forwarded.
              */
