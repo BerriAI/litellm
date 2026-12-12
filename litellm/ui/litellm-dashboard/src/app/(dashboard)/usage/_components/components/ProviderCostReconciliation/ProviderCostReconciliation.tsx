@@ -10,6 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
 import {
   NUMERIC_CELL_CLASS,
   Table,
@@ -76,8 +77,21 @@ const GAP_NOTES = {
 const differenceClass = (difference: number): string => GAP_CLASSES[gapDirection(difference)];
 
 interface ProviderState extends ProviderOutcome {
+  loading: boolean;
   error: string | null;
   totals: ReconciledTotals | null;
+}
+
+function NoBill({ loading }: { loading: boolean }) {
+  const { t } = useTranslation();
+  if (!loading)
+    return <span className="italic text-muted-foreground">{t("spendCaptureRate.summary.notConnected")}</span>;
+  return (
+    <span className="inline-flex items-center gap-1.5 italic text-muted-foreground">
+      <Spinner role="presentation" aria-label={undefined} className="size-3" />
+      {t("spendCaptureRate.summary.loading")}
+    </span>
+  );
 }
 
 function StatusBadge({ status }: { status: CaptureRateStatus }) {
@@ -106,12 +120,17 @@ function SummaryCard({
     <Card aria-label={label}>
       <CardHeader>
         <CardDescription className="text-xs uppercase tracking-wide">{label}</CardDescription>
-        <CardTitle className={cn("text-2xl tabular-nums", tone)}>{total}</CardTitle>
+        <CardTitle className={cn("flex items-center gap-2 text-2xl tabular-nums", tone)}>
+          {total}
+          {states.some((state) => state.loading) && (
+            <Spinner role="presentation" aria-label={undefined} className="text-muted-foreground" />
+          )}
+        </CardTitle>
         <p className={cn("text-xs text-muted-foreground", tone)}>{note}</p>
       </CardHeader>
       <CardContent>
         <ul className="space-y-1 border-t pt-2 text-xs">
-          {states.map(({ provider, totals }) => {
+          {states.map(({ provider, totals, loading }) => {
             const cell = totals === null ? null : value(totals);
             return (
               <li key={provider} className="flex items-center justify-between gap-3">
@@ -119,7 +138,7 @@ function SummaryCard({
                   {CAPTURE_RATE_PROVIDER_NAMES[provider]}
                 </span>
                 {cell === null ? (
-                  <span className="italic text-muted-foreground">{t("spendCaptureRate.summary.notConnected")}</span>
+                  <NoBill loading={loading} />
                 ) : (
                   <span className={cn("font-medium tabular-nums", cell.className)}>{cell.text}</span>
                 )}
@@ -228,15 +247,16 @@ export default function ProviderCostReconciliation() {
     return <p className="text-sm text-muted-foreground">{t("spendCaptureRate.page.adminOnly")}</p>;
 
   const states: ProviderState[] = CAPTURE_RATE_PROVIDERS.map((provider) => {
-    const { data: report, error } = results[provider];
+    const { data: report, error, isLoading } = results[provider];
     return {
       provider,
       report,
+      loading: isLoading,
       error: error === null ? null : errorText(error),
       totals: report === undefined ? null : finalTotals(report, finalDay),
     };
   });
-  const loading = CAPTURE_RATE_PROVIDERS.some((provider) => results[provider].isLoading);
+  const waitingOn = states.filter((state) => state.loading).map((state) => CAPTURE_RATE_PROVIDER_NAMES[state.provider]);
   const connected = states.filter((state) => state.report !== undefined);
   const overall = overallTotals(connected, finalDay);
   const pending = pendingDays(start, end, finalDay);
@@ -344,8 +364,13 @@ export default function ProviderCostReconciliation() {
           </span>
         </p>
       )}
-      {loading && <p>{t("spendCaptureRate.page.loading")}</p>}
-      {query !== null && !loading && (
+      {waitingOn.length > 0 && (
+        <p role="status" className="flex items-center gap-2">
+          <Spinner role="presentation" aria-label={undefined} />
+          {t("spendCaptureRate.page.loading", { providers: waitingOn.join(", ") })}
+        </p>
+      )}
+      {query !== null && (
         <>
           <div className="grid gap-4 lg:grid-cols-3">
             <SummaryCard
@@ -416,7 +441,7 @@ export default function ProviderCostReconciliation() {
                             {CAPTURE_RATE_PROVIDER_NAMES[state.provider]}
                           </TableCell>
                           <TableCell colSpan={5} className="text-muted-foreground">
-                            <span className="italic">{t("spendCaptureRate.summary.notConnected")}</span>
+                            <NoBill loading={state.loading} />
                             {state.error !== null && <span role="alert">{`: ${state.error}`}</span>}
                           </TableCell>
                         </TableRow>
