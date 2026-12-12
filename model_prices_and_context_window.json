@@ -135655,5 +135655,47 @@
         "supports_response_schema": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "humain/humain-m3-preview": {
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 1.2e-06,
+        "litellm_provider": "humain",
+        "max_input_tokens": 204800,
+        "max_output_tokens": 16384,
+        "mode": "chat",
+        "source": "https://api.node.humain.com/v1/models",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_reasoning": true
+    },
+    "humain/humain-m3-research-preview": {
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 1.2e-06,
+        "litellm_provider": "humain",
+        "max_input_tokens": 204800,
+        "max_output_tokens": 16384,
+        "mode": "chat",
+        "source": "https://node.humain.com",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_reasoning": true
+    },
+    "humain/qwen3-embedding-8b": {
+        "input_cost_per_token": 5e-08,
+        "output_cost_per_token": 0.0,
+        "litellm_provider": "humain",
+        "max_input_tokens": 32768,
+        "mode": "embedding",
+        "source": "https://platform.node.humain.com"
+    },
+    "humain/qwen3-reranker-4b": {
+        "input_cost_per_token": 9.23e-08,
+        "output_cost_per_token": 0.0,
+        "litellm_provider": "humain",
+        "max_input_tokens": 32768,
+        "mode": "rerank",
+        "source": "https://platform.node.humain.com"
     }
 }
