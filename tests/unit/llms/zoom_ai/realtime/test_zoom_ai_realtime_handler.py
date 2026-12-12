@@ -258,7 +258,7 @@ async def test_a_byol_health_check_fails_when_zoom_never_answers_the_deployment_
     voice_agent: Final = _FakeVoiceAgent()
 
     async with voice_agent.serve() as server:
-        with pytest.raises(ValueError, match="Zoom did not answer the deployment's byol_\\* LLM within 0\\.2s"):
+        with pytest.raises(ValueError, match="Zoom did not answer the deployment's byol_\\* LLM within 0s"):
             await asyncio.wait_for(
                 realtime_health_check(
                     model="voice-agent-byol",
@@ -266,7 +266,7 @@ async def test_a_byol_health_check_fails_when_zoom_never_answers_the_deployment_
                     api_key="<ZOOM_KEY>",
                     api_base=_voice_agent_url(server),
                     model_params=_BYOL_PARAMS,
-                    zoom_session_reply_wait_seconds=0.2,
+                    zoom_session_reply_wait_seconds=0,
                 ),
                 timeout=5,
             )
