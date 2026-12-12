@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,6 +14,7 @@ from litellm.caching.caching import DualCache
 from litellm.exceptions import RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -1065,3 +1067,97 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.fixture
+def one_word_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="one-word",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="one-word",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\n---\nSystem: Answer in one word.",
+            ),
+        )
+    )
+
+
+def _request_logging(messages: list[dict[str, object]]) -> Logging:
+    return Logging(
+        model="anthropic/claude-sonnet-5-5",
+        messages=list(messages),
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_400_after_a_proxy_prompt_template_names_the_callers_message_index(
+    proxy_logging: ProxyLogging, one_word_prompt: None
+) -> None:
+    client_messages: Final = [{"role": "user", "content": "Hi"}, {"role": ["user"], "content": "Go on"}]
+    data: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>", "messages": list(client_messages)}
+    await proxy_logging._process_prompt_template(
+        data=data,
+        litellm_logging_obj=_request_logging(client_messages),
+        prompt_id="one-word",
+        prompt_version=None,
+        call_type="acompletion",
+    )
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(**data)
+
+    assert "Invalid type for 'messages[1].role': expected a string, got list" in str(raised.value)
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: CallTypesLiteral,
+    ) -> dict:
+        return {**data, "messages": [{**message, "content": "[MASKED]"} for message in data["messages"]]}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_masks_templated_messages_leaves_no_unmasked_text_for_later_hooks(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, one_word_prompt: None
+) -> None:
+    monkeypatch.setattr(
+        litellm, "callbacks", [_MaskingGuardrail(guardrail_name="mask", event_hook="pre_call", default_on=True)]
+    )
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    client_messages: Final = [
+        {"role": "user", "content": "My codename is zebramarker"},
+        {"role": ["user"], "content": "Go on"},
+    ]
+    request_logging: Final = _request_logging(client_messages)
+
+    data: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data={
+            "model": "anthropic/claude-sonnet-5-5",
+            "api_key": "<API_KEY>",
+            "prompt_id": "one-word",
+            "messages": list(client_messages),
+            "litellm_logging_obj": request_logging,
+        },
+        call_type="acompletion",
+    )
+
+    assert "zebramarker" not in repr({key: value for key, value in data.items() if value is not request_logging})
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(**data)
+    assert "Invalid type for 'messages[1].role': expected a string, got list" in str(raised.value)
