@@ -119,7 +119,7 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
 
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
-            return ({"pod_id": args[0]},) if leader in (None, args[0]) else ()
+            return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
         return await ledger.query(statement, *args)
 
     transaction: Final = MagicMock()
@@ -1231,7 +1231,7 @@ async def test_a_flush_applies_deliveries_only_on_the_pod_that_takes_the_drain_l
     ]
     assert (ledger.pending, ledger.spend) == ((False, 0.25) if applied else (True, 0.0))
     assert taken == [("this-pod", 60.0)], "the lock is taken once a flush for 60 seconds and never extended"
-    assert released == ([("this-pod",)] if applied else [])
+    assert released == ([("this-pod", "2026-01-01 00:00:00")] if applied else []), "only the lock this flush took"
 
 
 @pytest.mark.asyncio
