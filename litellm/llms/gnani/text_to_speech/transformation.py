@@ -87,7 +87,7 @@ def _audio_config(model: str, response_format: str, caller_config: object) -> Ma
     return {**mapped, **native}
 
 
-def _gnani_voice(model: str, voice: str) -> str:
+def gnani_voice(model: str, voice: str) -> str:
     openai_voices: Final = _OPENAI_VOICES_BY_MODEL.get(model.removeprefix("gnani/"), _TIMBRE_V3_OPENAI_VOICES)
     return openai_voices.get(voice.lower(), voice)
 
@@ -103,7 +103,7 @@ def _speed_range(model: str) -> tuple[float, float]:
     return _TIMBRE_V3_SPEED_RANGE if low is None or high is None else (low, high)
 
 
-def _speed_in_range(model: str, speed: object) -> bool:
+def speed_in_range(model: str, speed: object) -> bool:
     if not isinstance(speed, int | float) or isinstance(speed, bool):
         return False
     low, high = _speed_range(model)
@@ -161,8 +161,8 @@ class GnaniTextToSpeechConfig(BaseTextToSpeechConfig):
             )
         fields: Final = _caller_fields(caller_kwargs)
         speed: Final = optional_params.get("speed")
-        sends_speed: Final = speed is not None and (not drops_unsupported or _speed_in_range(model, speed))
-        return _gnani_voice(model, voice), {
+        sends_speed: Final = speed is not None and (not drops_unsupported or speed_in_range(model, speed))
+        return gnani_voice(model, voice), {
             **({"language": fields["language"]} if "language" in fields else {}),
             "audio_config": _audio_config(
                 model,

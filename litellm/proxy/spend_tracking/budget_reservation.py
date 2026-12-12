@@ -346,7 +346,7 @@ async def reserve_budget_for_request(
         input_cost=apply_customer_cost_margin_to_estimate(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
-        fail_closed_budget_enforcement=fail_closed_budget_enforcement,
+        fail_closed_budget_enforcement=fail_closed_budget_enforcement or route == "/gnani/api/v1/tts",
         proxy_logging_obj=proxy_logging_obj,
     )
 
@@ -381,6 +381,11 @@ async def _estimate_hold(
     raw_body: bytes | None,
     path_params: Mapping[str, object] | None,
 ) -> _HoldEstimate:
+    if route == "/gnani/api/v1/tts":
+        from litellm.proxy.pass_through_endpoints.gnani_websocket import request_cost
+
+        speech_cost: Final = request_cost(sent_body, llm_router, team_id)
+        return _HoldEstimate(input_token_counts={}, reservation_cost=speech_cost, input_cost=speech_cost)
     request_body: Final = dict(sent_body)
     input_token_counts: Final = await count_request_input_tokens(
         request_body=request_body,

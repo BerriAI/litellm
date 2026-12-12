@@ -481,6 +481,8 @@ Use `litellm.agent_eval(tasks, targets, trials=3)` to compare harness and model 
 | [Xinference (`xinference`)](https://docs.litellm.ai/docs/providers/xinference) |  |  |  | ✅ |  |  |  |  |  |  |
 | [ZeroGPU (`zerogpu`)](https://docs.litellm.ai/docs/providers/zerogpu) | ✅ | ✅ | ✅ |  |  |  |  |  |  |  |
 
+Gnani Timbre v2.5 and v3.0 support native WebSocket speech at `/gnani/api/v1/tts?model=<deployment-alias>`. Configure one deployment per alias, `GNANI_API_KEY`, and `input_cost_per_character` in USD, then authenticate with a LiteLLM virtual key. Send native `text`, `voice`, and optional `language`, `speed`, and `audio_config` fields. Wait for the terminal `complete` event before the next synthesis. Each turn uses a fresh upstream connection and rechecks access, limits, and budget reservations.
+
 [**Read the Docs**](https://docs.litellm.ai/docs/)
 
 ---
