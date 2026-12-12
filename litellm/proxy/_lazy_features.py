@@ -36,16 +36,57 @@ if TYPE_CHECKING:
     from fastapi import APIRouter, FastAPI
 
 
-def _include_router(attr_name: str = "router") -> Callable[["FastAPI", object], None]:
+class _RouterModule(Protocol):
+    @property
+    def router(self) -> "APIRouter": ...
+
+
+class _ClaudeCodeMarketplaceModule(Protocol):
+    @property
+    def claude_code_marketplace_router(self) -> "APIRouter": ...
+
+
+class _ScimModule(Protocol):
+    @property
+    def scim_router(self) -> "APIRouter": ...
+
+
+class _AsgiAppModule(Protocol):
+    @property
+    def app(self) -> ASGIApp: ...
+
+
+def _module_router(module: object) -> "APIRouter":
+    return require_attributes(module, _RouterModule, "router").router
+
+
+def _claude_code_marketplace_router(module: object) -> "APIRouter":
+    marketplace_module: Final = require_attributes(
+        module, _ClaudeCodeMarketplaceModule, "claude_code_marketplace_router"
+    )
+    return marketplace_module.claude_code_marketplace_router
+
+
+def _scim_router(module: object) -> "APIRouter":
+    return require_attributes(module, _ScimModule, "scim_router").scim_router
+
+
+def _module_app(module: object) -> ASGIApp:
+    return require_attributes(module, _AsgiAppModule, "app").app
+
+
+def _include_router(
+    router_of: Callable[[object], "APIRouter"] = _module_router,
+) -> Callable[["FastAPI", object], None]:
     def _register(app: "FastAPI", module: object) -> None:
-        app.include_router(getattr(module, attr_name))
+        app.include_router(router_of(module))
 
     return _register
 
 
-def _mount_app(prefix: str, attr_name: str = "app") -> Callable[["FastAPI", object], None]:
+def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -> Callable[["FastAPI", object], None]:
     def _register(app: "FastAPI", module: object) -> None:
-        app.mount(path=prefix, app=getattr(module, attr_name))
+        app.mount(path=prefix, app=app_of(module))
 
     return _register
 
@@ -65,7 +106,7 @@ class LazyFeature:
     module_path: str
     path_prefixes: tuple[str, ...]
     route_category: RouteCategory | None = None
-    register_fn: Callable[["FastAPI", object], None] = field(default_factory=lambda: _include_router("router"))
+    register_fn: Callable[["FastAPI", object], None] = field(default_factory=lambda: _include_router(_module_router))
     # For routes whose path has a leading parameter (e.g. /{server}/authorize)
     # — startswith can't match those, so the matcher also checks endswith.
     path_suffixes: tuple[str, ...] = ()
@@ -230,7 +271,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.mcp_server.server",
         path_prefixes=("/mcp",),
-        register_fn=_mount_app("/mcp", attr_name="app"),
+        register_fn=_mount_app("/mcp", app_of=_module_app),
         persistent_swagger_stub=True,
     ),
     LazyFeature(
@@ -354,14 +395,14 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.anthropic_endpoints.claude_code_endpoints",
         path_prefixes=("/claude-code",),
-        register_fn=_include_router("claude_code_marketplace_router"),
+        register_fn=_include_router(_claude_code_marketplace_router),
     ),
     LazyFeature(
         name="scim",
         route_category=RouteCategory.SCIM,
         module_path="litellm.proxy.management_endpoints.scim.scim_v2",
         path_prefixes=("/scim",),
-        register_fn=_include_router("scim_router"),
+        register_fn=_include_router(_scim_router),
     ),
     LazyFeature(
         name="cloudzero",

@@ -1959,6 +1959,8 @@
       "manage": "管理全部作品",
       "options": "资料库选项",
       "exploreHint": "浏览共享给整个网关的作品。",
+      "storageRecommendation": "此网关将作品内容存储在 PostgreSQL 中。我们建议使用对象存储。",
+      "storageSetup": "配置 S3 或 Azure Blob Storage",
       "openGallery": "打开作品库",
       "allLibrary": "我的资料库",
       "shared": "与我共享",
@@ -1997,7 +1999,10 @@
       },
       "off": {
         "title": "此网关未开启制品",
-        "description": "网关管理员可在代理配置的 general_settings 下将 artifacts_enabled 设为 true（或移除 artifacts_enabled: false）以开启。"
+        "description": "为此网关上的所有用户和现有 MCP 密钥启用制品。任何使用共享密钥的人都可以按该密钥的权限创建和访问制品。",
+        "askAdmin": "网关管理员可以在此启用制品。",
+        "config": "网关配置已禁用制品。",
+        "enable": "启用制品"
       },
       "loadFailed": "无法加载制品"
     },
