@@ -88,6 +88,7 @@ async def flush_accounting_deliveries(
         transaction_timeout=timedelta(
             seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
         ),
+        clock=time.monotonic,
         drain_deadline=deadline,
     )
     try:
