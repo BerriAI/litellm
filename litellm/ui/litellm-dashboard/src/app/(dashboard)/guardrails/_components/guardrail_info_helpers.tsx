@@ -130,6 +130,11 @@ export const toModeArray = (raw: unknown): string[] => {
   return [];
 };
 
+export const ordinaryGuardrailModes = (raw: unknown): string[] | undefined => {
+  if (typeof raw === "string") return [raw];
+  return Array.isArray(raw) && raw.every((mode): mode is string => typeof mode === "string") ? raw : undefined;
+};
+
 export type LoggingOnlyScope = "input" | "output";
 export type LoggingOnlyScopeChoice = "default" | LoggingOnlyScope;
 export type LoggingOnlyScopeOption = { label: string; value: LoggingOnlyScopeChoice };
@@ -244,15 +249,28 @@ export const formatGuardrailMode = (raw: unknown): string => {
 // Resolves the supported modes for the selected provider, falling back to the global list
 export const getSupportedModesForProvider = (
   settings: { supported_modes?: string[]; supported_modes_by_provider?: Record<string, string[]> } | null,
-  selectedProvider: string | null,
+  provider: string | null,
 ): string[] | undefined => {
-  const providerKey = selectedProvider ? guardrail_provider_map[selectedProvider]?.toLowerCase() : null;
-  const perProvider =
-    providerKey && settings?.supported_modes_by_provider
-      ? settings.supported_modes_by_provider[providerKey]
-      : undefined;
-  return perProvider ?? settings?.supported_modes;
+  const id = provider && (guardrail_provider_map[provider] ?? provider).toLowerCase();
+  return (id ? settings?.supported_modes_by_provider?.[id] : undefined) ?? settings?.supported_modes;
 };
+
+const MODE_DESCRIPTION_KEYS: Record<string, ParseKeys> = {
+  pre_call: "guardrails.addForm.modeDescriptions.preCall",
+  during_call: "guardrails.addForm.modeDescriptions.duringCall",
+  post_call: "guardrails.addForm.modeDescriptions.postCall",
+  logging_only: "guardrails.addForm.modeDescriptions.loggingOnly",
+  pre_mcp_call: "guardrails.addForm.modeDescriptions.preMcpCall",
+  during_mcp_call: "guardrails.addForm.modeDescriptions.duringMcpCall",
+  post_mcp_call: "guardrails.addForm.modeDescriptions.postMcpCall",
+};
+
+export const getGuardrailModeOptions = (modes: string[], t: TFunction) =>
+  modes.map((mode) => ({
+    label: mode,
+    value: mode,
+    description: MODE_DESCRIPTION_KEYS[mode] ? t(MODE_DESCRIPTION_KEYS[mode]) : undefined,
+  }));
 
 // Decides if we should render the PII config settings for a given provider
 // For now we only support PII config settings for Presidio PII

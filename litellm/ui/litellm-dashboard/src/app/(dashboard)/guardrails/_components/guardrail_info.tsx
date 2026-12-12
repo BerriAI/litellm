@@ -15,7 +15,9 @@ import type { ParseKeys } from "i18next";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { FieldGroup } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
@@ -38,10 +40,16 @@ import { GuardrailSettingsActions } from "./GuardrailSettingsActions";
 import { GuardrailModeCard } from "./GuardrailModeDisplay";
 import { GuardrailReadOnlyDetails } from "./GuardrailReadOnlyDetails";
 import {
+  formatGuardrailMode,
   getGuardrailLogoAndName,
+  getGuardrailModeOptions,
+  getSupportedModesForProvider,
   guardrail_provider_map,
+  ordinaryGuardrailModes,
+  streamScopeByModeFromConfig,
   supportsDirectionalLoggingOnlyScope,
   toModeArray,
+  type GuardrailStreamScope,
 } from "./guardrail_info_helpers";
 import { buildGuardrailUpdatePayload, guardrailInfoToFormValues } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
@@ -69,9 +77,11 @@ export interface GuardrailInfoProps {
   onDeleted: () => void;
   accessToken: string | null;
   isAdmin: boolean;
+  canEditMode?: boolean;
 }
 
-const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose, onDeleted, accessToken, isAdmin }) => {
+const GuardrailInfoView: React.FC<GuardrailInfoProps> = (props) => {
+  const { guardrailId, onClose, onDeleted, accessToken, isAdmin, canEditMode } = props;
   const { t, i18n: locale } = useTranslation();
   const [guardrailData, setGuardrailData] = useState<any>(null);
   const [guardrailProviderSpecificParams, setGuardrailProviderSpecificParams] = useState<any>(null);
@@ -98,6 +108,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       entities: string[];
     }>;
     supported_modes: string[];
+    supported_modes_by_provider?: Record<string, string[]>;
     providers_without_directional_logging_only_scope?: string[];
     content_filter_settings?: {
       prebuilt_patterns: Array<{
@@ -128,6 +139,13 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const [toolPermissionDirty, setToolPermissionDirty] = useState(false);
   const [customCodeModalVisible, setCustomCodeModalVisible] = useState(false);
   const directionalScopeSupported = supportsDirectionalLoggingOnlyScope(guardrailSettings, guardrailProvider);
+  const storedMode: unknown = guardrailData?.litellm_params?.mode;
+  const storedModes = ordinaryGuardrailModes(storedMode);
+  const supportedModes = getSupportedModesForProvider(guardrailSettings, guardrailProvider);
+  const fixedMode = supportedModes?.length === 1 && storedModes?.length === 1 && supportedModes[0] === storedModes[0];
+  const editableModes = canEditMode && storedModes && !fixedMode ? supportedModes : undefined;
+  const draftMode = form.watch("mode") ?? storedMode;
+  const { dirtyFields } = form.formState;
 
   // Content Filter data ref (managed by ContentFilterManager)
   const contentFilterDataRef = React.useRef<{
@@ -240,7 +258,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     Object.entries(mapped).forEach(([key, value]) => {
       setValue(key, value);
     });
-  }, [guardrailData, guardrailProviderSpecificParams, setValue]);
+  }, [guardrailData, setValue]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {
@@ -286,8 +304,23 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     try {
       if (!accessToken) return;
 
+      const selected = toModeArray(values.mode);
+      const original = new Set(storedModes);
+      const sameModes = original.size === new Set(selected).size && selected.every((mode) => original.has(mode));
+      const changedModes = editableModes?.length && !sameModes ? selected : undefined;
+      const unsupported = changedModes?.filter((mode) => !editableModes?.includes(mode));
+      if (changedModes?.length === 0 || unsupported?.length) {
+        form.setError("mode", {
+          message: unsupported?.length
+            ? t("guardrails.addForm.fields.mode.unsupported", { modes: unsupported.join(", ") })
+            : t("guardrails.addForm.fields.mode.required"),
+        });
+        return;
+      }
       const updateParams = {
         values,
+        changedModes,
+        dirtyFields,
         guardrailData,
         selectedPiiEntities,
         selectedPiiActions,
@@ -312,7 +345,9 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
       setIsEditing(false);
     } catch (error) {
       console.error("Error updating guardrail:", error);
-      toast.fromError(t("guardrails.info.toasts.updateFailed"));
+      toast.fromError(
+        error instanceof ApiError && error.status === 422 ? error : t("guardrails.info.toasts.updateFailed"),
+      );
     }
   };
 
@@ -361,6 +396,20 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   };
 
   const isConfigGuardrail = guardrailData.guardrail_definition_location === "config";
+
+  const startEditing = () => {
+    const saved = guardrailInfoToFormValues(guardrailData);
+    for (const key of [
+      "mode",
+      "stream_scope_by_mode",
+      "logging_only_scope_choice",
+      "logging_only_continue_on_input_failure",
+    ]) {
+      setValue(key, saved[key]);
+    }
+    form.clearErrors("mode");
+    setIsEditing(true);
+  };
 
   return (
     <div className="p-4">
@@ -529,7 +578,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                   <GuardrailSettingsActions
                     guardrail={guardrailData}
                     isEditing={isEditing}
-                    onEdit={() => setIsEditing(true)}
+                    onEdit={startEditing}
                     onEditCode={() => setCustomCodeModalVisible(true)}
                     accessToken={accessToken}
                     onDeleted={onDeleted}
@@ -587,10 +636,39 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                           )}
                         </GuardrailField>
 
-                        <StreamScopeFormField
-                          control={form.control}
-                          modes={toModeArray(guardrailData.litellm_params?.mode)}
-                        />
+                        {editableModes?.length ? (
+                          <GuardrailField
+                            control={form.control}
+                            name="mode"
+                            label={labelWithHint(
+                              t("guardrails.addForm.fields.mode.label"),
+                              t("guardrails.addForm.fields.mode.hint"),
+                            )}
+                          >
+                            {({ id, value, onChange, "aria-describedby": describedBy }) => (
+                              <MultiSelect
+                                id={id}
+                                aria-describedby={describedBy}
+                                options={getGuardrailModeOptions(editableModes, t)}
+                                value={toModeArray(value)}
+                                onValueChange={(modes) => {
+                                  setValue("stream_scope_by_mode", {
+                                    ...streamScopeByModeFromConfig(guardrailData.litellm_params?.stream_scope, modes),
+                                    ...(form.getValues("stream_scope_by_mode") as Record<string, GuardrailStreamScope>),
+                                  });
+                                  onChange(modes);
+                                }}
+                                placeholder=""
+                              />
+                            )}
+                          </GuardrailField>
+                        ) : (
+                          <div>
+                            <p className="font-medium">{t("guardrails.modeDisplay.mode")}</p>
+                            <p>{formatGuardrailMode(storedMode) || "-"}</p>
+                          </div>
+                        )}
+                        <StreamScopeFormField control={form.control} modes={toModeArray(draftMode)} />
 
                         <GuardrailField
                           control={form.control}
@@ -615,7 +693,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                         </GuardrailField>
                         <LoggingOnlyScopeField
                           control={form.control}
-                          mode={guardrailData.litellm_params?.mode}
+                          mode={draftMode}
                           directionalScopeSupported={directionalScopeSupported}
                         />
                         {guardrailData.litellm_params?.guardrail === "presidio" && (

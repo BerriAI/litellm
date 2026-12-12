@@ -15,6 +15,7 @@ import ContentFilterConfiguration from "./content_filter/ContentFilterConfigurat
 import { type CompetitorIntentConfig } from "./content_filter/CompetitorIntentConfiguration";
 import {
   getGuardrailLogo,
+  getGuardrailModeOptions,
   getGuardrailProviders,
   getSupportedModesForProvider,
   guardrail_provider_map,
@@ -71,17 +72,6 @@ import {
 import PiiConfiguration from "./pii_configuration";
 import ToolPermissionRulesEditor, { ToolPermissionConfig } from "./tool_permission/ToolPermissionRulesEditor";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-
-// Define human-friendly descriptions for each mode
-const MODE_DESCRIPTION_KEYS: Record<string, ParseKeys> = {
-  pre_call: "guardrails.addForm.modeDescriptions.preCall",
-  during_call: "guardrails.addForm.modeDescriptions.duringCall",
-  post_call: "guardrails.addForm.modeDescriptions.postCall",
-  logging_only: "guardrails.addForm.modeDescriptions.loggingOnly",
-  pre_mcp_call: "guardrails.addForm.modeDescriptions.preMcpCall",
-  during_mcp_call: "guardrails.addForm.modeDescriptions.duringMcpCall",
-  post_mcp_call: "guardrails.addForm.modeDescriptions.postMcpCall",
-};
 
 interface GuardrailPreset {
   provider: string;
@@ -631,11 +621,7 @@ const AddGuardrailForm: React.FC<AddGuardrailFormProps> = ({ visible, onClose, a
           {({ id, value, onChange }) => (
             <MultiSelect
               id={id}
-              options={supportedModes.map((mode) => ({
-                label: mode,
-                value: mode,
-                description: MODE_DESCRIPTION_KEYS[mode] ? t(MODE_DESCRIPTION_KEYS[mode]) : undefined,
-              }))}
+              options={getGuardrailModeOptions(supportedModes, t)}
               value={asStringArray(value)}
               onValueChange={onChange}
               placeholder=""

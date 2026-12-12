@@ -98,6 +98,7 @@ test.describe("Guardrails and policies forms", () => {
     await wizard.getByRole("button", { name: "Create Guardrail" }).click();
     const createResponse = await createResponsePromise;
     expect(createResponse.ok(), `POST /guardrails (${createResponse.status()})`).toBe(true);
+    const { guardrail_id: guardrailId } = (await createResponse.json()) as StoredGuardrail;
     const createBody = createResponse.request().postDataJSON();
     expect(createBody.guardrail.guardrail_name).toBe(initialName);
     expect(createBody.guardrail.litellm_params.guardrail).toBe("litellm_content_filter");
@@ -129,14 +130,24 @@ test.describe("Guardrails and policies forms", () => {
     expect(patchRequests).toEqual([]);
 
     await editNameInput.fill(renamedName);
+    const mode = page.getByRole("combobox", { name: /^Mode\b/i });
+    await page.getByRole("button", { name: /^Clear all/i }).click();
+    await mode.click();
+    await page.getByRole("option", { name: /^post_call/ }).click();
+    await mode.press("Escape");
     const patchResponsePromise = page.waitForResponse(
-      (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname.includes("/guardrails/"),
+      (res) => res.request().method() === "PATCH" && new URL(res.url()).pathname.endsWith(`/guardrails/${guardrailId}`),
     );
     await page.getByRole("button", { name: "Save Changes" }).click();
     const patchResponse = await patchResponsePromise;
     expect(patchResponse.ok(), `PATCH /guardrails/{id} (${patchResponse.status()})`).toBe(true);
-    const patchBody = patchResponse.request().postDataJSON();
-    expect(patchBody.guardrail_name).toBe(renamedName);
+    expect(patchResponse.request().postDataJSON()).toEqual({
+      guardrail_name: renamedName,
+      litellm_params: { mode: "post_call" },
+    });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: renamedName, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "post_call", exact: true })).toBeVisible();
   });
 
   test("custom code guardrail creates and updates from guardrail info", async ({ page }) => {
