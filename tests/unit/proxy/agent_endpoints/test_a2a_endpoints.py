@@ -319,7 +319,9 @@ def test_a_jsonrpc_refusal_answers_its_status_without_the_headers_http_cannot_ca
     app: Final = FastAPI()
     app.include_router(router)
 
-    response: Final = TestClient(app).post("/a2a/busy", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"})
+    response: Final = TestClient(app).post(
+        "/a2a/busy", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
 
     assert response.status_code == 429
     assert response.headers["retry-after"] == "3"
@@ -1872,20 +1874,18 @@ async def test_get_extended_agent_card_uses_proxy_base_url_when_set(monkeypatch)
     assert body["result"]["url"] == "https://litellm.example.com/a2a/test-agent"
 
 
-def test_build_merged_agent_card_uses_proxy_base_url_for_supported_interfaces(
-    monkeypatch,
-):
+def test_merged_agent_card_uses_proxy_base_url_for_supported_interfaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Regression: agent create/update must front supportedInterfaces with the public base."""
-    from litellm.proxy.agent_endpoints.endpoints import _build_merged_agent_card
+    from litellm.proxy.agent_endpoints.endpoints import merged_agent_card
 
     monkeypatch.setenv("PROXY_BASE_URL", "https://litellm.example.com")
-    mock_request = MagicMock()
-    mock_request.base_url = "http://litellm-internal:4000/"
 
-    merged = _build_merged_agent_card(
+    merged: Final = merged_agent_card(
         {"name": "My Agent", "url": "http://upstream:8080"},
         agent_id="jenkins_agent",
-        http_request=mock_request,
+        request_base_url="http://litellm-internal:4000/",
     )
 
     assert merged["supportedInterfaces"][0]["url"] == ("https://litellm.example.com/a2a/jenkins_agent")
