@@ -18,17 +18,16 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
     }
     path: Final = tmp_path / "organization-emails.yaml"
     path.write_text(yaml.safe_dump(config))
-    cap_refused: Final = Event()
-    removed_refused: Final = Event()
+    refusals: Final = {
+        address: Event() for address in ("removed@example.com", "retained@example.com", "cap@example.com")
+    }
 
     def accept_recipient(recipient: str) -> bool:
-        if recipient == "removed@example.com" and not removed_refused.is_set():
-            removed_refused.set()
-            return False
-        if recipient == "cap@example.com" and not cap_refused.is_set():
-            cap_refused.set()
-            return False
-        return True
+        refused: Final = refusals.get(recipient)
+        if refused is None or refused.is_set():
+            return True
+        refused.set()
+        return False
 
     with smtp_sink(accept_recipient=accept_recipient) as inbox:
         smtp: Final = {
@@ -45,7 +44,7 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 budget_duration="30d",
                 metadata={
                     "max_budget_alert_emails": {
-                        "50": ["removed@example.com", "finance@example.com"],
+                        "50": ["removed@example.com", "retained@example.com", "finance@example.com"],
                         "100": ["cap@example.com"],
                     }
                 },
@@ -66,14 +65,23 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             proxy.chat(model, key=second, text="Research reaches half its budget")
             half: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 2, seconds=70)[1]
             assert half.recipients == ("finance@example.com",)
-            assert removed_refused.wait(timeout=70)
+            assert refusals["removed@example.com"].wait(timeout=70)
+            assert refusals["retained@example.com"].wait(timeout=70)
             assert "50%" in half.subject and "Organization" in half.subject
             assert all(value in half.html for value in ("Research &amp; Design", "$0.12", "$0.24"))
 
             updated: Final = proxy.request(
                 "PATCH",
                 f"/v2/organization/{org}",
-                {"metadata": {"max_budget_alert_emails": {"50": ["late@example.com"], "100": ["cap@example.com"]}}},
+                {
+                    "metadata": {
+                        "max_budget_alert_emails": {
+                            "50": ["late@example.com", "retained@example.com", "finance@example.com"],
+                            "75": ["late@example.com"],
+                            "100": ["cap@example.com"],
+                        }
+                    }
+                },
             )
             assert updated.status_code == 200, updated.text
             proxy.chat(model, key=first, text="Third Research charge")
@@ -84,7 +92,7 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 seconds=70,
             )
             proxy.chat(model, key=second, text="Research reaches its full budget")
-            assert cap_refused.wait(timeout=70)
+            assert refusals["cap@example.com"].wait(timeout=70)
             assert proxy.rows(org_spend_query, (org,)) == [{"spend": pytest.approx(0.24)}]
             budget: Final = proxy.request(
                 "PATCH", f"/v2/organization/{org}", {"max_budget": 0.48, "budget_duration": "60d"}
@@ -97,15 +105,21 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                     'SELECT pending FROM "LiteLLM_OrganizationBudgetEmail" WHERE organization_id=%s ORDER BY percentage',
                     (org,),
                 ),
-                lambda rows: rows == [{"pending": []}, {"pending": []}],
+                lambda rows: rows == [{"pending": []}] * 3,
                 seconds=90,
             )
             capped: Final = inbox.deliveries()
-            assert [item.recipients for item in capped] == [
-                ("other@example.com",),
-                ("finance@example.com",),
+            assert sorted(item.recipients for item in capped) == [
                 ("cap@example.com",),
+                ("finance@example.com",),
+                ("late@example.com",),
+                ("other@example.com",),
+                ("retained@example.com",),
             ]
-            assert "100%" in capped[-1].subject
-            assert "$0.24" in capped[-1].html and "$0.48" not in capped[-1].html
+            by_recipient: Final = {item.recipients[0]: item for item in capped}
+            assert "50%" in by_recipient["retained@example.com"].subject
+            assert "75%" in by_recipient["late@example.com"].subject
+            cap: Final = by_recipient["cap@example.com"]
+            assert "100%" in cap.subject
+            assert "$0.24" in cap.html and "$0.48" not in cap.html
             assert proxy.rows(org_spend_query, (org,)) == [{"spend": 0}]
