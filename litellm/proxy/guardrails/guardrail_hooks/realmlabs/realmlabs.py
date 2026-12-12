@@ -5,7 +5,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
@@ -27,6 +27,13 @@ class _RealmGuardVerdict(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     enforcement_time_per_policy: tuple[JsonValue, ...] | None = None
+
+
+_CHECKED_TEXTS: Final = TypeAdapter(tuple[str, ...])
+
+
+def _has_text_to_check(payload: Mapping[str, object]) -> bool:
+    return any(_CHECKED_TEXTS.validate_python(payload.get("texts") or ()))
 
 
 def _ran_no_policy(response: httpx.Response) -> bool:
@@ -122,7 +129,7 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
         fresh: bool = False,
     ) -> httpx.Response:
         response: Final = await super()._post_check(payload, headers, retries_left, fresh)
-        if _ran_no_policy(response):
+        if _has_text_to_check(payload) and _ran_no_policy(response):
             raise GuardrailRaisedException(
                 guardrail_name=self.guardrail_name,
                 message=(

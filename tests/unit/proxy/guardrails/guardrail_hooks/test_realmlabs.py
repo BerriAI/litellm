@@ -85,7 +85,7 @@ class _RealmLabsService:
         check: Final = json.loads(request.content)
         self.checks = (*self.checks, check)
         texts: Final[list[str]] = check["texts"] or []
-        if _app_named(check) != APP_ID:
+        if _app_named(check) != APP_ID or not any(texts):
             return httpx.Response(
                 HTTPStatus.OK, json={"action": "NONE", "enforcement_time_per_policy": [], "texts": texts}
             )
@@ -350,6 +350,17 @@ async def test_app_the_service_runs_no_policy_for_refuses_the_request(config: st
     ):
         await CHAT.pre_call({**request, "proxy_server_request": {"headers": {"x-realm-appid": header_app}}})
 
+    assert len(service.checks) == 1
+
+
+async def test_empty_prompt_for_a_known_app_reaches_the_model() -> None:
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond)
+    request: Final = CHAT.request("")
+
+    checked: Final = await CHAT.pre_call(request)
+
+    assert checked["messages"] == request["messages"]
     assert len(service.checks) == 1
 
 
