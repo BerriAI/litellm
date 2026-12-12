@@ -28,8 +28,10 @@ from litellm.llms.anthropic.messages.safeguards import StreamedSafeguardResults
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.llms.custom_httpx.stream_close import SupportsAclose
 from litellm.responses.streaming_iterator import (
+    keep_responses_stream_open_for_disconnect_drain,
     map_stream_error_to_exception,
     partial_responses_incomplete_event_on_disconnect,
+    settle_responses_stream_after_consumer_left,
     stream_error_status_and_message,
 )
 from litellm.types.llms.anthropic import AppliedEdit, ContextManagementResponse
@@ -831,8 +833,18 @@ class AnthropicResponsesSSEByteStream:
         return await self._frames.__anext__()
 
     async def aclose(self) -> None:
+        from litellm.llms.anthropic.messages.native.streaming_iterator import closing_superseded_attempt
+
         await self._frames.aclose()
+        if closing_superseded_attempt():
+            await self.settle_after_consumer_left(drain=False)
         await self._wrapper.aclose_upstream()
+
+    def outlive_consumer_until_settled(self) -> None:
+        keep_responses_stream_open_for_disconnect_drain(self._wrapper.responses_stream)
+
+    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+        return await settle_responses_stream_after_consumer_left(self._wrapper.responses_stream, drain=drain)
 
     @property
     def stream_failure(self) -> Exception | None:

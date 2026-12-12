@@ -361,6 +361,19 @@ class UsageMetadata(TypedDict, total=False):
     candidatesTokensDetails: list[PromptTokensDetails]  # Alternative key name used in some responses
 
 
+USAGE_METADATA_TOKEN_COUNT_KEYS: Final = frozenset(
+    {
+        "promptTokenCount",
+        "totalTokenCount",
+        "candidatesTokenCount",
+        "responseTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+        "thoughtsTokenCount",
+    }
+)
+
+
 class TokenCountDetailsResponse(TokenCountSourceFields):
     """
     Response structure for token count details with modality breakdown.

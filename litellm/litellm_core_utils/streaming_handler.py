@@ -909,6 +909,21 @@ class CustomStreamWrapper:
     def drains_upstream_on_disconnect(self) -> bool:
         return self._drains_upstream_on_disconnect
 
+    def relays_native_responses_stream(self) -> bool:
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            OpenAiResponsesToChatCompletionStreamIterator,
+        )
+
+        stream: Final = self._upstream_stream
+        return (
+            isinstance(stream, OpenAiResponsesToChatCompletionStreamIterator)
+            and stream.relays_native_responses_stream()
+        )
+
+    @property
+    def _upstream_stream(self) -> object:
+        return self.completion_stream
+
     def disconnect_drain_target(self) -> "CustomStreamWrapper | None":
         """The stream to read to its end after the consumer left, or None when there is nothing to drain."""
         if not self._drains_upstream_on_disconnect or self._closed or not is_async_iterable(self.completion_stream):
@@ -925,7 +940,7 @@ class CustomStreamWrapper:
         """Called once a disconnect drain read this stream to its end (``last`` is its final item) or to ``error``."""
 
     async def _anext_upstream_chunk(self) -> object:
-        stream: Final[object] = self.completion_stream
+        stream: Final = self._upstream_stream
         if not isinstance(stream, AsyncIterable):
             raise StopAsyncIteration
         if self._upstream_iterator is None or self._upstream_iterator_source is not stream:

@@ -12,9 +12,15 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
+    keep_responses_stream_open_for_disconnect_drain,
     partial_responses_incomplete_event_on_disconnect,
+    settle_responses_stream_after_consumer_left,
 )
-from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper, _extract_partial_responses_usage
+from litellm.router_rust.invoke.streaming import (
+    FallbackAwareAnthropicMessagesStream,
+    FallbackResponsesStreamWrapper,
+    _extract_partial_responses_usage,
+)
 from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, rust_core
@@ -436,3 +442,30 @@ async def test_a_cut_stream_that_fell_back_is_closed_so_both_deployments_keep_th
     drained: Final = await wrapper.settle_after_consumer_left(drain=True)
 
     assert (drained, source.settled_with_drain) == (False, (False,))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_messages_stream_served_by_its_primary_deployment_is_drained_to_the_provider_usage():
+    source: Final = _StreamThatOutlivesItsConsumer()
+    wrapper: Final = FallbackAwareAnthropicMessagesStream(
+        async_generator=Mock(), source_iterator=source, attempt=Mock()
+    )
+
+    keep_responses_stream_open_for_disconnect_drain(wrapper)
+    drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True)
+
+    assert source.kept_open is True
+    assert (drained, source.settled_with_drain) == (True, (True,))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_messages_stream_that_fell_back_is_closed_so_both_deployments_keep_their_partial_bill():
+    fallback: Final = _StreamThatOutlivesItsConsumer()
+    wrapper: Final = FallbackAwareAnthropicMessagesStream(
+        async_generator=Mock(), source_iterator=_StreamThatOutlivesItsConsumer(), attempt=Mock()
+    )
+    wrapper.adopt_fallback_source(fallback)
+
+    drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True)
+
+    assert (drained, fallback.settled_with_drain) == (False, (False,))

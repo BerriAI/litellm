@@ -1868,3 +1868,152 @@ class TestClientToolSearchStream:
 
         assert not [c for c in chunks if c["type"] == "content_block_start"]
         assert [_delta(c, "stop_reason") for c in chunks if c["type"] == "message_delta"] == ["end_turn"]
+
+
+_RESPONSE_COMPLETED_WITH_PROVIDER_USAGE: Final = (
+    b'data: {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": [], '
+    b'"usage": {"input_tokens": 1200, "output_tokens": 900, "total_tokens": 2100}}}\n\n'
+)
+
+
+class _ProviderStreamThatHoldsItsUsageUntilReleased(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+        self.paused = asyncio.Event()
+        self.released = asyncio.Event()
+        self.read_after_the_cut = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _RESPONSE_CREATED
+        yield _MESSAGE_ADDED
+        yield _TEXT_DELTA
+        self.paused.set()
+        await self.released.wait()
+        self.read_after_the_cut = True
+        yield _TEXT_DELTA
+        yield _RESPONSE_COMPLETED_WITH_PROVIDER_USAGE
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed_tokens: tuple[tuple[object, object], ...] = ()
+
+    async def async_log_success_event(
+        self,
+        kwargs: dict[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        assert isinstance(payload, dict)
+        self.billed_tokens = (*self.billed_tokens, (payload["prompt_tokens"], payload["completion_tokens"]))
+
+
+def _bridged_anthropic_sse(
+    provider_stream: _ProviderStreamThatHoldsItsUsageUntilReleased, success_recorder: _SuccessRecorder
+) -> AnthropicResponsesSSEByteStream:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-5.4-nano",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime.now(datetime.timezone.utc),
+        litellm_call_id="bridged-disconnect",
+        function_id="bridged-disconnect",
+        dynamic_async_success_callbacks=[success_recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-nano", optional_params={"stream": True}, litellm_params={"custom_llm_provider": "openai"}
+    )
+    upstream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=provider_stream),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-5.4-nano", "input": "hi"},
+        custom_llm_provider="openai",
+    )
+    wrapper: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="gpt-5.4-nano")
+    return wrapper.async_anthropic_sse_wrapper()
+
+
+async def _cut_the_client_after_the_first_text_delta(
+    sse: AnthropicResponsesSSEByteStream, provider_stream: _ProviderStreamThatHoldsItsUsageUntilReleased
+) -> None:
+    while b'"text_delta"' not in await sse.__anext__():
+        pass
+    waiting_on_the_provider: Final = asyncio.ensure_future(sse.__anext__())
+    await provider_stream.paused.wait()
+    _ = waiting_on_the_provider.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting_on_the_provider
+    await sse.aclose()
+
+
+async def _settle_and_await_the_logging_it_spawned(sse: AnthropicResponsesSSEByteStream, *, drain: bool) -> bool:
+    from litellm.responses.streaming_iterator import settle_responses_stream_after_consumer_left
+
+    tasks_before: Final = asyncio.all_tasks()
+    drained: Final = await settle_responses_stream_after_consumer_left(sse, drain=drain)
+    spawned: Final = asyncio.all_tasks() - tasks_before
+    _ = await asyncio.wait_for(asyncio.gather(*spawned, return_exceptions=True), timeout=5)
+    return drained
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_messages_stream_cut_mid_text_bills_the_usage_the_provider_reports_once_drained():
+    from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
+
+    provider_stream: Final = _ProviderStreamThatHoldsItsUsageUntilReleased()
+    success_recorder: Final = _SuccessRecorder()
+    sse: Final = _bridged_anthropic_sse(provider_stream, success_recorder)
+    keep_responses_stream_open_for_disconnect_drain(sse)
+
+    await _cut_the_client_after_the_first_text_delta(sse, provider_stream)
+    closed_when_the_client_left: Final = provider_stream.closed
+    provider_stream.released.set()
+    drained: Final = await _settle_and_await_the_logging_it_spawned(sse, drain=True)
+
+    assert closed_when_the_client_left is False
+    assert drained is True
+    assert provider_stream.closed is True
+    assert success_recorder.billed_tokens == ((1200, 900),)
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_messages_stream_settled_without_a_drain_closes_the_provider_response_unread():
+    from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
+
+    provider_stream: Final = _ProviderStreamThatHoldsItsUsageUntilReleased()
+    success_recorder: Final = _SuccessRecorder()
+    sse: Final = _bridged_anthropic_sse(provider_stream, success_recorder)
+    keep_responses_stream_open_for_disconnect_drain(sse)
+
+    await _cut_the_client_after_the_first_text_delta(sse, provider_stream)
+    provider_stream.released.set()
+    drained: Final = await _settle_and_await_the_logging_it_spawned(sse, drain=False)
+
+    assert drained is False
+    assert provider_stream.closed is True
+    assert provider_stream.read_after_the_cut is False
+    assert success_recorder.billed_tokens == ()
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_bridged_messages_attempt_closes_its_provider_response_at_once_even_when_kept_open():
+    from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
+
+    provider_stream: Final = _ProviderStreamThatHoldsItsUsageUntilReleased()
+    sse: Final = _bridged_anthropic_sse(provider_stream, _SuccessRecorder())
+    keep_responses_stream_open_for_disconnect_drain(sse)
+    while b'"text_delta"' not in await sse.__anext__():
+        pass
+
+    await aclose_superseded_attempt(sse)
+
+    assert provider_stream.closed is True

@@ -12,6 +12,7 @@ import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
+from dataclasses import dataclass
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from functools import partial
 from itertools import chain
@@ -14114,6 +14115,205 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert recorder.success_events == []
         assert len(recorder.failure_events) == 1
         assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
+
+    async def _cut_a_chat_stream_bridged_to_the_responses_api(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        use_router: bool,
+        cancel_on_disconnect: bool,
+        provider: "_ProviderStreamThatPausesAfterItsFirstWord | None" = None,
+    ) -> tuple[Mapping[str, object], "_ProviderStreamThatPausesAfterItsFirstWord"]:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.common_request_processing import arm_disconnect_drain
+
+        monkeypatch.setitem(proxy_server.general_settings, "cancel_on_disconnect", cancel_on_disconnect)
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        relayed: Final = provider or _openai_responses_stream_with_late_usage()
+        messages: Final = [{"role": "user", "content": "tell me a long story"}]
+        with respx.mock(assert_all_called=True) as respx_router:
+            respx_router.post(url__regex=relayed.url_pattern).mock(
+                return_value=httpx.Response(200, stream=relayed, headers={"content-type": "text/event-stream"})
+            )
+            response: Final = (
+                await Router(model_list=[{"model_name": "m", "litellm_params": dict(relayed.deployment)}]).acompletion(
+                    model="m", messages=messages, stream=True
+                )
+                if use_router
+                else await litellm.acompletion(messages=messages, stream=True, **relayed.deployment)
+            )
+            arm_disconnect_drain(response)
+            stream: Final = response.__aiter__()
+            while not (await stream.__anext__()).choices[0].delta.content:
+                pass
+            waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+            await asyncio.wait_for(relayed.paused.wait(), timeout=5)
+            _ = waiting_on_the_provider.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting_on_the_provider
+            await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+                request=None,
+                request_data={"litellm_logging_obj": response.logging_obj},
+                response=response,
+                stream_completed=False,
+                client_disconnected=True,
+            )
+            relayed.released.set()
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+            await asyncio.sleep(0.2)
+        assert len(recorder.success_events) == 1, recorder.success_events
+        return recorder.success_events[0]["kwargs"]["standard_logging_object"], relayed
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("httpx_transport")
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_disconnect_from_a_chat_stream_bridged_to_the_responses_api_bills_the_usage_the_provider_reported(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        logged, provider = await self._cut_a_chat_stream_bridged_to_the_responses_api(
+            monkeypatch, use_router, cancel_on_disconnect=False
+        )
+
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (1200, 900)
+        assert provider.read_after_the_cut is True
+        assert provider.closed is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("httpx_transport")
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_cancel_on_disconnect_stops_a_bridged_chat_stream_and_bills_what_was_sent(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        logged, provider = await self._cut_a_chat_stream_bridged_to_the_responses_api(
+            monkeypatch, use_router, cancel_on_disconnect=True
+        )
+
+        assert 0 < logged["completion_tokens"] < 900
+        assert provider.read_after_the_cut is False
+        assert provider.closed is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("httpx_transport")
+    async def test_disconnect_from_a_chat_stream_the_responses_api_serves_through_chat_completions_stops_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        logged, provider = await self._cut_a_chat_stream_bridged_to_the_responses_api(
+            monkeypatch, use_router=False, cancel_on_disconnect=False, provider=_gemini_stream_with_more_words()
+        )
+
+        assert logged["completion_tokens"] > 0
+        assert provider.read_after_the_cut is False
+        assert provider.closed is True
+
+
+@dataclass(frozen=True, slots=True)
+class _SentAroundThePause:
+    before: tuple[Mapping[str, object], ...]
+    after: tuple[Mapping[str, object], ...]
+
+
+class _ProviderStreamThatPausesAfterItsFirstWord(httpx.AsyncByteStream):
+    """Sends its first word, holds the rest until released, then sends the rest."""
+
+    def __init__(self, deployment: Mapping[str, str], url_pattern: str, events: _SentAroundThePause) -> None:
+        self.deployment: Final = deployment
+        self.url_pattern: Final = url_pattern
+        self._events: Final = events
+        self.paused: Final = asyncio.Event()
+        self.released: Final = asyncio.Event()
+        self.read_after_the_cut = False
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self._events.before:
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        self.paused.set()
+        await self.released.wait()
+        self.read_after_the_cut = True
+        for event in self._events.after:
+            yield f"data: {json.dumps(event)}\n\n".encode()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+_LATE_RESPONSE: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "id": "resp_late",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "gpt-5.4-nano",
+        "status": "in_progress",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+)
+
+
+def _openai_responses_stream_with_late_usage() -> _ProviderStreamThatPausesAfterItsFirstWord:
+    message_added: Final = {
+        "type": "response.output_item.added",
+        "sequence_number": 1,
+        "output_index": 0,
+        "item": {"type": "message", "id": "msg_late", "role": "assistant", "content": [], "status": "in_progress"},
+    }
+    completed_message: Final = {
+        "type": "message",
+        "id": "msg_late",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Once upon a time", "annotations": []}],
+    }
+    completed: Final = {
+        "type": "response.completed",
+        "sequence_number": 4,
+        "response": {
+            **_LATE_RESPONSE,
+            "status": "completed",
+            "output": [completed_message],
+            "usage": {"input_tokens": 1200, "output_tokens": 900, "total_tokens": 2100},
+        },
+    }
+    return _ProviderStreamThatPausesAfterItsFirstWord(
+        deployment=MappingProxyType({"model": "openai/responses/gpt-5.4-nano", "api_key": "sk-test"}),
+        url_pattern=r"https://api\.openai\.com/v1/responses",
+        events=_SentAroundThePause(
+            before=(
+                {"type": "response.created", "sequence_number": 0, "response": dict(_LATE_RESPONSE)},
+                message_added,
+                _late_text_delta(2, "Once "),
+            ),
+            after=(_late_text_delta(3, "upon a time"), completed),
+        ),
+    )
+
+
+def _late_text_delta(sequence_number: int, text: str) -> Mapping[str, object]:
+    return {
+        "type": "response.output_text.delta",
+        "sequence_number": sequence_number,
+        "item_id": "msg_late",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": text,
+    }
+
+
+def _gemini_stream_with_more_words() -> _ProviderStreamThatPausesAfterItsFirstWord:
+    def gemini_words(text: str) -> Mapping[str, object]:
+        return {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}}],
+            "usageMetadata": {"trafficType": "ON_DEMAND"},
+            "modelVersion": "gemini-4-neon",
+        }
+
+    return _ProviderStreamThatPausesAfterItsFirstWord(
+        deployment=MappingProxyType({"model": "gemini/responses/gemini-4-neon", "api_key": "test-api-key"}),
+        url_pattern=r".*gemini-4-neon:streamGenerateContent.*",
+        events=_SentAroundThePause(before=(gemini_words("Once "),), after=(gemini_words("upon a time"),)),
+    )
 
 
 async def _usage_counted_within_the_last_minute(monkeypatch: pytest.MonkeyPatch, router: Router) -> tuple[int, int]:

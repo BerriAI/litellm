@@ -789,9 +789,15 @@ def arm_disconnect_drain(response: object) -> None:
     if (
         CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS > 0
         and isinstance(stream, CustomStreamWrapper)
-        and stream.custom_llm_provider in CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS
+        and _provider_generates_on_after_disconnect(stream)
     ):
         stream.arm_disconnect_drain()
+
+
+def _provider_generates_on_after_disconnect(stream: CustomStreamWrapper) -> bool:
+    if stream.custom_llm_provider in CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS:
+        return True
+    return stream.relays_native_responses_stream() and _general_settings().get("cancel_on_disconnect") is not True
 
 
 def _disconnect_drain_target(response: object) -> CustomStreamWrapper | None:
