@@ -307,7 +307,7 @@ _CHAT_REQUEST: Final = TypeAdapter(_ChatRequest)
 def _function_call_signatures(request: Request) -> tuple[str | None, ...]:
     contents: Final = _GEMINI_REQUEST.validate_json(request.body)["contents"]
     parts: Final = itertools.chain.from_iterable(content["parts"] for content in contents)
-    return tuple(part.get("thoughtSignature") for part in parts if "function_call" in part)
+    return tuple(part.get("thoughtSignature") for part in parts if "functionCall" in part)
 
 
 def _sent_tool_call_ids(request: Request) -> tuple[str, ...]:

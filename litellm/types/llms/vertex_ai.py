@@ -92,6 +92,8 @@ class PartType(GeminiFileInspectionMetadata, total=False):
     speechMetadata: ReadOnly[SpeechMetadataType]
     inline_data: BlobType
     file_data: FileDataType
+    functionCall: FunctionCall
+    functionResponse: FunctionResponse
     function_call: FunctionCall
     function_response: FunctionResponse
     thought: bool

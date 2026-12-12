@@ -553,11 +553,11 @@ _GEMINI_TOOL_REPLY_PARTS: Final = (
 )
 _GEMINI_TOOL_REPLAYED_TURN: Final = _model_turn(
     _thought("I should count."),
-    {"function_call": {"name": "count_fruit", "args": {"kind": "apple"}}, "thoughtSignature": _GEMINI_SIGNATURE},
+    {"functionCall": {"name": "count_fruit", "args": {"kind": "apple"}}, "thoughtSignature": _GEMINI_SIGNATURE},
 )
 _FUNCTION_RESPONSE_TURN: Final = {
     "role": "user",
-    "parts": [{"function_response": {"name": "count_fruit", "response": {"content": "12"}}}],
+    "parts": [{"functionResponse": {"name": "count_fruit", "response": {"content": "12"}}}],
 }
 _DECLARATIONS: Final = {"tools": [{"function_declarations": [_FUNCTION]}]}
 
@@ -684,7 +684,7 @@ _PLACEHOLDER_SIGNATURE: Final = base64.b64encode(b"skip_thought_signature_valida
 _ISSUED_ID: Final = re.compile(r'"id":\s*"([^"]+)"')
 _PLACEHOLDER_TOOL_TURN: Final = _model_turn(
     _thought("I should count."),
-    {"function_call": {"name": "count_fruit", "args": {"kind": "apple"}}, "thoughtSignature": _PLACEHOLDER_SIGNATURE},
+    {"functionCall": {"name": "count_fruit", "args": {"kind": "apple"}}, "thoughtSignature": _PLACEHOLDER_SIGNATURE},
 )
 # Wording AI Studio answers with when a Vertex-minted signature is replayed to it, captured live on 2026-10-27
 _FOREIGN_SIGNATURE_REJECTED: Final = Reply(
@@ -994,7 +994,7 @@ def test_chat_claude_thinking_beside_a_tool_call_replays_the_thought_and_the_cal
             **_expected_body(
                 "chat",
                 _user("Count the apples."),
-                _model_turn(_thought(), {"function_call": {"name": "count_fruit", "args": {"kind": "apple"}}}),
+                _model_turn(_thought(), {"functionCall": {"name": "count_fruit", "args": {"kind": "apple"}}}),
                 _FUNCTION_RESPONSE_TURN,
             ),
             **_DECLARATIONS,

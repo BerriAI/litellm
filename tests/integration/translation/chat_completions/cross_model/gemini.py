@@ -280,7 +280,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
             "role": "model",
             "parts": [
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "search_code",
                         "args": {"query": "retries_remaining"},
                         "id": "call_4323393",
@@ -288,7 +288,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
                     "thoughtSignature": GEMINI_SKIP_VALIDATION_SIGNATURE,
                 },
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "run_tests",
                         "args": {"path": "tests/test_retry.py"},
                         "id": "call_4323394",
@@ -300,7 +300,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "search_code",
                         "response": {
                             "matches": [
@@ -315,7 +315,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
                     }
                 },
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "run_tests",
                         "response": {
                             "exit_code": 1,
@@ -349,7 +349,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
             "parts": [
                 {"text": GEMINI_3_1_PRO_PREVIEW_THOUGHT, "thought": True},
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "search_code",
                         "args": {"query": "retries_remaining"},
                         "id": "call_4206648",
@@ -357,7 +357,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
                     "thoughtSignature": GEMINI_SKIP_VALIDATION_SIGNATURE,
                 },
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "run_tests",
                         "args": {"path": "tests/test_retry.py"},
                         "id": "call_4206649",
@@ -369,7 +369,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "search_code",
                         "response": {
                             "matches": [
@@ -384,7 +384,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_PROVIDER_REQUEST: Final = {
                     }
                 },
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "run_tests",
                         "response": {
                             "exit_code": 1,
