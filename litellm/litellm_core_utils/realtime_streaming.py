@@ -106,6 +106,7 @@ class BackendClose:
     code: int
     reason: str
     ended_by_token_limit: bool = False
+    upstream_closed: bool = True
 
     @property
     def ended_cleanly(self) -> bool:
@@ -113,6 +114,8 @@ class BackendClose:
 
     @property
     def message(self) -> str:
+        if not self.upstream_closed:
+            return self.reason
         if not self.reason:
             return f"upstream websocket closed with code {self.code}"
         return f"upstream websocket closed with code {self.code}: {self.reason}"
@@ -133,7 +136,7 @@ UPSTREAM_RELAY_FAILED_CLOSE: Final = BackendClose(
     code=1011, reason="proxy failed while relaying the upstream websocket"
 )
 CLIENT_MESSAGE_RELAY_FAILED_CLOSE: Final = BackendClose(
-    code=1011, reason="proxy failed while relaying a client message"
+    code=1011, reason="proxy failed while relaying a client message", upstream_closed=False
 )
 
 
@@ -2882,6 +2885,7 @@ class RealTimeStreaming:
                 except RealtimeTranscriptionProtocolError as e:
                     await self.websocket.send_text(realtime_error_event(str(e), error_type="invalid_request_error"))
                     if self._uses_deferred_backend_setup():
+                        await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE, notify=False)
                         raise
                     continue
                 if guardrail_turn_detection_injected and sent:
@@ -2923,14 +2927,14 @@ class RealTimeStreaming:
             client_task.cancel()
             await asyncio.gather(forward_task, client_task, return_exceptions=True)
 
-    async def _close_client(self, close: BackendClose) -> None:
+    async def _close_client(self, close: BackendClose, notify: bool = True) -> None:
         if self._client_closed:
             return
         self._client_closed = True
         redacted_message: Final = redact_internal_details_from_client_message(close.message)
         redacted_reason: Final = redact_internal_details_from_client_message(close.reason)
         try:
-            if not close.ended_cleanly:
+            if notify and not close.ended_cleanly:
                 await self.websocket.send_text(realtime_error_event(redacted_message, error_type="server_error"))
             await self.websocket.close(
                 code=client_close_code(close.code),

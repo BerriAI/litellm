@@ -5454,6 +5454,45 @@ async def test_a_rejected_transcription_session_update_sends_an_error_and_ends_o
     assert (append in [call.args[0] for call in backend_ws.send.await_args_list]) is audio_reaches_backend
 
 
+def _silent_backend_ws(send_error: Exception | None = None) -> MagicMock:
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=_wait_forever)
+    backend_ws.send = AsyncMock(side_effect=send_error)
+    return backend_ws
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_deferred_setup_reaches_the_client_as_one_error_then_a_1011_close():
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps({"type": "session.update", "session": {"type": "transcription"}})]
+    )
+    session: Final = _relay_session(
+        client_ws, _silent_backend_ws(), _TranscriptionConfigRejectingSessionUpdates(defers_setup=True)
+    )
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "requires pcm16 input audio"}}
+    ]
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_forwarding_a_client_message_tells_the_client_the_proxy_failed_not_the_upstream():
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(side_effect=[json.dumps({"type": "input_audio_buffer.commit"})])
+    session: Final = _relay_session(client_ws, _silent_backend_ws(RuntimeError("relay bug")))
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "server_error", "message": "proxy failed while relaying a client message"}}
+    ]
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+
+
 @pytest.mark.asyncio
 async def test_upstream_refusal_after_a_synthetic_session_created_still_logs_a_failure():
     """LIT-6973: deferred Gemini Live setup stores a synthetic ``session.created`` before
