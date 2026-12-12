@@ -3384,14 +3384,8 @@ class DBSpendUpdateWriter:
                             or PrismaDBExceptionHandler.is_deadlock_error(e)
                             or PrismaDBExceptionHandler.is_lock_timeout_error(e)
                         )
-                        if not is_retryable:
+                        if not is_retryable or i >= n_retry_times:
                             raise
-                        if i >= n_retry_times:
-                            raise_failed_update_spend_exception(
-                                e=e,
-                                start_time=start_time,
-                                proxy_logging_obj=proxy_logging_obj,
-                            )
                         await asyncio.sleep(
                             # Sleep a random amount to avoid retrying and deadlocking again: when two transactions deadlock they are
                             # cancelled basically at the same time, so if they wait the same time they will also retry at the same time

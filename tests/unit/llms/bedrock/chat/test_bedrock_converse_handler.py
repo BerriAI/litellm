@@ -981,6 +981,38 @@ def test_fake_streamed_text_tool_call_arrives_as_the_tool_call_of_the_non_stream
     assert _tool_answer(litellm.stream_chunk_builder(chunks, messages=kwargs["messages"])) == _tool_answer(answer)
 
 
+def test_fake_stream_indexes_tool_calls_in_order_after_text() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"text": "I'll check both cities"},
+                            {"toolUse": {"toolUseId": "call_1", "name": "get_weather", "input": {"city": "Paris"}}},
+                            {"toolUse": {"toolUseId": "call_2", "name": "get_weather", "input": {"city": "Rome"}}},
+                        ],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 175, "outputTokens": 23, "totalTokens": 198},
+            },
+            request=request,
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer)))
+    chunks: Final = list(litellm.completion(client=client, stream=True, fake_stream=True, **_llama_tool_kwargs()))
+    tool_calls: Final = [
+        (tool.id, tool.index)
+        for chunk in chunks
+        for choice in chunk.choices
+        for tool in choice.delta.tool_calls or []
+    ]
+    assert tool_calls == [("call_1", 0), ("call_2", 1)]
+
+
 @pytest.mark.asyncio
 async def test_async_fake_streamed_text_tool_call_arrives_as_the_tool_call_of_the_non_streamed_answer() -> None:
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_answer_with_llama_text_tool_call))

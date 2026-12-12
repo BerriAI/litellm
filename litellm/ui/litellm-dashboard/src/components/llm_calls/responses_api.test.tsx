@@ -373,6 +373,22 @@ describe("responses_api", () => {
     expect(onUsageData).toHaveBeenCalledWith({ completionTokens: 16, promptTokens: 13, totalTokens: 29 }, "");
   });
 
+  it("rejects a failed Responses stream even after receiving text", async () => {
+    async function* failedStream() {
+      yield { type: "response.output_text.delta", delta: "Partial reply" };
+      yield {
+        type: "response.failed",
+        response: { id: "resp_failed", error: { message: "The upstream stopped responding" } },
+      };
+    }
+    mockResponsesCreate.mockResolvedValueOnce(failedStream());
+
+    await expect(makeOpenAIResponsesRequest(messages, mockUpdateTextUI, "gpt-4", "test-token")).rejects.toThrow(
+      "The upstream stopped responding",
+    );
+    expect(mockUpdateTextUI).toHaveBeenCalledWith("assistant", "Partial reply", "gpt-4");
+  });
+
   it("should omit cost when the proxy reports none", async () => {
     const onUsageData = vi.fn();
 
