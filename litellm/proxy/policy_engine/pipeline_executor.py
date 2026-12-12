@@ -431,6 +431,7 @@ class PipelineExecutor:
         streaming_chunks: list[object] | None = None,  # mutable-ok: shared buffered-stream chunks, read per step
         endpoint_translation: "BaseTranslation | None" = None,
         stream_already_sent: bool = False,
+        record_metrics: bool = True,
     ) -> PipelineExecutionResult:
         """
         Execute pipeline steps sequentially with conditional actions.
@@ -456,6 +457,8 @@ class PipelineExecutor:
             stream_already_sent: the client already received ``streaming_chunks``
                 live, so each step's rewrite is discarded right after the step and
                 every later step scans what the client received.
+            record_metrics: count each step whose guardrail ran in the
+                ``litellm_guardrail_*`` metrics. Off for a test run, which is not traffic.
 
         Returns:
             PipelineExecutionResult with terminal action and step results
@@ -490,6 +493,9 @@ class PipelineExecutor:
             )
 
             duration = time.perf_counter() - start_time
+
+            if record_metrics:
+                _record_step_metrics(step.guardrail, outcome, original_exception, duration, mode)
 
             action = _pipeline_action_for_step(step, outcome, original_exception)
 
@@ -860,6 +866,42 @@ def _carry_working_guardrail_information(
     if recorded is existing:
         return
     _append_guardrail_information(request_data=request_data, entries=[e for e in recorded if e not in existing])
+
+
+def _step_metric_status(outcome: str, original_exception: Exception | None) -> tuple[str, str | None] | None:
+    """The ``status`` and ``error_type`` metric labels for a step, or None when the step never
+    reached its guardrail: skipped, not configured, or an unsupported mode."""
+    if outcome == "pass":
+        return ("success", None)
+    if original_exception is None:
+        return None
+    if outcome == "fail":
+        return ("intervened", None)
+    return ("error", type(original_exception).__name__)
+
+
+def _record_step_metrics(
+    guardrail_name: str,
+    outcome: str,
+    original_exception: Exception | None,
+    latency_seconds: float,
+    hook_type: str,
+) -> None:
+    """Count a step whose guardrail ran in the ``litellm_guardrail_*`` metrics a directly
+    attached guardrail reports to."""
+    from litellm.proxy.utils import ProxyLogging
+
+    labels: Final = _step_metric_status(outcome, original_exception)
+    if labels is None:
+        return
+    status, error_type = labels
+    ProxyLogging.emit_guardrail_metrics(
+        guardrail_name=guardrail_name,
+        latency_seconds=latency_seconds,
+        status=status,
+        error_type=error_type,
+        hook_type=hook_type,
+    )
 
 
 def _pipeline_action_for_step(step: PipelineStep, outcome: str, original_exception: Exception | None) -> str:

@@ -719,7 +719,14 @@ def _bounded_requested_model_label(requested_model: object, router_originated: b
 
 
 _PAYLOADLESS_SUCCESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
-    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction", "avideo_content")
+    (
+        "_arealtime",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+        "avideo_content",
+        "adelete_responses",
+    )
 )
 _INTERACTION_CREATE_CALL_TYPES: Final[frozenset[str]] = frozenset(("acreate_interaction", "acreate"))
 

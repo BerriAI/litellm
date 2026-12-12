@@ -9369,3 +9369,61 @@ async def test_a_switched_thread_replaying_sdk_output_objects_resends_without_th
         [{"type": "summary_text", "text": "I should read the file"}]
     ]
     assert not _carries_foreign_reasoning(resent)
+
+
+def test_snapshot_original_request_before_retry_survives_uncopyable_messages() -> None:
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+    class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        role: str = "user"
+        content: str = "hi"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable_msg: Final = _UncopyableMessage()
+    uncopyable_messages: Final[list[object]] = [uncopyable_msg]
+    request_body: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-6",
+        "messages": uncopyable_messages,
+        "thinking": {"type": "enabled"},
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-6",
+        messages=uncopyable_messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-anthropic-uncopyable-messages",
+        function_id="fn-anthropic-uncopyable-messages",
+    )
+    logging_obj.model_call_details["messages"] = uncopyable_messages
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": request_body}
+
+    BaseLLMHTTPHandler._snapshot_original_request_before_retry(logging_obj, request_body)
+
+    assert logging_obj.model_call_details["messages"] is uncopyable_messages
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] is request_body
+
+    copyable_messages: Final[list[dict[str, str]]] = [{"role": "user", "content": "hi"}]
+    mixed_body: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-6",
+        "messages": copyable_messages,
+        "custom": uncopyable_msg,
+    }
+    mixed_logging_obj: Final = LiteLLMLoggingObj(
+        model="claude-sonnet-4-6",
+        messages=copyable_messages,
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-anthropic-uncopyable-body",
+        function_id="fn-anthropic-uncopyable-body",
+    )
+    mixed_logging_obj.model_call_details["messages"] = copyable_messages
+    mixed_logging_obj.model_call_details["additional_args"] = {"complete_input_dict": mixed_body}
+
+    BaseLLMHTTPHandler._snapshot_original_request_before_retry(mixed_logging_obj, mixed_body)
+    copyable_messages.append({"role": "assistant", "content": "mutated"})
+
+    assert mixed_logging_obj.model_call_details["messages"] == [{"role": "user", "content": "hi"}]
+    assert mixed_logging_obj.model_call_details["additional_args"]["complete_input_dict"] is mixed_body

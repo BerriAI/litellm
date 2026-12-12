@@ -11,6 +11,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MCPServer, TRANSPORT, handleTransport, handleAuth } from "@/components/mcp_tools/types";
 // TODO: Move Tools viewer from index file
 import { MCPToolsViewer } from ".";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import MCPServerEdit, { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
 import { MCPServerUserCredentialsPanel } from "./MCPServerUserCredentialsPanel";
 import { getSecureItem } from "@/utils/secureStorage";
@@ -65,14 +67,19 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const canEdit = isProxyAdmin && !isViewOnly && !mcpServer.is_config;
   const [editing, setEditing] = useState(() => isEditing || isReturningFromEditOAuth(canEdit, mcpServer.server_id));
   const [showFullUrl, setShowFullUrl] = useState(false);
   const networkAccess = getMCPNetworkAccess(mcpServer, t);
   const [copiedStates, setCopiedStates] = useState<Record<string, boolean>>({});
-  const canViewUserCredentials = userRole !== null && isProxyAdminTierRole(userRole);
-  const [serverTab, setServerTab] = useMcpServerTab({ isProxyAdmin, canViewUserCredentials });
+  const canViewUserCredentials = !controlPlane && userRole !== null && isProxyAdminTierRole(userRole);
+  const [serverTab, setServerTab] = useMcpServerTab({
+    isProxyAdmin,
+    canViewUserCredentials,
+    canViewTools: !controlPlane,
+  });
   const editFormShowsStdioBanner = serverTab === "settings" && editing && canEdit;
   const showStdioBanner = mcpServer.transport === TRANSPORT.STDIO && !stdioEnabled && !editFormShowsStdioBanner;
   const canRevokeUserCredentials = userRole !== null && isProxyAdminRole(userRole) && !isViewOnly;
@@ -153,9 +160,11 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
           <TabsTrigger value="overview" className="flex-none rounded-none px-4 py-2">
             {t("mcpServers.serverView.tabs.overview")}
           </TabsTrigger>
-          <TabsTrigger value="tools" className="flex-none rounded-none px-4 py-2">
-            {t("mcpServers.serverView.tabs.tools")}
-          </TabsTrigger>
+          <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+            <TabsTrigger value="tools" className="flex-none rounded-none px-4 py-2" disabled={Boolean(controlPlane)}>
+              {t("mcpServers.serverView.tabs.tools")}
+            </TabsTrigger>
+          </ControlPlaneActionTooltip>
           {isProxyAdmin && (
             <TabsTrigger value="settings" className="flex-none rounded-none px-4 py-2">
               {t("mcpServers.serverView.tabs.settings")}
@@ -226,21 +235,23 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
         </TabsContent>
 
         {/* Tool Panel */}
-        <TabsContent value="tools" keepMounted>
-          <MCPToolsViewer
-            serverId={mcpServer.server_id}
-            accessToken={accessToken}
-            auth_type={mcpServer.auth_type}
-            oauth2_flow={mcpServer.oauth2_flow}
-            delegate_auth_to_upstream={mcpServer.delegate_auth_to_upstream}
-            dcr_bridge={mcpServer.dcr_bridge}
-            tokenUrl={mcpServer.token_url}
-            userRole={userRole}
-            userID={userID}
-            serverAlias={mcpServer.alias}
-            extraHeaders={mcpServer.extra_headers}
-          />
-        </TabsContent>
+        {!controlPlane && (
+          <TabsContent value="tools" keepMounted>
+            <MCPToolsViewer
+              serverId={mcpServer.server_id}
+              accessToken={accessToken}
+              auth_type={mcpServer.auth_type}
+              oauth2_flow={mcpServer.oauth2_flow}
+              delegate_auth_to_upstream={mcpServer.delegate_auth_to_upstream}
+              dcr_bridge={mcpServer.dcr_bridge}
+              tokenUrl={mcpServer.token_url}
+              userRole={userRole}
+              userID={userID}
+              serverAlias={mcpServer.alias}
+              extraHeaders={mcpServer.extra_headers}
+            />
+          </TabsContent>
+        )}
 
         {/* Settings Panel */}
         <TabsContent value="settings" keepMounted>

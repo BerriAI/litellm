@@ -3395,6 +3395,28 @@ def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    ("billed_units", "billed_queries"),
+    [
+        pytest.param({"search_units": 0}, 0, id="reported-zero"),
+        pytest.param({"search_units": 4}, 4, id="reported-four"),
+        pytest.param({"search_units": None}, 1, id="null-count"),
+        pytest.param({}, 1, id="omitted-count"),
+    ],
+)
+def test_rerank_caller_set_output_price_bills_a_reported_zero_search_units_as_no_queries(
+    billed_units: dict[str, int | None], billed_queries: int, _priced_test_reranker: None
+) -> None:
+    output_price: Final = 0.01
+
+    cost: Final = _rerank_cost(
+        RerankResponse(id="rerank-zero-units", results=[], meta={"billed_units": billed_units}),
+        custom_cost_per_token={"input_cost_per_token": 0.0, "output_cost_per_token": output_price},
+    )
+
+    assert cost == pytest.approx(billed_queries * output_price), f"billed_units={billed_units}"
+
+
 @pytest.mark.parametrize("usage", [None, {"search_units": _SEARCH_UNITS}, {"cost": "n/a"}])
 def test_unmapped_rerank_cost_without_a_usable_reported_cost_stays_zero(
     usage: Mapping[str, object] | None, _priced_test_reranker: None

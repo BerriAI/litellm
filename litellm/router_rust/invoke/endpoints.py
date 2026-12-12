@@ -1251,7 +1251,15 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment has guardrails the request did not run", model=requested, llm_provider=""
         )
-    _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
+    _start_generic_silent_experiments(
+        core,
+        plan,
+        data,
+        {**kwargs, "store": False}
+        if _opts_out_of_storage(plan.endpoint, data, core.shaping.default_litellm_params, kwargs)
+        else kwargs,
+        mirror_state,
+    )
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
     )
@@ -1575,6 +1583,20 @@ def _nested_json_values(
     )
 
 
+_TOOL_SCHEMA_KEYS: Final = frozenset(("input_schema", "parameters"))
+
+
+def _without_tool_schema(tool: JsonValue) -> JsonValue:
+    if not isinstance(tool, Mapping):
+        return tool
+    return {key: value for key, value in tool.items() if key not in _TOOL_SCHEMA_KEYS}
+
+
+def _without_tool_schemas(extra_body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    tools: Final = extra_body.get("tools")
+    return {**extra_body, "tools": list(map(_without_tool_schema, tools))} if isinstance(tools, list) else extra_body
+
+
 def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
     levels: Final = takewhile(bool, accumulate(count(), _nested_json_values, initial=(value,)))
     mappings: Final = (node for node in chain.from_iterable(levels) if isinstance(node, Mapping))
@@ -1608,6 +1630,14 @@ def _generic_shadow_extras(
             else {}
         ),
     }
+
+
+def _opts_out_of_storage(
+    endpoint: str, deployment: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
+) -> bool:
+    configured: Final = {key: value for key, value in defaults.items() if value is not None}
+    sent: Final = {**_deployment_call_params(endpoint, deployment, kwargs), **configured, **kwargs}
+    return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
 def _generic_silent_snapshot(
@@ -1724,7 +1754,7 @@ def _start_generic_silent_experiments(
         extra_body: Final = _GENERIC_MIRROR_EXTRA_BODY.validate_python(kwargs.get("extra_body"))
     except ValidationError:
         return
-    if extra_body and (_has_shadow_body_override(extra_body) or _has_mcp_config(extra_body)):
+    if extra_body and (_has_shadow_body_override(_without_tool_schemas(extra_body)) or _has_mcp_config(extra_body)):
         return
     try:
         loop: Final = asyncio.get_running_loop()
