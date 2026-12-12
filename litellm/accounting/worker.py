@@ -1,7 +1,7 @@
+import asyncio
 import os
 import time
 from datetime import timedelta
-from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -14,7 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
-from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS, SPEND_ROLLUP_LOCK_TIMEOUT_MS
+from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
@@ -41,7 +41,8 @@ class _AccountingAlerts(Protocol):
 
 
 _JOB: Final = "accounting_delivery"
-_NO_WAIT_LOCK_TIMEOUT_MS: Final = min(100, SPEND_ROLLUP_LOCK_TIMEOUT_MS)
+_RETRY_RESERVE_SECONDS: Final = 5.0
+_HARD_STOP_MARGIN_SECONDS: Final = 5.0
 
 
 def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
@@ -92,7 +93,16 @@ async def flush_accounting_deliveries(
         drain_deadline=deadline,
     )
     try:
-        await _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj, repository, deadline)
+        await asyncio.wait_for(
+            _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj, repository, deadline),
+            timeout=DEFAULT_CRON_JOB_LOCK_TTL_SECONDS - _HARD_STOP_MARGIN_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        verbose_proxy_logger.error(
+            "Accounting delivery flush was cancelled %.0f seconds before its drain lock expires",
+            _HARD_STOP_MARGIN_SECONDS,
+        )
+        return
     finally:
         await repository.release_drain_lock()
     await _clean_up_and_report(writer, repository, proxy_logging_obj, started)
@@ -105,15 +115,16 @@ async def _apply_pending_deliveries(
     repository: AccountingDeliveryRepository,
     deadline: float,
 ) -> None:
-    """Starts no further batch once the deadline has passed. A batch already running is never cancelled, so what it
+    """Starts no further batch once the deadline has passed, and keeps the last seconds before it for retries, so a
+    flush that fresh deliveries fill still runs a retry batch. A batch already running is left to finish, so what it
     commits still reaches the cache refresh and the budget alerts, and one that hangs is ended by its transaction
-    timeout, which records the attempt."""
+    timeout, which records the attempt. The caller cancels whatever is still running shortly before the drain lock
+    expires."""
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
 
     async def apply(
         transaction: LedgerTransaction,
         deliveries: tuple[DeliveryProjection, ...],
-        lock_timeout_ms: int | None = None,
     ) -> AppliedDeliveries:
         try:
             return await apply_deliveries(
@@ -122,13 +133,10 @@ async def _apply_pending_deliveries(
                 prisma_client=prisma_client,
                 writer=writer,
                 proxy_logging_obj=proxy_logging_obj,
-                lock_timeout_ms=lock_timeout_ms,
             )
         except Exception as apply_error:
             apply_errors.append(apply_error)
             raise
-
-    apply_without_waiting: Final = partial(apply, lock_timeout_ms=_NO_WAIT_LOCK_TIMEOUT_MS)
 
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
@@ -140,7 +148,6 @@ async def _apply_pending_deliveries(
                 retry_only=retry_only,
                 lock_group=_locked_teams,
                 retry_batch_size=batch_size,
-                apply_without_waiting=apply_without_waiting,
             )
         finally:
             failures: Final = tuple(apply_errors)
@@ -161,7 +168,7 @@ async def _apply_pending_deliveries(
             )
         if result.parked:
             verbose_proxy_logger.error(
-                "Accounting delivery parked %d requests after isolated failures", len(result.parked)
+                "Accounting delivery parked %d requests after repeated failures", len(result.parked)
             )
             await _alert(
                 proxy_logging_obj,
@@ -170,11 +177,11 @@ async def _apply_pending_deliveries(
         return result
 
     async def drain() -> None:
-        while _filled(await run_batch(retry_only=False), batch_size) and time.monotonic() < deadline:
+        fresh_deadline: Final = deadline - _RETRY_RESERVE_SECONDS
+        while _filled(await run_batch(retry_only=False), batch_size) and time.monotonic() < fresh_deadline:
             pass
-        retry_deadline: Final = min(time.monotonic() + 5, deadline)
         for _ in range(batch_size):
-            if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
+            if not _progressed(await run_batch(retry_only=True)) or time.monotonic() >= deadline:
                 break
 
     await drain()
