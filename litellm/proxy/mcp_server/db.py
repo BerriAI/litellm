@@ -980,11 +980,14 @@ async def get_all_mcp_servers(
     return list(_readable_mcp_servers(mcp_servers))
 
 
+_RUNTIME_MCP_APPROVAL_STATUSES: Final = ("active", "approved")
+
+
 async def get_runtime_mcp_server_rows(
     prisma_client: PrismaClient,
 ) -> Sequence["prisma_db_models.LiteLLM_MCPServerTable"]:
     where: Final[prisma_db_types.LiteLLM_MCPServerTableWhereInput] = {
-        "OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]
+        "OR": [{"approval_status": None}, {"approval_status": {"in": list(_RUNTIME_MCP_APPROVAL_STATUSES)}}]
     }
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
 
@@ -2727,7 +2730,7 @@ async def set_mcp_server_disabled(
     async with _db_transaction_manager(prisma_client) as tx:
         await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
         stored: Final = await tx.litellm_mcpservertable.find_unique(where={"server_id": server_id})
-        if stored is None:
+        if stored is None or stored.approval_status not in (None, *_RUNTIME_MCP_APPROVAL_STATUSES):
             return None
         updated: Final = await tx.litellm_mcpservertable.update(
             where={"server_id": server_id},
