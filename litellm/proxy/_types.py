@@ -368,6 +368,8 @@ class LiteLLMRoutes(enum.Enum):
         "/realtime/calls",
         "/v1/realtime/calls",
         "/openai/v1/realtime/calls",
+        "/realtime/calls/{call_id}/attach",
+        "/v1/realtime/calls/{call_id}/attach",
         "/realtime/transcription_sessions",
         "/v1/realtime/transcription_sessions",
         "/openai/v1/realtime/transcription_sessions",

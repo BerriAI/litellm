@@ -162,6 +162,17 @@ def client_websocket_scope(websocket: object) -> MutableMapping[str, object] | N
     return websocket.scope if isinstance(websocket, _ReplayScopeWebSocket) else None
 
 
+@runtime_checkable
+class _UnmeteredListener(Protocol):
+    @property
+    def unmetered_reason(self) -> Exception | None: ...
+
+
+def _unmetered_reason(websocket: object) -> Exception | None:
+    reason: Final = websocket.unmetered_reason if isinstance(websocket, _UnmeteredListener) else None
+    return reason if isinstance(reason, Exception) else None
+
+
 class _ClientWebSocket(Protocol):
     async def send_text(self, data: str) -> None: ...
     async def close(self, code: int = 1000, reason: str | None = None) -> None: ...
@@ -2310,7 +2321,7 @@ class RealTimeStreaming:
 
     async def _log_session_end(self, transport_refusal: Exception | None) -> None:
         provider_refusal: Final = None if self.provider_config is None else self.provider_config.session_refusal()
-        refusal: Final = provider_refusal or transport_refusal
+        refusal: Final = provider_refusal or transport_refusal or _unmetered_reason(self.websocket)
         if refusal is None:
             await self.log_messages()
             return

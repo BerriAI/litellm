@@ -6,13 +6,19 @@ WebSocket session route, with a client that never speaks.
 """
 
 import asyncio
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+import contextlib
+import json
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias
 
 from starlette.datastructures import URL, Headers
 from starlette.websockets import WebSocketDisconnect
 
+from litellm._internal_context import with_service_target
+from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.litellm_core_utils.realtime_errors import refused_handshake_status
 
@@ -22,6 +28,15 @@ _SIDEBAND_REJOIN_DELAYS_SECONDS: Final = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 
 _RETRYABLE_REFUSALS: Final = frozenset({408, 429})
 _SIDEBAND_MAX_REJOINS: Final = 10
 _SIDEBAND_MAX_OWN_REFUSALS: Final = 3
+SIDEBAND_CLAIM_TTL_SECONDS: Final = 15
+SIDEBAND_CLAIM_RENEW_SECONDS: Final = 5.0
+SIDEBAND_CLAIM_WAIT_SECONDS: Final = 1.0
+SIDEBAND_CLAIM_JOINING_POLL_SECONDS: Final = 0.5
+SIDEBAND_CLAIM_JOINING_WAIT_SECONDS: Final = 30.0
+_SIDEBAND_CLAIM_KEY_PREFIX: Final = "realtime_call_sideband:"
+_SIDEBAND_CLAIMS_TARGET: Final = "realtime_call_claims"
+_MODEL_QUESTION_EVENT_ID: Final = "litellm_sideband_model_question"
+_UNNAMED_ERROR_GRACE_SECONDS: Final = 3.0
 
 _SIDEBAND_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
 _SIDEBAND_SUPERVISORS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
@@ -53,10 +68,13 @@ def webrtc_calls_are_metered(general_settings: Mapping[str, object]) -> bool:
 SESSION_NOT_ADMITTED_CODE: Final = "session_not_admitted"
 
 
-def _says_proxy_refused(data: str) -> bool:
-    """Whether the frame is the route's notice that the proxy turned the session away before asking the provider."""
+def _proxy_refusal(data: str) -> str | None:
+    """Why the proxy turned the session away before asking the provider, when the frame is the route's notice of it."""
     error: Final = as_str_mapping(_event(data).get("error"))
-    return error is not None and error.get("code") == SESSION_NOT_ADMITTED_CODE
+    if error is None or error.get("code") != SESSION_NOT_ADMITTED_CODE:
+        return None
+    message: Final = error.get("message")
+    return message if isinstance(message, str) else ""
 
 
 def _is_session_event(data: str) -> bool:
@@ -64,19 +82,30 @@ def _is_session_event(data: str) -> bool:
     return _event_type(data) not in (None, "error")
 
 
-class SidebandClientWebSocket:
-    """Stands in for the caller's socket on a session the proxy only listens to."""
+RawHeaders: TypeAlias = tuple[tuple[bytes, bytes], ...]
 
-    def __init__(self, path: str) -> None:
-        self.scope: Final[Mapping[str, object]] = {"type": "websocket", "path": path, "headers": ()}
-        self.headers: Final = Headers()
+
+class SidebandClientWebSocket:
+    """Stands in for the caller's socket on a session the proxy only listens to, sending it at most one
+    `question`, and only once the relay to the provider started."""
+
+    def __init__(self, path: str, headers: RawHeaders = (), question: str | None = None) -> None:
+        self.scope: Final[Mapping[str, object]] = {"type": "websocket", "path": path, "headers": headers}
+        self.headers: Final = Headers(raw=list(headers))
         self.url: Final = URL(path)
+        self._question: Final = question
+        self._asked: Final = asyncio.Event()
+        self._answered: Final = asyncio.Event()
+        self._question_refused: Final = asyncio.Event()
+        self._unnamed_error: Final = asyncio.Event()
+        self._models: Final[list[str]] = []  # mutable-ok: written once, when the call first names its model
         self._closed: Final = asyncio.Event()
         self._settled: Final = asyncio.Event()
         self._joined: Final[list[bool]] = []  # mutable-ok: written once, when the first frame or the close arrives
         self._ended: Final = asyncio.Event()
         self._gone: Final = asyncio.Event()
-        self._refused_by_proxy: Final = asyncio.Event()
+        self._proxy_refusals: Final[list[str]] = []  # mutable-ok: written when the proxy turns the session away
+        self._unmetered_reasons: Final[list[Exception]] = []  # mutable-ok: written once, when the sideband leaves
         self._billed: Final[list[float]] = []  # mutable-ok: written once, when the session reports what it billed
 
     @property
@@ -87,7 +116,20 @@ class SidebandClientWebSocket:
     @property
     def refused_by_proxy(self) -> bool:
         """Whether the proxy turned this session away itself, as it does for a key at its rate limit or over budget."""
-        return self._refused_by_proxy.is_set()
+        return bool(self._proxy_refusals)
+
+    @property
+    def proxy_refusal(self) -> str | None:
+        """Why the proxy turned this session away, as it told the session."""
+        return self._proxy_refusals[0] if self._proxy_refusals and self._proxy_refusals[0] else None
+
+    @property
+    def unmetered_reason(self) -> Exception | None:
+        """Why the sideband left the call without metering it, so its session logs a refusal instead of a call."""
+        return self._unmetered_reasons[0] if self._unmetered_reasons else None
+
+    def leave_unmetered(self, reason: Exception) -> None:
+        self._unmetered_reasons.append(reason)
 
     @property
     def refused(self) -> bool:
@@ -107,6 +149,30 @@ class SidebandClientWebSocket:
         """Whether the provider said the session is over, so there is nothing left to rejoin."""
         return self._ended.is_set()
 
+    @property
+    def call_model(self) -> str | None:
+        """The model the call said it runs, in the first `session.updated` it sent this session."""
+        return self._models[0] if self._models else None
+
+    @property
+    def question_refused(self) -> bool:
+        """Whether the call answered the question with an error, as a call of another session type does."""
+        return self._question_refused.is_set()
+
+    async def model_answered(self, refusal_grace: float) -> None:
+        """Wait until the call named its model or refused the question, taking an error that names no event as its
+        refusal once the call names no model within `refusal_grace` of it, as a transcription call's refusal does."""
+        answered: Final = asyncio.create_task(self._answered.wait())
+        unnamed_error: Final = asyncio.create_task(self._unnamed_error.wait())
+        try:
+            _ = await asyncio.wait({answered, unnamed_error}, return_when=asyncio.FIRST_COMPLETED)
+            _ = await asyncio.wait({answered}, timeout=refusal_grace)
+            if not self._answered.is_set():
+                self._question_refused.set()
+        finally:
+            _ = answered.cancel()
+            _ = unnamed_error.cancel()
+
     def settle(self, joined: bool) -> None:
         if not self._settled.is_set():
             self._joined.append(joined)
@@ -123,6 +189,9 @@ class SidebandClientWebSocket:
     async def receive_text(self) -> str:
         # The relay reads its client only once the provider accepted the connection.
         self.settle(not self._closed.is_set())
+        if self._question is not None and not self._asked.is_set() and not self._closed.is_set():
+            self._asked.set()
+            return self._question
         await self._closed.wait()
         raise WebSocketDisconnect(code=1000)
 
@@ -131,9 +200,28 @@ class SidebandClientWebSocket:
             self._ended.set()
         if _says_call_is_gone(data):
             self._gone.set()
-        if _says_proxy_refused(data):
-            self._refused_by_proxy.set()
+        refusal: Final = _proxy_refusal(data)
+        if refusal is not None:
+            self._proxy_refusals.append(refusal)
         self.settle(_is_session_event(data))
+        self._note_answer(data)
+
+    def _note_answer(self, data: str) -> None:
+        if self._question is None or self._answered.is_set():
+            return
+        match _event(data):
+            case {"type": "session.updated", "session": {"model": str() as model}}:
+                self._models.append(model)
+                self._answered.set()
+            case {"type": "error", "error": {"event_id": str() as event_id}} if event_id == _MODEL_QUESTION_EVENT_ID:
+                self._question_refused.set()
+                self._answered.set()
+            case {"type": "error", "error": {"event_id": str()}}:
+                pass
+            case {"type": "error"} if self._asked.is_set():
+                self._unnamed_error.set()
+            case _:
+                pass
 
     async def close(self, code: int = 1000, reason: str | None = None) -> None:
         self._closed.set()
@@ -141,6 +229,309 @@ class SidebandClientWebSocket:
 
 
 SidebandSession: TypeAlias = Callable[[SidebandClientWebSocket, float], Coroutine[object, object, None]]
+SidebandHold: TypeAlias = Callable[
+    [Coroutine[object, object, None], Callable[[], None]], Coroutine[object, object, None]
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandJoined:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandAlreadyAttached:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandClaimsUnreachable:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandCallGone:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandRefusedByProxy:
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandNotJoined:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandRunsOtherModel:
+    """The call runs `model` instead of the one it was joined to meter, or never said which one when None."""
+
+    model: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandRunsOtherKind:
+    """The call refused the question its sideband asked, since it runs another session type than the one the
+    sideband was joined to meter."""
+
+
+SidebandJoin: TypeAlias = (
+    SidebandJoined
+    | SidebandCallGone
+    | SidebandRefusedByProxy
+    | SidebandNotJoined
+    | SidebandRunsOtherModel
+    | SidebandRunsOtherKind
+)
+
+
+def _no_other_name(_model: str) -> bool:
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectedCallModel:
+    """The model a call has to run for its sideband to meter it, which `also_named` says another name is."""
+
+    name: str
+    is_translation: bool
+    also_named: Callable[[str], bool] = _no_other_name
+
+    def runs(self, model: str | None) -> bool:
+        return model is not None and (model == self.name or self.also_named(model))
+
+    @property
+    def question(self) -> str:
+        """A `session.update` that changes nothing, which the call answers with a `session.updated` naming its
+        model. A translation session refuses a session type, and the error it answers with carries the
+        question's `event_id`, which tells it from the errors of the call's own events."""
+        session: Final[Mapping[str, str]] = {} if self.is_translation else {"type": "realtime"}
+        return json.dumps({"type": "session.update", "event_id": _MODEL_QUESTION_EVENT_ID, "session": session})
+
+
+CallSidebandStart: TypeAlias = SidebandJoin | SidebandAlreadyAttached | SidebandClaimsUnreachable
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandClaimHolder:
+    claimant: str
+    joined: bool
+
+
+class SidebandClaimStore(Protocol):
+    """`hold` takes the claim for `claimant` unless another holds it, keeps it `ttl_seconds` more when
+    `claimant` holds it, marks it joined once `joined`, and says who holds it and whether that one joined the
+    call. `release` drops the claim when `claimant` still holds it."""
+
+    async def hold(self, key: str, claimant: str, ttl_seconds: int, joined: bool) -> SidebandClaimHolder: ...
+
+    async def release(self, key: str, claimant: str) -> object: ...
+
+
+_HOLD_CLAIM: Final = """
+local holder = redis.call('hget', KEYS[1], 'claimant')
+if holder and holder ~= ARGV[1] then
+  return {holder, redis.call('hget', KEYS[1], 'joined') or '0'}
+end
+redis.call('hset', KEYS[1], 'claimant', ARGV[1])
+if ARGV[3] == '1' then
+  redis.call('hset', KEYS[1], 'joined', '1')
+end
+redis.call('expire', KEYS[1], ARGV[2])
+return {ARGV[1], redis.call('hget', KEYS[1], 'joined') or '0'}
+"""
+_RELEASE_CLAIM: Final = """
+if redis.call('hget', KEYS[1], 'claimant') == ARGV[1] then
+  return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+RedisScript: TypeAlias = Callable[[Sequence[str], Sequence[str | int]], Awaitable[object]]
+
+
+class RedisScripts(Protocol):
+    def async_register_script(self, script: str) -> RedisScript: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RedisSidebandClaimStore:
+    """Holds and releases a claim in one Redis step each, so a claim that lapsed and went to another sideband
+    between a read and a write is never overwritten or dropped."""
+
+    redis: RedisScripts
+
+    async def hold(self, key: str, claimant: str, ttl_seconds: int, joined: bool) -> SidebandClaimHolder:
+        answer: Final = await self.redis.async_register_script(_HOLD_CLAIM)(
+            (key,), (claimant, ttl_seconds, int(joined))
+        )
+        match answer:
+            case [bytes() | str() as holder, bytes() | str() as holder_joined]:
+                return SidebandClaimHolder(claimant=_decoded(holder), joined=_decoded(holder_joined) == "1")
+            case _:
+                raise ValueError(f"The claim script answered {answer!r}")
+
+    async def release(self, key: str, claimant: str) -> object:
+        return await self.redis.async_register_script(_RELEASE_CLAIM)((key,), (claimant,))
+
+
+def _decoded(value: bytes | str) -> str:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+@dataclass(frozen=True, slots=True)
+class SidebandClaim:
+    key: str
+    claimant: str
+
+
+@dataclass(frozen=True, slots=True)
+class _HolderJoining:
+    pass
+
+
+class SidebandClaims:
+    """Lets one sideband meter a call across the proxy's workers.
+
+    A claim is taken in the shared store when there is one, and in this worker when there is none. While the
+    shared store is unreachable a claim is refused, or taken in this worker when `fall_back_here` asks for that.
+    The shared claim lapses after `SIDEBAND_CLAIM_TTL_SECONDS` unless its sideband renews it, so a worker that
+    stops mid-call frees the call for a new attach. A renewal takes back a claim the store lost, and stops its
+    sideband once another sideband holds the claim, so a call that lost its claim is metered once again. A store
+    that takes longer than `claim_wait` seconds to answer counts as unreachable. A claim held by a sideband that
+    is still joining its call is waited on for up to `SIDEBAND_CLAIM_JOINING_WAIT_SECONDS` and taken once that
+    sideband gives up, so an attach is refused only for a call another sideband meters.
+    """
+
+    def __init__(
+        self,
+        shared_store: Callable[[], SidebandClaimStore | None],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        claim_wait: float = SIDEBAND_CLAIM_WAIT_SECONDS,
+    ) -> None:
+        self._shared_store: Final = shared_store
+        self._sleep: Final = sleep
+        self._claim_wait: Final = claim_wait
+        self._here: Final[dict[str, SidebandClaimHolder]] = {}  # mutable-ok: this worker's claims until released
+
+    async def claim(
+        self, call_id: str, *, fall_back_here: bool
+    ) -> SidebandClaim | SidebandAlreadyAttached | SidebandClaimsUnreachable:
+        claim: Final = SidebandClaim(key=f"{_SIDEBAND_CLAIM_KEY_PREFIX}{call_id}", claimant=uuid.uuid4().hex)
+        return await self._claimed(
+            claim,
+            fall_back_here=fall_back_here,
+            polls_left=int(SIDEBAND_CLAIM_JOINING_WAIT_SECONDS / SIDEBAND_CLAIM_JOINING_POLL_SECONDS),
+        )
+
+    async def _claimed(
+        self, claim: SidebandClaim, *, fall_back_here: bool, polls_left: int
+    ) -> SidebandClaim | SidebandAlreadyAttached | SidebandClaimsUnreachable:
+        taken: Final = await self._taken(claim, fall_back_here=fall_back_here)
+        if not isinstance(taken, _HolderJoining):
+            return taken
+        if polls_left <= 0:
+            return SidebandAlreadyAttached()
+        await self._sleep(SIDEBAND_CLAIM_JOINING_POLL_SECONDS)
+        return await self._claimed(claim, fall_back_here=fall_back_here, polls_left=polls_left - 1)
+
+    async def _taken(
+        self, claim: SidebandClaim, *, fall_back_here: bool
+    ) -> SidebandClaim | SidebandAlreadyAttached | SidebandClaimsUnreachable | _HolderJoining:
+        here: Final = self._here.get(claim.key)
+        if here is not None:
+            return SidebandAlreadyAttached() if here.joined else _HolderJoining()
+        self._here[claim.key] = SidebandClaimHolder(claimant=claim.claimant, joined=False)
+        try:
+            holder: Final = await self._held_by(claim, joined=False)
+        except asyncio.CancelledError:
+            await self.release(claim)
+            raise
+        if holder is None and fall_back_here:
+            return claim
+        if holder is not None and holder.claimant == claim.claimant:
+            return claim
+        self._forget_here(claim)
+        if holder is None:
+            return SidebandClaimsUnreachable()
+        return SidebandAlreadyAttached() if holder.joined else _HolderJoining()
+
+    async def held_while(
+        self, claim: SidebandClaim, running: Coroutine[object, object, None], stop: Callable[[], None]
+    ) -> None:
+        """Renew the claim while `running` runs, `stop` it once another sideband holds the claim, and release
+        the claim once it ends."""
+        if claim.key in self._here:
+            self._here[claim.key] = SidebandClaimHolder(claimant=claim.claimant, joined=True)
+        try:
+            async with self.renewed(claim, stop, joined=True):
+                await running
+        finally:
+            await self.release(claim)
+
+    @contextlib.asynccontextmanager
+    async def renewed(
+        self, claim: SidebandClaim, stop: Callable[[], None], *, joined: bool
+    ) -> AsyncGenerator[None, None]:
+        """Renew the claim until the block ends, and call `stop` once another sideband holds the claim. A claim
+        renewed as `joined` is marked joined at once, so an attach waiting on it learns the call is metered."""
+        renewal: Final = asyncio.create_task(self._renewed(claim, stop, joined))
+        try:
+            yield
+        finally:
+            _ = renewal.cancel()
+            _ = await asyncio.wait({renewal})
+
+    @with_service_target(_SIDEBAND_CLAIMS_TARGET)
+    async def release(self, claim: SidebandClaim) -> None:
+        self._forget_here(claim)
+        store: Final = self._shared_store()
+        if store is None:
+            return
+        try:
+            _ = await asyncio.wait_for(store.release(claim.key, claim.claimant), self._claim_wait)
+        except Exception as e:  # noqa: BLE001  # a claim left behind lapses once nobody renews it
+            verbose_proxy_logger.warning("Realtime sideband: releasing a shared call claim failed: %s", e)
+
+    def _forget_here(self, claim: SidebandClaim) -> None:
+        here: Final = self._here.get(claim.key)
+        if here is not None and here.claimant == claim.claimant:
+            del self._here[claim.key]
+
+    @with_service_target(_SIDEBAND_CLAIMS_TARGET)
+    async def _held_by(self, claim: SidebandClaim, joined: bool) -> SidebandClaimHolder | None:
+        """Who holds the claim in the shared store once this sideband took or kept it, or None when the store
+        could not say."""
+        store: Final = self._shared_store()
+        if store is None:
+            return SidebandClaimHolder(claimant=claim.claimant, joined=joined)
+        try:
+            return await asyncio.wait_for(
+                store.hold(claim.key, claim.claimant, SIDEBAND_CLAIM_TTL_SECONDS, joined), self._claim_wait
+            )
+        except Exception as e:  # noqa: BLE001  # an unreachable store is an answer the caller decides on
+            verbose_proxy_logger.warning("Realtime sideband: the shared call claim store is unreachable: %s", e)
+            return None
+
+    async def _renewed(self, claim: SidebandClaim, stop: Callable[[], None], joined: bool) -> None:
+        if joined and not await self._renew(claim, joined):
+            return self._lost(claim, stop)
+        while True:
+            await self._sleep(SIDEBAND_CLAIM_RENEW_SECONDS)
+            if not await self._renew(claim, joined):
+                return self._lost(claim, stop)
+
+    def _lost(self, claim: SidebandClaim, stop: Callable[[], None]) -> None:
+        verbose_proxy_logger.warning("Realtime sideband: another sideband meters %s, so this one stops", claim.key)
+        stop()
+
+    async def _renew(self, claim: SidebandClaim, joined: bool) -> bool:
+        """Whether the sideband still holds its claim after renewing it, or taking it back when the store lost it.
+        A store that could not say leaves the claim to the next renewal."""
+        holder: Final = await self._held_by(claim, joined)
+        return holder is None or holder.claimant == claim.claimant
 
 
 def realtime_call_id(location: str | None) -> str | None:
@@ -157,69 +548,95 @@ class _JoinedSession:
     task: asyncio.Task[None]
 
 
+@dataclass(frozen=True, slots=True)
+class _SidebandTarget:
+    path: str
+    headers: RawHeaders
+
+
 async def _joined_session(
-    path: str,
+    target: _SidebandTarget,
     start: SidebandSession,
     metered_seconds: float,
     timeout: float,
     wind_down: float,
+    question: str | None = None,
 ) -> _JoinedSession | SidebandClientWebSocket:
     """Run one metering session in the background and hand it back once it joined the call, or its client if not.
 
     A refused session gets `wind_down` seconds to release its budget hold and parallel slot before it is stopped.
-    One that is still on its way to the provider is stopped at once, so it cannot join and bill a call given up on.
+    One that is still on its way to the provider is stopped at once, so it cannot join and bill a call given up on,
+    and so is one whose caller stopped waiting for it.
     """
-    client: Final = SidebandClientWebSocket(path)
+    client: Final = SidebandClientWebSocket(target.path, target.headers, question)
     task: Final = asyncio.create_task(start(client, metered_seconds))
     _SIDEBAND_TASKS.add(task)
     task.add_done_callback(_SIDEBAND_TASKS.discard)
     task.add_done_callback(lambda _finished: client.settle(False))
-    if await client.joined(timeout):
-        return _JoinedSession(client=client, task=task)
-    refused: Final = client.refused
-    await client.close()
-    finished, _ = await asyncio.wait({task}, timeout=wind_down if refused else 0)
+    try:
+        if await client.joined(timeout):
+            return _JoinedSession(client=client, task=task)
+        refused: Final = client.refused
+        await client.close()
+        finished, _ = await asyncio.wait({task}, timeout=wind_down if refused else 0)
+    except asyncio.CancelledError:
+        await _stopped(task, wind_down)
+        raise
     if not finished:
         _ = task.cancel()
     return client
 
 
 async def _rejoined(
-    path: str,
+    target: _SidebandTarget,
     start: SidebandSession,
     metered_seconds: float,
     delays: Sequence[float],
+    stopped: asyncio.Event,
     own_refusals_left: int = _SIDEBAND_MAX_OWN_REFUSALS,
 ) -> _JoinedSession | None:
-    """Try to rejoin the call after each delay, until one try joins, the provider says the call is gone, or none are left.
+    """Try to rejoin the call after each delay, until one try joins, the provider says the call is gone, the
+    sideband is `stopped`, or none are left.
 
     A try the proxy refuses itself never asks the provider whether the call is still running, and a call that
     ended looks the same as one that dropped. So only `own_refusals_left` such tries are made.
     """
-    if not delays or own_refusals_left <= 0:
+    if not delays or own_refusals_left <= 0 or await _stopped_within(delays[0], stopped):
         return None
-    await asyncio.sleep(delays[0])
     attempt: Final = await _joined_session(
-        path, start, metered_seconds, SIDEBAND_ATTACH_TIMEOUT_SECONDS, _SIDEBAND_WIND_DOWN_SECONDS
+        target, start, metered_seconds, SIDEBAND_ATTACH_TIMEOUT_SECONDS, _SIDEBAND_WIND_DOWN_SECONDS
     )
     if isinstance(attempt, _JoinedSession):
         return attempt
     if attempt.call_gone:
         return None
     return await _rejoined(
-        path, start, metered_seconds, delays[1:], own_refusals_left - (1 if attempt.refused_by_proxy else 0)
+        target,
+        start,
+        metered_seconds,
+        delays[1:],
+        stopped,
+        own_refusals_left - (1 if attempt.refused_by_proxy else 0),
     )
 
 
+async def _stopped_within(seconds: float, stopped: asyncio.Event) -> bool:
+    with contextlib.suppress(asyncio.TimeoutError):
+        _ = await asyncio.wait_for(stopped.wait(), seconds)
+    return stopped.is_set()
+
+
 async def _stay_joined(
-    path: str,
+    target: _SidebandTarget,
     start: SidebandSession,
     joined: _JoinedSession,
     metered_seconds: float,
     rejoins_left: int,
     rejoin_delays: Sequence[float],
+    stopped: asyncio.Event,
 ) -> None:
-    """Rejoin the call each time its metering session drops, until the provider says the call is over.
+    """Rejoin the call each time its metering session drops, until the provider says the call is over or the
+    sideband is `stopped`.
 
     The call runs between the caller and the provider, so a dropped sideband does not end it, and the proxy
     never ends it either. A provider that refuses the rejoin no longer has the call.
@@ -227,13 +644,61 @@ async def _stay_joined(
     A session is told the seconds the sessions before it billed, since a provider that bills by the second
     reports a running total for the whole call.
     """
-    _ = await asyncio.wait({joined.task})
-    if joined.client.session_ended or rejoins_left <= 0:
+    await _ended_or_left(joined, stopped)
+    if stopped.is_set() or joined.client.session_ended or rejoins_left <= 0:
         return
     now_metered_seconds: Final = metered_seconds + joined.client.billed_seconds
-    rejoined: Final = await _rejoined(path, start, now_metered_seconds, rejoin_delays)
+    rejoined: Final = await _rejoined(target, start, now_metered_seconds, rejoin_delays, stopped)
     if rejoined is not None:
-        await _stay_joined(path, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays)
+        await _stay_joined(target, start, rejoined, now_metered_seconds, rejoins_left - 1, rejoin_delays, stopped)
+
+
+async def _ended_or_left(joined: _JoinedSession, stopped: asyncio.Event) -> None:
+    """Wait for the session to end, leaving the call once `stopped` is set, so the session logs what it metered."""
+    stopping: Final = asyncio.create_task(stopped.wait())
+    _ = await asyncio.wait({joined.task, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    _ = stopping.cancel()
+    if stopped.is_set():
+        await joined.client.close()
+
+
+def _not_joined(client: SidebandClientWebSocket) -> SidebandCallGone | SidebandRefusedByProxy | SidebandNotJoined:
+    if client.call_gone:
+        return SidebandCallGone()
+    if client.refused_by_proxy:
+        return SidebandRefusedByProxy(reason=client.proxy_refusal)
+    return SidebandNotJoined()
+
+
+async def _unheld(supervisor: Coroutine[object, object, None], _stop: Callable[[], None]) -> None:
+    await supervisor
+
+
+async def _call_model(joined: _JoinedSession, timeout: float, refusal_grace: float) -> str | None:
+    answered: Final = asyncio.create_task(joined.client.model_answered(refusal_grace))
+    try:
+        _ = await asyncio.wait({answered, joined.task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        _ = answered.cancel()
+    return joined.client.call_model
+
+
+async def _stopped(task: asyncio.Task[None], wind_down: float) -> None:
+    _ = task.cancel()
+    _ = await asyncio.wait({task}, timeout=wind_down)
+
+
+async def _left(joined: _JoinedSession, wind_down: float) -> None:
+    await joined.client.close()
+    finished, _ = await asyncio.wait({joined.task}, timeout=wind_down)
+    if not finished:
+        _ = joined.task.cancel()
+
+
+_UNMETERED_CALL_REASON: Final = (
+    "The proxy left this call without metering it, since the call runs another model or session type than the "
+    "deployment it was attached with"
+)
 
 
 async def join_sideband(
@@ -242,7 +707,11 @@ async def join_sideband(
     timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     wind_down: float = _SIDEBAND_WIND_DOWN_SECONDS,
     rejoin_delays: Sequence[float] = _SIDEBAND_REJOIN_DELAYS_SECONDS,
-) -> bool:
+    hold: SidebandHold = _unheld,
+    headers: RawHeaders = (),
+    expected_model: ExpectedCallModel | None = None,
+    refusal_grace: float = _UNNAMED_ERROR_GRACE_SECONDS,
+) -> SidebandJoin:
     """Meter a call from a session `start` opens on a sideband client, and say whether it joined the call.
 
     `start` also gets the seconds of the call earlier sessions billed, for a provider whose usage is a
@@ -250,13 +719,34 @@ async def join_sideband(
 
     A call whose sideband did not join would run unmetered, so its creator refuses it. Once joined, the
     sideband is reopened when it drops while the call is still running, after each of `rejoin_delays` in turn.
+    `hold` runs that supervision, so a caller can keep something, such as the call's claim, until it ends, and
+    gets a function that makes the sideband leave the call.
+
+    Each session sees `headers` as the headers of its request. With an `expected_model`, the sideband asks the
+    call which model it runs once it joined, and leaves a call that runs another one or never says. An error that
+    names no event counts as the call refusing the question once `refusal_grace` passes without its model.
     """
-    joined: Final = await _joined_session(path, start, 0.0, timeout, wind_down)
+    target: Final = _SidebandTarget(path=path, headers=headers)
+    question: Final = None if expected_model is None else expected_model.question
+    joined: Final = await _joined_session(target, start, 0.0, timeout, wind_down, question)
     if not isinstance(joined, _JoinedSession):
-        return False
+        return _not_joined(joined)
+    if expected_model is not None:
+        try:
+            model: Final = await _call_model(joined, timeout, refusal_grace)
+        except asyncio.CancelledError:
+            await _stopped(joined.task, wind_down)
+            raise
+        if not expected_model.runs(model):
+            joined.client.leave_unmetered(
+                BadRequestError(_UNMETERED_CALL_REASON, model=expected_model.name, llm_provider=None)
+            )
+            await _left(joined, wind_down)
+            return SidebandRunsOtherKind() if joined.client.question_refused else SidebandRunsOtherModel(model=model)
+    stopped: Final = asyncio.Event()
     supervisor: Final = asyncio.create_task(
-        _stay_joined(path, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays)
+        hold(_stay_joined(target, start, joined, 0.0, _SIDEBAND_MAX_REJOINS, rejoin_delays, stopped), stopped.set)
     )
     _SIDEBAND_SUPERVISORS.add(supervisor)
     supervisor.add_done_callback(_SIDEBAND_SUPERVISORS.discard)
-    return True
+    return SidebandJoined()

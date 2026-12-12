@@ -1,11 +1,14 @@
 #### Realtime WebRTC Endpoints #####
 
+import asyncio
 import json
+import re
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Coroutine, Generator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi import status as http_status
@@ -39,15 +42,34 @@ from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     openai_error_param,
     openai_error_type,
+    openai_error_type_for_status,
     relayable_raised_headers,
 )
 from litellm.proxy.realtime_endpoints.sideband import (
+    CallSidebandStart,
+    ExpectedCallModel,
+    RawHeaders,
+    RedisSidebandClaimStore,
+    SidebandAlreadyAttached,
+    SidebandCallGone,
+    SidebandClaim,
+    SidebandClaims,
+    SidebandClaimStore,
+    SidebandClaimsUnreachable,
+    SidebandClientWebSocket,
+    SidebandJoined,
+    SidebandNotJoined,
+    SidebandRefusedByProxy,
+    SidebandRunsOtherKind,
+    SidebandRunsOtherModel,
     join_sideband,
     realtime_call_id,
     webrtc_calls_are_metered,
 )
 from litellm.router_rust.invoke.endpoints import PINNED_DEPLOYMENT_KEY
 from litellm.types.realtime import (
+    RealtimeCallAttachRequest,
+    RealtimeCallAttachResponse,
     RealtimeClientSecretRequest,
     RealtimeClientSecretResponse,
     RealtimeTranscriptionSessionRequest,
@@ -56,6 +78,7 @@ from litellm.types.realtime import (
 
 if TYPE_CHECKING:
     from litellm.router import Router
+    from litellm.types.utils import ModelInfo
 
 router: Final = APIRouter()
 
@@ -63,6 +86,7 @@ _REALTIME_TOKEN_VERSION: Final = "realtime_v1"
 _DEFAULT_REALTIME_MODEL: Final = "gpt-4o-realtime-preview"
 _DEFAULT_TRANSCRIPTION_MODEL: Final = "gpt-realtime-whisper"
 _ALLOWED_SESSION_TYPES: Final = ("realtime", "transcription", "translation")
+_REALTIME_CALL_ID: Final = re.compile(r"rtc_[A-Za-z0-9_-]+")
 
 
 @contextmanager
@@ -82,6 +106,7 @@ _TRANSLATION_SECRET_BODY: Final = {
 _TRANSLATION_SDP_BODY: Final = {
     "requestBody": {"required": True, "content": {"application/sdp": {"schema": {"type": "string"}}}}
 }
+_CALL_ATTACH_BODY: Final = {"requestBody": inline_request_body(RealtimeCallAttachRequest, {"model": "gpt-realtime"})}
 
 
 @with_config(ConfigDict(strict=True, extra="allow"))
@@ -427,46 +452,208 @@ def _decode_realtime_token_payload(
     return decoded
 
 
-async def _serving_deployment_id(llm_router: "Router | None", model: str, data: object) -> str | None:
+async def _serving_deployment(llm_router: "Router | None", model: str, data: object) -> Mapping[str, object] | None:
     """Pick the deployment for a WebRTC call up front. The call lives on that deployment's account,
     so the token names it for the SDP exchange and for the sideband that meters the call."""
     request: Final = as_str_mapping(data)
     if llm_router is None or request is None:
         return None
     try:
-        deployment: Final = as_str_mapping(await llm_router.select(model, dict(request)))
+        return as_str_mapping(await llm_router.select(model, dict(request)))
     except Exception:  # noqa: BLE001  # the routed call that follows reports why no deployment serves the model
         return None
+
+
+def _deployment_id(deployment: Mapping[str, object] | None) -> str | None:
     model_info: Final = None if deployment is None else as_str_mapping(deployment.get("model_info"))
     deployment_id: Final = None if model_info is None else model_info.get("id")
     return deployment_id if isinstance(deployment_id, str) and deployment_id else None
 
 
-async def _start_realtime_billing_sideband(
-    call_id: str, model: str, caller_auth: UserAPIKeyAuth, deployment_id: str | None, is_translation: bool = False
-) -> bool:
-    """Meter a WebRTC call from the proxy's own sideband, since its audio and usage bypass the proxy.
-    False when the sideband could not join the call."""
+async def _serving_deployment_id(llm_router: "Router | None", model: str, data: object) -> str | None:
+    return _deployment_id(await _serving_deployment(llm_router, model, data))
+
+
+def _backend_model(deployment: Mapping[str, object] | None) -> str | None:
+    """The provider's name for the model the deployment runs."""
+    litellm_params: Final = None if deployment is None else as_str_mapping(deployment.get("litellm_params"))
+    model: Final = None if litellm_params is None else litellm_params.get("model")
+    if litellm_params is None or not isinstance(model, str):
+        return None
+    provider: Final = litellm_params.get("custom_llm_provider")
+    return litellm.get_llm_provider(model=model, custom_llm_provider=provider if isinstance(provider, str) else None)[0]
+
+
+_TRANSLATIONS_ENDPOINT: Final = "/v1/realtime/translations"
+_REALTIME_CALL_ENDPOINTS: Final = frozenset({"/v1/realtime", _TRANSLATIONS_ENDPOINT})
+
+
+def _deployment_model_info(llm_router: "Router | None", deployment: Mapping[str, object] | None) -> "ModelInfo | None":
+    deployment_id: Final = _deployment_id(deployment)
+    litellm_params: Final = None if deployment is None else as_str_mapping(deployment.get("litellm_params"))
+    backend_model: Final = None if litellm_params is None else litellm_params.get("model")
+    if llm_router is None or deployment_id is None or not isinstance(backend_model, str):
+        return None
+    return llm_router.registry().deployment_model_info(deployment_id, backend_model, cached=True)
+
+
+def _supported_endpoints(model_info: "ModelInfo | None") -> frozenset[str] | None:
+    """The endpoints the deployment's model info lists, or None when it lists none."""
+    endpoints: Final = None if model_info is None else model_info.get("supported_endpoints")
+    return None if endpoints is None else frozenset(endpoints)
+
+
+_DATED_SNAPSHOT: Final = re.compile(r"(?P<alias>.+)-\d{4}-\d{2}-\d{2}")
+
+
+def _alias(model: str) -> str:
+    snapshot: Final = _DATED_SNAPSHOT.fullmatch(model)
+    return model if snapshot is None else snapshot["alias"]
+
+
+def _cost_map_prices(model: str) -> Mapping[str, object] | None:
+    try:
+        model_info: Final = litellm.get_model_info(model, custom_llm_provider="openai")
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not list
+        return None
+    return {key: value for key, value in model_info.items() if "cost" in key}
+
+
+def _same_model_by_another_name(
+    backend_model: str, prices: Callable[[str], Mapping[str, object] | None] = _cost_map_prices
+) -> Callable[[str], bool]:
+    """Tells whether a name a call reports is the alias or a dated snapshot of `backend_model`, priced the same."""
+
+    def same(model: str) -> bool:
+        if model != _alias(backend_model) and _alias(model) != backend_model:
+            return False
+        backend_prices: Final = prices(backend_model)
+        return backend_prices is not None and prices(model) == backend_prices
+
+    return same
+
+
+@dataclass(frozen=True, slots=True)
+class MeteredCall:
+    """A WebRTC call the proxy meters from its sideband, on the deployment and for the caller it is billed to."""
+
+    call_id: str
+    model: str
+    caller_auth: UserAPIKeyAuth
+    deployment_id: str | None
+    is_translation: bool
+
+    @property
+    def path(self) -> str:
+        return "/v1/realtime/translations" if self.is_translation else "/v1/realtime"
+
+
+CallSidebandSession: TypeAlias = Callable[[SidebandClientWebSocket, MeteredCall], Coroutine[object, object, None]]
+
+
+@dataclass(frozen=True, slots=True)
+class RealtimeCallSidebands:
+    claims: SidebandClaims
+    session: CallSidebandSession
+
+
+async def _metering_session(client: SidebandClientWebSocket, call: MeteredCall) -> None:
     from litellm.proxy.proxy_server import (
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns realtime metering
     )
 
-    path: Final = "/v1/realtime/translations" if is_translation else "/v1/realtime"
-    return await join_sideband(
-        path,
-        lambda client, _metered_seconds: _route_realtime_websocket_session(
-            client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
-            caller_auth.model_copy(),
-            route_model=model,
-            model=None,
-            intent=None,
-            guardrails=None,
-            request_path=path,
-            is_translation=is_translation,
-            sideband_call_id=call_id,
-            pinned_deployment_id=deployment_id,
-        ),
+    await _route_realtime_websocket_session(
+        client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
+        call.caller_auth.model_copy(),
+        route_model=call.model,
+        model=None,
+        intent=None,
+        guardrails=None,
+        request_path=call.path,
+        is_translation=call.is_translation,
+        sideband_call_id=call.call_id,
+        pinned_deployment_id=call.deployment_id,
     )
+
+
+def _shared_claim_store() -> SidebandClaimStore | None:
+    from litellm.proxy.proxy_server import redis_usage_cache
+
+    return None if redis_usage_cache is None else RedisSidebandClaimStore(redis_usage_cache)
+
+
+_REALTIME_CALL_SIDEBANDS: Final = RealtimeCallSidebands(
+    claims=SidebandClaims(_shared_claim_store), session=_metering_session
+)
+
+
+def realtime_call_sidebands() -> RealtimeCallSidebands:
+    return _REALTIME_CALL_SIDEBANDS
+
+
+async def _start_realtime_billing_sideband(
+    call_id: str,
+    model: str,
+    caller_auth: UserAPIKeyAuth,
+    deployment_id: str | None,
+    is_translation: bool,
+    *,
+    fall_back_here: bool,
+    sidebands: RealtimeCallSidebands,
+    headers: RawHeaders = (),
+    backend_model: str | None = None,
+) -> CallSidebandStart:
+    """Meter a WebRTC call from the proxy's own sideband, since its audio and usage bypass the proxy.
+    One sideband meters a call, so a call another sideband already holds is left to it. While the workers'
+    shared store is unreachable, `fall_back_here` meters the call from this worker instead of refusing it.
+    A `backend_model` is the model the call has to run, and `headers` are those its metering sees. The claim
+    is renewed from the moment it is taken, so it stays held while the sideband joins."""
+    claim: Final = await sidebands.claims.claim(call_id, fall_back_here=fall_back_here)
+    if not isinstance(claim, SidebandClaim):
+        return claim
+    call: Final = MeteredCall(
+        call_id=call_id,
+        model=model,
+        caller_auth=caller_auth,
+        deployment_id=deployment_id,
+        is_translation=is_translation,
+    )
+    try:
+        async with sidebands.claims.renewed(claim, stop=lambda: None, joined=False):
+            joined: Final = await join_sideband(
+                call.path,
+                lambda client, _metered_seconds: sidebands.session(client, call),
+                hold=lambda supervisor, stop: sidebands.claims.held_while(claim, supervisor, stop),
+                headers=headers,
+                expected_model=None
+                if backend_model is None
+                else ExpectedCallModel(
+                    name=backend_model,
+                    is_translation=is_translation,
+                    also_named=_same_model_by_another_name(backend_model),
+                ),
+            )
+    except asyncio.CancelledError:
+        await sidebands.claims.release(claim)
+        raise
+    if not isinstance(joined, SidebandJoined):
+        await sidebands.claims.release(claim)
+    return joined
+
+
+def _meters_the_call(started: CallSidebandStart) -> bool:
+    match started:
+        case SidebandJoined() | SidebandAlreadyAttached():
+            return True
+        case (
+            SidebandCallGone()
+            | SidebandRefusedByProxy()
+            | SidebandNotJoined()
+            | SidebandClaimsUnreachable()
+            | SidebandRunsOtherModel()
+            | SidebandRunsOtherKind()
+        ):
+            return False
 
 
 _UNMETERED_CALL_REFUSAL: Final = json.dumps(
@@ -693,6 +880,7 @@ async def create_realtime_client_secret(
 async def proxy_realtime_calls(
     request: Request,
     fastapi_response: Response,
+    sidebands: Annotated[RealtimeCallSidebands, Depends(realtime_call_sidebands)],
 ) -> Response:
     """Exchange a WebRTC SDP offer for an answer using the ephemeral token from client_secrets"""
     from litellm.proxy.proxy_server import (
@@ -854,14 +1042,16 @@ async def proxy_realtime_calls(
     call_id: Final = realtime_call_id(location) if answered else None
     calls_are_metered: Final = webrtc_calls_are_metered(general_settings)  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
     if call_id is not None and token_caller_auth.token and calls_are_metered:
-        metered: Final = await _start_realtime_billing_sideband(
+        started: Final = await _start_realtime_billing_sideband(
             call_id=call_id,
             model=model,
             caller_auth=token_caller_auth,
             deployment_id=token_deployment_id,
             is_translation=is_translation_request,
+            fall_back_here=True,
+            sidebands=sidebands,
         )
-        if not metered:
+        if not _meters_the_call(started):
             return Response(
                 content=_UNMETERED_CALL_REFUSAL,
                 status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -873,6 +1063,162 @@ async def proxy_realtime_calls(
         media_type=_header_value(upstream_resp.headers, "content-type", "application/sdp"),
         headers=None if location is None else {"Location": location},
     )
+
+
+def _attach_refusal(status_code: int, message: str, param: str | None = None) -> ProxyException:
+    return ProxyException(
+        message=message, type=openai_error_type_for_status(status_code), param=param, code=status_code
+    )
+
+
+def _other_model_refusal(call_model: str | None, model: str) -> ProxyException:
+    if call_model is None:
+        return _attach_refusal(
+            http_status.HTTP_502_BAD_GATEWAY, "The proxy could not learn which model this call runs to meter it"
+        )
+    return _attach_refusal(
+        http_status.HTTP_400_BAD_REQUEST,
+        f"This call runs {call_model}, but the deployment of {model} runs another model, so attach it with a model "
+        f"whose deployment runs {call_model}",
+        "model",
+    )
+
+
+def _proxy_refusal_message(reason: str | None) -> str:
+    if reason is None:
+        return (
+            "The proxy turned away metering this call for the key, as it does for a key at its rate limit or over "
+            "budget"
+        )
+    return f"The proxy turned away metering this call for the key: {reason}"
+
+
+def _attached(started: CallSidebandStart, call_id: str, model: str) -> RealtimeCallAttachResponse:
+    match started:
+        case SidebandJoined():
+            return RealtimeCallAttachResponse(call_id=call_id, model=model)
+        case SidebandAlreadyAttached():
+            raise _attach_refusal(http_status.HTTP_409_CONFLICT, "The proxy already meters this call", "call_id")
+        case SidebandCallGone():
+            raise _attach_refusal(
+                http_status.HTTP_404_NOT_FOUND,
+                "OpenAI would not let the proxy join this call, as happens once the call has ended or when it "
+                "rejects the API key of the model's deployment",
+                "call_id",
+            )
+        case SidebandRefusedByProxy(reason=reason):
+            raise _attach_refusal(http_status.HTTP_429_TOO_MANY_REQUESTS, _proxy_refusal_message(reason))
+        case SidebandNotJoined():
+            raise _attach_refusal(http_status.HTTP_502_BAD_GATEWAY, "The proxy could not join this call to meter it")
+        case SidebandRunsOtherModel(model=call_model):
+            raise _other_model_refusal(call_model, model)
+        case SidebandRunsOtherKind():
+            raise _attach_refusal(
+                http_status.HTTP_400_BAD_REQUEST,
+                f"This call runs another session type than the deployment of {model}, such as a translation call "
+                "for a realtime voice model, so attach it with a model whose deployment runs the call's model. A "
+                "translation model the cost map does not list needs /v1/realtime/translations in its deployment's "
+                "model_info.supported_endpoints",
+                "model",
+            )
+        case SidebandClaimsUnreachable():
+            raise _attach_refusal(
+                http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                "The proxy could not use the Redis its workers share to make sure only one of them meters this "
+                "call, so try again shortly",
+            )
+
+
+@router.post("/v1/realtime/calls/{call_id}/attach", openapi_extra=_CALL_ATTACH_BODY, tags=["realtime"])
+@router.post("/realtime/calls/{call_id}/attach", openapi_extra=_CALL_ATTACH_BODY, tags=["realtime"])
+async def attach_realtime_call(
+    call_id: str,
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    sidebands: Annotated[RealtimeCallSidebands, Depends(realtime_call_sidebands)],
+) -> RealtimeCallAttachResponse:
+    """
+    Meter a Realtime WebRTC call that was created directly with OpenAI, on the calling key.
+    The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
+    its turns once, with the attach request's headers, such as its tags. It only listens, apart from one
+    `session.update` that changes nothing, which tells it the call's model. A call that runs another model or session
+    type than the deployment answers 400, as does a model whose deployment runs neither realtime voice nor
+    translation calls, and a call the proxy already meters answers 409. It answers 400 too while
+    `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
+    The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
+    key, since any key allowed on the model that holds it can attach the call.
+    """
+    from litellm.proxy.proxy_server import (
+        add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
+        general_settings,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy settings dict
+        llm_model_list,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy model list
+        llm_router,
+        proxy_config,
+        version,
+    )
+
+    if _REALTIME_CALL_ID.fullmatch(call_id) is None:
+        raise _attach_refusal(
+            http_status.HTTP_400_BAD_REQUEST, "call_id must be a Realtime call id such as rtc_123", "call_id"
+        )
+    if not webrtc_calls_are_metered(general_settings):  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
+        raise _attach_refusal(
+            http_status.HTTP_400_BAD_REQUEST,
+            "The proxy cannot meter this call, since meter_webrtc_calls is false in its general_settings",
+        )
+    body: Final = await read_request_body(request=request)  # pyright: ignore[reportUnknownVariableType]  # untyped request body
+    with _invalid_request_body_answers_400():
+        attach: Final = RealtimeCallAttachRequest.model_validate(body)
+    await can_key_call_resolved_model(
+        model=attach.model,
+        valid_token=user_api_key_dict,
+        llm_model_list=llm_model_list,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy model list
+        llm_router=llm_router,
+    )
+    deployment: Final = await _serving_deployment(
+        llm_router,
+        attach.model,
+        await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
+            data={"model": attach.model},
+            request=request,
+            general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
+            user_api_key_dict=user_api_key_dict,
+            version=version,
+            proxy_config=proxy_config,
+        ),
+    )
+    backend_model: Final = _backend_model(deployment)
+    if backend_model is None:
+        raise _attach_refusal(
+            http_status.HTTP_502_BAD_GATEWAY, "The proxy found no deployment of this model to join the call with"
+        )
+    model_info: Final = _deployment_model_info(llm_router, deployment)
+    endpoints: Final = _supported_endpoints(model_info)
+    if endpoints is not None and endpoints.isdisjoint(_REALTIME_CALL_ENDPOINTS):
+        raise _attach_refusal(
+            http_status.HTTP_400_BAD_REQUEST,
+            f"Attach meters realtime voice and translation calls, and the deployment of {attach.model} runs neither",
+            "model",
+        )
+    if model_info is not None and model_info.get("mode") == "audio_transcription":
+        raise _attach_refusal(
+            http_status.HTTP_400_BAD_REQUEST,
+            f"Attach meters realtime voice and translation calls, and the deployment of {attach.model} runs "
+            "transcription calls",
+            "model",
+        )
+    started: Final = await _start_realtime_billing_sideband(
+        call_id=call_id,
+        model=attach.model,
+        caller_auth=user_api_key_dict,
+        deployment_id=_deployment_id(deployment),
+        is_translation=endpoints is not None and _TRANSLATIONS_ENDPOINT in endpoints,
+        fall_back_here=False,
+        sidebands=sidebands,
+        headers=tuple(request.headers.raw),
+        backend_model=backend_model,
+    )
+    return _attached(started, call_id, attach.model)
 
 
 @router.post(

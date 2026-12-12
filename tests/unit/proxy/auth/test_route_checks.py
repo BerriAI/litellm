@@ -875,6 +875,30 @@ def test_realtime_webrtc_http_routes_classified_as_llm_api(route):
 @pytest.mark.parametrize(
     "route",
     [
+        "/v1/realtime/calls/rtc_u7_Etk11p3oMgr4YRpqFyAu0dW91akcyJTK/attach",
+        "/realtime/calls/rtc_u7_Etk11p3oMgr4YRpqFyAu0dW91akcyJTK/attach",
+    ],
+)
+def test_a_virtual_key_may_attach_a_realtime_call(route):
+    request: Final = MagicMock(spec=Request)
+    request.query_params = {}
+
+    assert (
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=None,
+            route=route,
+            request=request,
+            valid_token=UserAPIKeyAuth(api_key="hashed-virtual-key"),
+            request_data={"model": "gpt-realtime-2.1"},
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
         "/realtime/translations",
         "/v1/realtime/translations",
         "/realtime/translations/client_secrets",
