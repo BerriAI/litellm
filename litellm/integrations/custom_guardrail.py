@@ -26,7 +26,7 @@ from typing import (
 import httpx
 from pydantic import BaseModel, TypeAdapter
 
-from litellm._internal_context import with_service_target
+from litellm._internal_context import in_judge_call, with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
@@ -1705,6 +1705,8 @@ class CustomGuardrail(CustomLogger):
             return self._runs_on_event(attached_data, event_type)
 
         requested_guardrails: Final = self.get_guardrail_from_metadata(data)
+        if in_judge_call() and not self._guardrail_is_in_requested_guardrails(requested_guardrails):
+            return False
         disable_global_guardrail: Final = self.get_disable_global_guardrail(data)
         opted_out_global_guardrails: Final = self.get_opted_out_global_guardrails_from_metadata(data)
         verbose_logger.debug(

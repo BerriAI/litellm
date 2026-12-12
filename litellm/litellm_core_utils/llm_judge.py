@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import judge_call
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 if TYPE_CHECKING:
@@ -188,13 +189,16 @@ async def judge_acompletion(
     The arm is chosen by `judge_target` under the caller's own team, the same call
     start-time validation makes, so a judge a team can reach cannot be validated as a
     deployment and then dispatched as a public name the SDK has never heard of."""
-    if judge_target(router, judge_model, team_id).via == "router":
-        return await router.acompletion(  # pyright: ignore[reportOptionalMemberAccess]  # a router target implies router is not None
-            model=judge_model,
-            messages=messages,
-            num_retries=0,
-            fallbacks=[],
-            drop_params=True,
-            **params,
+    with judge_call():
+        if judge_target(router, judge_model, team_id).via == "router":
+            return await router.acompletion(  # pyright: ignore[reportOptionalMemberAccess]  # a router target implies router is not None
+                model=judge_model,
+                messages=messages,
+                num_retries=0,
+                fallbacks=[],
+                drop_params=True,
+                **params,
+            )
+        return await litellm.acompletion(
+            model=judge_model, messages=messages, num_retries=0, drop_params=True, **params
         )
-    return await litellm.acompletion(model=judge_model, messages=messages, num_retries=0, drop_params=True, **params)
