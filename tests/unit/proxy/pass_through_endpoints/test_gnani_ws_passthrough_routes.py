@@ -524,17 +524,9 @@ async def test_gnani_tts_refuses_a_session_whose_deployment_carries_an_input_gua
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("requested", "router_settings"),
-    [
-        pytest.param(ALIAS, None, id="model group"),
-        pytest.param("narrator", {"model_group_alias": {"narrator": ALIAS}}, id="key router_settings alias"),
-    ],
-)
-async def test_gnani_tts_sends_the_teams_model_config_credential_as_rest_speech_does(
-    monkeypatch: pytest.MonkeyPatch, requested: str, router_settings: Mapping[str, object] | None
-):
+def _team_with_its_own_gnani_credential(
+    monkeypatch: pytest.MonkeyPatch, router_settings: Mapping[str, object] | None = None
+) -> UserAPIKeyAuth:
     monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
     monkeypatch.setattr(
         litellm,
@@ -547,11 +539,25 @@ async def test_gnani_tts_sends_the_teams_model_config_credential_as_rest_speech_
             )
         ],
     )
-    caller: Final = UserAPIKeyAuth(
+    return UserAPIKeyAuth(
         team_id="team-voice",
         team_metadata={"model_config": {ALIAS: {"gnani": {"litellm_credentials": "team-gnani"}}}},
         router_settings=router_settings,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "router_settings"),
+    [
+        pytest.param(ALIAS, None, id="model group"),
+        pytest.param("narrator", {"model_group_alias": {"narrator": ALIAS}}, id="key router_settings alias"),
+    ],
+)
+async def test_gnani_tts_sends_the_teams_model_config_credential_as_rest_speech_does(
+    monkeypatch: pytest.MonkeyPatch, requested: str, router_settings: Mapping[str, object] | None
+):
+    caller: Final = _team_with_its_own_gnani_credential(monkeypatch, router_settings)
 
     _, relay = await _serve(f"model={requested}", _router(_gnani_deployment()), caller)
 
@@ -560,6 +566,22 @@ async def test_gnani_tts_sends_the_teams_model_config_credential_as_rest_speech_
         "wss://team.gnani.example/api/v1/tts",
         {"X-API-Key-ID": "gnani-team-key"},
     )
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_keeps_serving_other_keys_when_gnani_rejects_a_teams_own_credential(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    llm_router: Final = _router(_gnani_deployment())
+    team_call: Final = _only_call(
+        (await _serve(f"model={ALIAS}", llm_router, _team_with_its_own_gnani_credential(monkeypatch)))[1]
+    )
+    assert team_call.on_upstream_connect_failure is not None
+    logged: Final = team_call.on_upstream_connect_failure(InvalidStatus(Response(401, "Unauthorized", Headers())))
+
+    websocket, relay = await _serve(f"model={ALIAS}", llm_router)
+
+    assert (type(logged), len(relay.calls), websocket.closed) == (litellm.AuthenticationError, 1, None)
 
 
 @pytest.mark.asyncio

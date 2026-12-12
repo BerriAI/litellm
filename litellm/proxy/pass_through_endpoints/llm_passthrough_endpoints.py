@@ -67,6 +67,7 @@ from litellm.exceptions import (
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
+from litellm.litellm_core_utils.clientside_credential_handler import is_clientside_credential
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
     as_object_list,
@@ -4855,8 +4856,10 @@ async def gnani_tts_websocket_route(
         ),
         logs_upstream_frame=logs_gnani_tts_frame,
         idle_close_seconds=_GNANI_WS_IDLE_CLOSE_SECONDS,
-        on_upstream_connect_failure=partial(
-            _hold_failed_connect_against_deployment, llm_router, deployment, provider_model
+        on_upstream_connect_failure=(
+            partial(gnani_tts_connect_failure, provider_model)
+            if is_clientside_credential(request_data)
+            else partial(_hold_failed_connect_against_deployment, llm_router, deployment, provider_model)
         ),
     )
 
