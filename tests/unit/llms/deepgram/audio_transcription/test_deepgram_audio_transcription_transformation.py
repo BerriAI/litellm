@@ -147,7 +147,7 @@ def test_get_complete_url_with_multiple_params():
 
 
 def test_get_complete_url_with_language_parameter():
-    """Test that language parameter is excluded from query string (handled separately)"""
+    """Test that language parameter in optional_params is forwarded in query string"""
     handler = DeepgramAudioTranscriptionConfig()
     url = handler.get_complete_url(
         api_base=None,
@@ -159,10 +159,30 @@ def test_get_complete_url_with_language_parameter():
         },
         litellm_params={},
     )
-    expected_url = "https://api.deepgram.com/v1/listen?model=nova-2&punctuate=true"
+    expected_url = "https://api.deepgram.com/v1/listen?model=nova-2&punctuate=true&language=en"
     assert url == expected_url
-    # Language should NOT appear in URL as it's handled separately
-    assert "language=" not in url
+
+
+def test_get_complete_url_with_language_in_litellm_params():
+    """Test that language in litellm_params is forwarded and optional_params overrides it"""
+    handler = DeepgramAudioTranscriptionConfig()
+    url_from_litellm_params = handler.get_complete_url(
+        api_base=None,
+        api_key=None,
+        model="nova-3",
+        optional_params={},
+        litellm_params={"language": "multi"},
+    )
+    assert url_from_litellm_params == "https://api.deepgram.com/v1/listen?model=nova-3&language=multi"
+
+    url_overridden = handler.get_complete_url(
+        api_base=None,
+        api_key=None,
+        model="nova-3",
+        optional_params={"language": "hi"},
+        litellm_params={"language": "multi"},
+    )
+    assert url_overridden == "https://api.deepgram.com/v1/listen?model=nova-3&language=hi"
 
 
 def test_get_complete_url_with_custom_api_base():
