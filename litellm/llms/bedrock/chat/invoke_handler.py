@@ -670,6 +670,7 @@ class AWSEventStreamDecoder:
         self._content_block_index: int | None = None
         self._content_block_start = 0
         self._content_block_citations: tuple[CitationReferenceBlock, ...] = ()
+        self._last_text_span = (0, 0)
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -877,9 +878,11 @@ class AWSEventStreamDecoder:
     def _flush_content_block_annotations(self) -> tuple[ChatCompletionAnnotation, ...]:
         citations: Final = self._content_block_citations
         self._content_block_citations = ()
+        if self._streamed_content_length > self._content_block_start:
+            self._last_text_span = (self._content_block_start, self._streamed_content_length)
         return tuple(
             AmazonConverseConfig.citation_to_annotation(
-                citation, start_index=self._content_block_start, end_index=self._streamed_content_length
+                citation, start_index=self._last_text_span[0], end_index=self._last_text_span[1]
             )
             for citation in citations
         )

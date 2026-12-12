@@ -9291,6 +9291,36 @@ def test_transform_response_web_citation_without_source_uses_location_url():
     ]
 
 
+def test_transform_response_text_less_web_citations_span_the_text_before_them():
+    """Regression LIT-11833: Nova web grounding sends citationsContent blocks with no text of their own,
+    right after the text they support. Each annotation must span that text, not an empty range."""
+    first_sentence: Final = "The latest stable version is 3.15.3"
+    second_sentence: Final = ". It adds lazy imports"
+    content_blocks: Final = [
+        {"text": first_sentence},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://a.example.com/x"}}}]}},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://b.example.com/y"}}}]}},
+        {"text": second_sentence},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://b.example.com/y"}}}]}},
+        {"text": "."},
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == first_sentence + second_sentence + "."
+    assert [
+        (message.content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]], a["url_citation"]["url"])
+        for a in message.annotations
+    ] == [
+        (first_sentence, "https://a.example.com/x"),
+        (first_sentence, "https://b.example.com/y"),
+        (second_sentence, "https://b.example.com/y"),
+    ]
+    assert message.provider_specific_fields["citationsContent"] == [
+        block["citationsContent"] for block in content_blocks if "citationsContent" in block
+    ]
+
+
 def test_transform_response_citation_null_source_title_become_empty_strings():
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.utils import ModelResponse

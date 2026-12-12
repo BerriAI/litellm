@@ -3497,10 +3497,12 @@ class AmazonConverseConfig(BaseConfig):
         reasoningContentBlocks: list[BedrockConverseReasoningContentBlock] | None = None
         citationsContentBlocks: list[CitationsContentBlock] | None = None
         annotations: tuple[ChatCompletionAnnotation, ...] = ()
+        last_text_span = (0, 0)
         for idx, content in enumerate(content_blocks):
             """
             - Content is either a tool response or text
             """
+            block_start = len(content_str)
             extracted_reasoning_content_str: str | None = None
             if "text" in content:
                 (
@@ -3544,14 +3546,17 @@ class AmazonConverseConfig(BaseConfig):
                 if citationsContentBlocks is None:
                     citationsContentBlocks = []
                 citationsContentBlocks.append(citations_block)
-                cited_start = len(content_str)
                 content_str += "".join(
                     text for part in citations_block.get("content", []) if isinstance(text := part.get("text"), str)
                 )
+                if len(content_str) > block_start:
+                    last_text_span = (block_start, len(content_str))
                 annotations += tuple(
-                    self.citation_to_annotation(citation, start_index=cited_start, end_index=len(content_str))
+                    self.citation_to_annotation(citation, start_index=last_text_span[0], end_index=last_text_span[1])
                     for citation in citations_block.get("citations", [])
                 )
+            elif len(content_str) > block_start:
+                last_text_span = (block_start, len(content_str))
 
         return content_str, tools, reasoningContentBlocks, citationsContentBlocks, annotations
 
@@ -3563,7 +3568,8 @@ class AmazonConverseConfig(BaseConfig):
         Map one Bedrock citation onto the span of generated text it supports.
 
         The citation's own searchResultLocation start/end index the cited source's content
-        array, so the span comes from where the cited block's text sits in the answer.
+        array, so the span comes from where the cited block's text sits in the answer, or from the
+        text just before it when the block has none (Nova web grounding).
         """
         web_location: Final = citation.get("location", CitationLocationBlock()).get("web", CitationWebLocationBlock())
         url: Final = citation.get("source") or web_location.get("url")

@@ -354,6 +354,80 @@ def test_converse_stream_citation_annotations_match_non_streaming_response():
     ] == ["XX makes calls to Bedrock via LiteLLM", "it uses passthrough APIs"]
 
 
+def test_converse_stream_text_less_web_citations_span_the_text_before_them():
+    """Regression LIT-11833: Nova web grounding streams each citation in its own content block with no
+    text, right after the text block it supports. Streamed annotations must span that text and match
+    the non-streaming translation."""
+    first_url: Final = {"location": {"web": {"url": "https://a.example.com/x", "domain": "a.example.com"}}}
+    second_url: Final = {"location": {"web": {"url": "https://b.example.com/y", "domain": "b.example.com"}}}
+    stream_events: Final = [
+        {"delta": {"text": "The latest stable"}, "contentBlockIndex": 0},
+        {"delta": {"text": " version is 3.15.3"}, "contentBlockIndex": 0},
+        {"contentBlockIndex": 0},
+        {"delta": {"citation": first_url}, "contentBlockIndex": 1},
+        {"delta": {"citation": second_url}, "contentBlockIndex": 1},
+        {"contentBlockIndex": 1},
+        {"delta": {"text": ". It adds"}, "contentBlockIndex": 2},
+        {"delta": {"text": " lazy imports"}, "contentBlockIndex": 2},
+        {"contentBlockIndex": 2},
+        {"delta": {"citation": second_url}, "contentBlockIndex": 3},
+        {"contentBlockIndex": 3},
+        {"delta": {"text": "."}, "contentBlockIndex": 4},
+        {"contentBlockIndex": 4},
+        {"stopReason": "end_turn"},
+    ]
+    non_streaming_content: Final = [
+        {"text": "The latest stable version is 3.15.3"},
+        {"citationsContent": {"citations": [first_url, second_url]}},
+        {"text": ". It adds lazy imports"},
+        {"citationsContent": {"citations": [second_url]}},
+        {"text": "."},
+    ]
+
+    decoder: Final = AWSEventStreamDecoder(model="bedrock/us.amazon.nova-2-lite-v1:0")
+    deltas: Final = [decoder.converse_chunk_parser(event).choices[0].delta for event in stream_events]
+    streamed_content: Final = "".join(delta.content or "" for delta in deltas)
+    streamed_annotations: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or [] for delta in deltas)
+    )
+
+    non_streaming: Final = (
+        litellm.AmazonConverseConfig()
+        ._transform_response(
+            model="bedrock/us.amazon.nova-2-lite-v1:0",
+            response=httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": non_streaming_content}},
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                },
+            ),
+            model_response=litellm.ModelResponse(),
+            stream=False,
+            logging_obj=None,
+            optional_params={},
+            api_key=None,
+            data=None,
+            messages=[],
+            encoding=None,
+        )
+        .choices[0]
+        .message
+    )
+
+    assert streamed_content == non_streaming.content
+    assert streamed_annotations == non_streaming.annotations
+    assert [
+        (streamed_content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]], a["url_citation"]["url"])
+        for a in streamed_annotations
+    ] == [
+        ("The latest stable version is 3.15.3", "https://a.example.com/x"),
+        ("The latest stable version is 3.15.3", "https://b.example.com/y"),
+        (". It adds lazy imports", "https://b.example.com/y"),
+    ]
+
+
 def test_converse_streaming_usage_uses_provider_thinking_tokens():
     """Regression LIT-5714: the messageStop event carries provider thinking tokens
     under ``additionalModelResponseFields``; the usage chunk must report them instead
