@@ -4784,6 +4784,19 @@ class TestIsRequestBodySafeBlocksRivaUseSsl:
         )
 
 
+def test_bedrock_vpc_config_in_request_body_is_rejected():
+    with pytest.raises(ValueError, match="bedrock_vpc_config"):
+        is_request_body_safe(
+            request_body={
+                "model": "bedrock-batch-opus",
+                "bedrock_vpc_config": {"subnetIds": ["subnet-0a1b2c3d"], "securityGroupIds": ["sg-0123abcd"]},
+            },
+            general_settings={},
+            llm_router=None,
+            model="bedrock-batch-opus",
+        )
+
+
 class TestIsRequestBodySafeBlocksBedrockTags:
     """``bedrock_tags`` lands as AWS resource tags on Bedrock batch jobs
     created with the proxy's AWS identity, so a caller-supplied value can

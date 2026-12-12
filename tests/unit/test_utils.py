@@ -7152,7 +7152,11 @@ def test_addressed_response_id_never_reaches_the_provider():
 
 
 CONFIGURED_BEDROCK_BATCH_VALUES: Final[Mapping[str, object]] = MappingProxyType(
-    {"bedrock_tags": [{"key": "team", "value": "configured-value"}], "aws_bedrock_control_plane_regional_fallback": False}
+    {
+        "bedrock_tags": [{"key": "team", "value": "configured-value"}],
+        "bedrock_vpc_config": {"subnetIds": ["subnet-0a1b2c3d"], "securityGroupIds": ["sg-0123abcd"]},
+        "aws_bedrock_control_plane_regional_fallback": False,
+    }
 )
 
 
