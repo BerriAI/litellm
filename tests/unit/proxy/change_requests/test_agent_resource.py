@@ -13,8 +13,8 @@ from pydantic import TypeAdapter
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.endpoints import merged_agent_card
-from litellm.proxy.change_requests.agent_config import NEW_AGENT_CONFIG, agent_config
-from litellm.proxy.change_requests.agent_resource import AgentResource
+from litellm.proxy.change_requests.agent_config import NEW_AGENT_CONFIG, PROPOSABLE_FIELDS, agent_config
+from litellm.proxy.change_requests.agent_resource import AgentResource, _changes
 from litellm.proxy.change_requests.types import Refusal, SnapshotConfig
 from litellm.proxy.change_requests.versions import Version
 from litellm.types.agents import AgentCard, AgentResponse
@@ -327,3 +327,19 @@ def test_a_team_reader_sees_what_get_v1_agents_shows_a_non_admin() -> None:
         "api_base": UPSTREAM,
         "api_key": REDACTED_BY_LITELM_STRING,
     }
+
+
+def test_a_deploy_writes_only_the_proposable_fields_that_differ_from_the_live_config() -> None:
+    proposed: Final = {
+        **LIVE.config,
+        "agent_name": "support-v2",
+        "static_headers": None,
+        "tpm_limit": 99,
+        "kill_switch": {"url": "https://93.184.215.14/stop", "method": "POST"},
+    }
+    assert _changes(proposed, LIVE.config, PROPOSABLE_FIELDS) == {"agent_name": "support-v2", "static_headers": None}
+
+
+def test_a_new_agent_writes_every_field_the_proposal_sets() -> None:
+    written: Final = _changes(LIVE.config, NEW_AGENT_CONFIG, PROPOSABLE_FIELDS)
+    assert set(written) == {"agent_name", "agent_card_params", "litellm_params", "static_headers"}

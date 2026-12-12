@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
@@ -13,6 +13,13 @@ class Refusal(BaseModel):
 
     status_code: int
     detail: str
+
+
+class ToDeploy(NamedTuple):
+    proposal_id: str
+    resource_id: str
+    config: SnapshotConfig | None
+    team_id: str | None
 
 
 class ProposeRequest(BaseModel):

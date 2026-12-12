@@ -75,11 +75,11 @@ def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     ("method", "path", "body"),
     [
         ("GET", "/v1/change_requests?status=merged", None),
-        ("POST", "/v1/change_requests/p-1/decide", {"deploy": True}),
         ("POST", "/v1/change_requests/p-1/decide", {"deploy": False, "reason": "x"}),
+        ("POST", "/v1/change_requests/p-1/decide", {"note": "x"}),
         ("POST", "/v1/change_requests", {"resource_type": "skill"}),
     ],
-    ids=("unknown-status", "deploy-not-yet-served", "unknown-decide-field", "unknown-resource-type"),
+    ids=("unknown-status", "unknown-decide-field", "decide-without-deploy", "unknown-resource-type"),
 )
 @pytest.mark.usefixtures("signed_in")
 def test_a_request_the_routes_do_not_accept_is_refused_with_422(

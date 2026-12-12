@@ -6,10 +6,11 @@ from typing import Final
 import httpx
 import pytest
 from fastapi import FastAPI
-
 from integration._support.database import write_rows
+
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.change_requests.routes import router
 from litellm.repositories.database import Database
@@ -34,6 +35,7 @@ async def test_each_route_answers_with_the_engines_result_or_its_refusal(monkeyp
     admin: Final = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMIN)
     change: Final = {"agent_name": f"cr-routes-{uuid.uuid4().hex}", "agent_card_params": CARD}
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": True})
+    monkeypatch.setattr(global_agent_registry, "agent_list", [])
     try:
         async with connected_proxy_prisma(os.environ["DATABASE_URL"]) as client:
             database: Final = await Database.open(
@@ -63,11 +65,26 @@ async def test_each_route_answers_with_the_engines_result_or_its_refusal(monkeyp
                     decided_twice: Final = await as_admin.post(
                         f"/v1/change_requests/{second.json()['id']}/decide", json={"deploy": False}
                     )
+                    third: Final = await as_ana.post(
+                        "/v1/change_requests", json={"resource_type": "agent", "change": change}
+                    )
+                    deployed: Final = await as_admin.post(
+                        f"/v1/change_requests/{third.json()['id']}/decide", json={"deploy": True}
+                    )
+                    deployed_twice: Final = await as_admin.post(
+                        f"/v1/change_requests/{third.json()['id']}/decide", json={"deploy": True}
+                    )
                     listed: Final = await as_ana.get("/v1/change_requests", params={"status": "withdrawn"})
                     missing: Final = await as_ana.get(f"/v1/change_requests/{uuid.uuid4()}")
             finally:
                 await database.aclose()
     finally:
+        write_rows(
+            'DELETE FROM "LiteLLM_ResourceVersion" WHERE resource_id IN '
+            '(SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_name = %s)',
+            (change["agent_name"],),
+        )
+        write_rows('DELETE FROM "LiteLLM_AgentsTable" WHERE agent_name = %s', (change["agent_name"],))
         write_rows('DELETE FROM "LiteLLM_ResourceVersion" WHERE team_id = %s', (team,))
         write_rows('DELETE FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team,))
 
@@ -78,4 +95,6 @@ async def test_each_route_answers_with_the_engines_result_or_its_refusal(monkeyp
     assert (withdrawn.status_code, withdrawn.json()["status"]) == (200, "withdrawn")
     assert (rejected.status_code, rejected.json()["status"], rejected.json()["note"]) == (200, "rejected", "not now")
     assert decided_twice.status_code == 409
+    assert (deployed.status_code, deployed.json()["status"], deployed.json()["version"]) == (200, "deployed", 1)
+    assert deployed_twice.status_code == 409
     assert missing.status_code == 404

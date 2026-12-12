@@ -182,24 +182,38 @@ def agent_version(row: VersionedAgentRow) -> Version | None:
     return None if agent is None else Version(row.version, agent_config(agent), row.updated_by, row.updated_at)
 
 
+class AgentDeploy(NamedTuple):
+    proposal_id: str
+
+
 def _unreadable(row: VersionedAgentRow | None, version: Version | None) -> bool:
     return row is not None and version is None
 
 
 # interface-ok: every writer of agent config records its write through this one call
 async def record_agent_version(
-    tx: VersionTransaction, before: VersionedAgentRow | None, after: VersionedAgentRow | None, by: str
+    tx: VersionTransaction,
+    before: VersionedAgentRow | None,
+    after: VersionedAgentRow | None,
+    by: str,
+    proposal_id: str | None = None,
 ) -> None:
     """Record an agent write as its next deployed version; rows must be read with AGENT_INCLUDE.
 
-    A row this release cannot read is skipped, so the release that wrote it keeps its history.
+    A row this release cannot read is skipped, so the release that wrote it keeps its history. A deploy is refused.
     """
     written: Final = after or before
     before_version: Final = None if before is None else agent_version(before)
     after_version: Final = None if after is None else agent_version(after)
-    if written is None or _unreadable(before, before_version) or _unreadable(after, after_version):
+    if written is None:
         return
-    await record_version(tx, "agent", written.agent_id, before=before_version, after=after_version, by=by)
+    if _unreadable(before, before_version) or _unreadable(after, after_version):
+        if proposal_id is not None:
+            raise HTTPException(409, f"Change request {proposal_id} was made against an agent this release cannot read")
+        return
+    await record_version(
+        tx, "agent", written.agent_id, before=before_version, after=after_version, by=by, proposal_id=proposal_id
+    )
 
 
 async def _write_agent(
@@ -208,12 +222,19 @@ async def _write_agent(
     *,
     before: VersionedAgentRow | None,
     by: str,
+    deploy: AgentDeploy | None = None,
 ) -> _WrittenRow:
     async with prisma_client.tx() as tx:
         table: Final[AgentTableClient] = tx.litellm_agentstable  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as a plain dict, not AgentRecordDump
         written: Final = await write(table)
         if written is not None:
-            await record_agent_version(version_transaction(tx), before, written, by)
+            await record_agent_version(
+                version_transaction(tx),
+                before,
+                written,
+                by,
+                proposal_id=deploy.proposal_id if deploy is not None else None,
+            )
     await publish_config_change_for_object_type(AgentsRepository.table_name)
     return written
 
@@ -571,6 +592,12 @@ class GrantMigrationResult(NamedTuple):
     missed: int
 
 
+def _gone(agent_id: str, deploy: AgentDeploy | None, otherwise: Exception) -> Exception:
+    if deploy is None:
+        return otherwise
+    return HTTPException(409, f"Agent {agent_id} was deleted after it was proposed")
+
+
 def _readable_agent(db_agent: Mapping[str, object]) -> AgentResponse | None:
     try:
         return AgentResponse.model_validate(db_agent)
@@ -593,9 +620,27 @@ class AgentRegistry:
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
+    def has_config_agent_name(self, name: str) -> bool:
+        """Check configured names independently of the cached database agents."""
+        return any(
+            config.get("agent_name") == name and bool(config.get("agent_card_params")) for config in self.config_agents
+        )
+
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
         self.db_agent_names = self.db_agent_names.difference((agent_name,))
+
+    async def apply_deploy(self, agent_id: str, written: AgentResponse | None) -> None:
+        """Let registry reloads that read the old row finish before publishing the committed change."""
+        async with AGENT_RECONCILE_LOCK:
+            # A peer may have renamed the agent and its old name may now belong to someone else.
+            removed: Final = {agent.agent_name for agent in self.agent_list if agent.agent_id == agent_id}
+            self.agent_list = [agent for agent in self.agent_list if agent.agent_id != agent_id]
+            self.db_agent_names = self.db_agent_names.difference(removed)
+            if written is not None:
+                self.deregister_agent(written.agent_name)
+                self.db_agent_names = self.db_agent_names.union((written.agent_name,))
+                self.register_agent(written)
 
     def register_agent_from_db(self, db_agent: Mapping[str, object]) -> bool:
         name: Final = db_agent.get("agent_name")
@@ -758,6 +803,7 @@ class AgentRegistry:
         prisma_client: PrismaClient,
         created_by: str,
         agent_id: str | None = None,
+        deploy: AgentDeploy | None = None,
     ) -> AgentResponse:
         """
         Add an agent to the database.
@@ -831,6 +877,7 @@ class AgentRegistry:
                 lambda table: table.create(data={**create_data, **managed, "version": 1}, include=AGENT_INCLUDE),
                 before=None,
                 by=created_by,
+                deploy=deploy,
             )
 
         except HTTPException:
@@ -845,7 +892,7 @@ class AgentRegistry:
             return written
 
     async def delete_agent_from_db(
-        self, agent_id: str, prisma_client: PrismaClient, deleted_by: str
+        self, agent_id: str, prisma_client: PrismaClient, deleted_by: str, deploy: AgentDeploy | None = None
     ) -> Mapping[str, object]:
         """
         Delete an agent from the database
@@ -863,7 +910,7 @@ class AgentRegistry:
             _ = await tx.query_raw(_AGENT_LOCK_SQL, agent_id)
             existing: Final = await tx.litellm_agentstable.find_unique(where=where, include={"identity": True})
             if existing is None:
-                raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+                raise _gone(agent_id, deploy, ValueError(f"Agent not found, passed agent_id={agent_id}"))
             if existing.identity_managed:
                 history_where: Final[LiteLLM_RetiredAgentWhereUniqueInput] = {"original_agent_id": agent_id}
                 history_create: Final = LiteLLM_RetiredAgentCreateInput(original_agent_id=agent_id)
@@ -873,8 +920,11 @@ class AgentRegistry:
                 await tx.litellm_verificationtoken.delete_many(where=keys_where)
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where, include=AGENT_INCLUDE)
             if deleted_agent is None:
-                raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            await record_agent_version(version_transaction(tx), deleted_agent, None, deleted_by)
+                raise _gone(agent_id, deploy, ValueError(f"Agent not found, passed agent_id={agent_id}"))
+            proposal_id: Final = None if deploy is None else deploy.proposal_id
+            await record_agent_version(
+                version_transaction(tx), deleted_agent, None, deleted_by, proposal_id=proposal_id
+            )
         await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 
@@ -884,6 +934,7 @@ class AgentRegistry:
         agent: PatchAgentRequest,
         prisma_client: PrismaClient,
         updated_by: str,
+        deploy: AgentDeploy | None = None,
     ) -> AgentResponse:
         """
         Patch an agent in the database.
@@ -895,6 +946,7 @@ class AgentRegistry:
             agent: The new agent values to patch
             prisma_client: The Prisma client to use
             updated_by: The user ID of the user who is patching the agent
+            deploy: The change request being deployed, which the write marks deployed in its transaction
 
         Returns:
             The patched agent
@@ -903,7 +955,7 @@ class AgentRegistry:
             where={"agent_id": agent_id}, include=AGENT_INCLUDE
         )
         if existing_record is None:
-            raise Exception(f"Agent with ID {agent_id} not found")
+            raise _gone(agent_id, deploy, Exception(f"Agent with ID {agent_id} not found"))
         try:
             existing_agent: Final[Mapping[str, object]] = dict(existing_record)
 
@@ -958,9 +1010,10 @@ class AgentRegistry:
                 lambda table: table.update(where={"agent_id": agent_id}, data=patch_data, include=AGENT_INCLUDE),
                 before=existing_record,
                 by=updated_by,
+                deploy=deploy,
             )
             if patched_agent is None:
-                raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+                raise _gone(agent_id, deploy, ValueError(f"Agent not found, passed agent_id={agent_id}"))
         except HTTPException:
             raise
         except Exception as e:

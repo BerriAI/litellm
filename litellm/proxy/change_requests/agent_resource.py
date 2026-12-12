@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import Iterator, Mapping
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, cast  # noqa: TID251  # a card validated as AgentCard loses its merged keys
 
 from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -10,6 +10,8 @@ from pydantic_core import to_jsonable_python
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import (
     AGENT_INCLUDE,
+    AgentDeploy,
+    AgentRecord,
     agent_version,
     agents_table,
     global_agent_registry,
@@ -26,10 +28,11 @@ from litellm.proxy.change_requests.agent_config import (
     apply_change,
     json_leaves,
 )
-from litellm.proxy.change_requests.types import Refusal, SnapshotConfig
+from litellm.proxy.change_requests.types import Refusal, SnapshotConfig, ToDeploy
 from litellm.proxy.change_requests.versions import Version
 from litellm.proxy.utils import PrismaClient
-from litellm.types.agents import AgentCard, AgentResponse
+from litellm.repositories.table_repositories import ResourceVersionRepository
+from litellm.types.agents import AgentCard, AgentConfig, AgentResponse, PatchAgentRequest
 
 _Leaf: TypeAlias = tuple[JsonPath, str]
 _CALL_FIELDS: Final = ("litellm_params", "static_headers", "extra_headers")
@@ -95,6 +98,69 @@ class AgentResource:
             return Refusal(status_code=400, detail=_MOVED_WITH_HIDDEN_VALUES)
         return config
 
+    async def deploy(self, by: str, change: ToDeploy) -> Refusal | None:
+        row: Final = await self._row(change.resource_id)
+        if row is None:
+            if change.config is None or await self._was_deleted(change.resource_id):
+                return Refusal(status_code=409, detail=f"Agent {change.resource_id} was deleted after it was proposed")
+            return await self._create(by, change, change.config)
+        deploy: Final = AgentDeploy(change.proposal_id)
+        if change.config is not None:
+            return await self._patch(by, row, change.config, deploy)
+        try:
+            await global_agent_registry.delete_agent_from_db(change.resource_id, self._prisma_client, by, deploy)
+        except HTTPException as e:
+            return Refusal(status_code=e.status_code, detail=str(e.detail))
+        await global_agent_registry.apply_deploy(row.agent_id, None)
+        return None
+
+    async def _row(self, agent_id: str) -> AgentRecord | None:
+        return await agents_table(self._prisma_client, use_writer=True).find_unique(
+            where={"agent_id": agent_id}, include=AGENT_INCLUDE
+        )
+
+    async def _patch(self, by: str, row: AgentRecord, config: SnapshotConfig, deploy: AgentDeploy) -> Refusal | None:
+        live: Final = agent_version(row)
+        if live is None:
+            return Refusal(status_code=409, detail=f"This release cannot read agent {row.agent_id}")
+        changes: Final = _changes(config, live.config, PROPOSABLE_FIELDS)
+        name: Final = changes.get("agent_name")
+        if isinstance(name, str) and global_agent_registry.has_config_agent_name(name):
+            return Refusal(status_code=400, detail=f"Agent with name {name} already exists")
+        try:
+            written: Final = await global_agent_registry.patch_agent_in_db(
+                row.agent_id, _patch_request(changes), self._prisma_client, by, deploy
+            )
+        except HTTPException as e:
+            return Refusal(status_code=e.status_code, detail=str(e.detail))
+        await global_agent_registry.apply_deploy(row.agent_id, written)
+        return None
+
+    async def _create(self, by: str, change: ToDeploy, config: SnapshotConfig) -> Refusal | None:
+        if global_agent_registry.get_agent_by_id(change.resource_id) is not None:
+            return Refusal(status_code=409, detail=f"Change request {change.proposal_id} is already deployed")
+        name: Final = config.get("agent_name")
+        if isinstance(name, str) and global_agent_registry.has_config_agent_name(name):
+            return Refusal(status_code=400, detail=f"Agent with name {name} already exists")
+        try:
+            created: Final = await global_agent_registry.add_agent_to_db(
+                _create_request(_changes(config, NEW_AGENT_CONFIG, PROPOSABLE_FIELDS)),
+                self._prisma_client,
+                by,
+                agent_id=change.resource_id,
+                deploy=AgentDeploy(change.proposal_id),
+            )
+        except HTTPException as e:
+            return Refusal(status_code=e.status_code, detail=str(e.detail))
+        await global_agent_registry.apply_deploy(created.agent_id, created)
+        return None
+
+    async def _was_deleted(self, agent_id: str) -> bool:
+        history: Final = await ResourceVersionRepository(self._prisma_client, use_writer=True).table.find_many(
+            where={"resource_type": "agent", "resource_id": agent_id, "status": "deployed"}, take=1
+        )
+        return bool(history)
+
     def _hidden(self, agent_id: str, config: SnapshotConfig, request_base_url: str) -> frozenset[_Leaf]:
         shown: Final = self.redact(agent_id, config, is_admin=False, request_base_url=request_base_url)
         return _exact(_call_leaves(config)) - _exact(_call_leaves(shown))
@@ -106,6 +172,18 @@ class AgentResource:
             **shown.model_dump(mode="json", include=set(PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS)),
             "identity": config.get("identity") if is_admin else None,
         }
+
+
+def _changes(config: SnapshotConfig, base: SnapshotConfig, fields: frozenset[str]) -> Mapping[str, JsonValue]:
+    return {field: config[field] for field in fields if config.get(field) != base.get(field)}
+
+
+def _create_request(changes: Mapping[str, JsonValue]) -> AgentConfig:
+    return cast("AgentConfig", changes)  # cast-ok: validated when proposed; AgentCard would drop card keys
+
+
+def _patch_request(changes: Mapping[str, JsonValue]) -> PatchAgentRequest:
+    return cast("PatchAgentRequest", changes)  # cast-ok: validated when proposed; AgentCard would drop card keys
 
 
 def _without_echoes(
