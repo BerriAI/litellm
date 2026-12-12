@@ -25,6 +25,7 @@ from litellm.llms.anthropic.common_utils import (
     changed_server_tool_call_arguments,
     write_request_hosted_web_call_arguments,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import part_with_speech_style, speech_style
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     input_items,
@@ -319,6 +320,9 @@ def _iter_text_parts_in_content(content: object) -> Iterator[str]:
             text = _part_text(fields)
             if text is not None:
                 yield text
+            style = speech_style(fields)
+            if style is not None:
+                yield style
 
 
 def _coerce_input_to_messages(input_value: object) -> list[dict[str, object]]:
@@ -446,9 +450,13 @@ def walk_user_text(
         if skip_tool_message and part.get("type") == "tool_result":
             return part
         text: Final = _part_text(part)
-        rewritten: Final = {**part, **({"text": visit(text)} if text is not None else {})}
+        style: Final = speech_style(part)
+        with_text: Final = {**part, **({"text": visit(text)} if text is not None else {})}
+        rewritten: Final = with_text if style is None else part_with_speech_style(with_text, visit(style))
         if text is not None:
             visited += 1  # rebind-ok: tally each existing text field alongside the native payload
+        if style is not None:
+            visited += 1  # rebind-ok: tally each speech style alongside its text
         if native and part.get("type") == "tool_result" and "content" in part:
             return {**rewritten, "content": _rewrite_content(part["content"], native=False)}
         if native and part.get("type") == "tool_use" and "input" in part:

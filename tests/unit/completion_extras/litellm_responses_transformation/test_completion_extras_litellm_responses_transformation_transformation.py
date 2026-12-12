@@ -2397,6 +2397,68 @@ def test_transform_request_drops_defer_loading_beside_client_tool_search(deferre
     assert "defer_loading" not in lookup_tool
 
 
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+def test_transform_request_rejects_a_non_object_extra_body_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"extra_body.*drop_params"):
+        LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params={"reasoning_effort": "low", "extra_body": extra_body},
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=Mock(),
+        )
+
+
+@pytest.mark.parametrize("extra_body", ["abc", ["x"]], ids=["string", "list"])
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params"),
+    [(False, {"drop_params": True}), (True, {})],
+    ids=["request-drop-params", "global-drop-params"],
+)
+def test_transform_request_drops_a_non_object_extra_body_under_drop_params(
+    extra_body, global_drop_params, litellm_params, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params=dict(litellm_params),
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [None, "", [], 0, False],
+    ids=["null", "empty-string", "empty-list", "zero", "false"],
+)
+def test_transform_request_reads_an_empty_extra_body_as_absent_without_drop_params(extra_body, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    logging_obj: Final = Mock()
+
+    def request(optional_params: dict[str, object]) -> dict[str, object]:
+        return LiteLLMResponsesTransformationHandler().transform_request(
+            model="gpt-5.5",
+            messages=[{"role": "user", "content": "Reply with the single word: ok"}],
+            optional_params=optional_params,
+            litellm_params={},
+            headers={},
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert request({"reasoning_effort": "low", "extra_body": extra_body}) == request({"reasoning_effort": "low"})
+
+
 @pytest.mark.parametrize(
     "deferred_tool",
     [
@@ -2490,6 +2552,80 @@ def test_extract_extra_body_params_reasoning_effort_override():
 
     # extra_body should no longer be in optional_params (it was popped)
     assert "extra_body" not in result
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "expected_reasoning", "expected_sent_effort"),
+    [
+        pytest.param({}, None, None, id="no-reasoning"),
+        pytest.param({"reasoning_effort": "low"}, {"effort": "low"}, "low", id="effort"),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": {"effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="reasoning-object-after-effort",
+        ),
+        pytest.param(
+            {"reasoning": {"effort": "high"}, "reasoning_effort": "low"},
+            {"effort": "low"},
+            "low",
+            id="effort-after-reasoning-object",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": None}, {"effort": "low"}, "low", id="unset-reasoning-object"
+        ),
+        pytest.param(
+            {
+                "reasoning_effort": {"effort": "low", "summary": "auto"},
+                "extra_body": {"reasoning": {"summary": "auto"}},
+            },
+            {"summary": "auto"},
+            None,
+            id="summary-only-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "extra_body": {"reasoning_effort": "high", "reasoning": {"effort": "medium"}}},
+            {"effort": "medium"},
+            "medium",
+            id="reasoning-object-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            {"extra_body": {"reasoning": {"effort": "medium"}, "reasoning_effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="effort-after-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": {"summary": "auto"}, "extra_body": {"reasoning_effort": "high"}},
+            {"effort": "high", "summary": "auto"},
+            "high",
+            id="effort-in-extra-body-keeps-the-requested-summary",
+        ),
+        pytest.param({"extra_body": {"reasoning": "high"}}, "high", None, id="reasoning-that-is-not-an-object"),
+    ],
+)
+def test_sent_reasoning_effort_is_the_effort_transform_request_sends(
+    optional_params: Mapping[str, object],
+    expected_reasoning: object,
+    expected_sent_effort: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    bridge_params: Final = copy.deepcopy(dict(optional_params))
+
+    sent_effort: Final = handler.sent_reasoning_effort(bridge_params)
+    request: Final = handler.transform_request(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params=bridge_params,
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+
+    assert request.get("reasoning") == expected_reasoning
+    assert sent_effort == expected_sent_effort
 
 
 def test_transform_request_system_only_message_maps_to_system_input_item():
@@ -4939,6 +5075,90 @@ def test_transform_response_hands_encrypted_reasoning_to_messages_clients_only()
 
 
 @pytest.mark.parametrize(
+    ("call_type", "raw_content"),
+    [
+        pytest.param(
+            "anthropic_messages", [{"type": "reasoning_text", "text": "17 * 23 is 391."}], id="messages_client"
+        ),
+        pytest.param("acompletion", [], id="chat_client_reasoning_items_unchanged"),
+    ],
+)
+def test_transform_response_hands_raw_reasoning_text_to_messages_clients_as_thinking(
+    call_type: str, raw_content: list[dict[str, str]]
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
+    from litellm.llms.anthropic.messages.adapters.transformation import (
+        LiteLLMAnthropicMessagesAdapter,
+    )
+    from litellm.types.llms.openai import ResponsesAPIResponse
+    from litellm.types.utils import ModelResponse, Usage
+
+    encrypted: Final = "opaque-reasoning-handle"
+    reasoning: Final = ResponseReasoningItem.model_validate(
+        {
+            "id": "rs_raw",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "17 * 23 is 391."}],
+            "encrypted_content": encrypted,
+        }
+    )
+    answer: Final = ResponseOutputMessage.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "391", "annotations": []}],
+        }
+    )
+    raw: Final = ResponsesAPIResponse.model_construct(
+        id="resp_raw",
+        created_at=1,
+        error=None,
+        incomplete_details=None,
+        model="deepseek-flash",
+        output=[reasoning, answer],
+        status="completed",
+        usage=None,
+    )
+    result: Final = LiteLLMResponsesTransformationHandler().transform_response(
+        model="deepseek-flash",
+        raw_response=raw,
+        model_response=ModelResponse(
+            id="chatcmpl-raw",
+            created=1,
+            model=None,
+            object="chat.completion",
+            system_fingerprint=None,
+            choices=[],
+            usage=Usage(completion_tokens=0, prompt_tokens=0, total_tokens=0),
+        ),
+        logging_obj=SimpleNamespace(call_type=call_type),
+        request_data={"model": "deepseek-flash"},
+        messages=[{"role": "user", "content": "What is 17 * 23?"}],
+        optional_params={},
+        litellm_params={},
+        encoding=Mock(),
+    )
+
+    assert list(result.choices[0].message.reasoning_items[0].get("content") or ()) == raw_content
+    if not raw_content:
+        return
+
+    anthropic_response: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
+        response=result, tool_name_mapping=None
+    )
+    assert anthropic_response["content"] == [
+        {"type": "thinking", "thinking": "17 * 23 is 391.", "signature": encrypted_reasoning_signature(encrypted)},
+        {"type": "text", "text": "391"},
+    ]
+
+
+@pytest.mark.parametrize(
     ("call_type", "kept_ids"),
     [
         pytest.param("anthropic_messages", ["rs_first", "rs_second"], id="messages_client_keeps_every_item"),
@@ -6318,6 +6538,118 @@ def test_assistant_thinking_blocks_become_a_reasoning_input_item():
     reasoning_item = next(item for item in input_items if item.get("type") == "reasoning")
     assert reasoning_item["summary"] == [{"type": "summary_text", "text": "August in Denver is dry."}]
     assert "id" not in reasoning_item
+
+
+@pytest.mark.parametrize("signature", ["", "sig1"])
+@pytest.mark.parametrize(
+    "tool_calls",
+    [None, [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]],
+)
+def test_thinking_parts_in_assistant_content_become_a_reasoning_input_item(
+    signature: str, tool_calls: list[dict[str, object]] | None
+) -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Denver?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": signature},
+                {"type": "redacted_thinking", "data": "REDACTED"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            **({"tool_calls": tool_calls} if tool_calls else {}),
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items[1:3] == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_blocks_win_over_thinking_parts_in_assistant_content() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Denver gets snow in August.", "signature": "sig1"},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "August in Denver is dry.", "signature": "sig2"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_parts_in_content_replay_when_thinking_blocks_hold_nothing_readable() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "August in Denver is dry.", "signature": ""},
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+            "thinking_blocks": [{"type": "redacted_thinking", "data": "REDACTED"}],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_with_text_chunks_replays_their_text_as_reasoning() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": "August in Denver "}, {"type": "text", "text": "is dry."}],
+                },
+                {"type": "text", "text": "Denver is sunny."},
+            ],
+        },
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "August in Denver is dry."}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Denver is sunny."}]},
+    ]
+
+
+def test_thinking_part_holding_its_words_under_text_stays_assistant_text() -> None:
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    messages: Final = [
+        {"role": "assistant", "content": [{"type": "thinking", "text": "August in Denver is dry."}]},
+    ]
+
+    input_items, _ = handler.convert_chat_completion_messages_to_responses_api(messages)
+
+    assert input_items == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "August in Denver is dry."}],
+        },
+    ]
 
 
 def test_thinking_only_assistant_turn_still_sends_its_reasoning():

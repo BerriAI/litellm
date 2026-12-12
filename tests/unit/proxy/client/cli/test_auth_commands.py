@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 import requests
@@ -28,6 +29,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     CliTokenRecord,
     CredentialNotRecorded,
     CredentialNotSaved,
+    cli_token_lock,
     save_cli_token,
 )
 from litellm.proxy.client.cli import cli
@@ -38,6 +40,7 @@ from litellm.proxy.client.cli.commands.auth import (
     logout,
     models_summary,
     print_token,
+    stored_pkce_key_provider,
     whoami,
 )
 from litellm.proxy.client.cli.commands.claude_settings import (
@@ -45,6 +48,7 @@ from litellm.proxy.client.cli.commands.claude_settings import (
     installed_executable,
     lite_api_key_helper,
 )
+from tests.unit.litellm_core_utils.fake_secret_vault import FakeSecretVault
 
 
 @pytest.fixture
@@ -716,7 +720,7 @@ class TestWhoamiCommand:
             timestamp=time.time() - 3600,
         )
 
-        with patch("litellm.proxy.client.cli.commands.auth.load_cli_token", return_value=token_data):
+        with patch("litellm.proxy.client.cli.commands.auth.read_cli_token", return_value=token_data):
             result = self.runner.invoke(whoami)
 
             assert result.exit_code == 0
@@ -728,7 +732,7 @@ class TestWhoamiCommand:
 
     def test_whoami_not_authenticated(self):
         """Test whoami when user is not authenticated"""
-        with patch("litellm.proxy.client.cli.commands.auth.load_cli_token", return_value=None):
+        with patch("litellm.proxy.client.cli.commands.auth.read_cli_token", return_value=None):
             result = self.runner.invoke(whoami)
 
             assert result.exit_code == 0
@@ -754,7 +758,7 @@ class TestWhoamiCommand:
             timestamp=STALE_TOKEN_TIMESTAMP,
         )
 
-        with patch("litellm.proxy.client.cli.commands.auth.load_cli_token", return_value=token_data):
+        with patch("litellm.proxy.client.cli.commands.auth.read_cli_token", return_value=token_data):
             result: Final = self.runner.invoke(whoami)
 
         assert result.exit_code == 0
@@ -766,7 +770,7 @@ class TestWhoamiCommand:
         """Test whoami with token missing some fields"""
         token_data = CliTokenRecord(key="sk-live", timestamp=time.time() - 3600)
 
-        with patch("litellm.proxy.client.cli.commands.auth.load_cli_token", return_value=token_data):
+        with patch("litellm.proxy.client.cli.commands.auth.read_cli_token", return_value=token_data):
             result = self.runner.invoke(whoami)
 
             assert result.exit_code == 0
@@ -836,7 +840,7 @@ class TestWhoamiCommand:
 
         with (
             patch(
-                "litellm.proxy.client.cli.commands.auth.load_cli_token",
+                "litellm.proxy.client.cli.commands.auth.read_cli_token",
                 return_value=token_data,
             ),
             patch("time.time", return_value=1000),
@@ -1005,7 +1009,7 @@ class TestPrintTokenCommand:
         self.runner = CliRunner()
 
     def test_no_stored_token_fails_cleanly(self):
-        with patch("litellm.proxy.client.cli.commands.auth.load_cli_token", return_value=None):
+        with patch("litellm.proxy.client.cli.commands.auth.read_cli_token", return_value=None):
             result = self.runner.invoke(print_token, obj={})
 
         assert result.exit_code != 0
@@ -1017,7 +1021,7 @@ class TestPrintTokenCommand:
         one). Must use token.json's own base_url, not a hardcoded default."""
         with (
             patch(
-                "litellm.proxy.client.cli.commands.auth.load_cli_token",
+                "litellm.proxy.client.cli.commands.auth.read_cli_token",
                 return_value=CliTokenRecord(
                     base_url="https://litellm-proxy.corp.com",
                     key="sk-prod-fresh",
@@ -1034,7 +1038,7 @@ class TestPrintTokenCommand:
 
     def test_otel_headers_prints_the_same_key_as_the_headers_claude_code_sends_telemetry_with(self):
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(
                 base_url="https://litellm-proxy.corp.com",
                 key="sk-prod-fresh",
@@ -1053,7 +1057,7 @@ class TestPrintTokenCommand:
         token minted for proxy A must not reach a helper invocation aimed
         at proxy B, even though the token itself is otherwise fresh."""
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(
                 base_url="https://other-server.com",
                 key="sk-should-not-print",
@@ -1072,7 +1076,7 @@ class TestPrintTokenCommand:
         """`lite up`'s own bound invocation shape: --base-url matching the token's origin
         must succeed exactly like the bare/legacy invocation does."""
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(
                 base_url="http://localhost:4000",
                 key="sk-matches",
@@ -1093,7 +1097,7 @@ class TestPrintTokenCommand:
         refresh call on every single invocation (apiKeyHelper gets called
         frequently)."""
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(
                 base_url="http://localhost:4000",
                 key="sk-cached-fresh",
@@ -1128,7 +1132,7 @@ class TestPrintTokenCommand:
         _register_models_answer("sk-stale-key", proxy_answer)
 
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(
                 base_url=STALE_TOKEN_BASE_URL,
                 key="sk-stale-key",
@@ -1147,7 +1151,7 @@ class TestPrintTokenCommand:
         _register_models_answer("sk-stale-key", requests.ReadTimeout("proxy sent nothing"))
 
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(
                 base_url=STALE_TOKEN_BASE_URL,
                 key="sk-stale-key",
@@ -1165,7 +1169,7 @@ class TestPrintTokenCommand:
     @responses.activate
     def test_key_without_a_recorded_proxy_still_expires_after_the_client_window(self):
         with patch(
-            "litellm.proxy.client.cli.commands.auth.load_cli_token",
+            "litellm.proxy.client.cli.commands.auth.read_cli_token",
             return_value=CliTokenRecord(key="sk-old-format", timestamp=STALE_TOKEN_TIMESTAMP),
         ):
             result: Final = self.runner.invoke(print_token, obj={})
@@ -1953,7 +1957,7 @@ class TestPkceLoginCommand:
 
         assert result.exit_code == 0, result.output
         assert "Login successful!" in result.output
-        assert "JWT Token: sk-cli-fresh..." in result.output
+        assert "JWT Token:" not in result.output
         sso_start.assert_not_called()
         assert run.call_args.args[0] == f"{PKCE_BASE_URL}/"
         saved = save.call_args.args[0]
@@ -1966,6 +1970,93 @@ class TestPkceLoginCommand:
         assert saved["resource"] == PKCE_BASE_URL
         assert saved["user_id"] == "u1"
         assert saved["team_id"] == "team-b"
+
+    def test_terminal_login_offers_tools_and_launches_antigravity_with_the_selected_gateway_model(
+        self, isolated_home, monkeypatch
+    ):
+        from litellm.proxy.client.cli.commands import antigravity_setup
+        from litellm.proxy.client.cli.presentation import inquirer
+
+        api_key = _pkce_credential().access_token
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        ca_bundle = isolated_home / "proxy ca.pem"
+        monkeypatch.setenv("AGY_LLM_GATEWAY_CA_CERT", str(ca_bundle))
+        shell_profile = isolated_home / ".bashrc"
+        shell_profile.write_text("export OTHER_SETTING=keep\n")
+        mock_response = requests.Response()
+        mock_response.status_code = 200
+        mock_response._content = b'{"data":[{"id":"other"},{"id":"gemini-team"}]}'
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.interactive_terminal", return_value=True),
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
+            patch.object(inquirer, "select") as picker,
+            patch.object(
+                antigravity_setup.requests, "get", side_effect=[requests.Response(), mock_response]
+            ) as models,
+            patch.object(antigravity_setup.subprocess, "run") as launch,
+        ):
+            picker.return_value.execute.side_effect = [
+                "antigravity",
+                "back",
+                "antigravity",
+                "subscription",
+                "gateway",
+                "0",
+            ]
+            launch.return_value.returncode = 0
+            result = self.runner.invoke(login, ["--pkce"], obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == 0, result.output
+        assert api_key not in result.output
+        assert "Credential stored in your OS keychain." not in result.output
+        assert "Setup saved. Run agy in a new terminal." in result.output
+        assert "Antigravity subscription routing is not enabled on this proxy." in result.output
+        saved_setup = isolated_home / ".litellm" / "antigravity.sh"
+        assert saved_setup.stat().st_mode & 0o777 == 0o600
+        assert api_key not in saved_setup.read_text()
+        assert f"--base-url {PKCE_BASE_URL} auth print-token" in saved_setup.read_text()
+        assert f"export AGY_LLM_GATEWAY_CA_CERT='{ca_bundle}'" in saved_setup.read_text().splitlines()
+        assert 'REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$AGY_LLM_GATEWAY_CA_CERT}" ' in saved_setup.read_text()
+        assert "AGY_LLM_GATEWAY_MODELS=gemini-team" in saved_setup.read_text()
+        assert shell_profile.read_text().startswith("export OTHER_SETTING=keep\n")
+        assert str(saved_setup) in shell_profile.read_text()
+        assert [
+            (call.kwargs["message"], [choice.value for choice in call.kwargs["choices"] if hasattr(choice, "value")])
+            for call in picker.call_args_list
+        ] == [
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose an AI tool", ["claude", "codex", "antigravity", "opencode", "skip"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("How do you use Antigravity?", ["subscription", "gateway", "back"]),
+            ("Choose your Gemini model on the gateway", ["0", "1", "back"]),
+        ]
+        tool_picker: Final = picker.call_args_list[0].kwargs
+        antigravity_choice: Final = next(choice for choice in tool_picker["choices"] if choice.value == "antigravity")
+        assert tool_picker["transformer"](antigravity_choice.name) == "Λ  Antigravity"
+        assert [choice.name for choice in picker.call_args.kwargs["choices"]] == ["gemini-team", "other", "‹  Back"]
+        assert models.call_count == 2
+        assert models.call_args_list[0].args == (f"{PKCE_BASE_URL}/antigravity/code-assist/status",)
+        models.assert_called_with(
+            f"{PKCE_BASE_URL}/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+            allow_redirects=False,
+            verify=str(ca_bundle),
+        )
+        assert launch.call_args.args == (("agy",),)
+        assert launch.call_count == 1
+        env = launch.call_args.kwargs["env"]
+        assert tuple(
+            env[name]
+            for name in (
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+                "AGY_LLM_GATEWAY_MODELS",
+            )
+        ) == (PKCE_BASE_URL, api_key, "genai", "gemini-team")
 
     def test_pkce_login_failure_is_reported_and_nothing_is_saved(self):
         from litellm.proxy.client.cli.commands.pkce_login import PkceFailure
@@ -2560,6 +2651,29 @@ class TestGetStoredApiKeyRefresh:
         save.assert_not_called()
 
 
+@pytest.mark.parametrize("replacement", [{"user_id": "another-user"}, {"client_id": "replacement-registration"}])
+@responses.activate
+def test_running_pkce_session_renews_its_key_without_switching_logins(isolated_home, secret_vault_factory, replacement):
+    key = uuid4().hex
+    rotated = uuid4().hex
+    vault = secret_vault_factory()
+    original = _pkce_record(key=key, timestamp=1.0, expires_at=1.0, refresh_token=uuid4().hex)
+    save_cli_token(CliTokenRecord(**original), vault=vault)
+    responses.post(
+        original["token_endpoint"],
+        json={**PKCE_TOKEN_RESPONSE, "access_token": rotated, "refresh_token": uuid4().hex},
+    )
+
+    current_key = stored_pkce_key_provider(PKCE_BASE_URL, key, vault)
+    assert current_key is not None
+    assert current_key() == rotated
+    assert current_key() == rotated
+    assert len(responses.calls) == 1
+
+    save_cli_token(CliTokenRecord(**{**original, "key": uuid4().hex, **replacement}), vault=vault)
+    assert current_key() is None
+
+
 @pytest.mark.parametrize(
     "body, expected_detail",
     [
@@ -2635,6 +2749,78 @@ def test_print_token_reads_the_connection_from_the_context_object(
     assert result.exit_code == expected_exit_code
     assert result.stdout == expected_stdout
     assert result.stderr == expected_stderr
+
+
+def test_print_token_uses_the_saved_key_when_the_initializer_did_not_get_one(
+    isolated_home: Path,
+    secret_vault_factory: type[FakeSecretVault],
+) -> None:
+    vault: Final = secret_vault_factory()
+    record: Final = CliTokenRecord(
+        base_url="https://test.example.com",
+        key="sk-fixture-reloaded",
+        timestamp=1000.0,
+        expires_at=1e20,
+        refresh_token="fixture-refresh",
+    )
+    assert save_cli_token(record, vault=vault) == SecretStored()
+    result: Final = CliRunner().invoke(
+        print_token,
+        obj={
+            "base_url": record.base_url,
+            "api_key": None,
+            "api_key_from_token_file": True,
+            "base_url_explicit": True,
+            "secret_vault": vault,
+        },
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output == f"{record.key}\n"
+
+
+@responses.activate
+def test_logout_reports_a_lock_failure_without_revoking_or_clearing_the_credential(
+    isolated_home: Path,
+    secret_vault_factory: type[FakeSecretVault],
+) -> None:
+    _write_home_json(isolated_home, "token.json", _pkce_record(timestamp=1000.0, expires_at=0.0))
+    responses.add(responses.POST, f"{PKCE_BASE_URL}/revoke", json={}, status=200)
+    path: Final = isolated_home / ".litellm" / "token.json"
+    original: Final = path.read_bytes()
+    vault: Final = secret_vault_factory(blob=_secret_blob("https://test.example.com", "sk-fixture-vault"))
+    original_secret: Final = vault.blob
+    Path(cli_token_lock().lock_file).mkdir()
+
+    result: Final = CliRunner().invoke(logout, obj={"secret_vault": vault})
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Could not lock the CLI credential store. No credential operation was started" in result.stderr
+    assert len(responses.calls) == 0
+    assert path.read_bytes() == original
+    assert vault.blob == original_secret
+    assert vault.reads == 0
+    assert vault.erases == 0
+
+
+def test_print_token_reports_an_unavailable_lock_without_claiming_the_login_is_missing(
+    isolated_home: Path,
+    secret_vault_factory: type[FakeSecretVault],
+) -> None:
+    _write_home_json(isolated_home, "token.json", _pkce_record(timestamp=1000.0, expires_at=0.0))
+    path: Final = isolated_home / ".litellm" / "token.json"
+    original: Final = path.read_bytes()
+    vault: Final = secret_vault_factory()
+    Path(cli_token_lock().lock_file).mkdir()
+
+    result: Final = CliRunner().invoke(print_token, obj={"secret_vault": vault})
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Retry this command" in result.stderr
+    assert "lite login" not in result.stderr
+    assert "Not authenticated" not in result.stderr
+    assert path.read_bytes() == original
+    assert vault.reads == 0
+    assert vault.writes == []
 
 
 def test_print_token_without_a_context_object_reports_no_login_when_nothing_is_stored(isolated_home):

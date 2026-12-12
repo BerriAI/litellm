@@ -1584,6 +1584,64 @@ def test_ollama_chat_drop_params_sends_only_the_tools_ollama_can_call(
     assert response.choices[0].message.content == "Sunny"
 
 
+_VOICEMAIL: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+
+
+def test_ollama_chat_answers_400_for_audio_it_cannot_send(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError, match="remove input_audio from the message"):
+        litellm.completion(model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434")
+
+    assert not route.called
+
+
+def test_ollama_chat_estimates_prompt_tokens_without_the_audio_it_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        json={"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Sunny"}, "done": True, "eval_count": 3}
+    )
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    text_turn: Final = [{"role": "user", "content": [_VOICEMAIL[0]["content"][0]]}]
+    assert response.usage.prompt_tokens == litellm.token_counter(messages=text_turn)
+
+
+def test_ollama_chat_drop_params_sends_the_text_without_the_audio(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    assert json.loads(route.calls.last.request.content)["messages"] == [
+        {"role": "user", "content": "What does the audio say?", "images": []}
+    ]
+    assert response.choices[0].message.content == "Sunny"
+
+
 def _warnings_naming(caplog: pytest.LogCaptureFixture, param: str) -> tuple[str, ...]:
     return tuple(
         r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and f"Dropping {param}=" in r.getMessage()

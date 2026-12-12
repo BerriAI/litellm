@@ -54,11 +54,13 @@ fn every_messages_provider_retries_like_the_python_base_config(
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
                         body: table["stripped_request"].clone(),
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body: body.clone(),
+                        recovered_error: None,
                     }
                 }
             });
@@ -124,6 +126,7 @@ fn every_messages_provider_drops_rejected_strict_tools_like_the_python_base_conf
                 RetriedRequest {
                     reasons,
                     body: expected,
+                    recovered_error: None,
                 }
             });
             config.retry_after_http_error(
@@ -135,6 +138,65 @@ fn every_messages_provider_drops_rejected_strict_tools_like_the_python_base_conf
                     ..MessagesTransformContext::default()
                 },
             ) != expected
+        })
+        .map(|case| case["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(mismatched, Vec::<&str>::new());
+}
+
+#[rstest]
+#[case::anthropic(&ANTHROPIC_MESSAGES_CONFIG)]
+#[case::azure_ai(&AZURE_AI_MESSAGES_CONFIG)]
+#[case::bedrock_invoke(&BEDROCK_INVOKE_MESSAGES_CONFIG)]
+#[case::bedrock_claude_platform(&BEDROCK_CLAUDE_PLATFORM_MESSAGES_CONFIG)]
+#[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
+#[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
+#[case::deepseek(&DEEPSEEK_MESSAGES_CONFIG)]
+#[case::edenai(&EDENAI_MESSAGES_CONFIG)]
+#[case::minimax(&MINIMAX_MESSAGES_CONFIG)]
+#[case::openrouter(&OPENROUTER_MESSAGES_CONFIG)]
+#[case::tencent(&TENCENT_MESSAGES_CONFIG)]
+#[case::vertex_ai(&VERTEX_AI_MESSAGES_CONFIG)]
+fn every_messages_provider_keeps_thinking_for_a_clear_thinking_edit_like_the_python_base_config(
+    #[case] config: &dyn BaseMessagesConfig,
+) {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/anthropic_messages_http_error_retry.json"
+    ))
+    .unwrap();
+    let replay = &fixture["http_error_retry"];
+    let table = &fixture["clear_thinking_retry"];
+    let cases = table["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    let status = u16::try_from(table["status"].as_u64().unwrap()).unwrap();
+    let mismatched: Vec<&str> = cases
+        .iter()
+        .filter(|case| {
+            let mut body = if case["thinking_blocks"].as_bool().unwrap() {
+                replay["request"].clone()
+            } else {
+                replay["stripped_request"].clone()
+            };
+            body["thinking"] = table["thinking"].clone();
+            body["context_management"] = case["context_management"].clone();
+            let mut expected = replay["stripped_request"].clone();
+            expected["context_management"] = case["context_management"].clone();
+            if case["keeps_thinking"].as_bool().unwrap() {
+                expected["thinking"] = table["thinking"].clone();
+            }
+            config.retry_after_http_error(
+                status,
+                table["error_text"].as_str().unwrap(),
+                &body,
+                &MessagesTransformContext::default(),
+            ) != case["retried"]
+                .as_bool()
+                .unwrap()
+                .then_some(RetriedRequest {
+                    reasons: vec![RetryReason::ThinkingSignature],
+                    body: expected,
+                    recovered_error: None,
+                })
         })
         .map(|case| case["name"].as_str().unwrap())
         .collect();
@@ -179,8 +241,9 @@ fn every_messages_provider_renames_rejected_tool_use_ids_like_the_python_base_co
                 let mut renamed = body.clone();
                 renamed["messages"] = table["renamed_messages"].clone();
                 RetriedRequest {
-                    reasons: Vec::new(),
+                    reasons: vec![RetryReason::ToolUseIdRename],
                     body: renamed,
+                    recovered_error: None,
                 }
             });
             config.retry_after_http_error(

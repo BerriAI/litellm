@@ -81,6 +81,9 @@ test.describe("Proxy Admin - Key budget alert recipients", () => {
 
     await page.getByRole("button", { name: /Optional Settings/i }).click();
     await page.getByLabel(/Max Budget \(USD\)/).fill("10");
+    await page
+      .getByRole("button", { name: "Advanced Budget Settings", exact: true })
+      .click();
     await addAlertRow(page, "80", `${SHARED_MAILBOX}, ${DISTRIBUTION_LIST}`);
     await page.getByLabel("Metadata").fill('{"cost_center": "ops"}');
     await page.getByRole("button", { name: "Create Key", exact: true }).click();

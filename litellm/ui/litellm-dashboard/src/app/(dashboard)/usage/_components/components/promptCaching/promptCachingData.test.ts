@@ -178,6 +178,87 @@ describe("computePromptCachingAnalytics", () => {
     expect(relaxed.rows[0]?.isLow).toBe(false);
   });
 
+  it("keeps the read rate but does not flag low cache when writes bring coverage above the threshold", () => {
+    const day = makeDay("2026-11-25", {
+      "write-heavy": {
+        metrics: {
+          prompt_tokens: 100_000,
+          cache_read_input_tokens: 13_000,
+          cache_creation_input_tokens: 25_000,
+          prompt_caching_savings_spend: 38,
+        },
+      },
+    });
+
+    const analytics = computePromptCachingAnalytics([day]);
+
+    const expected = { hitRate: 13, uncachedTokens: 62_000, estMissedSavings: 62, isLow: false };
+    expect(analytics.rows[0]).toMatchObject(expected);
+    expect(analytics.flaggedRows).toEqual([]);
+    expect(analytics.dailySparklines[0]).toMatchObject({ flaggedModels: 0 });
+  });
+
+  it("flags a large drop only when the later share is below the alert threshold", () => {
+    const days = [0, 1, 2, 3].map((index) =>
+      makeDay(`2026-11-${20 + index}`, {
+        "stays-above": { metrics: { cache_read_input_tokens: index < 2 ? 1_000_000 : 790_000 } },
+        "exactly-at-threshold": { metrics: { cache_read_input_tokens: index < 2 ? 410_000 : 200_000 } },
+        "falls-below": { metrics: { cache_read_input_tokens: index < 2 ? 400_000 : 190_000 } },
+      }),
+    );
+
+    const analytics = computePromptCachingAnalytics(days);
+
+    expect(analytics.rows.find((row) => row.model === "stays-above")).toMatchObject({
+      deltaPct: -21,
+      isRegression: false,
+    });
+    expect(analytics.rows.find((row) => row.model === "exactly-at-threshold")).toMatchObject({
+      deltaPct: -21,
+      isRegression: false,
+    });
+    expect(analytics.flaggedRows).toMatchObject([{ model: "falls-below", deltaPct: -21, isRegression: true }]);
+  });
+
+  it("does not flag a read-rate drop when recent cache writes keep coverage above the threshold", () => {
+    const days = [0, 1, 2, 3].map((index) =>
+      makeDay(`2026-11-${20 + index}`, {
+        "write-heavy": {
+          metrics: {
+            cache_read_input_tokens: index < 2 ? 700_000 : 100_000,
+            cache_creation_input_tokens: index < 2 ? 0 : 200_000,
+            prompt_caching_savings_spend: 5,
+          },
+        },
+      }),
+    );
+
+    const analytics = computePromptCachingAnalytics(days);
+
+    expect(analytics.rows[0]).toMatchObject({ hitRate: 40, deltaPct: -60, isRegression: false });
+    expect(analytics.summary.regressionCount).toBe(0);
+    expect(analytics.flaggedRows).toEqual([]);
+  });
+
+  it("suppresses alerts when estimated missed savings round below one dollar", () => {
+    const day = makeDay("2026-11-25", {
+      benchmark: {
+        metrics: { prompt_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, prompt_caching_savings_spend: 10 },
+      },
+      "under-one-dollar": { metrics: { prompt_tokens: 8_000 } },
+      "one-dollar": { metrics: { prompt_tokens: 100_000 } },
+    });
+
+    const analytics = computePromptCachingAnalytics([day]);
+
+    expect(analytics.rows.find((row) => row.model === "under-one-dollar")).toMatchObject({
+      estMissedSavings: 0.08,
+      isFlagged: false,
+    });
+    expect(analytics.flaggedRows).toMatchObject([{ model: "one-dollar", estMissedSavings: 1 }]);
+    expect(analytics.dailySparklines[0]).toMatchObject({ flaggedModels: 1 });
+  });
+
   it("should preserve date and label aliases in chart values and model labels", () => {
     const days = [
       makeDay("2026-11-25", {

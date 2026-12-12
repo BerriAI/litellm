@@ -1269,6 +1269,58 @@ async def test_converted_stream_replays_the_final_answer_with_the_requested_usag
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "raw_model"),
+    (
+        ("databricks/dbx-endpoint", "databricks", "dbx-endpoint"),
+        ("openai/gpt-4o", "openrouter", "openai/gpt-4o"),
+    ),
+    ids=("routing_prefix_dropped", "model_own_slash_kept"),
+)
+async def test_raw_model_name_drops_only_the_routing_prefix_from_a_converted_stream(
+    model: str, custom_llm_provider: str, raw_model: str
+):
+    from litellm.proxy.proxy_server import _restamp_streaming_chunk_model
+
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-raw-model",
+        function_id="fn-raw-model",
+    )
+
+    replay: Final = await maybe_run_chat_completion_agentic_loop(
+        response=_plain_model_response("OK"),
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        kwargs={f"{WEBSEARCH_INTERCEPTION_PREFIX}_converted_stream": True},
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+        stream=False,
+    )
+
+    assert isinstance(replay, CustomStreamWrapper)
+    served_models: Final = {
+        restamped.model
+        for restamped, _ in [
+            _restamp_streaming_chunk_model(
+                chunk=chunk,
+                requested_model_from_client="public-alias",
+                request_data={},
+                model_mismatch_logged=False,
+                response_model_settings={"return_raw_model_name": True},
+            )
+            async for chunk in replay
+        ]
+    }
+    assert served_models == {raw_model}
+
+
 class TestAgenticFollowUpKeepsTheProviderPrefix:
     @staticmethod
     async def _run_followup(

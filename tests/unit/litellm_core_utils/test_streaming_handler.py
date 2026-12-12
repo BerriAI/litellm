@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import CodeType, FrameType, MappingProxyType, TracebackType
@@ -687,6 +687,67 @@ async def test_merged_reasoning_stream_cut_mid_reasoning_fails_instead_of_closin
         await _collect(response, sync_mode)
 
     assert excinfo.value.generated_content == "<think>Still thinking"
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (_stream_chunk({"content": ""}, "stop"),),
+        (_stream_chunk({"content": "Hi"}), _stream_chunk({"content": ""}, "stop")),
+    ],
+    ids=["no_content_before_finish", "content_before_finish"],
+)
+def test_stream_sends_the_assistant_role_exactly_once(
+    logging_obj: Logging, chunks: tuple[ModelResponseStream, ...]
+) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[chunk.model_copy(deep=True) for chunk in chunks]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.role for chunk in emitted if chunk.choices] == ["assistant"] + [None] * (
+        len(chunks) - 1
+    ), emitted
+    assert emitted[-1].choices[0].finish_reason == "stop", emitted
+
+
+def test_finish_chunk_of_another_choice_leaves_the_role_for_the_first_content_chunk(logging_obj: Logging) -> None:
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": "A"}, "finish_reason": None}]),
+                ModelResponseStream(choices=[{"index": 1, "delta": {"content": ""}, "finish_reason": "stop"}]),
+                ModelResponseStream(choices=[{"index": 0, "delta": {"content": "B"}, "finish_reason": None}]),
+            ]
+        ),
+        model="gpt-4.1-mini",
+        logging_obj=logging_obj,
+    )
+
+    emitted: Final = tuple(response)
+
+    assert [
+        (chunk.choices[0].delta.content, chunk.choices[0].delta.role) for chunk in emitted if chunk.choices
+    ] == [("A", "assistant"), (None, None), ("B", "assistant")], emitted
+
+
+def test_finish_only_stream_keeps_mcp_list_tools_next_to_the_assistant_role(logging_obj: Logging) -> None:
+    mcp_list_tools: Final = [{"name": "get_weather"}]
+    response: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[_stream_chunk({"content": ""}, "stop")]),
+        model="grok-4.20-non-reasoning",
+        logging_obj=logging_obj,
+    )
+    response._hidden_params = {"mcp_metadata": {"mcp_list_tools": mcp_list_tools}}
+
+    emitted: Final = tuple(response)
+
+    assert [chunk.choices[0].delta.model_dump(exclude_none=True) for chunk in emitted if chunk.choices] == [
+        {"role": "assistant", "provider_specific_fields": {"mcp_list_tools": mcp_list_tools}}
+    ], emitted
 
 
 def test_strip_sse_data_from_chunk():
@@ -6839,7 +6900,7 @@ async def test_log_stream_failure_bills_the_dropped_attempt_even_after_the_route
     ]
 
     with pytest.raises(MidStreamFallbackError):
-        wrapper._log_stream_failure_and_raise(httpx.ReadError("connection dropped"))
+        await wrapper._log_stream_failure_and_raise(httpx.ReadError("connection dropped"))
     logging_obj.carry_failed_attempt_usage()
     await asyncio.wait_for(recorder.logged.wait(), timeout=10)
 
@@ -6878,7 +6939,8 @@ def _wrapper_with_partial_chunks(
     usage: Optional[Usage] = None,
     model: str = "gpt-4o-mini",
     custom_llm_provider: str = "openai",
-) -> tuple:
+    failure_callbacks: Optional[list[str | Callable[..., object] | CustomLogger]] = None,
+) -> tuple[CustomStreamWrapper, Logging]:
     logging_obj = Logging(
         model=model,
         messages=[{"role": "user", "content": "Tell me a long story"}],
@@ -6887,6 +6949,7 @@ def _wrapper_with_partial_chunks(
         start_time=time.time(),
         litellm_call_id="partial-usage-alias",
         function_id="1245",
+        dynamic_async_failure_callbacks=failure_callbacks,
     )
     logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
     logging_obj.optional_params = {}
@@ -6915,6 +6978,338 @@ def _wrapper_with_partial_chunks(
         )
     ]
     return wrapper, logging_obj
+
+
+def _recorded_token_counts(logging_obj: Logging) -> tuple[int, int, int] | None:
+    recorded: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    if not isinstance(recorded, Usage):
+        return None
+    return (recorded.prompt_tokens, recorded.completion_tokens, recorded.total_tokens)
+
+
+@pytest.mark.parametrize("margin", ({}, {"global": {"fixed_amount": 0.001}}))
+@pytest.mark.parametrize("provider", ("openai", "anthropic"))
+def test_interrupted_stream_without_reported_usage_logs_the_usage_a_zero_usage_report_logs_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, margin: dict[str, dict[str, float]], provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", margin)
+    unreported, unreported_logging = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider=provider)
+    reported, reported_logging = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        custom_llm_provider=provider,
+    )
+
+    unreported._record_partial_usage_for_failure()
+    reported._record_partial_usage_for_failure()
+
+    logged: Final = tuple(
+        (logging.model_call_details.get("combined_usage_object"), logging.model_call_details.get("response_cost"))
+        for logging in (unreported_logging, reported_logging)
+    )
+    assert all(isinstance(usage, Usage) for usage, _ in logged)
+    assert logged[0] == logged[1]
+
+
+@pytest.mark.parametrize(
+    "expected_tokens",
+    (
+        None,
+        5,
+        0,
+    ),
+)
+@pytest.mark.parametrize("provider", ("openai", "anthropic", "bedrock"))
+def test_interrupted_chat_stream_only_recovers_available_usage_when_counting_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    expected_tokens: int | None,
+    provider: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    reported: Final = (
+        Usage(prompt_tokens=0, completion_tokens=expected_tokens, total_tokens=expected_tokens)
+        if expected_tokens is not None
+        else None
+    )
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=reported,
+        custom_llm_provider=provider,
+    )
+
+    wrapper._record_partial_usage_for_failure()
+
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert recovered.completion_tokens == (expected_tokens or 0)
+
+
+@pytest.mark.parametrize("has_placeholder", (False, True))
+@pytest.mark.parametrize("disable_counting", (False, True))
+def test_interrupted_chat_preserves_provider_usage_kept_in_chunk_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    has_placeholder: bool,
+    disable_counting: bool,
+) -> None:
+    from litellm.litellm_core_utils.hidden_params import set_hidden_param
+    from litellm.types.utils import UnreportedUsage
+
+    monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        custom_llm_provider="anthropic",
+    )
+    chunk: Final = wrapper.chunks[0]
+    chunk.usage = UnreportedUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0) if has_placeholder else None
+    set_hidden_param(chunk, "usage", Usage(prompt_tokens=4, completion_tokens=6, total_tokens=10))
+
+    wrapper._record_partial_usage_for_failure()
+
+    recovered: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recovered, Usage)
+    assert (recovered.prompt_tokens, recovered.completion_tokens, recovered.total_tokens) == (4, 6, 10)
+
+
+@pytest.mark.parametrize(
+    "delta_kwargs",
+    (
+        {"reasoning_content": "step by step"},
+        {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}]},
+    ),
+)
+def test_interrupted_chat_skips_rebuild_for_reasoning_and_tool_streams_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    delta_kwargs: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider="openai")
+    wrapper._accumulate_streamed_delta(delta_kwargs)
+    assert wrapper._emitted_disqualifying_content is True
+
+    def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        raise AssertionError("stream_chunk_builder should not run without provider usage")
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
+    wrapper._record_partial_usage_for_failure()
+
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("margin_scope", "expected_cost", "call_type"),
+    (("openai", 0.001, "acompletion"), ("anthropic", 0.0, "aresponses"), ("global", 0.001, "anthropic_messages")),
+)
+def test_interrupted_stream_bills_the_fixed_margin_without_rebuilding_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, margin_scope: str, expected_cost: float, call_type: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {margin_scope: {"fixed_amount": 0.001}})
+    wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", custom_llm_provider="openai")
+    logging_obj.call_type = call_type
+
+    def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        raise AssertionError("stream_chunk_builder should not run without provider usage")
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_builder)
+    wrapper._record_partial_usage_for_failure()
+
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
+    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize(
+    ("source", "pricing_entry", "expects_cost"),
+    (
+        ("custom_model_info", {"input_cost_per_second": 0.05}, True),
+        ("custom_model_info", {"input_cost_per_token": 0.001, "input_cost_per_second": 0.05}, False),
+        ("catalog", {"output_cost_per_second": 0.02, "mode": "chat"}, True),
+        ("pricing_provider", {"output_cost_per_second": 0.05, "mode": "chat"}, True),
+        ("character_catalog", {"input_cost_per_character": 0.001, "output_cost_per_character": 0.002, "mode": "chat"}, True),
+    ),
+)
+def test_interrupted_chat_preserves_per_second_model_pricing_when_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    pricing_entry: dict[str, object],
+    expects_cost: bool,
+) -> None:
+    model_name: Final = "per-second-test-model"
+    provider: Final = "vertex_ai" if source == "character_catalog" else "openai"
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model_name,
+        model=model_name,
+        custom_llm_provider=provider,
+    )
+    logging_obj.model_call_details.update(start_time=1.0, end_time=3.0)
+    if source == "custom_model_info":
+        logging_obj.set_per_call_pricing(pricing_entry)  # pyright: ignore[reportArgumentType]  # partial test ModelInfo
+        logging_obj.litellm_params = {"metadata": {"model_info": pricing_entry}}
+    elif source == "pricing_provider":
+        monkeypatch.setitem(litellm.model_cost, f"custom_provider/{model_name}", pricing_entry)
+        logging_obj.litellm_params = {"metadata": {"model_info": {"pricing_provider": "custom_provider"}}}
+    elif source == "character_catalog":
+        monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model_name}", pricing_entry)
+    else:
+        monkeypatch.setitem(litellm.model_cost, model_name, pricing_entry)
+
+    wrapper._record_partial_usage_for_failure()
+
+    cost: Final = logging_obj.model_call_details.get("response_cost")
+    if expects_cost:
+        assert isinstance(cost, float) and cost > 0
+    else:
+        assert cost == 0
+
+
+@pytest.mark.parametrize("as_dict_chunk", (False, True))
+def test_interrupted_chat_preserves_citation_search_cost_without_web_search_options(
+    monkeypatch: pytest.MonkeyPatch, as_dict_chunk: bool
+) -> None:
+    model_name: Final = "default-search-test-model"
+    expected_search_cost: Final = 0.025
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {})
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model_name,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "search_context_cost_per_query": {"search_context_size_medium": expected_search_cost},
+        },
+    )
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model_name,
+        model=model_name,
+        custom_llm_provider="openai",
+    )
+    annotations: Final = [
+        {
+            "type": "url_citation",
+            "url_citation": {"url": "https://example.com", "title": "Example", "start_index": 0, "end_index": 7},
+        }
+    ]
+    if as_dict_chunk:
+        wrapper.chunks = [
+            {
+                "id": "chatcmpl-test",
+                "created": 1,
+                "model": model_name,
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "finish_reason": None, "delta": {"content": "Example", "annotations": annotations}}],
+            }
+        ]
+    else:
+        wrapper.chunks[0].choices[0].delta.annotations = annotations
+
+    wrapper._record_partial_usage_for_failure()
+
+    assert logging_obj.model_call_details.get("response_cost") == pytest.approx(expected_search_cost)
+
+
+def test_interrupted_chat_uses_local_pricing_for_a_catalog_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    model: Final = "stream-model-info-test/catalog-model"
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setitem(litellm.model_cost, f"huggingface/{model}", {"litellm_provider": "huggingface", "mode": "chat"})
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model, model=model, custom_llm_provider="huggingface"
+    )
+    remote_config: Final = respx_mock.get(f"https://huggingface.co/{model}/raw/main/config.json").respond(
+        json={"max_position_embeddings": 512}
+    )
+
+    wrapper._record_partial_usage_for_failure()
+
+    assert _recorded_token_counts(logging_obj) == (0, 0, 0)
+    assert not remote_config.called
+
+
+async def test_async_chat_stream_failure_keeps_cold_model_info_http_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    model: Final = "stream-model-info-test/cold-chat"
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {})
+    wrapper, logging_obj = _wrapper_with_partial_chunks(
+        chunk_model=model, model=model, custom_llm_provider="huggingface"
+    )
+    event_loop_thread: Final = threading.get_ident()
+    fetch_threads: Final = queue.SimpleQueue[int]()
+
+    def fetch_model_config(_request: httpx.Request) -> httpx.Response:
+        fetch_threads.put(threading.get_ident())
+        return httpx.Response(200, json={"max_position_embeddings": 512})
+
+    route: Final = respx_mock.get(f"https://huggingface.co/{model}/raw/main/config.json").mock(
+        side_effect=fetch_model_config
+    )
+
+    async def interrupted_stream() -> AsyncIterator[None]:
+        yield None
+        raise httpx.ReadError("upstream stream closed")
+
+    wrapper.completion_stream = interrupted_stream()
+    with pytest.raises(MidStreamFallbackError):
+        await anext(wrapper)
+    await wrapper.wait_for_failure_logging(timeout=10)
+
+    assert route.called
+    assert fetch_threads.get_nowait() != event_loop_thread
+
+
+async def _cancel_with_task_cancel(dispatch: Callable[[], Awaitable[None]], building: threading.Event) -> None:
+    request: Final = asyncio.create_task(dispatch())
+    assert await asyncio.to_thread(building.wait, 10)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+
+async def _cancel_with_cancel_scope(dispatch: Callable[[], Awaitable[None]], building: threading.Event) -> None:
+    async with anyio.create_task_group() as request:
+        request.start_soon(dispatch)
+        assert await asyncio.to_thread(building.wait, 10)
+        request.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize(
+    "cancel_request",
+    (_cancel_with_task_cancel, _cancel_with_cancel_scope),
+    ids=("task-cancel", "anyio-cancel-scope"),
+)
+async def test_client_cancel_during_threaded_partial_usage_logs_the_failure_with_its_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_request: Callable[[Callable[[], Awaitable[None]], threading.Event], Awaitable[None]],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    recorder: Final = _FailureRecorder()
+    wrapper, _logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=11, completion_tokens=1, total_tokens=12),
+        failure_callbacks=[recorder],
+    )
+    building: Final = threading.Event()
+    build_chunks: Final = litellm.stream_chunk_builder
+
+    def slow_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        building.set()
+        time.sleep(0.3)
+        return build_chunks(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", slow_builder)
+
+    await cancel_request(
+        lambda: wrapper._dispatch_stream_failure(httpx.ReadError("upstream stream closed"), "traceback"), building
+    )
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert recorder.failures == ((11, 1),)
 
 
 def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_model():
@@ -11467,17 +11862,26 @@ def test_chunk_creator_usage_only_chunk_with_dict_usage_keeps_details(
 
 
 @pytest.mark.asyncio
-async def test_a_socket_waits_for_the_success_logging_of_a_stream_it_consumed(monkeypatch):
-    from litellm.integrations.custom_logger import CustomLogger
+async def test_a_socket_waits_for_its_token_limiters_logging_of_a_stream_it_consumed_but_not_for_slower_loggers(
+    monkeypatch,
+):
     from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 
-    logging_may_finish: Final = asyncio.Event()
+    limiter_may_log: Final = asyncio.Event()
+    slow_logger_may_finish: Final = asyncio.Event()
 
     class _SlowLogger(CustomLogger):
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-            await logging_may_finish.wait()
+            await slow_logger_may_finish.wait()
 
-    monkeypatch.setattr(litellm, "callbacks", [_SlowLogger()])
+    class _TokenLimiter(CustomLogger):
+        async def reserve_token_limits_for_turn(self, user_api_key_dict, requested_model, turn, history):
+            return None
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            await limiter_may_log.wait()
+
+    monkeypatch.setattr(litellm, "callbacks", [_SlowLogger(), _TokenLimiter()])
     with collect_socket_logging() as socket_logging:
         stream: Final = await litellm.acompletion(
             model="gpt-4o-mini",
@@ -11489,11 +11893,12 @@ async def test_a_socket_waits_for_the_success_logging_of_a_stream_it_consumed(mo
             pass
         settled: Final = asyncio.create_task(socket_logging.finished())
         await asyncio.sleep(0.05)
-        waited_for_the_success_logging: Final = not settled.done()
-        logging_may_finish.set()
-        await asyncio.wait_for(settled, timeout=5)
+        waited_for_the_limiter: Final = not settled.done()
+        limiter_may_log.set()
+        logged: Final = await asyncio.wait_for(settled, timeout=30)
+    slow_logger_may_finish.set()
 
-    assert waited_for_the_success_logging
+    assert (waited_for_the_limiter, logged) == (True, True)
 
 
 def _stream_of(chunks: Sequence[object], sync_mode: bool) -> Iterator[object] | AsyncIterator[object]:

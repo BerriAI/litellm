@@ -50,7 +50,8 @@ def test_customer_spend_by_current_team_and_team_filter(gateway: Gateway, route:
         today: Final = datetime.now(timezone.utc).date()
         start: Final = today - timedelta(days=1)
         end: Final = today + timedelta(days=1)
-        query: Final = f"{route}?end_user_ids={customer}&start_date={start}&end_date={end}&page_size=100"
+        page_size: Final = "" if route.endswith("/aggregated") else "&page_size=100"
+        query: Final = f"{route}?end_user_ids={customer}&start_date={start}&end_date={end}{page_size}"
         result: Final = gateway.request("GET", query)
         assert result.status_code == 200, result.text
         body: Final = SpendAnalyticsPaginatedResponse.model_validate_json(result.content)

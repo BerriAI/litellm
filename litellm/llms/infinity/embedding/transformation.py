@@ -91,7 +91,7 @@ class InfinityEmbeddingConfig(BaseEmbeddingConfig):
         if "modality" in non_default_params:
             optional_params["modality"] = non_default_params["modality"]
         if "dimensions" in non_default_params:
-            optional_params["output_dimension"] = non_default_params["dimensions"]
+            optional_params["dimensions"] = non_default_params["dimensions"]
         return optional_params
 
     def transform_embedding_request(

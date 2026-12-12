@@ -10,8 +10,8 @@ use strum::VariantArray;
 
 use super::{JwtSettings, operator::operator_accepts};
 use crate::{
-    AssertionRejection, AuthHost, Error, KeyError, KeyFailure, OtherJwtCryptoProvider, Searched,
-    Token, TokenError, VerifyDenial,
+    AssertionRejection, AuthHost, Error, JsonFetch, KeyError, KeyFailure, OtherJwtCryptoProvider,
+    Searched, Token, TokenError, VerifyDenial,
     identity::jwt::claims::{InternalClaim, nested_value},
     value,
 };
@@ -139,6 +139,16 @@ pub async fn verify(
     settings: &JwtSettings,
     now: Timestamp,
 ) -> Result<Claims, Error> {
+    verify_with_audience(host, token, settings, now, None).await
+}
+
+pub async fn verify_with_audience(
+    host: &impl AuthHost,
+    token: &Token,
+    settings: &JwtSettings,
+    now: Timestamp,
+    audience_override: Option<&[String]>,
+) -> Result<Claims, Error> {
     let token = token.expose();
     let header = match header(token) {
         Ok(header) => header,
@@ -154,7 +164,10 @@ pub async fn verify(
             Ok(key) => key,
             Err(failure) => return Err(VerifyDenial::Key(failure).into()),
         };
-        let audience = issuer.audience.as_ref().map(OneOrMany::values);
+        let audience = match audience_override {
+            Some(override_aud) => Some(override_aud),
+            None => issuer.audience.as_ref().map(OneOrMany::values),
+        };
         if audience.is_none() && !issuer.disable_audience_validation {
             return Err(VerifyDenial::Invalid(TokenError::AudienceRequired).into());
         }
@@ -174,8 +187,12 @@ pub async fn verify(
         Ok(key) => key,
         Err(failure) => return Err(VerifyDenial::Key(failure).into()),
     };
+    let audience = match audience_override {
+        Some(override_aud) => Some(override_aud),
+        None => settings.audience.as_ref().map(std::slice::from_ref),
+    };
     let checks = Checks {
-        audience: settings.audience.as_ref().map(std::slice::from_ref),
+        audience,
         issuer: settings.issuer.as_deref(),
         require: &[],
         leeway,
@@ -531,8 +548,18 @@ async fn refresh(host: &impl AuthHost, source: Source<'_>) -> Lookup<Value> {
     let url = match source {
         Source::Discovery(url) | Source::Jwks(url) => url,
     };
-    let Some(body) = host.fetch_json(url).await? else {
-        return Ok(Err(KeyFailure::unreachable(url)));
+    let body = match host.fetch_json(url).await? {
+        JsonFetch::Document(body) => body,
+        JsonFetch::TransportFailed => return Ok(Err(KeyFailure::unreachable(url))),
+        JsonFetch::Unavailable(status) => {
+            let endpoint = match source {
+                Source::Discovery(_) => "OIDC discovery endpoint",
+                Source::Jwks(_) => "JWKS endpoint",
+            };
+            return Ok(Err(KeyFailure::Unreachable {
+                error: format!("JWT Auth: {endpoint} {url} returned status {status}"),
+            }));
+        }
     };
     Ok(match source {
         Source::Discovery(url) => match body.get("jwks_uri") {
@@ -825,7 +852,7 @@ fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{collections::HashMap, sync::Mutex};
 
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -1027,6 +1054,12 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             .try_sign(input.as_bytes())
             .unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    pub(crate) fn test_rs256_token_and_jwks(kid: &str, claims: Value) -> (String, Value) {
+        let jwt = token(Algorithm::RS256, Signer::RsaA, Some(kid), claims);
+        let jwks = json!({ "keys": [rsa_jwk(kid, RSA_A_N)] });
+        (jwt, jwks)
     }
 
     fn token(algorithm: Algorithm, signer: Signer, kid: Option<&str>, claims: Value) -> String {
@@ -1690,6 +1723,90 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         );
     }
 
+    fn unavailable(url: &str, status: u16) -> ScriptedHost {
+        ScriptedHost {
+            unavailable: HashMap::from([(url.to_owned(), status)]),
+            ..ScriptedHost::default()
+        }
+    }
+
+    #[rstest]
+    #[case::server_error(500)]
+    #[case::rate_limited(429)]
+    #[tokio::test]
+    async fn an_unavailable_endpoint_serves_a_stale_copy_inside_its_window(
+        settings: JwtSettings,
+        #[case] status: u16,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let host = with_cache(
+            unavailable(JWKS, status),
+            &[
+                (
+                    format!("litellm_stale_{keys_key}"),
+                    json!([rsa_jwk("k", RSA_A_N)]),
+                ),
+                (
+                    format!("litellm_stale_written_at_{keys_key}"),
+                    json!(NOW - 4000.0),
+                ),
+            ],
+        );
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+        assert_eq!(
+            host.calls()[1..4],
+            [
+                format!("get litellm_jwks_unreachable_{keys_key}"),
+                format!("fetch {JWKS}"),
+                format!("set litellm_jwks_unreachable_{keys_key} 30"),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::jwks(JWKS, "JWKS endpoint")]
+    #[case::discovery(DISCOVERY, "OIDC discovery endpoint")]
+    #[tokio::test]
+    async fn an_unavailable_endpoint_with_nothing_cached_is_a_503_naming_its_status_for_the_backoff(
+        settings: JwtSettings,
+        #[case] url: &str,
+        #[case] endpoint: &str,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![url.to_owned()],
+            ..settings
+        };
+        let host = unavailable(url, 503);
+        let token = rs256(Some("k"), json!({}));
+
+        let denials = (
+            verify(&host, &token, &settings, AT).await.unwrap_err(),
+            verify(&host, &token, &settings, AT).await.unwrap_err(),
+        );
+
+        let denied = PublicDenial::Proxy {
+            status: 503,
+            message: format!(
+                "Service Unavailable, the identity provider's JWKS endpoint is temporarily unreachable, so the \
+                 JWT signature could not be verified. Please retry shortly. Error: JWT Auth: {endpoint} {url} \
+                 returned status 503"
+            ),
+            error_type: ErrorType::AuthProviderUnavailable,
+            param: None,
+        };
+        assert_eq!(
+            (denials.0.public(), denials.1.public(), fetches(&host)),
+            (
+                Some(denied.clone()),
+                Some(denied),
+                vec![format!("fetch {url}")]
+            )
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn a_zero_stale_window_fails_closed_without_reading_the_copy(settings: JwtSettings) {
@@ -2223,5 +2340,80 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
         );
         assert_eq!(host.calls().contains(&"custom_validate".to_owned()), called);
+    }
+
+    #[rstest]
+    #[case::override_matches_server_aud(
+        Some(vec!["api://att-billing-mcp".to_owned()]),
+        "api://att-billing-mcp",
+        Ok(())
+    )]
+    #[case::override_rejects_global_aud(
+        Some(vec!["api://att-billing-mcp".to_owned()]),
+        "global-llm",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[case::empty_override_fails_closed(
+        Some(vec![]),
+        "api://att-billing-mcp",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[case::none_preserves_global_aud(None, "global-llm", Ok(()))]
+    #[case::none_rejects_server_aud(
+        None,
+        "api://att-billing-mcp",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[tokio::test]
+    async fn verify_with_audience_overrides_global_audience(
+        settings: JwtSettings,
+        #[case] audience_override: Option<Vec<String>>,
+        #[case] token_aud: &str,
+        #[case] expected: Result<(), VerifyDenial>,
+    ) {
+        let settings = JwtSettings {
+            public_key_urls: vec![JWKS.to_owned()],
+            audience: Some("global-llm".to_owned()),
+            ..settings
+        };
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+        let token = Token::new(rs256(Some("k"), json!({"sub": "u1", "aud": token_aud})));
+
+        let verified =
+            verify_with_audience(&host, &token, &settings, AT, audience_override.as_deref()).await;
+
+        assert_eq!(verified.map(|_| ()), expected.map_err(Error::from));
+    }
+
+    #[rstest]
+    #[case::matches("api://att-billing-mcp", Ok(()))]
+    #[case::rejects_even_when_issuer_disables_audience_validation(
+        "other-aud",
+        Err(VerifyDenial::Invalid(TokenError::WrongAudience))
+    )]
+    #[tokio::test]
+    async fn verify_with_audience_overrides_configured_issuer_audience(
+        settings: JwtSettings,
+        #[case] token_aud: &str,
+        #[case] expected: Result<(), VerifyDenial>,
+    ) {
+        let issuer = JwtIssuerConfig {
+            issuer: ISSUER.to_owned(),
+            jwks_url: Some(JWKS.to_owned()),
+            disable_audience_validation: true,
+            ..issuer_config()
+        };
+        let settings = with_issuer(settings, issuer);
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+        let token = Token::new(rs256(
+            Some("k"),
+            json!({"sub": "u1", "iss": ISSUER, "aud": token_aud}),
+        ));
+        let override_aud = vec!["api://att-billing-mcp".to_owned()];
+
+        let verified =
+            verify_with_audience(&host, &token, &settings, AT, Some(&override_aud)).await;
+
+        assert_eq!(verified.map(|_| ()), expected.map_err(Error::from));
     }
 }

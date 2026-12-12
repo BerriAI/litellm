@@ -29,7 +29,9 @@ from redis.exceptions import NoPermissionError, ResponseError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.base_cache import BaseCache
+from litellm.exceptions import MalformedRequestFieldError, RateLimitError
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     _redacted_history_error,
     previous_response_not_found,
@@ -2150,22 +2152,30 @@ class TestBackgroundStreamingTerminalEvents:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "refusal, reason",
+        "refusal, code, reason",
         [
             pytest.param(
                 previous_response_not_found(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
-                "not found.",
+                "previous_response_not_found",
+                "Previous response with id 'resp_unknown' not found.",
                 id="unknown_id",
             ),
             pytest.param(
                 _redacted_history_error(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
-                "cannot be replayed.",
+                "previous_response_not_found",
+                "Previous response with id 'resp_unknown' cannot be replayed.",
                 id="turns_stored_redacted",
+            ),
+            pytest.param(
+                missing_message_role([{"content": "hello"}], "claude-sonnet-4-6", "anthropic"),
+                "invalid_value",
+                "Missing required parameter: 'input[0].role'.",
+                id="message_without_role",
             ),
         ],
     )
     async def test_a_request_refused_before_streaming_polls_failed_with_its_reason(
-        self, refusal: Exception, reason: str
+        self, refusal: Exception, code: str, reason: str
     ):
         from litellm.proxy.response_polling.background_streaming import (
             background_streaming_task,
@@ -2182,17 +2192,32 @@ class TestBackgroundStreamingTerminalEvents:
 
         final_call: Final = handler.update_state.call_args_list[-1]
         assert final_call.kwargs["status"] == "failed"
-        assert final_call.kwargs["error"]["code"] == "previous_response_not_found"
-        assert final_call.kwargs["error"]["message"].startswith(f"Previous response with id 'resp_unknown' {reason}")
+        assert final_call.kwargs["error"]["code"] == code
+        assert final_call.kwargs["error"]["message"].startswith(reason)
 
     @pytest.mark.asyncio
-    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self):
-        from litellm.exceptions import RateLimitError
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(
+                RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini"),
+                id="rate_limited",
+            ),
+            pytest.param(
+                MalformedRequestFieldError(
+                    message="tools.0.parameters: Input should be a valid dictionary",
+                    llm_provider="anthropic",
+                    model="claude-sonnet-4-6",
+                ),
+                id="malformed_tool",
+            ),
+        ],
+    )
+    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self, failure: Exception):
         from litellm.proxy.response_polling.background_streaming import (
             background_streaming_task,
         )
 
-        failure: Final = RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini")
         handler: Final = AsyncMock(spec=ResponsePollingHandler)
         kwargs: Final = _make_background_streaming_kwargs("poll_rate_limited", handler)
 

@@ -18,15 +18,15 @@ mod models;
 mod sign_in;
 mod store;
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
 use litellm_auth_store::AliasMatch;
-use litellm_config::{Config, LitellmRole};
+use litellm_config::{AgentIdentityProvider, Config, LitellmRole};
 use litellm_env::Lookup;
 use litellm_gateway_auth::{Auth, BearerOrXApiKey, CoreAuthenticator, SystemClock};
 use litellm_gateway_auth_core::{
-    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, KeyHash, MasterKey,
-    OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
+    AffiliationRead, AgentIdentityFailure, AuthHost, Error, HostFacts, JsonFetch, KeyHash,
+    MasterKey, OperatorHooks, Refreshed, RouteGroups, Rows, Settings, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
@@ -92,6 +92,7 @@ pub struct RustAuthHost {
     /// with a database, and `general_settings.disable_budget_reservation` is on, so no call holds
     /// against it.
     own_budget: bool,
+    require_verified_reads: bool,
     /// HTTP and document-cache IO for JWT verification (JWKS, OIDC discovery). `None` on a host
     /// that authenticates no request, as the credential store is.
     jwt_io: Option<Arc<JwtIo>>,
@@ -101,6 +102,8 @@ pub struct RustAuthHost {
     /// `LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER`, which lets a sign-in's email find a user another
     /// sign-in is linked to.
     links_any_user: bool,
+    /// Issuer URLs whose first configured entry opts into Okta managed agents.
+    okta_agent_issuers: HashSet<String>,
 }
 
 impl RustAuthHost {
@@ -110,9 +113,11 @@ impl RustAuthHost {
             store: None,
             master: None,
             own_budget: false,
+            require_verified_reads: false,
             jwt_io: None,
             router: None,
             links_any_user: false,
+            okta_agent_issuers: HashSet::new(),
         }
     }
 
@@ -121,12 +126,48 @@ impl RustAuthHost {
         self.store.as_deref().map_or_else(|| decline(step), Ok)
     }
 
+    fn read<T>(
+        &self,
+        result: Result<T, litellm_auth_store::Error>,
+        step: &'static str,
+        otherwise: Error,
+    ) -> Result<T, Error> {
+        result.map_err(|error| {
+            tracing::warn!(error = %litellm_error::Report::new(&error), step, "auth database read failed");
+            if self.require_verified_reads { database_failure(&error) } else { otherwise }
+        })
+    }
+
     fn jwt_io(&self, step: &'static str) -> Result<&JwtIo, Error> {
         match &self.jwt_io {
             Some(io) => Ok(io),
             None => decline(step),
         }
     }
+}
+
+fn okta_agent_issuers(config: &Config) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut opted_in = HashSet::new();
+    let Some(issuers) = config
+        .general_settings
+        .litellm_jwtauth
+        .as_ref()
+        .and_then(|jwt| jwt.issuers.as_deref())
+    else {
+        return opted_in;
+    };
+    for item in issuers {
+        if !seen.insert(item.issuer.as_str()) {
+            continue;
+        }
+        if item.agent_identity_provider == Some(AgentIdentityProvider::Okta)
+            && item.okta_org.as_deref().is_some_and(|org| !org.is_empty())
+        {
+            opted_in.insert(item.issuer.clone());
+        }
+    }
+    opted_in
 }
 
 fn is_entra_agent_candidate(claims: &Value) -> bool {
@@ -157,19 +198,15 @@ fn decline<T>(step: &'static str) -> Result<T, Error> {
     Err(Error::NeedsPython)
 }
 
-/// A read the database failed is declined, so the request goes to Python.
-fn unless_failed<T>(
-    read: Result<T, litellm_auth_store::Error>,
-    step: &'static str,
-) -> Result<T, Error> {
-    read.or_else(|error| {
-        tracing::warn!(
-            error = %litellm_error::Report::new(&error),
-            step,
-            "the Rust auth host could not read what this request needs"
-        );
-        decline(step)
-    })
+fn database_failure(error: &litellm_auth_store::Error) -> Error {
+    match error {
+        litellm_auth_store::Error::Database(db) if db.is_unavailable() => {
+            Error::DatabaseUnavailable
+        }
+        litellm_auth_store::Error::Database(_) | litellm_auth_store::Error::Row { .. } => {
+            Error::DatabaseFault
+        }
+    }
 }
 
 fn read_key_or_decline(key: &KeyEntry) -> Result<Option<Keyed<Key>>, Error> {
@@ -262,10 +299,12 @@ pub fn auth_over(
     let host = RustAuthHost {
         store,
         master: master_key(config).map(|key| Token::new(key.clone()).hash()),
+        require_verified_reads: config.general_settings.allow_requests_on_db_unavailable,
         own_budget: budgets_checked && config.general_settings.disable_budget_reservation,
         jwt_io,
         router,
         links_any_user: links_any_user(environment),
+        okta_agent_issuers: okta_agent_issuers(config),
     };
     let keys = CoreAuthenticator::new(host, settings, Arc::new(SystemClock));
     Auth::new(Arc::new(keys)).with_extractor(Arc::new(BearerOrXApiKey))
@@ -299,33 +338,23 @@ impl AuthHost for RustAuthHost {
     /// store caches the key it found, whoever answers the request.
     async fn db_key(&self, hash: &KeyHash, _: &EndUserRecord) -> Result<Option<Keyed<Key>>, Error> {
         let store = self.store("db_key")?;
-        match Box::pin(store.loaded(hash)).await {
-            Ok(Some(key)) => read_key_or_decline(&key),
-            Ok(None) => Ok(None),
-            Err(error) => {
-                tracing::warn!(
-                    error = %litellm_error::Report::new(&error),
-                    "a virtual key was not read from the database"
-                );
-                Err(Error::HostFailed)
-            }
-        }
+        let found = self.read(
+            Box::pin(store.loaded(hash)).await,
+            "db_key",
+            Error::HostFailed,
+        )?;
+        found.as_ref().map_or(Ok(None), read_key_or_decline)
     }
 
     async fn key_by_hash(&self, hash: &KeyHash) -> Result<Option<MappedKey<Key>>, Error> {
         let store = self.store("key_by_hash")?;
         let cached = match Box::pin(store.find_cached_key(hash)).await {
             Some(key) => Some(key),
-            None => match Box::pin(store.loaded(hash)).await {
-                Ok(key) => key,
-                Err(error) => {
-                    tracing::warn!(
-                        error = %litellm_error::Report::new(&error),
-                        "a mapped virtual key was not read from the database"
-                    );
-                    return Err(Error::HostFailed);
-                }
-            },
+            None => self.read(
+                Box::pin(store.loaded(hash)).await,
+                "key_by_hash",
+                Error::HostFailed,
+            )?,
         };
         let Some(cached) = cached else {
             return decline("key_by_hash");
@@ -342,16 +371,15 @@ impl AuthHost for RustAuthHost {
         claim_value: &str,
         issuer: Option<&str>,
     ) -> Result<Option<KeyHash>, Error> {
-        self.store("key_mapping_hash")?
+        let found = self
+            .store("key_mapping_hash")?
             .key_mapping_hash(claim_field, claim_value, issuer)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    error = %litellm_error::Report::new(&error),
-                    "a JWT key mapping was not read from the database"
-                );
-                Error::HostFailed
-            })
+            .await;
+        self.read(
+            found.map_err(Into::into),
+            "key_mapping_hash",
+            Error::HostFailed,
+        )
     }
 
     async fn reusable_key_hash(&self, _: &str, _: Option<&str>) -> Result<Option<KeyHash>, Error> {
@@ -367,7 +395,7 @@ impl AuthHost for RustAuthHost {
         Ok(())
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         self.jwt_io("fetch_json")?
             .fetch_json(url)
             .await
@@ -426,7 +454,11 @@ impl AuthHost for RustAuthHost {
         &self,
         claims: &Value,
     ) -> Result<Option<ManagedAgent<Infallible>>, Error> {
-        if !is_entra_agent_candidate(claims) {
+        let is_okta = claims
+            .get("iss")
+            .and_then(Value::as_str)
+            .is_some_and(|issuer| self.okta_agent_issuers.contains(issuer));
+        if !is_entra_agent_candidate(claims) && !is_okta {
             return Ok(None);
         }
         decline("managed_agent")
@@ -450,7 +482,7 @@ impl AuthHost for RustAuthHost {
             .store("key_owner")?
             .find_sign_in_user(&SignIn::by_id(user_id))
             .await;
-        let user = match unless_failed(read, "key_owner")? {
+        let user = match self.read(read, "key_owner", Error::NeedsPython)? {
             Found::Settled(user) | Found::Owing(user) => user,
             Found::Absent => return Ok(None),
         };
@@ -482,7 +514,7 @@ impl AuthHost for RustAuthHost {
             links_any_user: self.links_any_user,
         };
         let read = store.find_sign_in_user(&sign_in).await;
-        let (user, owes) = match unless_failed(read, "user")? {
+        let (user, owes) = match self.read(read, "user", Error::NeedsPython)? {
             Found::Settled(user) => (affiliation::user(&user).or_else(decline)?, false),
             Found::Owing(user) => (affiliation::user(&user).or_else(decline)?, true),
             Found::Absent if lookup.upsert => (sign_in::user_to_create(&sign_in), true),
@@ -529,7 +561,7 @@ impl AuthHost for RustAuthHost {
     /// values, which this host does not read.
     async fn find_key_team(&self, team_id: &str) -> Result<Option<KeyTeam<TeamRecord>>, Error> {
         let read = self.store("key_team")?.find_team(team_id).await;
-        match unless_failed(read, "key_team")? {
+        match self.read(read, "key_team", Error::NeedsPython)? {
             Some(team) => affiliation::team(&team)
                 .map(|team| {
                     Some(KeyTeam {
@@ -545,7 +577,7 @@ impl AuthHost for RustAuthHost {
     /// This host creates no team, so a missing team the request would create declines.
     async fn team(&self, team_id: &str, upsert: bool) -> Result<TeamRead<TeamRecord>, Error> {
         let read = self.store("team")?.find_team(team_id).await;
-        match unless_failed(read, "team")? {
+        match self.read(read, "team", Error::NeedsPython)? {
             Some(team) => affiliation::team(&team)
                 .map(TeamRead::Found)
                 .or_else(decline),
@@ -560,7 +592,7 @@ impl AuthHost for RustAuthHost {
 
     async fn find_team_by_alias(&self, alias: &str) -> Result<AliasRead<TeamRecord>, Error> {
         let read = self.store("team_by_alias")?.find_team_by_alias(alias).await;
-        match unless_failed(read, "team_by_alias")? {
+        match self.read(read, "team_by_alias", Error::NeedsPython)? {
             AliasMatch::Found(team) => affiliation::team(&team)
                 .map(AliasRead::Found)
                 .or_else(decline),
@@ -577,7 +609,7 @@ impl AuthHost for RustAuthHost {
     ) -> Result<Option<MembershipRecord>, Error> {
         let store = self.store("load_team_membership")?;
         let membership = store.find_team_membership(user_id, team_id).await;
-        match unless_failed(membership, "load_team_membership")? {
+        match self.read(membership, "load_team_membership", Error::NeedsPython)? {
             Some(membership) => affiliation::membership(&membership, read)
                 .map(Some)
                 .or_else(decline),
@@ -594,7 +626,7 @@ impl AuthHost for RustAuthHost {
             return decline("org");
         }
         let read = Box::pin(self.store("org")?.find_org(id)).await;
-        unless_failed(read, "org")?
+        self.read(read, "org", Error::NeedsPython)?
             .map(|row| affiliation::org(&row).or_else(decline))
             .transpose()
     }
@@ -629,7 +661,7 @@ impl AuthHost for RustAuthHost {
     /// which this host does not judge the key after.
     async fn find_project(&self, project_id: &str) -> Result<Option<ProjectRecord>, Error> {
         let read = self.store("project")?.find_project(project_id).await;
-        match unless_failed(read, "project")? {
+        match self.read(read, "project", Error::NeedsPython)? {
             Some(project) => affiliation::project(&project).map(Some).or_else(decline),
             None => decline("project_id"),
         }
@@ -767,7 +799,7 @@ pub(crate) mod keys;
 
 #[cfg(test)]
 #[path = "../../../tests/jwt/mod.rs"]
-mod jwt;
+pub(crate) mod jwt;
 
 #[cfg(test)]
 mod tests {
@@ -807,6 +839,37 @@ mod tests {
     const FAR_FUTURE: &str = "2100-01-01T00:00:00";
     /// [`FAR_FUTURE`] as the NumericDate a JWT's `exp` holds.
     const FAR_FUTURE_SECONDS: i64 = 4_102_444_800;
+
+    /// A key whose row was read before the database went away under the read of its object
+    /// permission is still judged by its row, so a blocked one is refused as blocked. It is never
+    /// served as a key the outage left unread, which would drop its blocked flag.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocked_key_whose_permission_read_fails_during_an_outage_is_refused_as_blocked() {
+        let held = Held::start().await;
+        held.execute(PARENTS).await;
+        held.key(
+            VIRTUAL_KEY,
+            json!({"blocked": true, "object_permission_id": "permission"}),
+        )
+        .await;
+        let config = config(&format!(
+            "  master_key: {MASTER_KEY}\n  allow_requests_on_db_unavailable: true\n"
+        ));
+        let auth = auth(&config, Some(memory_only(held.database())), true);
+        let stalled = held.locking("LiteLLM_ObjectPermissionTable").await;
+
+        let presented = tokio::spawn(async move { bearing(&auth, VIRTUAL_KEY).await });
+        while !presented.is_finished() {
+            held.end_reads_waiting_on("LiteLLM_ObjectPermissionTable")
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stalled.rollback().await.unwrap();
+
+        let refused = presented.await.unwrap().err();
+        assert_eq!(refused.map(<&'static str>::from), Some("invalid_token"));
+    }
 
     /// The rows a key's column may point at.
     const PARENTS: &str = r#"
@@ -1147,7 +1210,9 @@ mod tests {
         let budget = match authenticated {
             Ok(caller) => match &caller.credential {
                 Credential::Key { key, .. } => Some(key.budget().max),
-                Credential::MasterKey | Credential::Jwt { .. } => {
+                Credential::MasterKey
+                | Credential::DatabaseUnavailable
+                | Credential::Jwt { .. } => {
                     panic!("the key authenticated as something else")
                 }
             },
@@ -1578,7 +1643,7 @@ mod tests {
         let refused = authenticate_holding(columns).await;
 
         assert!(
-            matches!(refused, Err(Rejected::InvalidToken)),
+            matches!(refused, Err(Rejected::InvalidToken(_))),
             "{:?}",
             refused.err()
         );
@@ -1591,7 +1656,7 @@ mod tests {
         let refused = presenting(held.database(), VIRTUAL_KEY).await;
 
         assert!(
-            matches!(refused, Err(Rejected::InvalidToken)),
+            matches!(refused, Err(Rejected::InvalidToken(_))),
             "{:?}",
             refused.err()
         );
@@ -1602,7 +1667,7 @@ mod tests {
         let refused = authenticate_holding(json!({"expires": "1970-01-01T00:00:01"})).await;
 
         assert!(
-            matches!(refused, Err(Rejected::Expired)),
+            matches!(refused, Err(Rejected::Expired(_))),
             "{:?}",
             refused.err()
         );
@@ -1656,7 +1721,9 @@ mod tests {
     /// One gateway pod as `AppState` builds its auth for `config`, over the database `held`.
     async fn pod_for(config: &Config, held: &Held) -> Auth<RustRows> {
         let resources = crate::Resources::build(config).unwrap();
-        let clients = crate::redis::connect(config, &resources).await.unwrap();
+        let clients = crate::redis::connect(config, &resources, None)
+            .await
+            .unwrap();
         let cache = crate::state::auth_cache(config, &clients, litellm_redis_store::system_clock());
         let store = crate::state::auth_store(
             Arc::new(cache),
@@ -1755,7 +1822,9 @@ mod tests {
         let config = coordinated(&redis, shared);
         let gateway = pod_for(&config, &held).await;
         let resources = crate::Resources::build(&config).unwrap();
-        let clients = crate::redis::connect(&config, &resources).await.unwrap();
+        let clients = crate::redis::connect(&config, &resources, None)
+            .await
+            .unwrap();
         let another_pod =
             crate::state::auth_cache(&config, &clients, litellm_redis_store::system_clock());
         let channel = CacheInvalidation::new(
@@ -1775,7 +1844,7 @@ mod tests {
         })
         .await;
         assert!(served);
-        assert!(matches!(refused, Rejected::InvalidToken), "{refused:?}");
+        assert!(matches!(refused, Rejected::InvalidToken(_)), "{refused:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1783,7 +1852,9 @@ mod tests {
         let redis = RedisServer::start().await.unwrap();
         let config = sharing(&redis);
         let resources = crate::Resources::build(&config).unwrap();
-        let clients = crate::redis::connect(&config, &resources).await.unwrap();
+        let clients = crate::redis::connect(&config, &resources, None)
+            .await
+            .unwrap();
         let elapsed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let now = {
             let elapsed = elapsed.clone();
@@ -1979,6 +2050,26 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::server_error(StatusCode::INTERNAL_SERVER_ERROR, true)]
+    #[case::rate_limited(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case::not_found(StatusCode::NOT_FOUND, false)]
+    #[tokio::test]
+    async fn only_a_5xx_or_429_from_the_provider_verifies_with_the_stale_signing_keys(
+        #[case] status: StatusCode,
+        #[case] verified: bool,
+    ) {
+        let jwks = jwt::serve_jwks().await;
+        let gateway = verifying_with(&jwks.url, "    public_key_ttl: 0\n", None);
+        let token = jwt::issue(json!({"sub": "user-123"}).as_object().unwrap(), 3600);
+        let warmed = bearing(&gateway, &token).await.is_ok();
+        jwks.answer_with(status);
+
+        let stale = bearing(&gateway, &token).await.is_ok();
+
+        assert_eq!((warmed, stale, jwks.fetches()), (true, verified, 2));
+    }
+
     #[tokio::test]
     async fn the_signing_keys_are_fetched_once_for_every_jwt_they_verify() {
         let jwks = jwt::serve_jwks().await;
@@ -2010,6 +2101,60 @@ mod tests {
         #[case] candidate: bool,
     ) {
         assert_eq!(is_entra_agent_candidate(&claims), candidate);
+    }
+
+    #[rstest]
+    #[case::opted_in_okta_issuer_declines_to_python(
+        vec![("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme"))],
+        "https://acme.okta.com/oauth2/aus1",
+        Err(Error::NeedsPython)
+    )]
+    #[case::non_opted_in_issuer_stays_in_rust(
+        vec![("https://acme.okta.com/oauth2/aus1", None, None)],
+        "https://acme.okta.com/oauth2/aus1",
+        Ok(None)
+    )]
+    #[case::duplicate_issuer_follows_first_entry(
+        vec![
+            ("https://acme.okta.com/oauth2/aus1", None, None),
+            ("https://acme.okta.com/oauth2/aus1", Some(AgentIdentityProvider::Okta), Some("acme")),
+        ],
+        "https://acme.okta.com/oauth2/aus1",
+        Ok(None)
+    )]
+    #[tokio::test]
+    async fn opted_in_okta_issuer_declines_managed_agent_resolution_to_python(
+        #[case] configured: Vec<(&str, Option<AgentIdentityProvider>, Option<&str>)>,
+        #[case] token_issuer: &str,
+        #[case] expected: Result<Option<ManagedAgent<Infallible>>, Error>,
+    ) {
+        use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
+
+        let mut config = Config::default();
+        config.general_settings.litellm_jwtauth = Some(JwtAuthSettings {
+            issuers: Some(
+                configured
+                    .into_iter()
+                    .map(|(issuer, provider, org)| JwtIssuerConfig {
+                        issuer: issuer.to_owned(),
+                        agent_identity_provider: provider,
+                        okta_org: org.map(str::to_owned),
+                        ..JwtIssuerConfig::default()
+                    })
+                    .collect(),
+            ),
+            ..JwtAuthSettings::default()
+        });
+        let host = RustAuthHost {
+            okta_agent_issuers: okta_agent_issuers(&config),
+            ..RustAuthHost::credential_store()
+        };
+
+        let resolved = host
+            .resolve_managed_agent(&json!({"iss": token_issuer, "cid": "0oa1", "sub": "0oa1"}))
+            .await;
+
+        assert_eq!(resolved, expected);
     }
 
     /// The claim the mapping tests map to [`VIRTUAL_KEY`], for every issuer.
@@ -2372,9 +2517,11 @@ router_settings:",
             store: Some(Arc::new(AuthStore::new(cache.clone(), held.database()))),
             master: None,
             own_budget: false,
+            require_verified_reads: false,
             jwt_io: None,
             router: None,
             links_any_user: false,
+            okta_agent_issuers: HashSet::new(),
         }
     }
 

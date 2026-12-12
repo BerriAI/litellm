@@ -472,7 +472,9 @@ impl RouterCoreHandle {
     /// `deployment_callback_on_success` returns it).
     /// `usage_model` is the model its usage is keyed by, and `tracks_usage` the host's answer to
     /// whether it counts any (see `Served::tracks_usage`). `callbacks`: see `report_failure`.
-    #[pyo3(signature = (id, total_tokens, requests, usage_model=None, tracks_usage=None, callbacks=None))]
+    /// `cached_tokens`: see `Served::cached_tokens`.
+    #[pyo3(signature = (id, total_tokens, requests, usage_model=None, tracks_usage=None, callbacks=None, cached_tokens=0.0))]
+    #[allow(clippy::too_many_arguments)]
     fn report_success(
         &self,
         id: &str,
@@ -481,6 +483,7 @@ impl RouterCoreHandle {
         usage_model: Option<String>,
         tracks_usage: Option<bool>,
         callbacks: Option<&Bound<'_, PyAny>>,
+        cached_tokens: f64,
     ) -> PyResult<RouterCall> {
         let router = self.router.clone();
         let id = id.to_owned();
@@ -488,6 +491,7 @@ impl RouterCoreHandle {
             tracks_usage,
             usage_model,
             callbacks: outcome_callbacks(callbacks)?,
+            cached_tokens,
         };
         Ok(RouterCall::new(async move {
             router
@@ -1233,10 +1237,22 @@ fn host_call_response(
                 .map(|flag| flag.extract::<Option<bool>>())
                 .transpose()?
                 .flatten();
+            let cached_tokens = outcome
+                .get_item("cached_tokens")?
+                .map(|tokens| tokens.extract::<Option<u64>>())
+                .transpose()?
+                .flatten()
+                .unwrap_or(0);
             attempt_outcome(outcome).map(|result| match result {
-                Ok(total_tokens) if blocked.is_some() || deferred || tracks_usage.is_some() => {
+                Ok(total_tokens)
+                    if blocked.is_some()
+                        || deferred
+                        || tracks_usage.is_some()
+                        || cached_tokens > 0 =>
+                {
                     HostCallResponse::Served {
                         total_tokens,
+                        cached_tokens,
                         blocked,
                         deferred,
                         tracks_usage,
@@ -1882,10 +1898,16 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             model,
             fallback_depth,
             retry,
+            excluded_ids,
+            skipped_ids,
+            target_order,
         } => {
             dict.set_item("model", model)?;
             dict.set_item("fallback_depth", fallback_depth)?;
-            dict.set_item("retry", retry)
+            dict.set_item("retry", retry)?;
+            dict.set_item("excluded_ids", excluded_ids)?;
+            dict.set_item("skipped_ids", skipped_ids)?;
+            dict.set_item("target_order", target_order)
         }
         HostCall::Cache(call) => {
             dict.update(to_py(py, &call)?.bind(py).cast::<PyDict>()?.as_mapping())

@@ -406,6 +406,8 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         )
 
         call_type: Final = ctx.call.kind.call_type if ctx.call is not None else ""
+        if call_type == CallTypes.call_mcp_tool.value and "proxy_server_request" in data:
+            return None  # the HTTP request carrying an MCP tool call, which the tool's own pre_call limits
         if _member(view, Field.key_limits.value) is None:
             if call_type in MCP_GUARDRAIL_CALL_TYPES:
                 return None  # the proxy runs an MCP call's pre_call hooks without auth, and no limit keys on it

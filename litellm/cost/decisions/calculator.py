@@ -3,7 +3,7 @@ from typing import Final
 import litellm
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.model_resolution import model_info_with_rates
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import Usage
 from litellm.utils import cached_model_info_for_call
 

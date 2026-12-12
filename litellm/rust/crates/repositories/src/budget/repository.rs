@@ -4,6 +4,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, Budget};
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const GET_DEFAULT_END_USER_BUDGET: Call = Call {
@@ -55,9 +56,11 @@ impl BudgetRepository {
         side: Side,
     ) -> Result<Option<Budget>, litellm_db::Error> {
         self.database
-            .run(call, || async {
-                let mut session = self.database.open_session(side).await?;
-                queries::find_budget(session.executor(), budget_id).await
+            .run(call, || {
+                self.database
+                    .query(side, DefaultSchema::Public, async |db| {
+                        queries::find_budget(db, budget_id).await
+                    })
             })
             .await
     }

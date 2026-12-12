@@ -96,15 +96,23 @@ impl Quote<'_> {
         }
     }
 
-    /// An output price that is missing or 0.0 at the base band borrows the image token price,
-    /// since an image generation row prices every output token as an image token
+    /// A missing text price or a catalog zero at the base band borrows the image token price.
+    /// A scheduled text rate applies in its own band and later bands without a text rate.
+    /// Keep the registered zero that replaced it wherever that text rate applied.
     fn text_output(&self) -> Option<Rate> {
         const IMAGE: Meter = Meter::Output(OutputUnit::Token(TokenKind::Image));
         if let Some(rate) = self.off_peak(|rates| rates.output) {
             return Some(Rate::own(rate));
         }
         match self.highest(&Meter::TEXT_OUTPUT, |_| true) {
-            Some((when, rate)) if when.band != Band::Base || rate.get() != 0.0 => {
+            Some((when, rate))
+                if when.band != Band::Base
+                    || rate.get() != 0.0
+                    || self
+                        .prices
+                        .registered_text_output_from()
+                        .is_some_and(|band| self.reaches(band)) =>
+            {
                 Some(Rate::own(rate))
             }
             base => self
@@ -121,7 +129,13 @@ impl Quote<'_> {
     /// A tier that prices output but not reasoning bills reasoning as output, ahead of the
     /// standard reasoning price
     fn reasoning(&self) -> Option<Rate> {
-        if let Some(rate) = self.off_peak(|rates| rates.reasoning) {
+        if let Some(rate) = self.off_peak.and_then(|rates| {
+            rates
+                .reasoning_by_tier
+                .get(&self.tier)
+                .copied()
+                .or(rates.reasoning)
+        }) {
             return Some(Rate::own(rate));
         }
         let tier_prices_output = self.tier != ServiceTier::Standard
