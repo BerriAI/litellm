@@ -248,6 +248,16 @@ def _model_info_for_mode_resolution(
     return {key: value for key, value in model_info.items() if key != "mode"}
 
 
+def _unsaved_probe_oci_key_file(model_info: Mapping[str, object] | None) -> Mapping[str, object]:
+    health_check_params: Final = None if model_info is None else model_info.get("health_check_params")
+    oci_key_file: Final = (
+        _OBJECT_MAPPING.validate_python(health_check_params).get("oci_key_file")
+        if isinstance(health_check_params, dict)
+        else None
+    )
+    return {"oci_key_file": oci_key_file} if oci_key_file else {}
+
+
 def _string_mode_or_bad_request(params_mode: object) -> str | None:
     if params_mode is None or isinstance(params_mode, str):
         return params_mode
@@ -2745,7 +2755,12 @@ async def test_model_connection(
             # The probe is a write of the caller's own params onto the stored deployment, so the
             # caller's params are the incoming side: a probe that redirects a federated
             # deployment's api_base is an admin's action, an unmodified probe of it is not.
-            incoming_params=request_litellm_params,
+            incoming_params={
+                **_OBJECT_MAPPING.validate_python(request_litellm_params),
+                **_unsaved_probe_oci_key_file(
+                    None if loaded_model_info is not None else _OBJECT_MAPPING.validate_python(model_info or {})
+                ),
+            },
         )
         raw_params_mode: Final[object] = litellm_params.pop("mode", None)
         probe_mode: Final = (

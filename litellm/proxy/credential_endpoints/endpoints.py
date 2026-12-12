@@ -49,6 +49,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import non_admin_oci_key_file_allowed
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
@@ -148,6 +149,24 @@ def _reject_non_admin_wif_fields(
         code=status.HTTP_403_FORBIDDEN,
         param=wif_fields[0],
     )
+
+
+def _reject_non_admin_oci_key_file(
+    values: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    stored_values: Mapping[str, object] | None = None,
+) -> None:
+    incoming: Final = values.get("oci_key_file")
+    if not incoming or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    stored_path: Final = None if stored_values is None else stored_values.get("oci_key_file")
+    if incoming != stored_path and not non_admin_oci_key_file_allowed():
+        raise ProxyException(
+            message="Only proxy admins can set oci_key_file on a credential.",
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="oci_key_file",
+        )
 
 
 def _incoming_wif_fields(incoming_values: Mapping[str, object], credential: UpdateCredentialItem) -> tuple[str, ...]:
@@ -376,6 +395,7 @@ async def create_credential(
             credential_info,
         )
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
+        _reject_non_admin_oci_key_file(copilot_values, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
@@ -1052,6 +1072,7 @@ async def update_credential(
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
+            _reject_non_admin_oci_key_file(incoming_values, user_api_key_dict, decrypted_values)
             patch: Final = CredentialItem(
                 credential_name=credential_name,
                 display_name=(

@@ -592,6 +592,7 @@ def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
     "_router_weights",
+    "_unverified_oci_key_file_fallback_policy",
     "_encrypted_content_affinity_pinned",
     "fallback_depth",
     "_target_order",
