@@ -414,8 +414,10 @@ class OptionalChecks:
         for callback in owned:
             callback.enable_global_affinity = False
         for listed in tuple(_callbacks(self._host)):
-            if isinstance(listed, EncryptedContentAffinityCheck) and not any(listed is cb for cb in owned):
+            if type(listed) is EncryptedContentAffinityCheck and not any(listed is cb for cb in owned):
                 self._host.callbacks.remove_callback_from_all_lists(listed)
+        for callback in owned:
+            self._host.callbacks.add_litellm_callback(callback)
 
     def _another_live_router_owns(self, callback_cls: type[CustomLogger]) -> bool:
         others: Final = tuple(

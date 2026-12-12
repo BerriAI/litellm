@@ -553,7 +553,10 @@ def test_update_settings_keeps_global_encrypted_content_affinity_listed_for_anot
     )
 
 
-def test_update_settings_drops_the_unowned_global_encrypted_content_affinity_check_once_no_router_needs_it():
+@pytest.mark.parametrize("per_group_syncs_beside_the_global_router", [1, 2])
+def test_update_settings_lists_only_the_owned_encrypted_content_affinity_check_once_the_global_router_drops_it(
+    per_group_syncs_beside_the_global_router: int,
+):
     per_group_router: Final = litellm.Router(
         model_list=[
             {
@@ -571,7 +574,8 @@ def test_update_settings_drops_the_unowned_global_encrypted_content_affinity_che
     global_router: Final = _build_router()
     global_router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
 
-    per_group_router.update_settings(optional_pre_call_checks=[])
+    for _ in range(per_group_syncs_beside_the_global_router):
+        per_group_router.update_settings(optional_pre_call_checks=[])
     global_router.update_settings(optional_pre_call_checks=[])
     per_group_router.update_settings(optional_pre_call_checks=[])
 
