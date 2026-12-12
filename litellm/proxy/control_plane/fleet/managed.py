@@ -24,6 +24,7 @@ from litellm.proxy.control_plane.fleet.access import (
     authorize_targets,
     can_access_targets,
     committed_snapshot,
+    has_scope,
     is_unreachable,
     require_scope,
     resolve_target,
@@ -326,17 +327,21 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
                 snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 require_scope(snapshot, principal, Scope.FLEET_READ)
                 linked: Final = await self.kind.table.linked(transaction.connection)
+                adoptable: Final = has_scope(snapshot, principal, Scope.FLEET_WRITE)
         except STORE_ERRORS as error:
             raise ControlPlaneException(service_unavailable(f"Fleet {self.kind.label}s unavailable.")) from error
         return await self.fanout.gather(
             dataplanes,
             lambda dataplane: self._drift_on(
-                snapshot, dataplane, tuple(target for target in linked if target.dataplane_id == dataplane.id)
+                snapshot,
+                dataplane,
+                tuple(target for target in linked if target.dataplane_id == dataplane.id),
+                adoptable,
             ),
         )
 
     async def _drift_on(
-        self, snapshot: Snapshot, dataplane: Dataplane, linked: tuple[MappedT, ...]
+        self, snapshot: Snapshot, dataplane: Dataplane, linked: tuple[MappedT, ...], adoptable: bool
     ) -> tuple[FleetDriftItem, ...] | Failure:
         service: Final = resolve_target(snapshot.registry, dataplane.id)
         if isinstance(service, Failure):
@@ -365,7 +370,7 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
                     state="unmanaged",
                 )
                 for item in inventory
-                if item.regional_id not in by_regional_id
+                if adoptable and item.regional_id not in by_regional_id
             ),
         )
 

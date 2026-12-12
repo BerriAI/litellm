@@ -1900,7 +1900,14 @@ async def test_fleet_drift_lists_drifted_fields_unmanaged_objects_and_unreachabl
 ) -> None:
     await asyncio.to_thread(migrate, services.url)
     edge: Final = _RegionalInventory(offline={"west.test"})
-    async with _fleet_replica(_fleet_settings(services), edge) as client:
+    settings: Final = _fleet_settings(services)
+    policy: Final = build_policy({})
+    assert isinstance(policy, RolePolicy)
+    codec: Final = SessionTokenCodec(MASTER_KEY, settings.session_issuer, timedelta(minutes=5), policy)
+    viewer: Final = build_principal(
+        policy, "east-viewer", None, frozenset({VIEWER_ROLE}), None, frozenset({"east"}), "session"
+    )
+    async with _fleet_replica(settings, edge) as client:
         adopted: Final = await client.post(
             f"{_FLEET}/adopt", json={"team_alias": "engineering", "dataplanes": ["east"]}
         )
@@ -1914,6 +1921,9 @@ async def test_fleet_drift_lists_drifted_fields_unmanaged_objects_and_unreachabl
 
         report: Final = await client.get("/api/v1/fleet/drift")
         teams_only: Final = await client.get("/api/v1/fleet/drift", params={"kind": "team", "dataplane": "east"})
+        viewed: Final = await client.get(
+            "/api/v1/fleet/drift", headers={"Authorization": f"Bearer {codec.mint(viewer)}"}
+        )
 
     assert report.status_code == 200, report.text
     assert report.json() == {
@@ -1968,3 +1978,5 @@ async def test_fleet_drift_lists_drifted_fields_unmanaged_objects_and_unreachabl
     assert teams_only.status_code == 200, teams_only.text
     assert [item["regional_id"] for item in teams_only.json()["items"]] == ["east-team", "east-shadow"]
     assert teams_only.json()["partial"] is False
+    assert viewed.status_code == 200, viewed.text
+    assert viewed.json() == {"items": [report.json()["items"][0]], "partial": False, "unreachable": []}

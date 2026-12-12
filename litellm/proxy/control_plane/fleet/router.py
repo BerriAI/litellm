@@ -95,8 +95,9 @@ async def fleet_drift(
 ) -> FleetDriftReport:
     """Diff every dataplane's full team, model, and key inventory against desired state.
 
-    Managed objects report the drifted managed fields. Objects no fleet resource links are listed as
-    unmanaged adoption candidates. Dataplanes that do not answer are listed as unreachable.
+    Managed objects report the drifted managed fields. Callers who may adopt (`fleet:write`) also see objects
+    no fleet resource links, listed as unmanaged adoption candidates. Dataplanes that do not answer are listed
+    as unreachable.
     """
     return await fleet.drift(principal, dataplanes, frozenset(kind or get_args(FleetDriftKind)))
 
