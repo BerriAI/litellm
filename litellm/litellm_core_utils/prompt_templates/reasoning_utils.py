@@ -8,7 +8,7 @@ from typing import Final, cast  # noqa: TID251  # Existing casts retained unchan
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
     ChatCompletionReasoningSummaryTextBlock,
@@ -48,7 +48,11 @@ def _readable_thinking_text(block: Mapping[str, object]) -> str:
     """The text a chat model can read back, empty for redacted blocks and malformed ones."""
     if block.get("type") != "thinking":
         return ""
-    return str(block.get("thinking") or "")
+    thinking: Final = block.get("thinking")
+    chunks: Final = as_object_list(thinking)
+    if chunks is None:
+        return str(thinking or "")
+    return "".join(text for chunk in chunks if isinstance(text := (as_str_mapping(chunk) or {}).get("text"), str))
 
 
 def reasoning_content_from_thinking_blocks(

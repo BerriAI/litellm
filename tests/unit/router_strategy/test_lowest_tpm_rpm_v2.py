@@ -116,6 +116,66 @@ def test_tpm_rpm_updated():
 # test_tpm_rpm_updated()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("deployment_setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_usage_based_routing_tpm(
+    deployment_setting: dict[str, bool], minute_tokens: int, use_async: bool
+) -> None:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+
+    usage: Final = _memory_usage()
+    handler: Final = LowestTPMLoggingHandler(usage=usage)
+    deployment: Final = "anthropic/claude-opus-5-5"
+    payload: Final = create_standard_logging_payload()
+    payload["model_group"] = "opus"
+    payload["model_id"] = "1234"
+    payload["total_tokens"] = 50
+    payload["hidden_params"]["litellm_model_name"] = deployment
+    payload["metadata"]["usage_object"] = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 30},
+    }
+    call_args: Final = {
+        "kwargs": {
+            "litellm_params": {
+                "model": deployment,
+                "metadata": {
+                    "model_group": "opus",
+                    "deployment": deployment,
+                    "model_info": {"id": "1234", **deployment_setting},
+                },
+                "litellm_metadata": {"model_info": {"id": "another-deployment", "tpm_counts_cached_tokens": False}},
+                "model_info": {"id": "1234", "tpm_counts_cached_tokens": False},
+            },
+            "standard_logging_object": payload,
+        },
+        "response_obj": {},
+        "start_time": datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2, tzinfo=timezone.utc),
+    }
+
+    with patch(
+        "litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime",
+        return_value=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    ):
+        if use_async:
+            await handler.async_log_success_event(**call_args)
+        else:
+            handler.log_success_event(**call_args)
+
+    assert usage.get_local(UsageCounter.for_deployment("1234", deployment, "tpm", "12-00")) == minute_tokens
+
+
 @pytest.mark.usefixtures("restore_verbose_logger_level")
 def test_get_available_deployments():
     from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
@@ -1048,7 +1108,9 @@ async def test_request_within_a_cooling_deployments_tpm_limit_stays_retryable(
 
     with pytest.raises(litellm.RateLimitError) as refused:
         await router.async_get_available_deployment(
-            model="limited", messages=_OVER_TPM_MESSAGES, request_kwargs={"metadata": {"user_api_key_team_id": "team-1"}}
+            model="limited",
+            messages=_OVER_TPM_MESSAGES,
+            request_kwargs={"metadata": {"user_api_key_team_id": "team-1"}},
         )
 
     assert not isinstance(refused.value, litellm.RequestOverDeploymentTpmError)
@@ -1146,7 +1208,10 @@ def _deployment_with_tpm_in_region(deployment_id: str, tpm: int, region: str) ->
 @pytest.mark.asyncio
 async def test_request_over_every_tpm_limit_in_its_region_is_refused_while_another_regions_deployment_cools():
     router: Final = Router(
-        model_list=[_deployment_with_tpm_in_region("small", 100, "eu"), _deployment_with_tpm_in_region("big", 200_000, "us")],
+        model_list=[
+            _deployment_with_tpm_in_region("small", 100, "eu"),
+            _deployment_with_tpm_in_region("big", 200_000, "us"),
+        ],
         routing_strategy="usage-based-routing-v2",
         enable_pre_call_checks=True,
     )
@@ -1239,7 +1304,9 @@ def test_a_sync_image_refusal_counts_its_answered_tokens_toward_the_deployment_t
 
     with respx.mock(assert_all_called=False) as upstream:
         route: Final = upstream.post(url__startswith="https://image.invalid").mock(
-            return_value=httpx.Response(200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE})
+            return_value=httpx.Response(
+                200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE}
+            )
         )
         with pytest.raises(litellm.ContentPolicyViolationError):
             router.image_generation(model="image", prompt="a single small red dot")
@@ -1275,7 +1342,9 @@ async def test_an_image_refusal_from_a_fallback_counts_its_answered_tokens_towar
             return_value=httpx.Response(500, json={"error": {"code": 500, "message": "scripted outage"}})
         )
         refusing: Final = upstream.post(url__startswith="https://image.invalid").mock(
-            return_value=httpx.Response(200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE})
+            return_value=httpx.Response(
+                200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _BILLED_REFUSAL_USAGE}
+            )
         )
         with pytest.raises(litellm.ContentPolicyViolationError):
             await router.aimage_generation(**request, litellm_logging_obj=logging_obj)

@@ -1,29 +1,12 @@
 use std::sync::Arc;
 
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::Config;
-use litellm_db::{Observer, Outcome, Pools, QueryEvent};
+use litellm_db::Pools;
 use litellm_repositories::Database;
 use litellm_secrets::SecretResolver;
 
-use crate::Error;
-
-struct Logged;
-
-impl Observer for Logged {
-    fn record(&self, event: QueryEvent) {
-        let failure = match &event.outcome {
-            Outcome::Succeeded => None,
-            Outcome::Failed(failure) => Some(failure.as_str()),
-        };
-        tracing::debug!(
-            call = event.call.call_type,
-            table = event.call.table,
-            duration = ?event.duration,
-            failure,
-            "database operation"
-        );
-    }
-}
+use crate::{Error, services::DatabaseEvents};
 
 /// What the gateway reads the proxy's database through.
 pub(crate) enum Connected {
@@ -45,7 +28,12 @@ impl Connected {
     }
 }
 
-pub(crate) async fn connect(config: &Config, secrets: &SecretResolver) -> Result<Connected, Error> {
+/// The database `config` names, whose round trips are recorded in `services` when it is set.
+pub(crate) async fn connect(
+    config: &Config,
+    secrets: &SecretResolver,
+    services: Option<Arc<Services>>,
+) -> Result<Connected, Error> {
     let database = match litellm_db_resolve::resolve(&config.general_settings, secrets).await {
         Ok(Some(database)) => database,
         Ok(None) => return Ok(Connected::NoDatabase),
@@ -67,10 +55,10 @@ pub(crate) async fn connect(config: &Config, secrets: &SecretResolver) -> Result
         && database
             .reader
             .as_ref()
-            .is_none_or(litellm_db::Endpoint::names_statements);
+            .is_none_or(litellm_db::ConnectOptions::names_statements);
     let repositories = Database::new(
         pools.clone(),
-        Arc::new(Logged),
+        Arc::new(DatabaseEvents { services }),
         database.writer.socket_timeout()?,
         names_statements,
     );

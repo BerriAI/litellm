@@ -204,15 +204,17 @@ class Oauth2Handler:
                 user_team_id_field_name=user_team_id_field_name,
             )
 
-            return UserAPIKeyAuth(
+            auth: Final = UserAPIKeyAuth(
                 api_key=hash_token(token),
                 team_id=user_team_id,
                 user_id=user_id,
                 user_role=cast(LitellmUserRoles, user_role),
             )
+            auth.via_oauth2_introspection = True
         except httpx.HTTPStatusError as e:
             # This will catch any 4xx or 5xx errors
             raise OAuth2TokenValidationError(f"Oauth 2.0 Token validation failed: {e}")
         except Exception as e:
             # This will catch any other errors (like network issues)
             raise OAuth2TokenValidationError(f"An error occurred during token validation: {e}")
+        return auth

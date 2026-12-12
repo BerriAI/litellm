@@ -81,6 +81,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     WindowSpendUpdateQueue,
 )
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
@@ -861,14 +862,14 @@ def _billable_cost(response_cost: float | None, payload: SpendLogsPayload) -> fl
     return billable_cost
 
 
+def _charged_under_its_delivery_id(payload: SpendLogsPayload) -> SpendLogsPayload:
+    if "accounting_delivery_id" not in payload:
+        return payload
+    return {**payload, "request_id": payload["accounting_delivery_id"]}
+
+
 def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
-
-
-def _ai_tool(payload: SpendLogsPayload) -> str:
-    if "ai_tool" not in payload:
-        return ""
-    return payload["ai_tool"] or ""
 
 
 class DBSpendUpdateWriter:
@@ -972,13 +973,12 @@ class DBSpendUpdateWriter:
                 llm_router=llm_router,
             )
             billable_cost: Final = _billable_cost(response_cost, payload)
-            if (
+            reuses_creation_row_id: Final = (
                 proxy_settings.get("disable_responses_id_security") is True
                 and payload["call_type"] in {"aget_responses", "acancel_responses"}
                 and payload["status"] == "success"
                 and not billable_cost
-            ):
-                return True
+            )
             payload["spend"] = billable_cost or 0.0
             payload["startTime"] = _iso_timestamp(payload["startTime"])
             payload["endTime"] = _iso_timestamp(payload["endTime"])
@@ -1028,13 +1028,17 @@ class DBSpendUpdateWriter:
                 if columns["accounting_delivery_id"] is not None:
                     payload["accounting_delivery_id"] = columns["accounting_delivery_id"]
                 payload["accounting_payload"] = columns["accounting_payload"]
-            keep_spend_logs: Final = disable_spend_logs is False and not (
-                "status" in payload
-                and payload["status"] == "failure"
-                and proxy_settings.get("disable_error_logs") is True
+            keep_spend_logs: Final = (
+                disable_spend_logs is False
+                and not reuses_creation_row_id
+                and not (
+                    "status" in payload
+                    and payload["status"] == "failure"
+                    and proxy_settings.get("disable_error_logs") is True
+                )
             )
             if not await self._record_spend_log(
-                payload=payload,
+                payload=_charged_under_its_delivery_id(payload) if reuses_creation_row_id else payload,
                 prisma_client=prisma_client,
                 disable_spend_logs=not keep_spend_logs,
                 llm_router=llm_router,
@@ -2072,12 +2076,15 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.accounting.worker import flush_accounting_deliveries
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
 
-        try:
-            await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
-        except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
-            verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+        if uses_spend_logs_ledger():
+            from litellm.accounting.worker import flush_accounting_deliveries
+
+            try:
+                await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
+            except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
+                verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
@@ -3309,6 +3316,7 @@ class DBSpendUpdateWriter:
                             return
 
                         table = DAILY_SPEND_TABLES[entity_type]
+                        defaulted_key_columns = destructive_migration_runner.defaulted_key_columns(table.name)
                         try:
                             # One statement per batch rather than per key: the same rows are
                             # aggregated, but concurrent writers no longer hold a batch's worth
@@ -3316,12 +3324,22 @@ class DBSpendUpdateWriter:
                             merged_batch = merge_by_conflict_key(
                                 table=table, transactions=tuple(transactions_to_process.values())
                             )
-                            sql, params = build_bulk_upsert(table=table, batch=merged_batch)
+                            sql, params = build_bulk_upsert(
+                                table=table,
+                                batch=merged_batch,
+                                defaulted_key_columns=defaulted_key_columns,
+                            )
                             async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
                                 await transaction.execute_raw(sql, *params)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
+                            if is_conflict_key_mismatch(batch_error):
+                                _ = await destructive_migration_runner.refresh(prisma_client)
+                                if defaulted_key_columns != destructive_migration_runner.defaulted_key_columns(
+                                    table.name
+                                ):
+                                    continue
                             if db_write_failure_is_requeue_safe(batch_error):
                                 spend_log_error(
                                     "Daily %s spend batch upsert failed. Table: %s, Rows: %d, Error: %s",
@@ -3714,8 +3732,6 @@ class DBSpendUpdateWriter:
             return
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        user_id: Final = payload["user"]
-        ai_tool: Final = _ai_tool(payload)
         daily_transaction_key: Final = safe_dumps(
             (
                 payload["team_id"],
@@ -3725,13 +3741,9 @@ class DBSpendUpdateWriter:
                 payload["custom_llm_provider"],
                 base_daily_transaction.get("mcp_namespaced_tool_name"),
                 endpoint_str,
-                user_id,
-                ai_tool,
             )
         )
-        daily_transaction: Final = DailyTeamSpendTransaction(
-            team_id=payload["team_id"], user_id=user_id, ai_tool=ai_tool, **base_daily_transaction
-        )
+        daily_transaction: Final = DailyTeamSpendTransaction(team_id=payload["team_id"], **base_daily_transaction)
         await self.daily_team_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_org_transaction(

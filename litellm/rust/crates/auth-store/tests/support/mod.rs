@@ -6,7 +6,7 @@
 
 use std::{str::FromStr, sync::Arc};
 
-use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
+use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, SslMode};
 use litellm_db_testing::MigratedPostgres;
 use litellm_redis_store::IntoValue;
 use litellm_repositories::Database;
@@ -21,7 +21,7 @@ impl Observer for NoEvents {
 
 pub fn database(postgres: &MigratedPostgres) -> Database {
     let options = PgConnectOptions::from_str(postgres.url()).unwrap();
-    let endpoint = Endpoint {
+    let endpoint = ConnectOptions {
         host: options.get_host().to_owned(),
         port: options.get_port(),
         socket: None,
@@ -32,6 +32,7 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

@@ -134,6 +134,28 @@ jobs:
             for version in ${ALL_EXTRAS_VERSIONS}; do echo "install_all_extras ${version} && import_all_extras ${version}"; done
           } | python3 .github/scripts/ci/run_parallel_checks.py --jobs 8
 
+      - name: Run chat completion with SDK dependencies only
+        if: matrix.name == 'core-checks'
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/litellm-sdk-venv
+        run: |
+          .github/scripts/uv_sync_with_retries.sh --frozen --no-default-groups --no-install-project --python 3.12
+          python="$UV_PROJECT_ENVIRONMENT/bin/python"
+          uv pip install --no-deps --python "$python" rust-bridge-dist/litellm-*.whl
+          "$IN_NETNS" "$python" -I - <<'PY'
+          from importlib.util import find_spec
+
+          import litellm
+
+          assert find_spec("fastapi") is None
+          completion = litellm.completion(
+              model="gpt-4o",
+              messages=[{"role": "user", "content": "Hello"}],
+              mock_response="Hello",
+          )
+          assert completion.choices[0].message.content == "Hello"
+          PY
+
       - name: Upload smoke diagnostics
         if: always()
         continue-on-error: true

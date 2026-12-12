@@ -1,10 +1,12 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from typing import Final
 
 import pytest
 
@@ -30,9 +32,10 @@ if os.environ['FAILURE'] == 'launch' and '--name' in sys.argv:
     }
     if real_curl:
         del programs["curl"]
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     for name, source in programs.items():
         program = bin_dir / name
-        program.write_text(f"#!{sys.executable}\n{source}")
+        program.write_text(f"#!/bin/sh\n'''exec' {quoted_python} \"$0\" \"$@\"\n' '''\n{source}")
         program.chmod(0o755)
     result = subprocess.run(
         ["bash", str(START_IDP)],

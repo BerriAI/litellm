@@ -26,10 +26,11 @@ from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.entry import completion_cost
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.cost.entry import response_cost_calculator
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -185,6 +186,20 @@ def test_cost_per_token_duplicate_openai_prefix_matches_model_cost(monkeypatch):
     )
 
     assert prompt_usd + completion_usd > 0
+
+
+def test_a_str_enum_model_with_no_repeated_provider_prefix_is_looked_up_as_the_enum_itself():
+    from enum import Enum
+
+    from litellm.cost.dispatch import _without_repeated_provider_prefix
+
+    class Deployment(str, Enum):
+        SOL = "gpt-5.6-sol"
+        REPEATED = "azure_ai/azure_ai/gpt-5.6-sol"
+
+    assert _without_repeated_provider_prefix(Deployment.SOL, "azure_ai/") is Deployment.SOL
+    deduped: Final = _without_repeated_provider_prefix(Deployment.REPEATED, "azure_ai/")
+    assert (type(deduped), deduped) == (str, "azure_ai/gpt-5.6-sol")
 
 
 def test_cost_per_token_non_string_model_does_not_hang():
@@ -2371,6 +2386,319 @@ def test_image_cost_records_the_input_and_output_costs(
     assert breakdown.get("output_cost") == pytest.approx(expected_output)
 
 
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_per_token_prices_bill_usage_whatever_the_model_is_named(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    input_cost_per_token: Final = 5e-6
+    output_cost_per_token: Final = 3e-5
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": input_cost_per_token,
+                        "output_cost_per_token": output_cost_per_token,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_token_and_pixel_prices_bills_pixels_when_usage_is_all_zero(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    input_cost_per_pixel: Final = 2e-8
+    zero_usage: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=0,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=zero_usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        size="1024x1024",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_token": 3e-5,
+                        "input_cost_per_pixel": input_cost_per_pixel,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(1024 * 1024 * input_cost_per_pixel)
+
+
+def test_token_priced_azure_dall_e_3_deployment_with_all_zero_usage_bills_its_cost_map_image_price(
+    _local_model_cost_map: None,
+) -> None:
+    zero_usage: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=0,
+    )
+
+    def dall_e_3_cost(deployment_model_info: dict[str, float]) -> float:
+        return completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=zero_usage),
+            model="azure/dall-e-3",
+            custom_llm_provider="azure",
+            call_type="image_generation",
+            size="1024x1024",
+            custom_pricing=True,
+            litellm_logging_obj=SimpleNamespace(litellm_params={"metadata": {"model_info": deployment_model_info}}),
+        )
+
+    cost_map_price: Final = dall_e_3_cost({})
+
+    assert cost_map_price > 0
+    assert dall_e_3_cost({"input_cost_per_token": 5e-6, "output_cost_per_token": 3e-5}) == pytest.approx(cost_map_price)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_token_and_per_image_prices_bills_per_image_when_only_total_tokens_is_set(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage_with_only_a_total: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=0,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage_with_only_a_total),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_token": 3e-5,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_an_input_token_rate_bills_per_image_when_usage_has_only_output_tokens(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage_with_only_output_tokens: Final = ImageUsage(
+        input_tokens=0,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=0, image_tokens=0),
+        output_tokens=186,
+        total_tokens=186,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage_with_only_output_tokens),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 5e-6,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_zero_token_rates_bills_its_per_image_price(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_per_token_prices_bill_chat_shaped_usage(_local_model_cost_map: None, provider: str) -> None:
+    input_cost_per_token: Final = 5e-6
+    output_cost_per_token: Final = 3e-5
+    response: Final = ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")])
+    response.usage = Usage(prompt_tokens=11, completion_tokens=186, total_tokens=197)
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_token": input_cost_per_token,
+                        "output_cost_per_token": output_cost_per_token,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_only_an_image_input_rate_bills_per_image_when_input_is_all_text(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    text_only_usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=0,
+        total_tokens=11,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=text_only_usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {
+                        "input_cost_per_image_token": 1e-5,
+                        "output_cost_per_image": output_cost_per_image,
+                    }
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_priced_from_usage_reports_its_input_and_output_token_costs(provider: str) -> None:
+    input_cost_per_token: Final = 5e-6
+    output_cost_per_token: Final = 3e-5
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+    reported: Final[list[tuple[float, float]]] = []  # mutable-ok: collects what the calculator reports
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="vendor-image-model",
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        custom_llm_provider=provider,
+        model_info={"input_cost_per_token": input_cost_per_token, "output_cost_per_token": output_cost_per_token},
+        report_token_cost=lambda input_cost, output_cost, _breakdown: reported.append((input_cost, output_cost)),
+    )
+
+    assert reported == [(pytest.approx(11 * input_cost_per_token), pytest.approx(186 * output_cost_per_token))], (
+        reported
+    )
+    assert cost == pytest.approx(11 * input_cost_per_token + 186 * output_cost_per_token)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_image_deployment_with_an_input_token_rate_and_a_per_image_price_bills_per_image(
+    _local_model_cost_map: None, provider: str
+) -> None:
+    output_cost_per_image: Final = 0.04
+    usage: Final = ImageUsage(
+        input_tokens=11,
+        input_tokens_details=ImageUsageInputTokensDetails(text_tokens=11, image_tokens=0),
+        output_tokens=186,
+        total_tokens=197,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(b64_json="aGVsbG8=")], usage=usage),
+        model=f"{provider}/vendor-image-model",
+        custom_llm_provider=provider,
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={
+                "metadata": {
+                    "model_info": {"input_cost_per_token": 5e-6, "output_cost_per_image": output_cost_per_image}
+                }
+            }
+        ),
+    )
+
+    assert cost == pytest.approx(output_cost_per_image)
+
+
 def test_completion_cost_image_generation_ignores_deployment_model_info_without_custom_pricing(
     _local_model_cost_map: None,
 ) -> None:
@@ -2871,16 +3199,30 @@ def test_vertex_semantic_ranker_rerank_completion_cost_is_nonzero(model: str, _l
 _PRICED_RERANKER: Final = "cohere/test-priced-reranker"
 _UNMAPPED_RERANKER: Final = "cohere/test-unmapped-reranker"
 _PER_QUERY_PRICE: Final = 0.001
+_TOKEN_PRICED_RERANKER: Final = "hosted_vllm/test-token-priced-reranker"
+_PER_TOKEN_PRICE: Final = 0.00005
 _SEARCH_UNITS: Final = 2
 _MAP_PRICED_RERANK_COST: Final = _SEARCH_UNITS * _PER_QUERY_PRICE
 
 
 @pytest.fixture
 def _priced_test_reranker(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        litellm.model_cost,
-        _PRICED_RERANKER,
-        {"input_cost_per_query": _PER_QUERY_PRICE, "litellm_provider": "cohere", "mode": "rerank"},
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            _PRICED_RERANKER: {
+                "input_cost_per_query": _PER_QUERY_PRICE,
+                "litellm_provider": "cohere",
+                "mode": "rerank",
+            },
+            _TOKEN_PRICED_RERANKER: {
+                "input_cost_per_token": _PER_TOKEN_PRICE,
+                "litellm_provider": "hosted_vllm",
+                "mode": "rerank",
+            },
+        },
     )
     publish(litellm.model_cost)
     assert _UNMAPPED_RERANKER not in litellm.model_cost
@@ -2977,6 +3319,51 @@ def test_rerank_cost_applies_configured_discounts_and_margins_to_the_reported_co
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.004, "vendor_detail": {"tier": "x"}})) == pytest.approx(
         expected
     )
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize(
+    ("meta", "billed_queries"),
+    [
+        ({"billed_units": {"search_units": 1}}, 1),
+        ({"billed_units": {"search_units": 7}}, 7),
+        ({"billed_units": {"search_units": 7, "total_tokens": 900}}, 7),
+        ({"billed_units": {"search_units": 0}}, 0),
+        ({"billed_units": {"total_tokens": 900}}, 0),
+        ({"billed_units": None}, 0),
+        ({}, 0),
+        (None, 0),
+    ],
+)
+def test_rerank_route_bills_a_per_query_reranker_for_the_search_units_the_response_states(
+    meta: dict[str, object] | None,
+    billed_queries: int,
+    call_type: Literal["rerank", "arerank"],
+    _priced_test_reranker: None,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=RerankResponse(id="rerank-route", results=[], meta=meta),
+        model=_PRICED_RERANKER,
+        custom_llm_provider="cohere",
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(billed_queries * _PER_QUERY_PRICE)
+
+
+def test_rerank_route_bills_reported_tokens_for_a_token_priced_reranker(_priced_test_reranker: None) -> None:
+    def _cost(total_tokens: int) -> float:
+        return completion_cost(
+            completion_response=RerankResponse(
+                id="rerank-route", results=[], meta={"billed_units": {"search_units": 3, "total_tokens": total_tokens}}
+            ),
+            model=_TOKEN_PRICED_RERANKER,
+            custom_llm_provider="hosted_vllm",
+            call_type="rerank",
+        )
+
+    assert _cost(42) == pytest.approx(42 * _PER_TOKEN_PRICE)
+    assert _cost(84) == pytest.approx(84 * _PER_TOKEN_PRICE)
 
 
 def test_rerank_cost_prefers_custom_deployment_pricing_over_the_reported_cost(_priced_test_reranker: None) -> None:
@@ -3441,7 +3828,7 @@ def test_gemini_25_explicit_caching_cost_direct_usage():
     This test reproduces the issue from #11156 where cached tokens should receive
     a 75% discount.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,
         PromptTokensDetailsWrapper,
@@ -3507,7 +3894,7 @@ def test_azure_ai_cache_cost_calculation(_local_model_cost_map):
     will have their cache_creation_input_token_cost and cache_read_input_token_cost
     applied correctly.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
     # Register a custom azure_ai model with cache pricing
@@ -15142,6 +15529,15 @@ def test_a2a_and_mcp_calls_with_no_model_to_resolve_still_raise(call_type: str, 
 
     with pytest.raises(ValueError, match="Model is None"):
         completion_cost(completion_response=response, model=None, call_type=call_type, litellm_logging_obj=logging_obj)
+
+
+@pytest.mark.parametrize("call_type", ["asend_message", "call_mcp_tool"])
+@pytest.mark.parametrize("completion", [("ok", "then"), b"ok", {"a": 1}, 5])
+def test_a2a_and_mcp_calls_count_the_completion_as_given_and_raise_on_an_unsupported_type(
+    call_type: str, completion: object
+) -> None:
+    with pytest.raises(UnboundLocalError, match="text_to_count"):
+        completion_cost(model="gpt-4o", call_type=call_type, completion=completion)  # pyright: ignore[reportArgumentType]  # an unsupported type is the case
 
 
 @pytest.mark.parametrize("call_type", ["send_message", "call_mcp_tool"])
