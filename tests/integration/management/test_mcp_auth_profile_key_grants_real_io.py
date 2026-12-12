@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -11,6 +12,7 @@ import psycopg
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
@@ -31,6 +33,8 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     bulk_update_keys,
     generate_key_fn,
     generate_service_account_key_fn,
+    info_key_fn,
+    list_keys,
     regenerate_key_fn,
     update_key_fn,
 )
@@ -879,6 +883,8 @@ async def test_only_the_last_successful_grant_edit_survives(key_database: str, e
             (changes[action] for action in reversed(edits[: index + 1]) if action in changes), {"tickets": "Reader"}
         )
         assert _stored(key_database, token) == (expected, ["tickets"])
+        info: Final = await info_key_fn(key=token, user_api_key_dict=_ADMIN)
+        assert _shown_grants(info) == (expected or "absent")
 
 
 def _set_grant_column(url: str, token_hash: str, raw: str) -> None:
@@ -1227,3 +1233,221 @@ async def test_a_regenerate_that_keeps_a_granted_keys_reach_rotates_it_with_its_
 
     assert isinstance(regenerated, GenerateKeyResponse)
     assert (_stored(proxy, token), _stored(proxy, regenerated.token_id)) == (None, ({"tickets": "Reader"}, ["tickets"]))
+
+
+def _shown_record(response: object) -> Mapping[str, object]:
+    body: Final = jsonable_encoder(response)
+    return body.get("info") or body
+
+
+def _shown_grants(response: object) -> object:
+    return _shown_record(response).get("mcp_auth_profiles", "absent")
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+@pytest.mark.parametrize(
+    ("raw_grants", "shown"),
+    [
+        ('{"tickets": "Reader"}', {"tickets": "Reader"}),
+        ('"unparseable"', "unreadable"),
+        ('{"tickets": 1}', "unreadable"),
+        (None, "absent"),
+    ],
+    ids=["granted", "not-json-object", "non-string-profile", "no-grants"],
+)
+async def test_key_info_shows_the_stored_grants_beside_object_permission_never_inside_it(
+    proxy: str, raw_grants: str | None, shown: object
+) -> None:
+    token: Final = await _key(None if raw_grants is None else {"tickets": "Reader"})
+    if raw_grants is not None:
+        _set_grant_column(proxy, token, raw_grants)
+
+    record: Final = _shown_record(await info_key_fn(key=token, user_api_key_dict=_ADMIN))
+
+    assert (record.get("mcp_auth_profiles", "absent"), "mcp_auth_profiles" in record["object_permission"]) == (
+        shown,
+        False,
+    )
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_a_non_admin_owner_sees_the_grants_on_their_own_key(proxy: str) -> None:
+    owner: Final = _NON_ADMINS[0]
+    token: Final = await _key({"tickets": "Reader"}, {"user_id": owner.user_id})
+
+    assert _shown_grants(await info_key_fn(key=token, user_api_key_dict=owner)) == {"tickets": "Reader"}
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_a_team_admin_can_send_back_the_object_permission_they_read_and_keeps_the_grants(proxy: str) -> None:
+    team: Final = f"team-{uuid4()}"
+    lead: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="team-lead")
+    with psycopg.connect(proxy, autocommit=True) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) '
+            "VALUES (%s, ARRAY['tickets'])",
+            (team,),
+        )
+        db.execute(
+            'INSERT INTO "LiteLLM_TeamTable" (team_id, object_permission_id, members_with_roles) '
+            "VALUES (%s, %s, %s::jsonb)",
+            (team, team, json.dumps([{"user_id": lead.user_id, "role": "admin"}])),
+        )
+    token: Final = await _key({"tickets": "Reader"}, {"team_id": team, "user_id": lead.user_id})
+    record: Final = _shown_record(await info_key_fn(key=token, user_api_key_dict=lead))
+
+    await _update(token, {"object_permission": record["object_permission"]}, lead)
+
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_an_admin_can_send_back_the_object_permission_of_a_key_whose_grants_are_unreadable(proxy: str) -> None:
+    token: Final = await _key({"tickets": "Reader"})
+    _set_grant_column(proxy, token, '"unparseable"')
+    record: Final = _shown_record(await info_key_fn(key=token, user_api_key_dict=_ADMIN))
+
+    await _update(token, {"object_permission": record["object_permission"]}, _ADMIN)
+
+    assert _shown_grants(await info_key_fn(key=token, user_api_key_dict=_ADMIN)) == "unreadable"
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_key_info_tracks_the_last_profiled_server_across_catalog_revisions(proxy: str) -> None:
+    token: Final = await _key({"tickets": "Reader"})
+    assert _shown_grants(await info_key_fn(key=token, user_api_key_dict=_ADMIN)) == {"tickets": "Reader"}
+
+    with psycopg.connect(proxy, autocommit=True) as db:
+        db.execute('INSERT INTO "LiteLLM_MCPServerTable" (server_id) VALUES (%s)', ("yaml-docs",))
+        try:
+            assert _shown_grants(await info_key_fn(key=token, user_api_key_dict=_ADMIN)) == "absent"
+        finally:
+            db.execute('DELETE FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', ("yaml-docs",))
+
+    assert _shown_grants(await info_key_fn(key=token, user_api_key_dict=_ADMIN)) == {"tickets": "Reader"}
+    assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_without_profiled_servers_key_info_never_reads_the_grant_column(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        global_mcp_server_manager.registry, "wiki", MCPServer(server_id="wiki", name="wiki", transport="http")
+    )
+    token: Final = await _key({"tickets": "Reader"})
+    _set_grant_column(proxy, token, '"unparseable"')
+
+    assert _shown_grants(await info_key_fn(key=token, user_api_key_dict=_ADMIN)) == "absent"
+
+
+def _list(*, return_full_object: bool) -> Awaitable[object]:
+    return list_keys(
+        request=Request({"type": "http", "method": "GET", "path": "/key/list", "headers": [], "server": ("test", 80)}),
+        user_api_key_dict=_ADMIN,
+        page=1,
+        size=10,
+        user_id=None,
+        team_id=None,
+        organization_id=None,
+        key_hash=None,
+        key_alias=None,
+        search=None,
+        return_full_object=return_full_object,
+        include_team_keys=False,
+        include_created_by_keys=False,
+        sort_by="key_alias",
+        sort_order="asc",
+        expand=None,
+        status=None,
+        project_id=None,
+        access_group_id=None,
+        agent_id=None,
+        substring_matching=False,
+        expires=None,
+    )
+
+
+async def _listed_keys(proxy: str) -> tuple[str, str, str]:
+    granted: Final = await _key({"tickets": "Reader"}, {"key_alias": "a-granted"})
+    unreadable: Final = await _key({"tickets": "Writer"}, {"key_alias": "b-unreadable"})
+    _set_grant_column(proxy, unreadable, '"unparseable"')
+    plain: Final = await _key(None, {"key_alias": "c-plain"})
+    return granted, unreadable, plain
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_a_full_key_list_shows_each_keys_stored_grants(proxy: str) -> None:
+    tokens: Final = await _listed_keys(proxy)
+
+    listed: Final = jsonable_encoder(await _list(return_full_object=True))["keys"]
+
+    assert [(key["token"], _shown_grants(key)) for key in listed] == list(
+        zip(tokens, [{"tickets": "Reader"}, "unreadable", "absent"], strict=True)
+    )
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_a_token_only_key_list_carries_tokens_only(proxy: str) -> None:
+    tokens: Final = await _listed_keys(proxy)
+
+    assert jsonable_encoder(await _list(return_full_object=False)) == {
+        "keys": list(tokens),
+        "total_count": 3,
+        "current_page": 1,
+        "total_pages": 1,
+    }
+
+
+class _CallLog:
+    def __init__(self) -> None:
+        self.paths: tuple[str, ...] = ()
+
+
+class _CountedCalls:
+    def __init__(self, target: object, log: _CallLog, path: str = "prisma_client") -> None:
+        self._target, self._log, self._path = target, log, path
+
+    def __getattr__(self, name: str) -> object:
+        value: Final = getattr(self._target, name)
+        if isinstance(value, (str, bytes, int, float, bool, type(None), dict, list, tuple, type)):
+            return value
+        return _CountedCalls(value, self._log, f"{self._path}.{name}")
+
+    def __call__(
+        self,
+        *args: object,
+        **kwargs: object,  # kwargs-ok: forwards the wrapped call's own arguments
+    ) -> object:
+        assert callable(self._target)
+        result: Final = self._target(*args, **kwargs)
+        if not inspect.isawaitable(result):
+            return result
+        self._log.paths = (*self._log.paths, self._path)
+        return result
+
+
+async def _token_list_calls(monkeypatch: pytest.MonkeyPatch) -> tuple[str, ...]:
+    log: Final = _CallLog()
+    with monkeypatch.context() as patched:
+        patched.setattr(proxy_server, "prisma_client", _CountedCalls(proxy_server.prisma_client, log))
+        await _list(return_full_object=False)
+    return log.paths
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_token_only_key_list_makes_the_same_database_calls_with_profiled_servers(
+    proxy: str, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    await _listed_keys(proxy)
+    without_profiles: Final = await _token_list_calls(monkeypatch)
+    request.getfixturevalue("profiles_in_use")
+
+    assert (len(without_profiles), await _token_list_calls(monkeypatch)) == (5, without_profiles)

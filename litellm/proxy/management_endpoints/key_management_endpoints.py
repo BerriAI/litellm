@@ -57,6 +57,7 @@ from litellm.integrations.lens.policy import (
     lens_logging_metadata_error,
     lens_switch_changed,
 )
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -198,12 +199,15 @@ from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import ref
 from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
     KEY_CHANGED,
     REACH_CHANGE_NOT_YET,
+    StoredKeyGrants,
     grant_transaction,
     granted_key_writer,
+    granted_profiles,
     key_update_grant_write,
     refuse_regenerate_reach_change,
     requested_key_update_grants,
     requested_new_key_grants,
+    shown_key_grants,
     write_key_grants,
 )
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
@@ -300,6 +304,7 @@ from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     SkippedTeamKeyMember,
     SuccessfulKeyUpdate,
 )
+from litellm.types.proxy.management_endpoints.request_base import MCP_AUTH_PROFILES_FIELD
 from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from litellm.types.router import Deployment
 from litellm.types.utils import (
@@ -6212,6 +6217,9 @@ async def info_key_fn(
         - last_active: datetime | None - When the key was last used
         - object_permission: dict | None - Resolved vector store / MCP permissions when the key has
           an object_permission_id
+        - mcp_auth_profiles: dict | "unreadable" | absent - Read-only. Maps each granted MCP server id to its
+          auth profile id, or is "unreadable" when the stored grants cannot be parsed. Set grants through
+          object_permission.mcp_auth_profiles on /key/update
 
     Example Curl:
     ```
@@ -6300,7 +6308,14 @@ async def info_key_fn(
         if budget_limits_usage is not None:
             key_info_dict["budget_limits_usage"] = budget_limits_usage
 
-        return {"key": key, "info": await attach_object_permission_to_dict(key_info_dict, prisma_client)}
+        info: Final = cast(  # cast-ok: attach_object_permission_to_dict returns a bare dict
+            "dict[str, object]", await attach_object_permission_to_dict(key_info_dict, prisma_client)
+        )
+        permission_id: Final = optional_str(info.get("object_permission_id"))
+        if permission_id is not None:
+            shown: Final = granted_profiles(await shown_key_grants(prisma_client.db, [permission_id]), permission_id)
+            if shown is not None:
+                info[MCP_AUTH_PROFILES_FIELD] = shown
     except (ProxyException, HTTPException) as e:
         raise handle_exception_on_proxy(e)
     except Exception as e:
@@ -6311,6 +6326,7 @@ async def info_key_fn(
             param=openai_error_param(e),
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
+    return {"key": key, "info": info}
 
 
 async def _find_deleted_key_info(
@@ -9076,6 +9092,13 @@ async def list_key_helper(
             )
             user_map = {user.user_id: user for user in users}
 
+    returns_full_objects: Final = return_full_object is True or bool(expand and "user" in expand)
+    grants: Final[StoredKeyGrants] = (
+        await shown_key_grants(prisma_client.db, (key.object_permission_id for key in keys))
+        if returns_full_objects and not use_deleted_table
+        else {}
+    )
+
     # Prepare response
     key_list: Final[list[str | UserAPIKeyAuth | LiteLLM_DeletedVerificationToken]] = []
     for key in keys:
@@ -9088,6 +9111,9 @@ async def list_key_helper(
         # Attach object_permission if object_permission_id is set (only for non-deleted keys)
         if not use_deleted_table:
             key_dict = await attach_object_permission_to_dict(key_dict, prisma_client)
+            shown = granted_profiles(grants, key.object_permission_id)
+            if shown is not None:
+                key_dict[MCP_AUTH_PROFILES_FIELD] = shown
 
         # Include user information if expand includes "user"
         if expand and "user" in expand:
@@ -9104,7 +9130,7 @@ async def list_key_helper(
                     "user_alias": created_by_user.user_alias,
                 }
 
-        if return_full_object is True or (expand and "user" in expand):
+        if returns_full_objects:
             if use_deleted_table:
                 # Use deleted key type to preserve deleted_at, deleted_by, etc.
                 key_list.append(LiteLLM_DeletedVerificationToken.model_validate(key_dict))
