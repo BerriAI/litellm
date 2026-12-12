@@ -177,6 +177,14 @@ class _SupportsGetWithDefault(Protocol):
     def get(self, key: str, default: object = None, /) -> object: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _A2AResponseView:
+    response: LiteLLMSendMessageResponse
+
+    def get(self, key: str) -> object:
+        return getattr(self.response, key, None)
+
+
 def _response_field(response_obj: object, key: str) -> object:
     view: Final = _response_view(response_obj) if response_obj else None
     return view.get(key) if view is not None else None
@@ -195,7 +203,7 @@ def _response_view(response_obj: object) -> _SupportsGet | None:
     if response_obj is None:
         return None
     if isinstance(response_obj, LiteLLMSendMessageResponse):
-        return response_obj.model_dump()
+        return _A2AResponseView(response_obj)
     return require_attributes(response_obj, _SupportsGet, "get")
 
 
@@ -2873,7 +2881,6 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 tools: Final = optional_params["tools"]
                 self.set_tools_attributes(span, tools)
 
-            # A2A message calls log a placeholder here, never the message the client sent.
             if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
                 transformed_messages = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages"))
                 self.safe_set_attribute(
