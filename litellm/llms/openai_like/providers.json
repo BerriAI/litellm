@@ -416,5 +416,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "doubleword": {
+    "base_url": "https://api.doubleword.ai/v1",
+    "api_key_env": "DOUBLEWORD_API_KEY",
+    "api_base_env": "DOUBLEWORD_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   }
 }
