@@ -62,6 +62,7 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
@@ -443,6 +444,10 @@ _STANDARD_LOGGING_METADATA_RESOLVED_KEYS: Final[frozenset[str]] = frozenset(
 _STANDARD_LOGGING_METADATA_KEYS: Final[frozenset[str]] = (
     frozenset(StandardLoggingMetadata.__annotations__.keys()) - _STANDARD_LOGGING_METADATA_RESOLVED_KEYS
 )
+
+
+def a_provider_was_called(model_call_details: Mapping[str, object]) -> bool:
+    return "api_call_start_time" in model_call_details
 
 
 def _get_provider_request_id(original_exception: Exception) -> str | None:
@@ -830,6 +835,7 @@ class BilledRoundsSpend:
     usage: Usage
     cost: float
     cost_breakdown: CostBreakdown | None
+    cache_hit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,6 +862,16 @@ def _timestamp_seconds(moment: object) -> float | None:
 
 def same_attempt_marker(first: object, second: object) -> bool:
     return first is second or first == second
+
+
+def _weak_ref_to(exception: Exception) -> weakref.ref[Exception] | None:
+    try:
+        return weakref.ref(exception)
+    except TypeError:
+        return None
+
+
+_NO_DISPATCHED_ATTEMPT: Final = object()
 
 
 class UsageObservation(Enum):
@@ -1300,6 +1316,10 @@ class Logging(LiteLLMLoggingBaseClass):
     baseline_observation: "CapturedBaselineObservation | None" = None
     _on_failure_payload_built: "Callable[[], None] | None" = None
     _telemetry_failure_logged_attempt: object = None
+    _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
+    _failure_dispatched: weakref.ref[Exception] | None = None
+    _failure_dispatched_held: Exception | None = None
+    _failure_surfaced_as: "Callable[[Exception], Exception] | None" = None
     _active_failure_handlers: int = 0
     _failure_exception_ref: weakref.ref[Exception] | None = None
     v2_scope: RequestScope | None = None
@@ -1536,6 +1556,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # enqueue closure here instead of firing it immediately.
         self.defer_async_logging: bool = False
         self.drops_stream_token_ids: bool = False
+        self.request_tools_sent_to_provider: bool = True
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
@@ -1544,6 +1565,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
+        self._stream_ended_by_refusal: bool = False
         self._stream_success_claimed: bool = False
         self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
@@ -3815,8 +3837,14 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
         """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
+        if spend.cache_hit:
+            self.label_failure_a_cache_hit_unless_a_provider_was_called()
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
+
+    def label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
+        if not a_provider_was_called(self.model_call_details):
+            self.model_call_details["cache_hit"] = True
 
     def record_every_round_breakdown(self, cost_breakdown: CostBreakdown | None) -> None:
         self.cost_breakdown = cost_breakdown
@@ -3916,11 +3944,18 @@ class Logging(LiteLLMLoggingBaseClass):
         return scoped
 
     def dispatch_attempt_failure_handlers(
-        self, exception: Exception, traceback_exception: str
+        self,
+        exception: Exception,
+        traceback_exception: str,
+        surfaced_as: Callable[[Exception], Exception] | None = None,
     ) -> Coroutine[None, None, None]:
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
+        self._failure_dispatched_attempt = attempt_marker
+        self._failure_dispatched = _weak_ref_to(exception)
+        self._failure_dispatched_held = exception if self._holding_stream_failure else None
+        self._failure_surfaced_as = surfaced_as
 
         def publish() -> None:
             attempt_payload: Final = attempt.model_call_details.get("standard_logging_object")
@@ -4072,6 +4107,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def release_held_stream_failure(self) -> Exception | None:
         """Stop holding, and return the failure held meanwhile for the caller to report."""
         self._holding_stream_failure = False
+        self._failure_dispatched_held = None
         held: Final = self._held_stream_failure
         self._held_stream_failure = None
         return held
@@ -4082,14 +4118,89 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed = True
         return True
 
+    @property
+    def stream_failure_report_claimed(self) -> bool:
+        return self._stream_failure_claimed
+
     def refuse_stream_success(self) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
         stream bills later, at teardown, is dropped."""
+        self.end_stream_with_refusal()
         self._stream_success_refused = True
 
     @property
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
+
+    def end_stream_with_refusal(self) -> None:
+        """A post-call hook refused this stream, so the refusal is the error its failure log reports, even when a
+        client disconnect follows. Unlike ``refuse_stream_success``, a success log the stream already billed stays."""
+        self._stream_ended_by_refusal = True
+
+    @property
+    def stream_ended_by_refusal(self) -> bool:
+        return self._stream_ended_by_refusal
+
+    @property
+    def failure_dispatched_for_current_attempt(self) -> bool:
+        return same_attempt_marker(
+            self._failure_dispatched_attempt, self.model_call_details.get("current_attempt_api_call_start_time")
+        )
+
+    @property
+    def failure_for_current_attempt(self) -> Exception | None:
+        if not self.failure_dispatched_for_current_attempt:
+            return None
+        failure: Final = self._dispatched_failure()
+        if failure is None or self._failure_surfaced_as is None:
+            return failure
+        return self._failure_surfaced_as(failure)
+
+    def _dispatched_failure(self) -> Exception | None:
+        if self._failure_dispatched_held is not None:
+            return self._failure_dispatched_held
+        return None if self._failure_dispatched is None else self._failure_dispatched()
+
+    def withhold_call_credentials(self) -> None:
+        self.model_call_details["api_key"] = ""
+        self.model_call_details["additional_args"] = {}
+        if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
+            self._log_raw_request_of_no_provider_call()
+        else:
+            self._drop_raw_request()
+
+    def _rewrite_logged_metadata(self, rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]) -> None:
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_str_keyed_dict(logged_params):
+            return
+        logged_metadata: Final[object] = logged_params.get("metadata")
+        if is_str_keyed_dict(logged_metadata):
+            logged_params["metadata"] = rewrite(logged_metadata)
+
+    def _drop_raw_request(self) -> None:
+        self.model_call_details.pop("raw_request_typed_dict", None)
+        self._rewrite_logged_metadata(
+            lambda metadata: {key: value for key, value in metadata.items() if key != "raw_request"}
+        )
+
+    def _log_raw_request_of_no_provider_call(self) -> None:
+        """The raw request ``pre_call`` logs when it has no provider request to show, so a failure log that withholds
+        the provider call keeps both raw request keys without the request or its headers."""
+        self.model_call_details["raw_request_typed_dict"] = RawRequestTypedDict(
+            raw_request_api_base="", raw_request_body={}, raw_request_headers={}, error=None
+        )
+        self._rewrite_logged_metadata(
+            lambda metadata: {**metadata, "raw_request": self._raw_request_of_no_provider_call()}
+        )
+
+    def _raw_request_of_no_provider_call(self) -> str:
+        if should_redact_message_logging(self.model_call_details):
+            return REDACTED_BY_LITELLM
+        return redact_string(
+            self._get_request_curl_command(  # pyright: ignore[reportUnknownMemberType]  # additional_args is a bare dict
+                api_base="", headers={}, additional_args={}, data={}
+            )
+        )
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
@@ -4145,11 +4256,15 @@ class Logging(LiteLLMLoggingBaseClass):
             sum(cost for _, cost in served_rounds),
         )
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, cache_hit: bool | None = None) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
+        if cache_hit is True:
+            self.label_failure_a_cache_hit_unless_a_provider_was_called()
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
+            )
 
     async def dispatch_failure_handlers(
         self,
@@ -6184,6 +6299,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
         self._copy_logged_provider_to_litellm_params()
+        if self._stream_success_refused:
+            self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
+        else:
+            self.model_call_details.pop(LITELLM_LOGGING_PROXY_REFUSED_STREAM, None)
 
         previous_exception: Final[object] = (
             self._failure_exception_ref()
@@ -6196,10 +6315,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self.model_call_details["log_event_type"] = "failed_api_call"
         self.model_call_details["exception"] = exception
-        try:
-            self._failure_exception_ref = weakref.ref(exception)
-        except TypeError:
-            self._failure_exception_ref = None
+        self._failure_exception_ref = _weak_ref_to(exception)
         self.model_call_details["traceback_exception"] = (
             redact_string(traceback_exception) if isinstance(traceback_exception, str) else traceback_exception
         )
@@ -9375,11 +9491,12 @@ class StandardLoggingPayloadSetup:
         metadata: Mapping[str, object],
         original_exception: Exception | None,
         error_str: str | None,
+        reports_stream_refusal: bool = False,
     ) -> tuple[StandardLoggingPayloadErrorInformation, str | None]:
         error_information = StandardLoggingPayloadSetup.get_error_information(
             original_exception=original_exception,
         )
-        if not metadata.get("client_disconnected"):
+        if reports_stream_refusal or not metadata.get("client_disconnected"):
             return error_information, error_str
 
         client_disconnect_error: Final = metadata.get("error_information")
@@ -9927,6 +10044,7 @@ def get_standard_logging_object_payload(
             metadata=metadata,
             original_exception=original_exception,
             error_str=error_str,
+            reports_stream_refusal=status == "failure" and logging_obj.stream_ended_by_refusal,
         )
 
         ## get final response object ##

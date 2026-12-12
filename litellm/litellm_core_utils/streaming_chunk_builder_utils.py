@@ -42,6 +42,7 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantContentValue,
     ChatCompletionAudioDelta,
+    ChatCompletionToolParam,
 )
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -1332,6 +1333,7 @@ class ChunkProcessor:
         messages: Sequence[object] | None = None,
         reasoning_tokens: int | None = None,
         count_prompt_tokens: Callable[[], int] | None = None,
+        tools: Sequence[ChatCompletionToolParam] = (),
     ) -> Usage:
         """
         Calculate usage for the given chunks.
@@ -1359,7 +1361,11 @@ class ChunkProcessor:
             returned_usage.prompt_tokens = (
                 prompt_tokens
                 if prompt_tokens is not None
-                else (count_prompt_tokens() if count_prompt_tokens else token_counter(model=model, messages=messages))
+                else (
+                    count_prompt_tokens()
+                    if count_prompt_tokens
+                    else token_counter(model=model, messages=messages, tools=list(tools))
+                )
             )
         except Exception:  # don't allow this failing to block a complete streaming response from being returned
             print_verbose("token_counter failed, assuming prompt tokens is 0")
@@ -2018,8 +2024,9 @@ def stream_chunk_builder(
     end_time: object = None,
     logging_obj: Optional["Logging"] = None,
     count_prompt_tokens: Callable[[], int] | None = None,
+    tools: Sequence[ChatCompletionToolParam] = (),
 ) -> ModelResponse | TextCompletionResponse | None:
-    response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens)
+    response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens, tools)
     if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
         for choice in response.choices:
             drop_token_ids(choice)
@@ -2031,6 +2038,7 @@ def _assembled_stream_response(
     messages: Sequence[AllMessageValues | Message] | None,
     logging_obj: Optional["Logging"],
     count_prompt_tokens: Callable[[], int] | None,
+    tools: Sequence[ChatCompletionToolParam],
 ) -> ModelResponse | TextCompletionResponse | None:
     try:
         if chunks is None:
@@ -2082,6 +2090,7 @@ def _assembled_stream_response(
                 messages=messages,
                 reasoning_tokens=0,
                 count_prompt_tokens=count_prompt_tokens,
+                tools=tools,
             )
             setattr(response, "usage", usage)
 
@@ -2128,6 +2137,7 @@ def _assembled_stream_response(
             messages=messages,
             reasoning_tokens=reasoning_tokens,
             count_prompt_tokens=count_prompt_tokens,
+            tools=tools,
         )
 
         setattr(response, "usage", usage)

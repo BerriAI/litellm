@@ -1233,6 +1233,53 @@ async def test_stream_ttft_miss_after_message_start_bills_the_cut_attempts_promp
     assert failure_log.failures == (("ttft-primary", 500),)
 
 
+@pytest.mark.asyncio
+async def test_stream_ttft_miss_bills_the_tool_definitions_in_the_cut_chat_streams_prompt(
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_log: Final = _TTFTFailureUsageLog()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [failure_log])
+    messages: Final = [{"role": "user", "content": "hi"}]
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "look_up_the_weather",
+                "description": "Look up the current weather in a city before answering a question about it",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            },
+        }
+    ]
+
+    async def opens_then_stalls(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TTFTByteStream(
+                stream_clock,
+                ((0.0, _ttft_chat_chunk({"role": "assistant"})), (0.3, _ttft_answer("chat/completions", "primary"))),
+            ),
+        )
+
+    _ = respx_mock.post("https://ttft.invalid/v1/chat/completions").mock(
+        side_effect=[opens_then_stalls, httpx.Response(200, content=_ttft_answer("chat/completions", "fallback"))]
+    )
+    answer: Final = await _ttft_answer_text(
+        _ttft_router(), "chat/completions", tools=tools, litellm_logging_obj=request_logging("primary")
+    )
+    await stream_clock.elapse(1.0)
+
+    assert answer == "fallback"
+    assert failure_log.failures == (
+        ("ttft-primary", litellm.token_counter(model="ttft-primary", messages=messages, tools=tools)),
+    )
+    assert litellm.token_counter(model="ttft-primary", messages=messages, tools=tools) > litellm.token_counter(
+        model="ttft-primary", messages=messages
+    )
+
+
 def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:
     searching: Final = _ttft_anthropic_frame(
         "message_start",

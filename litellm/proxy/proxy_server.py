@@ -186,6 +186,9 @@ from litellm.proxy._types import (
     TransformRequestBody,
     UserAPIKeyAuth,
 )
+from litellm.proxy._types import (
+    StreamingCallbackError as StreamingCallbackError,  # noqa: PLC0414  # public re-export
+)
 from litellm.proxy.common_utils.callback_utils import (
     is_sensitive_callback_key,
     normalize_callback_names,
@@ -4780,10 +4783,6 @@ async def _run_background_health_check():
         _write_health_state_to_router_cache(list(routing_healthy), list(routing_unhealthy), _exceptions_by_model_id)
 
         await asyncio.sleep(health_check_interval)
-
-
-class StreamingCallbackError(Exception):
-    pass
 
 
 # Fields in ``litellm_settings`` / ``general_settings`` whose values flow
@@ -10365,13 +10364,29 @@ async def _apply_streaming_chunk_hooks(
     user_api_key_dict: UserAPIKeyAuth,
     request_data: dict[str, object],
     str_so_far: str,
+    stream: object,
+    dispatched_call_type: str | None = None,
 ) -> tuple[object, str]:
-    chunk = await proxy_logging_obj.async_post_call_streaming_hook(
-        user_api_key_dict=user_api_key_dict,
-        response=chunk,
-        data=request_data,
-        str_so_far=str_so_far if str_so_far else None,
-    )
+    try:
+        chunk = await proxy_logging_obj.async_post_call_streaming_hook(
+            user_api_key_dict=user_api_key_dict,
+            response=chunk,
+            data=request_data,
+            str_so_far=str_so_far if str_so_far else None,
+        )
+    except Exception as e:
+        await ProxyLogging.bill_stream_ended_by_chunk_hook_error(
+            request_data,
+            stream,
+            partial(
+                proxy_logging_obj.post_call_failure_hook,  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_data,
+                dispatched_call_type=dispatched_call_type,
+            ),
+        )
+        raise
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
         response_str: Final = litellm.get_response_string(response_obj=chunk)
@@ -10653,6 +10668,7 @@ async def async_data_generator(
     verbose_proxy_logger.debug("inside generator")
     stream_completed = False
     client_disconnected = False
+    stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")
     arm_disconnect_drain(response)
     error_state: Final = ResponsesStreamErrorState() if responses_stream_errors else None
     ends_with_openai_done: Final = not responses_stream_errors and not request_data.get(
@@ -10698,7 +10714,6 @@ async def async_data_generator(
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
         needs_per_chunk_hook: Final = proxy_logging_obj.needs_per_chunk_streaming_hook()
-        stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
         strip_stream_usage: Final = bool(request_data.get("_litellm_strip_stream_usage"))
@@ -10712,6 +10727,7 @@ async def async_data_generator(
         # happens to start with it off.
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
+        provider_stream: Final = _UNTYPED_VALUE.validate_python(response)
         stream_source = (
             _iter_with_keepalive(
                 stream_iterator.__aiter__(),
@@ -10744,6 +10760,8 @@ async def async_data_generator(
                     user_api_key_dict=user_api_key_dict,
                     request_data=request_data,
                     str_so_far=_str_so_far,
+                    stream=provider_stream,
+                    dispatched_call_type=dispatched_call_type,
                 )
             stream_started = True
 
@@ -10873,11 +10891,14 @@ async def async_data_generator(
         # exactly once. This is the outermost generator Starlette closes on
         # disconnect, so it fires reliably regardless of needs_iterator_wrap
         # (a nested iterator hook would only see GeneratorExit on GC).
-        if not stream_completed:
-            client_disconnected = True
         for guarded_layer in (stream_source, stream_iterator):
             if guarded_layer is not response:
                 await close_guarded_stream(guarded_layer)
+        if not stream_completed:
+            client_disconnected = True
+            proxy_logging_obj.report_stream_failure_the_client_left(
+                request_data, user_api_key_dict, stream_logging_obj, dispatched_call_type
+            )
         raise
     except Exception as e:  # noqa: BLE001  # stream boundary: any failure must end the SSE body as an error event
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)
@@ -10888,7 +10909,7 @@ async def async_data_generator(
                 request_data=request_data,
                 dispatched_call_type=dispatched_call_type,
             ),
-            request_data.get("litellm_logging_obj"),
+            stream_logging_obj,
         )
         client_error: Final[Exception] = e if replacement is None else replacement
         verbose_proxy_logger.debug(
@@ -10935,6 +10956,7 @@ async def async_data_generator(
             proxy_logging_obj=proxy_logging_obj,
             release_reservation_if_unbilled=client_disconnected
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
+            stream_logging_obj=stream_logging_obj,
             left_before_provider_output=client_disconnected
             and not provider_answered
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),

@@ -86,6 +86,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
+from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
@@ -1121,10 +1122,28 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
 
     fallback_headers_adopted: bool = False
     _source_stream: CustomStreamWrapper
+    _serving_stream: object = None
 
     @property
     def finish_evidence(self) -> FinishEvidence:
         return self._source_stream.finish_evidence
+
+    @property
+    def _served_by(self) -> object:
+        return self._source_stream if self._serving_stream is None else self._serving_stream
+
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        recorder: Final = partial_usage_recorder(self._served_by)
+        return recorder is not None and recorder.has_streamed_usage_to_record
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        recorder: Final = partial_usage_recorder(self._served_by)
+        return recorder is not None and recorder.record_streamed_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return stream_served_from_cache(self._served_by)
 
     def adopt_fallback_response_headers(
         self,
@@ -1139,6 +1158,7 @@ class FallbackAwareStreamWrapper(CustomStreamWrapper):
             self._hidden_params = {**fallback_hidden_params, "additional_headers": dict(fallback_headers)}
             self._base_hidden_params = {**self._hidden_params, "response_cost": None}
         self.fallback_headers_adopted = True
+        self._serving_stream = fallback_response
 
     def adopt_final_response_cost(self, served_stream: object) -> None:
         served_hidden_params: Final = get_hidden_params(served_stream) or {}
@@ -3162,6 +3182,10 @@ class _LeasedAsyncStream:
         value: Final[object] = getattr(self._source, name)
         return value
 
+    @property
+    def wrapped_stream(self) -> object:
+        return self._source
+
     def __aiter__(self) -> "_LeasedAsyncStream":
         return self
 
@@ -3220,6 +3244,10 @@ class _LeasedSyncStream:
     def __getattr__(self, name: str) -> object:
         value: Final[object] = getattr(self._source, name)
         return value
+
+    @property
+    def wrapped_stream(self) -> object:
+        return self._source
 
     def __iter__(self) -> "_LeasedSyncStream":
         return self

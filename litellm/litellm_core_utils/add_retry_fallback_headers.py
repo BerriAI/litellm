@@ -120,6 +120,10 @@ class HiddenParamsAsyncIteratorWrapper:
     def _inner(self, value: object) -> None:
         self.inner = value
 
+    @property
+    def wrapped_stream(self) -> object:
+        return self.inner
+
     def __aiter__(self) -> "HiddenParamsAsyncIteratorWrapper":
         return self
 

@@ -154,10 +154,13 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProces
 from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
     backfill_missing_cache_usage_fields,
+    request_tools_for_prompt_count,
 )
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
+from litellm.llms.openai.completion.handler import OpenAITextCompletionStream
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -249,7 +252,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
-from litellm.responses.mcp.parked_stream_dispatch import in_flight_round_biller, parked_success
+from litellm.responses.mcp.parked_stream_dispatch import bill_in_flight_round, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
     partial_responses_incomplete_event_on_disconnect,
@@ -424,6 +427,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     StandardLoggingPayloadErrorInformation,
+    TextCompletionResponse,
     Usage,
 )
 
@@ -469,6 +473,10 @@ class _ProviderChunkTap:
 
     def __getattr__(self, name: str) -> object:
         return _DELEGATED_ATTRIBUTE.validate_python(getattr(self._source, name))
+
+    @property
+    def wrapped_stream(self) -> object:
+        return self._source
 
     def __aiter__(self) -> "_ProviderChunkTap":
         return self
@@ -557,6 +565,7 @@ async def _record_streaming_client_disconnect_if_needed(
     request: Request | None,
     request_data: dict,
     client_disconnected: bool = False,
+    stream_logging_obj: LiteLLMLoggingObj | None = None,
 ) -> bool:
     if not client_disconnected:
         if request is None:
@@ -568,8 +577,7 @@ async def _record_streaming_client_disconnect_if_needed(
         if not disconnected:
             return False
 
-    logging_obj: Final = request_data.get("litellm_logging_obj")
-    # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
+    logging_obj: Final = request_data.get("litellm_logging_obj") if stream_logging_obj is None else stream_logging_obj
     if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
         return True
     if logging_obj is not None:
@@ -688,13 +696,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
     already been dispatched for this stream), so the caller can skip the
     explicit slot release and avoid a double release. Returns False when no
     success event fired (logging disabled, nothing streamed, assembly failed,
-    or a guardrail refused the stream, whose failure log is its only spend row)
-    and the caller must release the slot itself.
+    a guardrail refused the stream, or the provider cut it, either of whose
+    failure log is its only spend row) and the caller must release the slot itself.
     """
     if litellm.disable_streaming_logging is True:
         return False
     logging_obj: Final = request_data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
+    if (
+        not isinstance(logging_obj, LiteLLMLoggingObj)
+        or logging_obj.stream_success_refused
+        or logging_obj.failure_dispatched_for_current_attempt
+    ):
         return False
     if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
         # A natural end-of-stream success event already fired and released the
@@ -721,13 +733,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
         request_data.get("litellm_call_id"),
     )
     messages: Final[object] = getattr(response, "messages", None)
-    try:
-        partial_response: Final = await asyncio.to_thread(
-            litellm.stream_chunk_builder,
+
+    def assemble_partial_response() -> ModelResponse | TextCompletionResponse | None:
+        return litellm.stream_chunk_builder(
             chunks=chunks,
             messages=messages if isinstance(messages, list) else None,
             logging_obj=logging_obj,
+            tools=request_tools_for_prompt_count(logging_obj),
         )
+
+    try:
+        partial_response: Final = await offload_token_count(assemble_partial_response)()
     except Exception as e:  # noqa: BLE001  # partial billing is best-effort; never break stream teardown
         verbose_proxy_logger.debug("Failed to assemble partial streamed response for disconnect billing: %s", e)
         return False
@@ -950,16 +966,6 @@ def _with_received_finish_reason(choice: Choices, received_finish_reason: str | 
     finish_reason: Final = map_finish_reason(received_finish_reason)
     ends_a_tool_call_turn: Final = finish_reason == "stop" and bool(choice.message.tool_calls)
     return choice.model_copy(update={"finish_reason": "tool_calls" if ends_a_tool_call_turn else finish_reason})
-
-
-async def _bill_in_flight_round_on_disconnect(request_data: Mapping[str, object]) -> None:
-    bill_in_flight_round: Final = in_flight_round_biller(request_data.get("litellm_logging_obj"))
-    if bill_in_flight_round is None:
-        return
-    try:
-        await bill_in_flight_round()
-    except Exception as e:  # noqa: BLE001  # disconnect billing is best-effort; never break stream teardown
-        verbose_proxy_logger.debug("Failed to bill the in-flight round after client disconnect: %s", e)
 
 
 async def _log_google_genai_stream_on_disconnect(
@@ -3355,6 +3361,10 @@ def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, ob
     return _content_text(fields)
 
 
+def _failure_report_settles_reservation(logging_obj: LiteLLMLoggingObj | None) -> bool:
+    return logging_obj is not None and (logging_obj.stream_success_refused or logging_obj.stream_failure_report_claimed)
+
+
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
     if logging_obj is not None:
         logging_obj.hold_stream_failures()
@@ -5679,8 +5689,8 @@ class ProxyBaseLLMRequestProcessing:
         guardrail_information.
 
         Two closure shapes, matching who owns logging for the stream:
-        - CustomStreamWrapper (chat completions) stores
-          (assembled_response, cache_hit); the closure also runs
+        - CustomStreamWrapper (chat completions), or the text-completion relay
+          serving one, stores (assembled_response, cache_hit); the closure also runs
           non-apply_guardrail post-call hooks via
           _run_deferred_stream_guardrails.
         - Every other anthropic_messages/aresponses/atext_completion stream
@@ -5706,7 +5716,7 @@ class ProxyBaseLLMRequestProcessing:
 
         unwrapped: Final = response.inner if isinstance(response, HiddenParamsAsyncIteratorWrapper) else response
 
-        if isinstance(unwrapped, CustomStreamWrapper):
+        if isinstance(unwrapped, (CustomStreamWrapper, OpenAITextCompletionStream)):
             # Intentionally a live reference (not a copy) — mirrors
             # ProxyLogging.post_call_success_hook which also mutates
             # data["guardrail_to_apply"] during iteration.
@@ -6101,8 +6111,13 @@ class ProxyBaseLLMRequestProcessing:
         proxy_logging_obj: ProxyLogging | None = None,
         *,
         release_reservation_if_unbilled: bool = False,
+        stream_logging_obj: object = None,
         left_before_provider_output: bool = False,
     ) -> None:
+        request_logging_obj: Final = (
+            request_data.get("litellm_logging_obj") if stream_logging_obj is None else stream_logging_obj
+        )
+        logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
         with anyio.CancelScope(shield=True):
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
                 await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
@@ -6113,17 +6128,17 @@ class ProxyBaseLLMRequestProcessing:
                     request,
                     request_data,
                     client_disconnected,
+                    logging_obj,
                 )
-            request_logging_obj: Final = request_data.get("litellm_logging_obj")
-            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
                 response, drain=recorded_client_disconnect
             )
             if recorded_client_disconnect:
-                await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))
-                deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(request_data)
+                stream_request: Final = MappingProxyType({**request_data, "litellm_logging_obj": request_logging_obj})
+                await bill_in_flight_round(request_logging_obj)
+                deferred_stream_logging_armed: Final = _deferred_stream_logging_is_armed(stream_request)
                 fire_deferred_logging: Final[Callable[[], None]] = partial(
-                    ProxyLogging.fire_deferred_stream_logging, request_data
+                    ProxyLogging.fire_deferred_stream_logging, stream_request
                 )
                 fire_deferred_logging()
                 drain_target: Final = (
@@ -6139,7 +6154,7 @@ class ProxyBaseLLMRequestProcessing:
                             logging_obj=logging_obj,
                             fire_deferred_logging=fire_deferred_logging,
                             bill_partial_spend=partial(
-                                _bill_partial_streamed_spend_on_disconnect, request_data, response
+                                _bill_partial_streamed_spend_on_disconnect, stream_request, response
                             ),
                             user_api_key_dict=user_api_key_dict,
                             proxy_logging_obj=proxy_logging_obj,
@@ -6154,9 +6169,10 @@ class ProxyBaseLLMRequestProcessing:
                 success_event_owns_slot_release = deferred_stream_logging_armed or drained_to_provider_usage
                 if not success_event_owns_slot_release:
                     success_event_owns_slot_release = await _bill_partial_streamed_spend_on_disconnect(
-                        request_data, response
+                        stream_request, response
                     )
                 stream_refused: Final = logging_obj is not None and logging_obj.stream_success_refused
+                failure_report_owns_reservation: Final = _failure_report_settles_reservation(logging_obj)
                 if (
                     not success_event_owns_slot_release
                     and proxy_logging_obj is not None
@@ -6164,12 +6180,12 @@ class ProxyBaseLLMRequestProcessing:
                 ):
                     if left_before_provider_output and logging_obj is not None and not stream_refused:
                         await _log_disconnect_before_provider_output(
-                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj
+                            logging_obj, stream_request, user_api_key_dict, proxy_logging_obj
                         )
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (
                     release_reservation_if_unbilled
-                    and not (success_event_owns_slot_release or stream_refused)
+                    and not (success_event_owns_slot_release or failure_report_owns_reservation)
                     and user_api_key_dict is not None
                 ):
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
@@ -6317,6 +6333,12 @@ class ProxyBaseLLMRequestProcessing:
             # Starlette closes on disconnect, so the nested iterator hook (which
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
+            proxy_logging_obj.report_stream_failure_the_client_left(
+                request_data,  # pyright: ignore[reportUnknownArgumentType]  # legacy proxy request dict
+                user_api_key_dict,
+                timing_sink,
+                answer_status=answer_status,
+            )
             await close_guarded_stream(guarded_stream)
             raise
         except Exception as e:
@@ -6390,6 +6412,7 @@ class ProxyBaseLLMRequestProcessing:
                     client_disconnected=client_disconnected,
                     user_api_key_dict=user_api_key_dict,
                     proxy_logging_obj=proxy_logging_obj,
+                    stream_logging_obj=stream_logging_obj,
                     release_reservation_if_unbilled=left_before_provider_output,
                     left_before_provider_output=left_before_provider_output,
                 )

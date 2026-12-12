@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
@@ -4332,7 +4332,8 @@ def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows) -> Logging:
 
 
 class _DeferredChatProviderStream:
-    """Two chunks, then the assembled answer parked on the logging object for the post-call guardrails to release."""
+    """Two chunks, then the assembled answer parked on the logging object for the post-call guardrails to release.
+    Cut off before that, it bills the chunks it sent on the failure log, like a provider stream."""
 
     def __init__(self, logging_obj: Logging) -> None:
         self.logging_obj = logging_obj
@@ -4340,6 +4341,31 @@ class _DeferredChatProviderStream:
 
     def __aiter__(self) -> AsyncIterator[object]:
         return self._stream()
+
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        return bool(self.chunks)
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        from litellm.types.utils import ModelResponseStream, Usage
+
+        streamed: Final = tuple(ModelResponseStream.model_validate(chunk) for chunk in self.chunks)
+        self.logging_obj.record_assembled_response_for_failure(
+            litellm.ModelResponse(
+                model="gpt-4o-mini",
+                choices=[
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "".join(chunk.choices[0].delta.content or "" for chunk in streamed),
+                        },
+                    }
+                ],
+                usage=Usage(prompt_tokens=30, completion_tokens=len(streamed), total_tokens=30 + len(streamed)),
+            )
+        )
+        return True
 
     async def _stream(self) -> AsyncIterator[object]:
         from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
@@ -4469,6 +4495,7 @@ async def test_chat_stream_blocked_partway_still_answers_its_block_when_billing_
 
     assert "Violated content safety policy" in str(events[-2])
     assert spend_rows.failure_errors == [("400", "HTTPException")]
+    assert [(status, cost) for status, _, _, cost in spend_rows.rows] == [("failure", 0.0)]
 
 
 @pytest.mark.asyncio
@@ -4748,6 +4775,71 @@ async def test_refused_chat_stream_bills_its_failure_once_when_the_client_discon
     assert [row[:2] for row in spend_rows.rows] == [("failure", 30)]
     assert spend_rows.failure_errors == [("400", "BlockedPiiEntityError")]
     assert reservation_settled_before_the_failure_report == [False]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_blocked_partway_bills_what_it_sent_once_when_the_client_disconnects_while_it_is_billed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+    from litellm.litellm_core_utils.token_counter import offload_token_count
+
+    block_raised: Final = asyncio.Event()
+
+    class BlockingHook(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncGenerator[object, None]:
+            async for chunk in response:
+                yield chunk
+                block_raised.set()
+                raise HTTPException(status_code=400, detail={"error": "Violated content safety policy"})
+
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import PrismaClient, ProxyLogging
+
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(litellm, "callbacks", [BlockingHook(), ProxyDBLogger()])
+    spend_rows: Final = _SpendRows()
+    relayed: Final = _relayed_chat_stream(
+        _deferred_chat_stream_logging_obj(spend_rows),
+        UserAPIKeyAuth(api_key="sk-1", request_route="/chat/completions"),
+    )
+    counting_released: Final = threading.Event()
+    counts_in_flight: Final = [
+        asyncio.ensure_future(offload_token_count(counting_released.wait)())
+        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+    ]
+    try:
+        client: Final = asyncio.ensure_future(_read_all(relayed))
+        await asyncio.wait_for(block_raised.wait(), timeout=10)
+        await asyncio.sleep(0.1)
+        client.cancel()
+        await asyncio.wait((client,), timeout=1)
+    finally:
+        counting_released.set()
+        await asyncio.gather(*counts_in_flight)
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    await _eventually(lambda: bool(spend_rows.rows))
+    await asyncio.sleep(0.2)
+
+    assert [row[0] for row in spend_rows.rows] == ["failure"]
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
+    _, _, streamed_tokens, streamed_cost = spend_rows.rows[0]
+    assert streamed_tokens > 0
+    assert streamed_cost > 0
+    assert [(row["status"], row["completion_tokens"], row["spend"]) for row in database.spend_log_transactions] == [
+        ("failure", streamed_tokens, pytest.approx(streamed_cost))
+    ]
 
 
 @pytest.mark.asyncio

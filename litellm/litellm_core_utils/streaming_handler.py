@@ -20,6 +20,7 @@ from collections.abc import (
     Sized,
 )
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn, ParamSpec, Protocol, TypeVar, cast, runtime_checkable
 
@@ -42,7 +43,7 @@ from litellm.constants import (
     STREAM_USAGE_METRICS_FIELD,
     VLLM_FINISH_CHOICE_FIELDS,
 )
-from litellm.cost.shared.guardrail_cost import object_items
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.core_helpers import (
@@ -72,13 +73,20 @@ from litellm.litellm_core_utils.hidden_params import (
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import chat_completion_tools_for, is_flat_responses_tool
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
+from litellm.litellm_core_utils.stream_usage_chunks import stream_served_from_cache
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import (
+    BaseModelResponseIterator,
+    UpstreamAbortError,
+    upstream_abort_error,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CHOICE_LOGPROBS_OR_JSON,
@@ -96,7 +104,7 @@ from litellm.types.utils import (
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
-from ..exceptions import OpenAIError, Timeout
+from ..exceptions import MidStreamFallbackError, OpenAIError, Timeout
 from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
@@ -270,6 +278,36 @@ def _provider_finish_reasons(evidence: object) -> Mapping[int, str]:
         return _NO_FINISH_REASONS_BY_INDEX
 
 
+_REQUEST_TOOL: Final = TypeAdapter(ChatCompletionToolParam)
+
+
+def _chat_tool(tool: Mapping[str, object]) -> ChatCompletionToolParam | None:
+    try:
+        return _REQUEST_TOOL.validate_python(tool)
+    except ValidationError:
+        return None
+
+
+def _flat_tool_as_chat_tools(tool: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    try:
+        return chat_completion_tools_for(tool)
+    except (KeyError, AttributeError, TypeError, ValueError) as e:
+        verbose_logger.debug("Leaving a request tool out of the prompt count, its schema cannot be read: %s", e)
+        return ()
+
+
+def request_tools_for_prompt_count(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
+    if getattr(logging_obj, "request_tools_sent_to_provider", True) is False:
+        return ()
+    optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
+    request_tools: Final = None if optional_params is None else optional_params.get("tools")
+    tools: Final = filter(None, map(object_mapping, object_items(request_tools)))
+    chat_tools: Final = chain.from_iterable(
+        _flat_tool_as_chat_tools(tool) if is_flat_responses_tool(tool) else (tool,) for tool in tools
+    )
+    return tuple(chat_tool for chat_tool in map(_chat_tool, chat_tools) if chat_tool is not None)
+
+
 def _finish_reasons_by_index(upstream_chunk: object) -> Mapping[int, str]:
     hidden_params: Final = get_hidden_params(upstream_chunk)
     if hidden_params is not None and hidden_params.get("is_finished") is False:
@@ -414,6 +452,34 @@ def print_verbose(print_statement: object):
             print(print_statement)  # noqa: T201
     except Exception:
         pass
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamFailureMapping:
+    model: object
+    custom_llm_provider: str | None
+    litellm_params: object
+
+    def mapped(self, error: Exception) -> Exception:
+        return exception_type(
+            model=self.model,
+            custom_llm_provider=self.custom_llm_provider,
+            original_exception=error,
+            extra_kwargs=with_deployment_api_base(self.litellm_params),
+        )
+
+    def openai_error(self, error: Exception) -> Exception:
+        if isinstance(error, OpenAIError):
+            return error
+        try:
+            return self.mapped(error)
+        except Exception as mapping_error:
+            return mapping_error
+
+    def surfaced(self, error: Exception) -> Exception:
+        if isinstance(error, MidStreamFallbackError):
+            return error if error.original_exception is None else error.original_exception
+        return self.openai_error(error)
 
 
 @dataclass(frozen=True, slots=True)
@@ -614,12 +680,22 @@ def _with_agent_context(callback: Callable[_CallbackArgs, _CallbackResult]) -> C
     return run
 
 
+def _iterates_a_cached_stream(completion_stream: object) -> bool:
+    inner: Final[object] = (
+        getattr(completion_stream, "streaming_response", None)
+        if isinstance(completion_stream, BaseModelResponseIterator)
+        else None
+    )
+    return stream_served_from_cache(inner)
+
+
 class CustomStreamWrapper:
     _earlier_rounds_spend: "BilledRoundsSpend | None" = None
     _drains_upstream_on_disconnect: bool = False
     _upstream_iterator: AsyncIterator[object] | None = None
     _upstream_iterator_source: object = None
     _pending_upstream_read: "asyncio.Future[object] | None" = None
+    _source_streamed_from_cache: bool = False
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -653,6 +729,7 @@ class CustomStreamWrapper:
         self.uses_openai_chat_stream = False
         self.logging_obj: LiteLLMLoggingObject = logging_obj
         self.completion_stream = completion_stream
+        self._source_streamed_from_cache = _iterates_a_cached_stream(completion_stream)
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
@@ -2896,7 +2973,7 @@ class CustomStreamWrapper:
             if self._should_fail_on_clean_eof():
                 error: Final = self._stream_eof_error()
                 eof_traceback: Final = traceback.format_exc()
-                self._record_partial_usage_for_failure()
+                _ = self._record_partial_usage_for_failure()
                 threading.Thread(
                     target=_with_agent_context(self.logging_obj.failure_handler),
                     args=(error, eof_traceback),
@@ -2992,7 +3069,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = self._surfaced_error(e)
             traceback_exception: Final = traceback.format_exc()
-            self._record_partial_usage_for_failure()
+            _ = self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(
                 target=_with_agent_context(self.logging_obj.failure_handler),
@@ -3242,14 +3319,16 @@ class CustomStreamWrapper:
         self._handle_stream_fallback_error(surfaced_error)
 
     async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        from litellm.litellm_core_utils.token_counter import offload_token_count
+
         try:
-            if litellm.disable_token_counter is True and self.chunks:
-                await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
-            else:
-                self._record_partial_usage_for_failure()
+            if self.chunks:
+                await finish_even_if_cancelled(offload_token_count(self._record_partial_usage_for_failure)())
         finally:
             self._failure_logging = asyncio.create_task(
-                self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
+                self.logging_obj.dispatch_attempt_failure_handlers(
+                    e, traceback_exception, surfaced_as=self._failure_mapping().surfaced
+                )
             )
 
     @property
@@ -3268,10 +3347,15 @@ class CustomStreamWrapper:
     def partial_response(self) -> "ModelResponse | TextCompletionResponse | None":
         partial: Final = (
             litellm.stream_chunk_builder(
-                chunks=self.chunks,
+                chunks=(
+                    [chunk.model_copy(update={"usage": None}) for chunk in self.chunks]
+                    if self.replays_a_cached_reply
+                    else self.chunks
+                ),
                 messages=self.messages if isinstance(self.messages, list) else None,
                 logging_obj=self.logging_obj,
                 count_prompt_tokens=self.count_prompt_tokens,
+                tools=request_tools_for_prompt_count(self.logging_obj),
             )
             if self.chunks
             else None
@@ -3305,7 +3389,22 @@ class CustomStreamWrapper:
         backfill_missing_cache_usage_fields(usage)
         return partial
 
-    def _record_partial_usage_for_failure(self) -> None:
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        return not self.has_dispatched_failure_logging and bool(self.chunks)
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        return self.has_streamed_usage_to_record and self._record_partial_usage_for_failure()
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._source_streamed_from_cache
+
+    @property
+    def replays_a_cached_reply(self) -> bool:
+        return self.custom_llm_provider == "cached_response" or self._source_streamed_from_cache
+
+    def _record_partial_usage_for_failure(self) -> bool:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
         already delivered. Recover that partial usage from the chunks seen so
@@ -3315,7 +3414,7 @@ class CustomStreamWrapper:
         so a recovered attempt logs its own usage.
         """
         if self.logging_obj is None or not self.chunks:
-            return
+            return False
         try:
             from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
 
@@ -3326,21 +3425,31 @@ class CustomStreamWrapper:
                 else self.partial_response()
             )
             if partial_response is None:
-                return
+                return False
             usage: Final[object] = getattr(partial_response, "usage", None)
             if not isinstance(usage, Usage):
-                return
-            partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+                return False
+            replays_a_cached_reply: Final = self.replays_a_cached_reply
+            if replays_a_cached_reply:
+                self.logging_obj.label_failure_a_cache_hit_unless_a_provider_was_called()
+            partial_cost: Final = (
+                self.logging_obj.response_cost_calculator(
+                    result=partial_response, cache_hit=True if replays_a_cached_reply else None
+                )
+                or 0.0
+            )
             if self._earlier_rounds_spend is None:
                 self.logging_obj.model_call_details["combined_usage_object"] = usage
                 self.logging_obj.model_call_details["response_cost"] = partial_cost
-                return
-            self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
+            else:
+                self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
         except Exception as recover_error:
             verbose_logger.debug(
                 "could not recover partial usage for interrupted stream: %s",
                 recover_error,
             )
+            return False
+        return True
 
     # Delta fields a text-only prefill continuation cannot carry, so a stream
     # that emitted any of them is not eligible for mid-stream continuation.
@@ -3399,13 +3508,15 @@ class CustomStreamWrapper:
         except Exception as mapped:
             raise mapped from error
 
-    def _map_stream_exception(self, original_exception: Exception) -> Exception:
-        return exception_type(
+    def _failure_mapping(self) -> _StreamFailureMapping:
+        return _StreamFailureMapping(
             model=self.model,
             custom_llm_provider=self.custom_llm_provider,
-            original_exception=original_exception,
-            extra_kwargs=with_deployment_api_base(self.logging_obj.model_call_details.get("litellm_params")),
+            litellm_params=self.logging_obj.model_call_details.get("litellm_params"),
         )
+
+    def _map_stream_exception(self, original_exception: Exception) -> Exception:
+        return self._failure_mapping().mapped(original_exception)
 
     def _handle_stream_fallback_error(self, e: Exception) -> "NoReturn":
         """
@@ -3427,8 +3538,6 @@ class CustomStreamWrapper:
         this wrapper's consumer received anything (the inner stream counts a
         lifecycle event the bridge never forwards as its first chunk).
         """
-        from litellm.exceptions import MidStreamFallbackError
-
         if isinstance(e, MidStreamFallbackError):
             self._restore_consumer_correlation_context()
             if e.original_exception is None:
@@ -3449,13 +3558,7 @@ class CustomStreamWrapper:
         # restore the consumer's outer context only after this completes, so
         # that diagnostic log line still carries the failing stream's own
         # trace_id/session_id instead of the consumer's (or an empty one).
-        if isinstance(e, OpenAIError):
-            mapped_exception: Exception = e
-        else:
-            try:
-                mapped_exception = self._map_stream_exception(e)
-            except Exception as mapping_error:
-                mapped_exception = mapping_error
+        mapped_exception: Final = self._failure_mapping().openai_error(e)
         self._restore_consumer_correlation_context()
 
         def _normalize_status_code(exc: Exception) -> int | None:
