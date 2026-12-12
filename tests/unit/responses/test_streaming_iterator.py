@@ -282,11 +282,17 @@ def test_sync_transport_error_before_completed_event_raises():
 _DONE_MARKER: Final = b"data: [DONE]\n\n"
 _CREATED_EVENT: Final = _sse_event({"type": "response.created"})
 _IN_PROGRESS_EVENT: Final = _sse_event({"type": "response.in_progress"})
+_METADATA_EVENT: Final = _sse_event({"type": "response.metadata"})
 _PARTIAL_OUTPUT_EVENTS: Final = _COMPLETE_STREAM_EVENTS[:-1]
 _PRE_OUTPUT_PREFIXES: Final = [
     pytest.param([], True, id="nothing-yielded"),
     pytest.param([_CREATED_EVENT], False, id="created"),
     pytest.param([_CREATED_EVENT, _IN_PROGRESS_EVENT], False, id="created-and-in-progress"),
+    pytest.param(
+        [_CREATED_EVENT, _IN_PROGRESS_EVENT, _METADATA_EVENT],
+        False,
+        id="created-in-progress-and-metadata",
+    ),
 ]
 
 
