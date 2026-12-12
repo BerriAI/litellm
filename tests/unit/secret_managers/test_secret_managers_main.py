@@ -730,3 +730,124 @@ async def test_async_get_secret_str_with_env_fallback_serializes_vault_sync_read
     assert results == ["vault-MICROSOFT_CLIENT_SECRET", "vault-MICROSOFT_CLIENT_SECRET"]
     assert len(entered_calls) == 2
     assert all(tid != main_thread_id for tid in entered_calls)
+
+
+@pytest.mark.asyncio
+async def test_async_get_secret_str_with_env_fallback_google_secret_manager_uses_literal_name_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from unittest.mock import MagicMock
+
+    main_thread_id: Final = threading.get_ident()
+    observed_calls: Final[list[tuple[str, int]]] = []  # mutable-ok: records literal secret name and worker thread id
+
+    class _FakeGoogleSecretManager:
+        def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None:
+            observed_calls.append((secret_name, threading.get_ident()))
+            return "gsm-literal-secret"
+
+        async def async_read_secret(self, secret_name: str) -> str | None:
+            raise AssertionError(f"hashed async_read_secret must not be called for {secret_name}")
+
+    monkeypatch.setattr(litellm, "secret_manager_client", _FakeGoogleSecretManager())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.GOOGLE_SECRET_MANAGER)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+
+    resolved: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
+    assert resolved == "gsm-literal-secret"
+    assert len(observed_calls) == 1
+    assert observed_calls[0][0] == "MICROSOFT_CLIENT_SECRET"
+    assert observed_calls[0][1] != main_thread_id
+
+    mock_client: Final = MagicMock()
+    mock_client.get_secret_from_google_secret_manager.return_value = "gsm-mock-secret"
+    monkeypatch.setattr(litellm, "secret_manager_client", mock_client)
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "gsm-mock-secret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kms", [None, KeyManagementSystem.LOCAL])
+async def test_get_secret_str_with_env_fallback_custom_env_isolated_when_local_manager(
+    monkeypatch: pytest.MonkeyPatch,
+    kms: KeyManagementSystem | None,
+) -> None:
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "global-os-environ-secret")
+    monkeypatch.setattr(litellm, "secret_manager_client", object())
+    monkeypatch.setattr(litellm, "_key_management_system", kms)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    custom_env: Final[dict[str, str]] = {"MICROSOFT_CLIENT_SECRET": "custom-env-secret"}
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=custom_env) == "custom-env-secret"
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=custom_env) == "custom-env-secret"
+
+    empty_env: Final[dict[str, str]] = {}
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=empty_env) is None
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=empty_env) is None
+
+
+@pytest.mark.asyncio
+async def test_async_get_secret_str_with_env_fallback_dispatches_azure_secret_client_when_kms_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    azure_client_cls: Final = type(
+        "SecretClient",
+        (),
+        {
+            "__module__": "azure.keyvault.secrets._client",
+            "get_secret": lambda self, name: SimpleNamespace(value=f"azure-{name}"),
+        },
+    )
+    monkeypatch.setattr(litellm, "secret_manager_client", azure_client_cls())
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "azure-MICROSOFT_CLIENT_SECRET"
+
+
+@pytest.mark.asyncio
+async def test_aws_secrets_manager_v2_async_read_secret_runs_prepare_request_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from unittest.mock import AsyncMock
+
+    from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
+
+    main_thread_id: Final = threading.get_ident()
+    prepare_threads: Final[list[int]] = []  # mutable-ok: records thread id executing _prepare_request
+
+    aws_client: Final = object.__new__(AWSSecretsManagerV2)
+
+    def _fake_prepare_request(
+        action: str,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+    ) -> tuple[str, dict[str, str], bytes]:
+        prepare_threads.append(threading.get_ident())
+        return ("https://secretsmanager.us-east-1.amazonaws.com", {}, b"{}")
+
+    class _FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, str]:
+            return {"SecretString": "aws-off-loop-secret"}
+
+    fake_http_client: Final = AsyncMock()
+    fake_http_client.post.return_value = _FakeResponse()
+
+    monkeypatch.setattr(aws_client, "_prepare_request", _fake_prepare_request)
+    monkeypatch.setattr(
+        "litellm.secret_managers.aws_secret_manager_v2.get_async_httpx_client",
+        lambda **kwargs: fake_http_client,
+    )
+
+    result: Final = await aws_client.async_read_secret(secret_name="MICROSOFT_CLIENT_SECRET")
+    assert result == "aws-off-loop-secret"
+    assert len(prepare_threads) == 1
+    assert prepare_threads[0] != main_thread_id

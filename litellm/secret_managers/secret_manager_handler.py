@@ -63,10 +63,6 @@ class _SyncSecretReader(Protocol):
     def sync_read_secret(self, secret_name: str) -> str | None: ...
 
 
-class _AsyncSecretReader(Protocol):
-    async def async_read_secret(self, secret_name: str) -> str | None: ...
-
-
 class _AsyncOptionalParamsSecretReader(Protocol):
     async def async_read_secret(
         self, secret_name: str, optional_params: Mapping[str, object] | None = None
@@ -80,6 +76,13 @@ class _InfisicalSecret(Protocol):
 
 class _InfisicalClient(Protocol):
     def get_secret(self, secret_name: str) -> _InfisicalSecret: ...
+
+
+def is_class_dispatched_secret_client(client: object) -> bool:
+    return (
+        type(client).__module__ + "." + type(client).__name__ == "azure.keyvault.secrets._client.SecretClient"
+        or client.__class__.__name__ == "KeyManagementServiceClient"
+    )
 
 
 def _is_base64(s: str) -> bool:
@@ -189,7 +192,8 @@ def get_secret_from_manager(
             google_secret_manager_client: Final = require_attributes(
                 client, _GoogleSecretManagerClient, "get_secret_from_google_secret_manager"
             )
-            secret = google_secret_manager_client.get_secret_from_google_secret_manager(secret_name)
+            with _SYNC_SECRET_MANAGER_LOCK:
+                secret = google_secret_manager_client.get_secret_from_google_secret_manager(secret_name)
             print_verbose(f"secret from google secret manager: [set={secret is not None}]")
             if secret is None:
                 raise ValueError(f"No secret found in Google Secret Manager for {secret_name}")
@@ -255,10 +259,10 @@ async def async_get_secret_from_manager(
     """Async counterpart to ``get_secret_from_manager``.
 
     Uses native ``async_read_secret`` on secret managers whose async path is fully
-    non-blocking (AWS Secrets Manager v2, Google Secret Manager, CustomSecretManager),
-    and serializes sync-only or sync-login clients off the event loop via a per-loop
-    async lock and shared re-entrant lock so waiting callers do not occupy worker
-    threads and shared sync httpx clients are never accessed concurrently.
+    non-blocking and key-compatible (AWS Secrets Manager v2, CustomSecretManager),
+    and serializes sync-only, sync-login, or literal-name clients off the event loop
+    via a per-loop async lock and shared re-entrant lock so waiting callers do not
+    occupy worker threads and shared sync httpx clients are never accessed concurrently.
     """
     if key_manager == KeyManagementSystem.AWS_SECRET_MANAGER.value:
         from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
@@ -274,14 +278,6 @@ async def async_get_secret_from_manager(
             print_verbose(f"get_secret_value_response: [set={aws_secret is not None}]")
             return aws_secret
         return None
-
-    if key_manager == KeyManagementSystem.GOOGLE_SECRET_MANAGER.value and hasattr(client, "async_read_secret"):
-        google_async_client: Final = require_attributes(client, _AsyncSecretReader, "async_read_secret")
-        google_secret: Final = await google_async_client.async_read_secret(secret_name=secret_name)
-        print_verbose(f"secret from google secret manager: [set={google_secret is not None}]")
-        if google_secret is None:
-            raise ValueError(f"No secret found in Google Secret Manager for {secret_name}")
-        return google_secret
 
     if key_manager == KeyManagementSystem.CUSTOM.value:
         from litellm.integrations.custom_secret_manager import CustomSecretManager
@@ -301,7 +297,7 @@ async def async_get_secret_from_manager(
             f"Custom secret manager client must be an instance of CustomSecretManager, got {type(client).__name__}"
         )
 
-    if key_manager == "local":
+    if key_manager == "local" and not is_class_dispatched_secret_client(client):
         return os.getenv(secret_name)
 
     async with _get_loop_sync_lock():

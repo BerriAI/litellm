@@ -3392,7 +3392,7 @@ async def sso_readiness():
     elif configured_provider == "microsoft":
         microsoft_client_secret: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if not microsoft_client_secret:
+        if microsoft_client_secret is None:
             missing_vars.append("MICROSOFT_CLIENT_SECRET")
         if microsoft_tenant is None:
             missing_vars.append("MICROSOFT_TENANT")
@@ -3688,7 +3688,7 @@ class SSOAuthenticationHandler:
         elif microsoft_client_id is not None:
             microsoft_client_secret: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
             microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-            if not microsoft_client_secret:
+            if microsoft_client_secret is None:
                 raise ProxyException(
                     message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file or configured secret manager",
                     type=ProxyErrorTypes.auth_error,
@@ -5043,7 +5043,7 @@ class MicrosoftSSOHandler:
         """
         microsoft_client_secret: Final = await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET")
         microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
-        if not microsoft_client_secret:
+        if microsoft_client_secret is None:
             raise ProxyException(
                 message="MICROSOFT_CLIENT_SECRET not set. Set it in .env file or configured secret manager",
                 type=ProxyErrorTypes.auth_error,

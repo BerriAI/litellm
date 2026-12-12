@@ -14,6 +14,7 @@ Requires:
 * `pip install boto3>=1.28.57`
 """
 
+import asyncio
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -156,7 +157,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
                 secret_name=secret_name, primary_secret_name=primary_secret_name
             )
 
-        endpoint_url, headers, body = self._prepare_request(
+        endpoint_url, headers, body = await asyncio.to_thread(
+            self._prepare_request,
             action="GetSecretValue",
             secret_name=secret_name,
             optional_params=optional_params,

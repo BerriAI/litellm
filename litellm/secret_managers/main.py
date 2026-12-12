@@ -19,7 +19,11 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
-from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager, get_secret_from_manager
+from litellm.secret_managers.secret_manager_handler import (
+    async_get_secret_from_manager,
+    get_secret_from_manager,
+    is_class_dispatched_secret_client,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.secret_managers.main import KeyManagementSettings
 
@@ -187,6 +191,8 @@ def _resolve_secret_manager_request(
 def _read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
     try:
         client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
+        if key_manager == "local" and not is_class_dispatched_secret_client(client):
+            return fallback_env.get(secret_name)
         return get_secret_from_manager(
             client=client,
             key_manager=key_manager,
@@ -225,6 +231,8 @@ def get_secret_str_with_env_fallback(
 async def _async_read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
     try:
         client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
+        if key_manager == "local" and not is_class_dispatched_secret_client(client):
+            return fallback_env.get(secret_name)
         return await async_get_secret_from_manager(
             client=client,
             key_manager=key_manager,
