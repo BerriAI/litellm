@@ -10472,6 +10472,11 @@ def test_transform_request_without_tools_preserves_search_results_with_guardrail
                     "citations": {"enabled": True},
                 }
             },
+            {
+                "guardContent": {
+                    "text": {"text": ("About XX\nXX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs.")}
+                }
+            },
             {"guardContent": {"text": {"text": "Summarize briefly."}}},
         ],
     }

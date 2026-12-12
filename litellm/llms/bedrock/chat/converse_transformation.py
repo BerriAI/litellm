@@ -749,6 +749,19 @@ class AmazonConverseConfig(BaseConfig):
                 return (*raw_parts[:-1], last_with_cache)
             return raw_parts
 
+        def _search_result_part_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+            title_part: Final = (str(part["title"]),) if part.get("title") else ()
+            blocks: Final = as_object_list(part.get("content")) or ()
+            content_parts: Final = tuple(
+                str(parsed["text"])
+                for block in blocks
+                if (parsed := as_str_mapping(block)) is not None and parsed.get("text")
+            )
+            return (*title_part, *content_parts)
+
+        def _search_result_guard_text(parts: Sequence[Mapping[str, object]]) -> str:
+            return "\n".join(chain.from_iterable(map(_search_result_part_texts, parts)))
+
         def _rewrite(message: AllMessageValues) -> AllMessageValues:
             role = message.get("role")
             tool_calls = message.get("tool_calls")
@@ -766,9 +779,14 @@ class AmazonConverseConfig(BaseConfig):
             if role in ("tool", "function"):
                 search_result_parts: Final = _search_result_parts(message)
                 if search_result_parts:
+                    guarded_parts: Final[tuple[Mapping[str, object], ...]] = (
+                        (*search_result_parts, {"type": "guarded_text", "text": guarded_text})
+                        if guards_tool_results and (guarded_text := _search_result_guard_text(search_result_parts))
+                        else search_result_parts
+                    )
                     return cast(  # cast-ok: Bedrock user turns carry search_result parts, which OpenAI content omits
                         AllMessageValues,
-                        {"role": "user", "content": list(search_result_parts)},
+                        {"role": "user", "content": list(guarded_parts)},
                     )
                 tool_call_id = message.get("tool_call_id")
                 name = message.get("name")
