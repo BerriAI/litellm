@@ -99,14 +99,14 @@ class DeliveryStorage(BaseModel):
 _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
-_HOLD_LEADERSHIP: Final = """INSERT INTO "LiteLLM_CronJob" AS lease (cronjob_id, pod_id, status, last_updated, ttl)
+_TAKE_DRAIN_LOCK: Final = """INSERT INTO "LiteLLM_CronJob" AS lease (cronjob_id, pod_id, status, last_updated, ttl)
 VALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),
     (NOW() AT TIME ZONE 'UTC') + make_interval(secs => $2::double precision))
 ON CONFLICT (cronjob_id) DO UPDATE
 SET pod_id = EXCLUDED.pod_id, status = EXCLUDED.status, last_updated = EXCLUDED.last_updated, ttl = EXCLUDED.ttl
 WHERE lease.pod_id = EXCLUDED.pod_id OR lease.ttl <= (NOW() AT TIME ZONE 'UTC')
 RETURNING lease.pod_id"""
-_GIVE_UP_LEADERSHIP: Final = """UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC')
+_RELEASE_DRAIN_LOCK: Final = """UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC')
 WHERE cronjob_id = 'accounting_delivery' AND pod_id = $1"""
 _CLAIM_RETRY: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
@@ -177,11 +177,11 @@ _LOCK_TIMEOUT: Final = "LockTimeout"
 _DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
 
 
-class DrainLeader(NamedTuple):
-    """The holder a repository drains as, and how long it may go without draining before another holder takes over."""
+class DrainLock(NamedTuple):
+    """The holder a repository drains as, and how long its lock on the drain lasts when it is never released."""
 
     holder: str
-    drain_interval: timedelta
+    expiry: timedelta
 
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
@@ -288,48 +288,51 @@ class AccountingDeliveryRepository:
         self,
         database: LedgerDatabase,
         clock: Callable[[], float] = time.monotonic,
-        leader: DrainLeader | None = None,
+        drain_lock: DrainLock | None = None,
         transaction_timeout: timedelta = timedelta(seconds=60),
     ) -> None:
         if transaction_timeout <= timedelta(0):
             raise ValueError("Accounting delivery transaction timeout must be positive")
         self._database = database
         self._clock = clock
-        self._leader = leader
+        self._drain_lock = drain_lock
+        self._holds_drain_lock: bool | None = None
         self._transaction_timeout = transaction_timeout
 
-    async def _leads(self) -> bool:
-        """Takes the drain lease when no other holder has an unexpired one and extends this holder's own. Every
-        transaction of a flush is preceded by this, so the lease outlasts the longest a live leader can go between two
-        renewals, one transaction plus the wait for its next drain. It is taken in its own transaction so the lease row
-        is never locked for as long as a drain runs."""
-        if self._leader is None:
+    async def _drains(self) -> bool:
+        """Takes the drain lock for this repository's flush unless another holder has an unexpired one. The lock is
+        never extended, so a holder that dies or hangs stops blocking other pods once it expires. It is taken in its
+        own transaction so the lock row is never locked for as long as a drain runs."""
+        if self._drain_lock is None:
             return True
-        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            lease: Final = self._leader.drain_interval + self._transaction_timeout
-            return bool(await transaction.query_raw(_HOLD_LEADERSHIP, self._leader.holder, lease.total_seconds()))
+        if self._holds_drain_lock is None:
+            async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+                self._holds_drain_lock = bool(
+                    await transaction.query_raw(
+                        _TAKE_DRAIN_LOCK, self._drain_lock.holder, self._drain_lock.expiry.total_seconds()
+                    )
+                )
+        return self._holds_drain_lock
 
-    async def step_down(self) -> None:
-        """Ends this holder's lease now, so the next pod to drain takes it without waiting for it to run out."""
-        if self._leader is None:
+    async def release_drain_lock(self) -> None:
+        """Ends the lock this flush took, so the next pod to drain does not wait for it to expire."""
+        if self._drain_lock is None or not self._holds_drain_lock:
             return
+        self._holds_drain_lock = None
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            await transaction.execute_raw(_GIVE_UP_LEADERSHIP, self._leader.holder)
+            await transaction.execute_raw(_RELEASE_DRAIN_LOCK, self._drain_lock.holder)
 
     async def backlog(self) -> DeliveryBacklog:
-        await self._leads()
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
     async def storage(self) -> DeliveryStorage:
-        await self._leads()
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
 
     async def cleanup_applied(self, *, retention_days: int = 1, batch_size: int = 1000) -> int:
         if retention_days < 1 or batch_size < 1:
             raise ValueError("Delivery retention and cleanup batch size must be positive")
-        await self._leads()
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
@@ -385,7 +388,7 @@ class AccountingDeliveryRepository:
         apply_without_waiting: _Apply[_Applied] | None = None,
     ) -> DeliveryBatchResult[_Applied] | None:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
-        if not await self._leads():
+        if not await self._drains():
             return None
         try:
             async with self._database.tx(timeout=self._transaction_timeout) as transaction:
@@ -492,8 +495,6 @@ class AccountingDeliveryRepository:
     ) -> DeliveryBatchResult[_Applied] | Exception:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in claims})
         try:
-            if not await self._leads():
-                return DeliveryBatchResult(deferred=len(claims), error=_DRAIN_SLOTS_BUSY)
             async with self._database.tx(timeout=self._transaction_timeout) as transaction:
                 rows: Final = _DELIVERIES.validate_python(
                     await transaction.query_raw(_RECLAIM, _snapshot(row for row, _ in claims))

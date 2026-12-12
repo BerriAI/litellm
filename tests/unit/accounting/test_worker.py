@@ -115,7 +115,7 @@ def _deferred_total() -> float:
 
 
 def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMock:
-    """A transaction on a database where ``leader`` holds the drain lease, or nobody does yet."""
+    """A transaction on a database where ``leader`` holds the drain lock, or nobody does yet."""
 
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
@@ -1185,81 +1185,58 @@ async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("leader", "applied"), [("this-pod", True), ("another-pod", False)])
-async def test_a_flush_applies_deliveries_only_on_the_pod_that_holds_the_drain_lease(
-    leader: str, applied: bool
+@pytest.mark.parametrize(("lock_holder", "applied"), [("this-pod", True), ("another-pod", False)])
+async def test_a_flush_applies_deliveries_only_on_the_pod_that_takes_the_drain_lock_and_releases_it_when_it_ends(
+    lock_holder: str, applied: bool
 ) -> None:
     ledger: Final = _Ledger(pending=True, unavailable=False)
     writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
     writer.pod_lock_manager.pod_id = "this-pod"
+    database: Final = _database_over(ledger, lock_holder)
 
-    await flush_accounting_deliveries(
-        writer, _database_over(ledger, leader), ProxyLogging(user_api_key_cache=UserApiKeyCache())
-    )
+    await flush_accounting_deliveries(writer, database, ProxyLogging(user_api_key_cache=UserApiKeyCache()))
 
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    taken: Final = [call.args[1:] for call in transaction.query_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
+    released: Final = [
+        call.args[1:] for call in transaction.execute_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]
+    ]
     assert (ledger.pending, ledger.spend) == ((False, 0.25) if applied else (True, 0.0))
+    assert taken == [("this-pod", 60.0)], "the lock is taken once a flush for 60 seconds and never extended"
+    assert released == ([("this-pod",)] if applied else [])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("transaction_timeout", "drain_interval", "lease_seconds"), [(None, 10, 75.0), ("20", 60, 85.0)]
-)
-async def test_the_drain_lease_lasts_one_transaction_plus_the_longest_wait_for_the_pods_next_flush(
-    monkeypatch: pytest.MonkeyPatch, transaction_timeout: str | None, drain_interval: int, lease_seconds: float
-) -> None:
-    from litellm.proxy import proxy_server
+async def test_a_flush_that_fails_partway_still_releases_the_drain_lock() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    database: Final = _database_over(ledger)
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    answer: Final = transaction.query_raw.side_effect
 
-    if transaction_timeout is None:
-        monkeypatch.delenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", raising=False)
-    else:
-        monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", transaction_timeout)
-    monkeypatch.setattr(proxy_server, "proxy_batch_write_at", drain_interval)
+    async def fail_after_the_first_batch(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if ledger.spend and "LiteLLM_CronJob" not in statement:
+            raise ConnectionError("the database went away")
+        return await answer(statement, *args)
+
+    transaction.query_raw.side_effect = fail_after_the_first_batch
+
+    with pytest.raises(ConnectionError):
+        await flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            database,
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    assert [call.args[0] for call in transaction.execute_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
+
+
+@pytest.mark.asyncio
+async def test_the_longest_a_ledger_transaction_may_run_is_a_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "20")
     database: Final = _database_over(_Ledger(pending=True, unavailable=False))
 
     await flush_accounting_deliveries(
         DBSpendUpdateWriter(accounting_clock=lambda: 0.0), database, ProxyLogging(user_api_key_cache=UserApiKeyCache())
     )
 
-    transaction: Final = database.tx.return_value.__aenter__.return_value
-    leases: Final = [call.args[2] for call in transaction.query_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
-    assert leases
-    assert set(leases) == {lease_seconds}
-    assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {
-        lease_seconds - drain_interval - 5
-    }
-
-
-@dataclass
-class _EndlessLedger(_Ledger):
-    """A queue that still holds a full batch after every flush, with a backlog that changes by ``growth`` each time."""
-
-    growth: int = 0
-    backlog: int = 1000
-    lease_releases: int = 0
-
-    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        if "pending_count" in query:
-            self.backlog += self.growth
-            return ({"pending_count": self.backlog, "parked_count": 0, "oldest_pending_seconds": 0},)
-        return await super().query(query, *args)
-
-    async def execute(self, query: str, *args: object) -> int:
-        self.lease_releases += "SET ttl" in query
-        return 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("growth", "lease_releases", "flushes_applied"), [(100, 1, 4), (-100, 0, 5), (0, 0, 5)])
-async def test_a_leader_whose_backlog_grew_three_flushes_running_gives_up_the_lease_and_sits_the_next_flush_out(
-    monkeypatch: pytest.MonkeyPatch, growth: int, lease_releases: int, flushes_applied: int
-) -> None:
-    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "1")
-    ledger: Final = _EndlessLedger(pending=True, unavailable=False, growth=growth)
-    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
-    database: Final = _database_over(ledger)
-
-    for _ in range(5):
-        await flush_accounting_deliveries(writer, database, ProxyLogging(user_api_key_cache=UserApiKeyCache()))
-
-    assert (ledger.lease_releases, ledger.spend) == (lease_releases, flushes_applied * 0.25)
-
+    assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {20.0}

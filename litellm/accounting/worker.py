@@ -14,7 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
-from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
+from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS, SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
@@ -22,7 +22,7 @@ from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
     DeliveryProjection,
-    DrainLeader,
+    DrainLock,
     LedgerDatabase,
     LedgerTransaction,
 )
@@ -65,53 +65,32 @@ def _applies_deliveries() -> bool:
     return str_to_bool(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ENABLED")) is not False
 
 
-def _longest_drain_interval() -> timedelta:
-    from litellm.proxy import proxy_server
-
-    return timedelta(seconds=proxy_server.proxy_batch_write_at + proxy_server.BATCH_WRITE_JITTER_MAX_SECONDS)
-
-
-class _RunBatch(Protocol):
-    async def __call__(self, *, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]: ...
-
-
-async def _emptied_queue(run_batch: _RunBatch, batch_size: int) -> bool:
-    deadline: Final = time.monotonic() + 5
-    for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size):
-            return True
-        if time.monotonic() >= deadline:
-            break
-    return False
-
-
-async def _stepped_down(
-    writer: "DBSpendUpdateWriter", repository: AccountingDeliveryRepository, *, kept_up: bool
-) -> bool:
-    if kept_up:
-        writer.accounting_drain_pace.kept_up()
-        return False
-    if not writer.accounting_drain_pace.fell_behind((await repository.backlog()).pending_count):
-        return False
-    await repository.step_down()
-    verbose_proxy_logger.warning(
-        "Accounting delivery gave up the drain lease after falling behind, so another pod can take it"
-    )
-    return True
-
-
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
-    if _applies_deliveries():
-        await _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj)
+    if not _applies_deliveries():
+        return
+    repository: Final = AccountingDeliveryRepository(
+        cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
+            LedgerDatabase, prisma_client
+        ),
+        drain_lock=DrainLock(writer.pod_lock_manager.pod_id, timedelta(seconds=DEFAULT_CRON_JOB_LOCK_TTL_SECONDS)),
+        transaction_timeout=timedelta(
+            seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
+        ),
+    )
+    try:
+        await _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj, repository)
+    finally:
+        await repository.release_drain_lock()
 
 
 async def _apply_pending_deliveries(
-    writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
+    writer: "DBSpendUpdateWriter",
+    prisma_client: "PrismaClient",
+    proxy_logging_obj: "ProxyLogging",
+    repository: AccountingDeliveryRepository,
 ) -> None:
-    if writer.accounting_drain_pace.sits_out():
-        return
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
 
     async def apply(
@@ -134,16 +113,6 @@ async def _apply_pending_deliveries(
 
     apply_without_waiting: Final = partial(apply, lock_timeout_ms=_NO_WAIT_LOCK_TIMEOUT_MS)
 
-    database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
-        LedgerDatabase, prisma_client
-    )
-    repository: Final = AccountingDeliveryRepository(
-        database,
-        leader=DrainLeader(writer.pod_lock_manager.pod_id, _longest_drain_interval()),
-        transaction_timeout=timedelta(
-            seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
-        ),
-    )
     started: Final = time.monotonic()
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
@@ -184,8 +153,10 @@ async def _apply_pending_deliveries(
             )
         return result
 
-    if await _stepped_down(writer, repository, kept_up=await _emptied_queue(run_batch, batch_size)):
-        return
+    fresh_deadline: Final = time.monotonic() + 5
+    for _ in range(batch_size):
+        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+            break
     retry_deadline: Final = time.monotonic() + 5
     for _ in range(batch_size):
         if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
