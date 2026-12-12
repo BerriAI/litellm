@@ -6706,6 +6706,62 @@ async def test_can_delete_verification_token_other_user_team_key(monkeypatch):
     assert result is False
 
 
+
+@pytest.mark.parametrize(
+    "caller_team_id,permissions,expected",
+    [
+        ("test-team-123", ["/key/delete"], True),
+        ("test-team-123", ["/key/update"], False),
+        ("other-team", ["/key/delete"], False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_can_delete_team_key_as_service_account_with_member_permission(
+    monkeypatch, caller_team_id, permissions, expected
+):
+    """A team service account may delete a same-team key only when the team
+    grants /key/delete in team_member_permissions."""
+    from litellm.proxy._types import KeyManagementRoutes
+
+    key_info = LiteLLM_VerificationToken(token="hashed-key", user_id="other-user", team_id="test-team-123")
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="sk-service-account",
+        user_id=None,
+        team_id=caller_team_id,
+        metadata={"service_account_id": "ci"},
+    )
+    team_table = LiteLLM_TeamTableCachedObj(
+        team_id="test-team-123",
+        team_alias="test-team",
+        tpm_limit=None,
+        rpm_limit=None,
+        max_budget=None,
+        spend=0.0,
+        models=[],
+        blocked=False,
+        members_with_roles=[Member(user_id="other-user", role="user")],
+        team_member_permissions=permissions,
+    )
+
+    async def mock_get_team_object(*args, **kwargs):
+        return team_table
+
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.get_team_object",
+        mock_get_team_object,
+    )
+
+    result = await can_modify_verification_token(
+        key_info=key_info,
+        user_api_key_cache=MagicMock(),
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=AsyncMock(),
+        team_member_route=KeyManagementRoutes.KEY_DELETE,
+    )
+
+    assert result is expected
+
+
 @pytest.mark.asyncio
 async def test_can_delete_verification_token_other_user_personal_key(monkeypatch):
     """Test that other user cannot delete personal keys they don't own."""
