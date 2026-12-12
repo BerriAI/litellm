@@ -3518,10 +3518,48 @@ async def test_responses_adapter_reports_recovered_rejected_reasoning_and_preser
     assert model_call_details["retried_request_body"] != first_wire
     assert model_call_details["api_key"] is None
     assert "headers" not in model_call_details["additional_args"]
-    assert model_call_details["additional_args"]["complete_input_dict"] == first_wire
+    assert model_call_details["additional_args"]["complete_input_dict"] == {}
     assert _recovered_header(logging_obj) == "1"
     warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
     assert any(
         "status=400" in msg and "trigger=rejected_encrypted_reasoning_strip" in msg and "attempt=1" in msg
         for msg in warning_messages
     )
+
+
+def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_message() -> None:
+    import threading
+    from pydantic import BaseModel, PrivateAttr
+    from litellm.llms.anthropic.messages.utils import _retried_request_body_snapshot
+
+    class _UncopyableMessage(BaseModel):
+        role: str = "user"
+        content: str = "hello"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable: Final = _UncopyableMessage()
+    snapshot: Final = _retried_request_body_snapshot({"model": "openai/gpt-5.6-luna", "messages": [uncopyable]})
+    assert snapshot["model"] == "openai/gpt-5.6-luna"
+    assert snapshot["messages"] == [uncopyable]
+
+    logging_obj: Final = _make_messages_logging_obj("openai/gpt-5.6-luna", [{"role": "user", "content": "hi"}])
+    original_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable]}
+    retried_body: Final = {"model": "gpt-5.6-luna", "input": [uncopyable], "retried": True}
+    logging_obj.pre_call(
+        input=[uncopyable],
+        api_key="placeholder-key",
+        additional_args={"complete_input_dict": original_body, "headers": {"Authorization": "placeholder"}},
+    )
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.pre_call(
+            input=[uncopyable],
+            api_key="placeholder-key",
+            additional_args={"complete_input_dict": retried_body},
+        )
+        logging_obj.post_call(original_response="ok", additional_args={"complete_input_dict": retried_body})
+
+    model_call_details: Final = getattr(logging_obj, "model_call_details")
+    assert model_call_details["retried_request_body"] == retried_body
+    assert model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["api_key"] is None

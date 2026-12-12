@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import pickle
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -476,9 +477,30 @@ def _recovered_error_fields(error: BadRequestError) -> tuple[int, str | None, st
     return status_code, error_type, redact_string(raw_message)[:1000]
 
 
+_UNCOPYABLE_ERRORS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_CopyT = TypeVar("_CopyT")
+
+
+def _try_deepcopy(value: _CopyT) -> _CopyT:
+    try:
+        return copy.deepcopy(value)
+    except _UNCOPYABLE_ERRORS:
+        try:
+            return copy.copy(value)
+        except _UNCOPYABLE_ERRORS:
+            return value
+
+
 def _retried_request_body_snapshot(request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        key: copy.deepcopy(value)
+        key: _try_deepcopy(value)
         for key, value in request_kwargs.items()
         if key in _RECOVERED_REQUEST_BODY_FIELDS and value is not None
     }

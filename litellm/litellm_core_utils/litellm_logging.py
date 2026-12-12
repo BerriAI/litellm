@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -1233,6 +1234,27 @@ def router_pricing_provider(litellm_params: object) -> str | None:
     return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
+_UNCOPYABLE_ERRORS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_CopyT = TypeVar("_CopyT")
+
+
+def _try_deepcopy(value: _CopyT) -> _CopyT:
+    try:
+        return copy.deepcopy(value)
+    except _UNCOPYABLE_ERRORS:
+        try:
+            return copy.copy(value)
+        except _UNCOPYABLE_ERRORS:
+            return value
+
+
 class _PreservingOriginalRequestForReplay:
     __slots__ = ("_logging_obj", "_previous")
 
@@ -2426,7 +2448,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 as_str_mapping(request_args.get("complete_input_dict")) if request_args is not None else None
             )
             if complete_input_dict is not None:
-                self.model_call_details["retried_request_body"] = copy.deepcopy(dict(complete_input_dict))
+                self.model_call_details["retried_request_body"] = _try_deepcopy(dict(complete_input_dict))
             if "input" in self.model_call_details and "additional_args" in self.model_call_details:
                 return
 
@@ -2717,13 +2739,24 @@ class Logging(LiteLLMLoggingBaseClass):
                     self.model_call_details["additional_args"] = additional_args
             else:
                 existing_additional_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
-                if existing_additional_args is not None and "complete_input_dict" in existing_additional_args:
-                    preserved_replay_input: Final = copy.deepcopy(existing_additional_args["complete_input_dict"])
-                    self.model_call_details["additional_args"] = (
-                        {**additional_args, "complete_input_dict": preserved_replay_input}
-                        if isinstance(additional_args, Mapping)
-                        else {"complete_input_dict": preserved_replay_input}
-                    )
+                incoming_additional_args: Final = as_str_mapping(additional_args)
+                has_incoming_body: Final = incoming_additional_args is not None and bool(
+                    incoming_additional_args.get("complete_input_dict")
+                )
+                has_existing_body: Final = (
+                    existing_additional_args is not None and "complete_input_dict" in existing_additional_args
+                )
+                if (
+                    has_incoming_body
+                    and has_existing_body
+                    and not should_redact_message_logging(self.model_call_details)
+                ):
+                    assert incoming_additional_args is not None and existing_additional_args is not None
+                    preserved_replay_input: Final = _try_deepcopy(existing_additional_args["complete_input_dict"])
+                    self.model_call_details["additional_args"] = {
+                        **incoming_additional_args,
+                        "complete_input_dict": preserved_replay_input,
+                    }
                 else:
                     self.model_call_details["additional_args"] = additional_args
             self.model_call_details["original_response"] = original_response
