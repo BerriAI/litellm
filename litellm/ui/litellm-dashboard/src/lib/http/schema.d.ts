@@ -34320,6 +34320,12 @@ export interface components {
              */
             disable_spend_logs: boolean;
             /**
+             * Enable Change Requests
+             * @description Serve /v1/change_requests, where team members propose agent changes for an admin to deploy
+             * @default false
+             */
+            enable_change_requests: boolean;
+            /**
              * Enable Claude Code Gateway
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
              */
