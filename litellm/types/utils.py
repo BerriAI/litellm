@@ -5026,6 +5026,7 @@ class LlmProviders(str, Enum):
     META = "meta"
     SAIL = "sail"
     REKA = "reka"
+    STEPFUN = "stepfun"
     STREAMLAKE = "streamlake"
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
