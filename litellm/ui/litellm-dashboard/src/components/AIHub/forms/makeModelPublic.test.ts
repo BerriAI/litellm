@@ -10,7 +10,11 @@ describe("Model publication", () => {
     });
   });
 
-  it("rejects an empty selection", () => {
-    expect(makeModelPublicSchema.safeParse({ modelGroups: [] }).success).toBe(false);
+  it("sends an empty list when nothing is selected", () => {
+    expect(toModelPublicationRequest(makeModelPublicSchema.parse({ modelGroups: [] }))).toEqual({ model_groups: [] });
+  });
+
+  it("rejects a missing selection", () => {
+    expect(makeModelPublicSchema.safeParse({}).success).toBe(false);
   });
 });

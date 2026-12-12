@@ -54,6 +54,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
   const [currentStep, setCurrentStep] = useState(0);
   const { getValues, setValue, watch } = useZodForm(makeModelPublicSchema, { defaultValues: { modelGroups: [] } });
   const selectedModels = new Set(watch("modelGroups"));
+  const canSave = selectedModels.size > 0 || modelHubData.some((model) => model.is_public_model_group === true);
   const [filteredData, setFilteredData] = useState<ModelGroupInfo[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -66,7 +67,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
 
   const handleNext = () => {
     if (currentStep === 0) {
-      if (!makeModelPublicSchema.safeParse(getValues()).success) {
+      if (!canSave || !makeModelPublicSchema.safeParse(getValues()).success) {
         toast.fromError(t("aiHub.makeModelPublic.selectAtLeastOne"));
         return;
       }
@@ -120,7 +121,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
 
   const handleSubmit = async () => {
     const result = makeModelPublicSchema.safeParse(getValues());
-    if (!result.success) {
+    if (!canSave || !result.success) {
       toast.fromError(t("aiHub.makeModelPublic.selectAtLeastOne"));
       return;
     }
@@ -130,7 +131,11 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
       const { model_groups: modelGroupsToMakePublic } = toModelPublicationRequest(result.data);
       await makeModelGroupPublic(accessToken, modelGroupsToMakePublic);
 
-      toast.success(t("aiHub.makeModelPublic.success", { total: modelGroupsToMakePublic.length }));
+      toast.success(
+        modelGroupsToMakePublic.length === 0
+          ? t("aiHub.makeModelPublic.allPrivate")
+          : t("aiHub.makeModelPublic.success", { total: modelGroupsToMakePublic.length }),
+      );
       handleClose();
       onSuccess();
     } catch (error) {
@@ -224,6 +229,17 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
   };
 
   const renderStep2Content = () => {
+    if (selectedModels.size === 0) {
+      return (
+        <div className="space-y-4">
+          <h3 className="text-lg font-semibold">{t("aiHub.makeModelPublic.step2Title")}</h3>
+          <div className="bg-warning/10 border border-warning/20 rounded-lg p-4">
+            <p className="text-sm text-warning">{t("aiHub.makeModelPublic.noneSelected")}</p>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="space-y-4">
         <h3 className="text-lg font-semibold">{t("aiHub.makeModelPublic.step2Title")}</h3>
@@ -294,7 +310,7 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
 
         <div className="flex space-x-2">
           {currentStep === 0 && (
-            <Button onClick={handleNext} disabled={selectedModels.size === 0}>
+            <Button onClick={handleNext} disabled={!canSave}>
               {t("aiHub.makeModelPublic.next")}
             </Button>
           )}
@@ -302,7 +318,9 @@ const MakeModelPublicForm: React.FC<MakeModelPublicFormProps> = ({
           {currentStep === 1 && (
             <Button onClick={handleSubmit} disabled={loading}>
               {loading && <Loader2 className="size-4 animate-spin" />}
-              {t("aiHub.makeModelPublic.makePublic")}
+              {selectedModels.size === 0
+                ? t("aiHub.makeModelPublic.makeAllPrivate")
+                : t("aiHub.makeModelPublic.makePublic")}
             </Button>
           )}
         </div>
