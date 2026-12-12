@@ -5,9 +5,9 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
-from litellm.types.utils import ImageObject, ImageResponse
+from litellm.types.utils import ImageResponse
 
-from .transformation import FalAIBaseConfig
+from .transformation import FalAIBaseConfig, fal_images_to_image_objects
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -33,6 +33,7 @@ class FalAIRecraftV3Config(FalAIBaseConfig):
     """
 
     IMAGE_GENERATION_ENDPOINT: str = "fal-ai/recraft/v3/text-to-image"
+    MODEL_FAMILY_ROOTS: tuple[str, ...] = ("fal-ai/recraft/", "recraft/", "fal-ai/recraft-20b")
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
         """
@@ -207,24 +208,11 @@ class FalAIRecraftV3Config(FalAIBaseConfig):
         if not model_response.data:
             model_response.data = []
 
-        # Handle Recraft v3 response format
-        images: Final = _JSON_OBJECT.validate_python(response_data).get("images", [])
-        if isinstance(images, list):
-            for image_data in images:
-                if isinstance(image_data, dict):
-                    model_response.data.append(
-                        ImageObject(
-                            url=image_data.get("url", None),
-                            b64_json=None,  # Recraft returns URLs only
-                        )
-                    )
-                elif isinstance(image_data, str):
-                    # If images is just a list of URLs
-                    model_response.data.append(
-                        ImageObject(
-                            url=image_data,
-                            b64_json=None,
-                        )
-                    )
+        response_object: Final = _JSON_OBJECT.validate_python(response_data)
+        images: Final = response_object.get("images")
+        single_image: Final = response_object.get("image")
+        model_response.data.extend(
+            fal_images_to_image_objects([single_image] if images is None and single_image is not None else images)
+        )
 
         return model_response

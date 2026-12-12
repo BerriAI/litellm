@@ -62,3 +62,28 @@ def test_map_openai_params_translates_size_to_image_size(size: str, expected: ob
     )
 
     assert optional_params == {"image_size": expected}
+
+
+@pytest.mark.parametrize(
+    ("model", "endpoint"),
+    [
+        ("fal-ai/recraft/v3/text-to-image", "fal-ai/recraft/v3/text-to-image"),
+        ("fal-ai/recraft/v4.1/pro/text-to-vector", "fal-ai/recraft/v4.1/pro/text-to-vector"),
+        ("recraft/v4.1/flash/text-to-image", "recraft/v4.1/flash/text-to-image"),
+        ("fal-ai/recraft-20b", "fal-ai/recraft-20b"),
+        ("fal-ai/recraft/upscale/crisp", "fal-ai/recraft/upscale/crisp"),
+        ("recraft-v3", "fal-ai/recraft/v3/text-to-image"),
+    ],
+)
+def test_get_complete_url_sends_each_recraft_model_to_the_endpoint_it_names(model: str, endpoint: str):
+    url = FalAIRecraftV3Config().get_complete_url(
+        api_base="https://fal.run", api_key=None, model=model, optional_params={}, litellm_params={}
+    )
+
+    assert url == f"https://fal.run/{endpoint}"
+
+
+def test_transform_image_generation_response_maps_a_single_image_field():
+    response = _transform({"image": {"url": "https://fal.media/vector.svg", "content_type": "image/svg+xml"}})
+
+    assert [image.url for image in response.data] == ["https://fal.media/vector.svg"]
