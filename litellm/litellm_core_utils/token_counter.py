@@ -671,7 +671,7 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
             )
 
 
-_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai"})
+_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "jina_ai"})
 
 _DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
 
@@ -683,6 +683,7 @@ def _is_pdf_block(block: Mapping[str, object]) -> bool:
 def _bedrock_data_uri_media_scope(
     resolved_model: str, media: Sequence[Mapping[str, object]], input_type: str | None
 ) -> _DataUriMediaScope | None:
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import EMBEDDING_MEDIA_KINDS
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
     from litellm.llms.bedrock.common_utils import BedrockModelInfo
     from litellm.utils import supports_embedding_image_input
@@ -694,7 +695,7 @@ def _bedrock_data_uri_media_scope(
         case "cohere":
             return "whole_batch"
         case "twelvelabs":
-            return "per_item" if input_type == "image" else None
+            return "per_item" if input_type in EMBEDDING_MEDIA_KINDS else None
         case "nova" if any(map(_is_pdf_block, media)):
             return None
         case _:

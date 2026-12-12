@@ -2042,11 +2042,12 @@ async def test_an_embedding_of_token_ids_counts_each_id_toward_itpm(token_ids: l
     assert refusal.endswith("ITPM limit=350, current usage=400")
 
 
-_IMAGE_EMBEDDING_MODEL: Final = next(
-    model
-    for model, info in litellm.model_cost.items()
-    if model.startswith("gemini/") and info.get("supports_embedding_image_input")
-)
+def _media_embedding_model(provider: str, name_part: str = "") -> str:
+    return next(
+        model if model.startswith(f"{provider}/") else f"{provider}/{model}"
+        for model, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == provider and name_part in model and info.get("supports_embedding_image_input")
+    )
 
 
 def _png_data_uri(padding_bytes: int) -> str:
@@ -2054,26 +2055,44 @@ def _png_data_uri(padding_bytes: int) -> str:
     return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00" + bytes(padding_bytes)).decode()
 
 
-@pytest.mark.asyncio
-async def test_an_image_embedding_counts_as_an_image_only_on_a_deployment_whose_model_embeds_images() -> None:
-    def deployment(model: str) -> dict[str, object]:
-        return {"litellm_params": {"model": model, "itpm": 350}, "model_info": {"id": f"image-itpm-{model}"}}
+def _mp4_data_uri(size_bytes: int) -> str:
+    return "data:video/mp4;base64," + base64.b64encode(bytes(size_bytes)).decode()
 
-    def embed_image(metadata: dict[str, object]) -> None:
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "media", "request_fields"),
+    [
+        (_media_embedding_model("gemini"), _png_data_uri(30_000), {}),
+        (_media_embedding_model("jina_ai", "clip"), _png_data_uri(30_000), {}),
+        (_media_embedding_model("jina_ai", "omni"), _png_data_uri(30_000), {}),
+        (_media_embedding_model("bedrock", "marengo-embed-3"), _png_data_uri(30_000), {"inputType": "image"}),
+        (_media_embedding_model("bedrock", "marengo-embed-3"), _mp4_data_uri(120_000), {"inputType": "video"}),
+        (_media_embedding_model("bedrock", "marengo-embed-2"), _mp4_data_uri(120_000), {"input_type": "video"}),
+    ],
+    ids=["gemini_image", "jina_clip_image", "jina_omni_image", "marengo_image", "marengo_video", "marengo_2_video"],
+)
+async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_model_embeds_it(
+    model: str, media: str, request_fields: Mapping[str, object]
+) -> None:
+    def deployment(served_model: str) -> dict[str, object]:
+        return {"litellm_params": {"model": served_model, "itpm": 600}, "model_info": {"id": f"media-itpm-{uuid4().hex}"}}
+
+    def embed_media(metadata: dict[str, object]) -> None:
         set_io_token_rate_limit_request_kwargs(
-            {"input": [_png_data_uri(30_000)], "metadata": metadata},
+            {"input": [media], **request_fields, "metadata": metadata},
             opens_responses_socket=False,
             metadata_channel="metadata",
         )
 
-    image_model_metadata: Final[dict[str, object]] = {}
-    embed_image(image_model_metadata)
-    await async_io_token_pre_call_check(_memory_usage(), deployment(_IMAGE_EMBEDDING_MODEL))
-    embed_image({})
-    with pytest.raises(litellm.RateLimitError, match="ITPM limit=350"):
+    media_model_metadata: Final[dict[str, object]] = {}
+    embed_media(media_model_metadata)
+    await async_io_token_pre_call_check(_memory_usage(), deployment(model))
+    embed_media({})
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=600"):
         await async_io_token_pre_call_check(_memory_usage(), deployment(UNMAPPED_MODEL))
 
-    assert image_model_metadata[ITPM_RESERVED_KEY] in range(1, 350)
+    assert media_model_metadata[ITPM_RESERVED_KEY] in range(1, 600)
 
 
 def _router_with_itpm_100() -> Router:
