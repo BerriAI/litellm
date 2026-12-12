@@ -544,7 +544,7 @@ def test_a_fips_mode_refusal_names_what_turned_fips_mode_on(
 
 
 @pytest.mark.parametrize("general_settings", [{}, {"fips_mode": False}, {"fips_mode": "false"}])
-@pytest.mark.parametrize("env", ["true", " TRUE "])
+@pytest.mark.parametrize("env", ["true", " TRUE ", "1", "yes", "on"])
 def test_the_fips_mode_environment_variable_turns_fips_mode_on_where_the_config_leaves_it_off(
     fips_mode: None, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], env: str
 ) -> None:
@@ -558,7 +558,7 @@ def test_the_fips_mode_environment_variable_turns_fips_mode_on_where_the_config_
     assert fips_mode_active()
 
 
-@pytest.mark.parametrize("env", ["false", "1", "yes", ""])
+@pytest.mark.parametrize("env", ["false", "0", "no", "off", "enabled", ""])
 def test_a_fips_mode_environment_variable_that_is_not_true_leaves_fips_mode_to_the_config(
     monkeypatch: pytest.MonkeyPatch, env: str
 ) -> None:
@@ -577,7 +577,7 @@ def test_the_fips_mode_environment_variable_does_not_accept_a_fips_mode_that_is_
         environment.setenv("LITELLM_FIPS_MODE", "true")
 
         with pytest.raises(FipsModeError, match="is not a boolean"):
-            enforce_fips_mode({"fips_mode": "yes"})
+            enforce_fips_mode({"fips_mode": "enabled"})
 
 
 class _OperatorHS256(HMACAlgorithm):

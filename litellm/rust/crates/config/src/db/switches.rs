@@ -169,7 +169,8 @@ mod tests {
     #[case::file_on(Some(true), None, "{}", true)]
     #[case::file_off(Some(false), None, "{}", false)]
     #[case::variable_true_in_any_case_and_padding(None, Some(" True "), "{}", true)]
-    #[case::variable_one_is_not_true(None, Some("1"), "{}", false)]
+    #[case::variable_one(None, Some("1"), "{}", true)]
+    #[case::variable_unknown_word(None, Some("enabled"), "{}", false)]
     #[case::variable_false_does_not_turn_the_file_off(Some(true), Some("false"), "{}", true)]
     #[case::stored_true(
         None,
@@ -251,19 +252,22 @@ mod tests {
     #[case::false_bool("{fips_mode: false}", None, FipsMode::Off)]
     #[case::text_any_case_padded("{fips_mode: ' TRUE '}", None, FipsMode::On)]
     #[case::false_text("{fips_mode: 'False'}", None, FipsMode::Off)]
-    #[case::other_text("{fips_mode: 'yes'}", None, FipsMode::NotABoolean)]
+    #[case::yes_text("{fips_mode: 'yes'}", None, FipsMode::On)]
+    #[case::off_text("{fips_mode: 'off'}", None, FipsMode::Off)]
+    #[case::other_text("{fips_mode: 'enabled'}", None, FipsMode::NotABoolean)]
     #[case::empty_key("{fips_mode: null}", None, FipsMode::NotABoolean)]
     #[case::number("{fips_mode: 1}", None, FipsMode::NotABoolean)]
     #[case::variable_true_turns_an_absent_key_on("{}", Some(" True "), FipsMode::On)]
     #[case::variable_true_turns_a_false_key_on("{fips_mode: false}", Some("true"), FipsMode::On)]
-    #[case::variable_one_is_not_true("{}", Some("1"), FipsMode::Off)]
+    #[case::variable_one_turns_an_absent_key_on("{}", Some("1"), FipsMode::On)]
+    #[case::variable_unknown_word_is_not_true("{}", Some("enabled"), FipsMode::Off)]
     #[case::variable_false_does_not_turn_the_file_off(
         "{fips_mode: true}",
         Some("false"),
         FipsMode::On
     )]
     #[case::variable_true_does_not_accept_other_text(
-        "{fips_mode: 'yes'}",
+        "{fips_mode: 'enabled'}",
         Some("true"),
         FipsMode::NotABoolean
     )]
