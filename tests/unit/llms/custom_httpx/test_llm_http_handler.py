@@ -9111,6 +9111,9 @@ _ENCRYPTED_CONTENT_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
 _ORGANIZATION_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
     {"error": {"message": "The organization could not be verified.", "type": "invalid_request_error", "code": None}}
 )
+_ENCRYPTED_REASONING_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
+    {"error": {"message": "invalid encrypted reasoning", "code": "validation_error"}}
+)
 _SENT_BODY: Final = TypeAdapter(Mapping[str, object])
 _SentInput: TypeAlias = "str | tuple[Mapping[str, object], ...]"
 _SENT_INPUT: Final = TypeAdapter[_SentInput](str | tuple[Mapping[str, object], ...])
@@ -9252,10 +9255,15 @@ async def _switched_thread_answer(
 @pytest.mark.parametrize("provider", ["openai", "azure"])
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "rejection",
+    [_ENCRYPTED_CONTENT_REJECTION, _ENCRYPTED_REASONING_REJECTION],
+    ids=["invalid-encrypted-content-code", "invalid-encrypted-reasoning-message"],
+)
 async def test_a_thread_switched_from_another_account_resends_once_without_the_reasoning_it_cannot_decrypt(
-    provider: Literal["openai", "azure"], stream: bool, is_async: bool
+    provider: Literal["openai", "azure"], stream: bool, is_async: bool, rejection: Mapping[str, object]
 ) -> None:
-    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning()
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(rejection=rejection)
 
     answer: Final = await _switched_thread_answer(
         upstream, _SwitchedThreadCall(provider, stream, _switched_thread()), is_async=is_async

@@ -37,6 +37,10 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
+from litellm.litellm_core_utils.encrypted_reasoning_policy import (
+    readable_reasoning,
+    responses_input_without_encrypted_reasoning,
+)
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.llms.base_llm.responses.transformation import (
     ANY_REASONING_FIELD_VALUES,
@@ -75,7 +79,6 @@ if TYPE_CHECKING:
 _PROVIDER_SPECIFIC_HEADER_ADAPTER: Final[
     TypeAdapter[ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None]
 ] = TypeAdapter(ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None)
-_REASONING_FIELDS_ONLY_ITS_ORIGIN_RESOLVES: Final = frozenset({"encrypted_content", "id", "status"})
 _ENCRYPTED_OUTPUT_ITEM_TYPES: Final = frozenset({"reasoning", "compaction"})
 _OUTPUT_ITEM_EVENT_TYPES: Final = frozenset({"response.output_item.added", "response.output_item.done"})
 _REASONING_ITEM_EVENT_TYPES: Final = frozenset(
@@ -824,58 +827,13 @@ class ResponsesAPIRequestUtils:
         *,
         should_strip: Callable[[Mapping[str, object]], bool] | None = None,
     ) -> None:
-        """Drop reasoning items the routed deployment cannot decrypt, keeping their readable summary.
-
-        Mutates ``request_input`` in place: the router's fallback snapshot shares this
-        list object, so a rebound list would replay the stripped items on the fallback hop.
-        """
+        """Strip a caller-owned list in place, retaining readable summaries."""
         if not isinstance(request_input, list):
             return
         items: Final = cast(list[object], request_input)  # cast-ok: untyped client json
-        stripped: Final = tuple(
-            ResponsesAPIRequestUtils.readable_reasoning(reasoning)
-            if (reasoning := ResponsesAPIRequestUtils._encrypted_reasoning_item(item)) is not None
-            and (should_strip is None or should_strip(reasoning))
-            else item
-            for item in items
-        )
-        items[:] = (item for item in stripped if item is not None)
+        items[:] = responses_input_without_encrypted_reasoning(items, should_strip=should_strip)
 
-    @staticmethod
-    def _encrypted_reasoning_item(item: object) -> Mapping[str, object] | None:
-        if isinstance(item, BaseModel):
-            return ResponsesAPIRequestUtils._encrypted_reasoning_item(item.model_dump(exclude_none=True, mode="json"))
-        if not isinstance(item, dict):
-            return None
-        reasoning: Final = cast(Mapping[str, object], item)  # cast-ok: untyped client json
-        if reasoning.get("type") != "reasoning" or not reasoning.get("encrypted_content"):
-            return None
-        return reasoning
-
-    @staticmethod
-    def readable_reasoning(reasoning: Mapping[str, object]) -> Mapping[str, object] | None:
-        readable: Final = any(
-            ResponsesAPIRequestUtils._has_readable_text(reasoning.get(key)) for key in ("summary", "content")
-        )
-        if not readable:
-            return None
-        kept: Final[dict[str, object]] = {  # mutable-ok: request item rebuilt without the undecryptable keys
-            key: value for key, value in reasoning.items() if key not in _REASONING_FIELDS_ONLY_ITS_ORIGIN_RESOLVES
-        }
-        return kept
-
-    @staticmethod
-    def _has_readable_text(value: object) -> bool:
-        """A reasoning item's ``summary``/``content`` carries readable text: a non-empty string, or a
-        list holding at least one block with a non-empty ``text`` field (summary_text / output_text)."""
-        if isinstance(value, str):
-            return bool(value.strip())
-        if isinstance(value, list):
-            return any(
-                isinstance(block, dict) and bool(cast(Mapping[str, object], block).get("text"))  # cast-ok: untyped json
-                for block in value
-            )
-        return False
+    readable_reasoning = staticmethod(readable_reasoning)
 
     @staticmethod
     def _build_responses_api_response_id(

@@ -12,10 +12,27 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
     is_encrypted_reasoning_block,
     native_redacted_thinking_data,
+    rejects_encrypted_reasoning,
     responses_reasoning_items_from_thinking_blocks,
     strip_encrypted_reasoning_from_messages,
     thinking_block_from_reasoning_item,
 )
+
+
+@pytest.mark.parametrize(
+    ("message", "should_retry"),
+    [
+        ("invalid encrypted reasoning", True),
+        ("Encrypted content could not be verified", True),
+        ("The encrypted content for item rs_test could not be verified.", True),
+        ("The organization could not be verified.", False),
+        ("encrypted content pending\nThe organization could not be verified.", False),
+        ("encrypted content " * 4000 + "!", False),
+    ],
+    ids=["invalid-reasoning", "unverified", "unverified-item", "unverified-org", "separate-lines", "repeated-prefixes"],
+)
+def test_retry_recognizes_only_encrypted_reasoning_rejections(message: str, should_retry: bool) -> None:
+    assert rejects_encrypted_reasoning(None, {"error": {"message": message}}, "upstream error") is should_retry
 
 
 class TestEncryptedReasoningReplay:
