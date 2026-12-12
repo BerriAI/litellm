@@ -12,8 +12,8 @@ from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.access import pinned_destination, resolve_target
-from litellm.proxy.control_plane.fleet.key_dataplanes import delete_key, differences, read_key, write_key
-from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
+from litellm.proxy.control_plane.fleet.key_dataplanes import delete_key, differences, list_keys, read_key, write_key
+from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict, Inventoried
 from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, progress, target_ids
 from litellm.proxy.control_plane.store import fleet_keys
 from litellm.proxy.control_plane.store.fleet import FleetTable
@@ -39,7 +39,7 @@ KeyChanges: TypeAlias = Mapping[str, object]
 
 @dataclass(frozen=True, slots=True)
 class KeyKind:
-    label: str = "key"
+    label: Literal["key"] = "key"
     op: Literal["fleet_key"] = "fleet_key"
     table: FleetTable[MappedKey] = field(default_factory=lambda: fleet_keys.TABLE)
     already_managed: str = "Key is already managed."
@@ -65,6 +65,9 @@ class KeyKind:
         if isinstance(found, Failure):
             return found
         return KeyTarget(dataplane_id=dataplane.id, dataplane_url=dataplane.url, key_id=found.key_id)
+
+    async def inventory(self, client: DataplaneClient, dataplane: Dataplane) -> tuple[Inventoried, ...] | Failure:
+        return await list_keys(client, dataplane)
 
     async def insert(
         self,
@@ -100,6 +103,9 @@ class KeyKind:
     def compare(self, target: MappedKey, observed: RegionalFleetKey) -> KeyChanges | None:
         assert target.desired is not None
         return differences(target.desired, observed) or None
+
+    def fields(self, change: KeyChanges) -> tuple[str, ...]:
+        return tuple(sorted(change))
 
     async def apply(
         self, client: DataplaneClient, dataplane: Dataplane, target: MappedKey, change: KeyChanges

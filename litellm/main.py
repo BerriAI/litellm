@@ -5068,6 +5068,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if converse_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
         response = call_with_unresolved_arn_thinking_hint(
             converse_model, litellm_params.get("base_model"), converse_call
@@ -5133,6 +5134,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if invoke_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
 
     return response
@@ -10104,7 +10106,7 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
@@ -10127,7 +10129,7 @@ def speech(
                 stream=stream_audio,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider == "gradium":
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":

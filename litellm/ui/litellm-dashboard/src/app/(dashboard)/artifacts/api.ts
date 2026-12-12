@@ -20,6 +20,10 @@ export const fetchArtifactList = async (
   return data as ArtifactListResponse;
 };
 
+export const enableArtifacts = async (): Promise<void> => {
+  await fetchClient.PATCH("/update/ui_settings", { body: { artifacts_enabled: true } });
+};
+
 export const openArtifact = async (artifactId: string, signedIn: boolean): Promise<OpenedArtifact> => {
   const { data } = signedIn
     ? await backgroundFetchClient.GET("/artifact/{artifact_id}", { params: { path: { artifact_id: artifactId } } })

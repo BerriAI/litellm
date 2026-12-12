@@ -103,6 +103,31 @@ async def test_manage_requires_an_admin_and_private_artifacts_stay_out_of_the_ad
     assert ids("manage") == {private.artifact_id, public.artifact_id}
 
 
+@pytest.mark.parametrize(
+    ("caller", "storage_settings", "expected"),
+    [
+        ("root", {}, True),
+        ("owner", {}, False),
+        (
+            "root",
+            {"storage_backend": "s3", "s3_bucket_name": "example-artifacts", "s3_region_name": "us-east-1"},
+            False,
+        ),
+        ("root", {"storage_backend": "azure_storage"}, False),
+    ],
+)
+def test_empty_library_recommends_object_storage_only_to_postgres_gateway_admins(
+    gateway, monkeypatch, caller, storage_settings, expected
+):
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifacts_enabled": True, "artifact_settings": storage_settings}
+    )
+    gateway.sign_in(caller)
+    response = gateway.get("/artifact/list", params={"scope": "library"})
+    assert response.status_code == 200
+    assert response.json()["recommend_object_storage"] is expected
+
+
 @pytest.mark.asyncio
 async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_the_gateway_allows(gateway):
     await _publish(gateway.prisma, title="private")
@@ -253,6 +278,38 @@ async def test_every_route_answers_404_while_artifacts_are_off_or_misconfigured(
     ]
 
     assert [response.status_code for response in responses] == [404] * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_artifact_routes_follow_the_saved_switch_before_a_worker_reloads(gateway, monkeypatch, enabled):
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    artifact = await _publish(gateway.prisma)
+    settings = SettingsStore("general_settings")
+    settings.load_yaml({"artifact_settings": {"allow_public_links": True}})
+    settings.apply_db_row("ui_settings", {"artifacts_enabled": not enabled})
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    saved = gateway.prisma.writer_db.litellm_uisettings.ui_settings
+    saved["artifacts_enabled"] = True
+    gateway.sign_in("root")
+    path = f"/artifact/{artifact.artifact_id}"
+    gateway.patch(path, json={"visibility": "public"}).raise_for_status()
+
+    saved["artifacts_enabled"] = enabled
+    responses = [
+        gateway.get(path),
+        gateway.get("/public/artifact", params={"artifact_id": artifact.artifact_id}),
+        gateway.get("/artifact/sharing_limit/list"),
+        gateway.get("/artifact/list"),
+        gateway.patch(path, json={"visibility": "private"}),
+        gateway.delete(path),
+    ]
+
+    assert [r.status_code for r in responses] == [200 if enabled else 404] * len(responses)
+    if not enabled:
+        assert responses[3].json() == {"detail": "artifacts_disabled"}
+        assert artifact.artifact_id in gateway.prisma.db.litellm_artifacttable.rows
 
 
 @pytest.mark.asyncio

@@ -100,6 +100,7 @@ import type {
   SkillHubRegisterRequest,
   SkillMutationResponse,
   SkillImport,
+  SkillRefreshRequest,
   SkillUpdate,
   SkillUploadMetadata,
 } from "./claude_code_plugins/types";
@@ -6992,6 +6993,12 @@ export const getSkillHubSkill = (accessToken: string, name: string) =>
 
 export const importSkillHubSkill = (accessToken: string, body: SkillImport | SkillHubRegisterRequest) =>
   apiClient.post<SkillMutationResponse>("/skill-hub/skills/import", { accessToken, body });
+
+export const refreshSkillHubSkill = (accessToken: string, name: string, body: SkillRefreshRequest = {}) =>
+  apiClient.post<SkillMutationResponse>(`/skill-hub/skills/${encodeURIComponent(name)}/refresh`, {
+    accessToken,
+    body,
+  });
 
 export const updateSkillHubSkill = (accessToken: string, name: string, body: SkillUpdate) =>
   apiClient.put<SkillMutationResponse>(`/skill-hub/skills/${encodeURIComponent(name)}`, { accessToken, body });

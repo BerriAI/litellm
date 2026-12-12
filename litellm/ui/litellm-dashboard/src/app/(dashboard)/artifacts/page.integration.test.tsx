@@ -79,7 +79,11 @@ const respond = async (request: Request): Promise<Response> => {
     const search = (url.searchParams.get("search") ?? "").toLowerCase();
     return json(USERS.filter((user) => `${user.user_id} ${user.user_email ?? ""}`.includes(search)));
   }
-  if (artifactsOff) return json({ detail: "Artifact not found" }, 404);
+  if (request.method === "PATCH" && url.pathname === "/update/ui_settings") {
+    artifactsOff = false;
+    return json({ status: "success" });
+  }
+  if (artifactsOff) return json({ detail: "artifacts_disabled" }, 404);
   const sharing = { allow_public_links: false, allow_sharing_with_everyone: true };
   if (request.method === "GET") {
     const term = url.searchParams.get("search")?.toLowerCase() ?? "";
@@ -121,6 +125,31 @@ describe("Artifacts page", () => {
     );
   });
 
+  it.each([
+    ["Admin", true, true],
+    ["Admin", false, false],
+    ["Admin", undefined, false],
+    ["Internal User", true, false],
+  ] as const)(
+    "shows storage setup for role %s and recommendation %s: %s",
+    async (userRole, recommendation, visible) => {
+      useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => json({ artifacts: [], has_more: false, recommend_object_storage: recommendation })),
+      );
+      renderPage();
+
+      await screen.findByText("No artifacts yet");
+      const link = screen.queryByRole("link", { name: "Set up S3 or Azure Blob Storage" });
+      if (visible) {
+        expect(link).toHaveAttribute("href", "https://docs.litellm.ai/docs/mcp_artifacts#storage");
+      } else {
+        expect(link).not.toBeInTheDocument();
+      }
+    },
+  );
+
   it("lists artifacts as links to the viewer page, with model-written titles as text and never as markup", async () => {
     renderPage();
 
@@ -153,9 +182,24 @@ describe("Artifacts page", () => {
     renderPage();
 
     expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enable Artifacts" })).not.toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list?scope=library"]);
+  });
+
+  it("lets a proxy admin enable artifacts and enter the library in one click", async () => {
+    artifactsOff = true;
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Admin" });
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText(/Anyone using a shared key/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Enable Artifacts" }));
+    expect(await screen.findByRole("link", { name: "Roadmap" })).toBeInTheDocument();
+    expect(requests("PATCH")).toEqual([
+      { method: "PATCH", path: "/update/ui_settings", body: { artifacts_enabled: true } },
+    ]);
   });
 
   it("finds a title on an unloaded page without requiring Load more", async () => {
