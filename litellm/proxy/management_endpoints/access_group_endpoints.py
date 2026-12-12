@@ -19,7 +19,12 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
-from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.agent_endpoints.agent_registry import (
+    AGENT_INCLUDE,
+    VersionedAgentRow,
+    global_agent_registry,
+    record_agent_version,
+)
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -31,6 +36,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object_from_cache,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.change_requests.versions import version_transaction
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_team_sync import AccessGroupSyncTx, invalidate_access_group_cache
@@ -133,18 +139,19 @@ class _KeyTable(Protocol):
     async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
 
 
-class _AgentRecord(Protocol):
-    @property
-    def agent_id(self) -> str: ...
-
+class _AgentRecord(VersionedAgentRow, Protocol):
     @property
     def access_group_ids(self) -> Sequence[str] | None: ...
 
 
 class _AgentTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_AgentRecord]: ...
+    async def find_many(
+        self, *, where: Mapping[str, object], include: Mapping[str, object]
+    ) -> Sequence[_AgentRecord]: ...
 
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
+    async def update(
+        self, *, where: Mapping[str, object], data: Mapping[str, object], include: Mapping[str, object]
+    ) -> _AgentRecord | None: ...
 
 
 class _HasSomeFilter(TypedDict):
@@ -507,17 +514,24 @@ def _without_access_group(access_group_ids: Sequence[str] | None, access_group_i
     return tuple(ag for ag in (access_group_ids or ()) if ag != access_group_id)
 
 
-async def _detach_access_group_from_agents(tx: _AccessGroupTx, access_group_id: str) -> tuple[str, ...]:
+async def _detach_access_group_from_agents(
+    tx: _AccessGroupTx, access_group_id: str, updated_by: str
+) -> tuple[str, ...]:
     agents_with_group: Final = await tx.litellm_agentstable.find_many(
-        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,)))
+        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,))),
+        include=AGENT_INCLUDE,
     )
     for agent in agents_with_group:
-        await tx.litellm_agentstable.update(
+        detached = await tx.litellm_agentstable.update(
             where=_AgentIdWhere(agent_id=agent.agent_id),
-            data=_AgentAccessGroupsData(
-                access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
-            ),
+            data={
+                "access_group_ids": _without_access_group(agent.access_group_ids, access_group_id),
+                "version": {"increment": 1},
+            },
+            include=AGENT_INCLUDE,
         )
+        if detached is not None:
+            await record_agent_version(version_transaction(tx), agent, detached, updated_by)
     return tuple(agent.agent_id for agent in agents_with_group)
 
 
@@ -881,7 +895,9 @@ async def delete_access_group(
             await _sync_access_group_on_teams(tx, (), tuple(attached), access_group_id)
             await _sync_access_group_on_keys(tx, (), affected_key_tokens, access_group_id)
 
-            detached_agent_ids: Final = await _detach_access_group_from_agents(tx, access_group_id)
+            detached_agent_ids: Final = await _detach_access_group_from_agents(
+                tx, access_group_id, user_api_key_dict.user_id or "unknown"
+            )
 
             await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
 
