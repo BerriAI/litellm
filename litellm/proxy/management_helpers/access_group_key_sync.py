@@ -25,9 +25,14 @@ without its router ever being included, which drops its routes from the OpenAPI
 schema.
 """
 
+import asyncio
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, Protocol
 
+from redis.exceptions import RedisError
+
+from litellm._logging import verbose_proxy_logger
+from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import (
     LiteLLM_VerificationToken,
@@ -40,6 +45,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 )
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.repositories.access_group_repository import AccessGroupRepository
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -115,6 +121,21 @@ async def _invalidate_access_group_cache(access_group_id: str) -> None:
 async def _invalidate_moved_groups(moved_rows: Sequence[object]) -> None:
     for row in moved_rows:
         await _invalidate_access_group_cache(_MovedGroupRow.model_validate(row).access_group_id)
+
+
+async def invalidate_key_groups(access_group_ids: Sequence[str]) -> None:
+    """A stale group can delay access, but the new key has committed and its secret is returned only once."""
+    for group_id in sorted(set(access_group_ids)):
+        try:
+            await _invalidate_access_group_cache(group_id)
+        except (RedisStoreError, RedisError, RedisCircuitBreakerOpenError, OSError, asyncio.TimeoutError):
+            verbose_proxy_logger.warning("Created key with MCP grants, but could not evict an access group from cache")
+
+
+async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, access_group_ids: Sequence[str]) -> None:
+    """Mirror a new key inside its insert transaction. Invalidate the groups after commit."""
+    if access_group_ids:
+        await tx.query_raw(_ATTACH_KEY_SQL, key_token, sorted(set(access_group_ids)))
 
 
 async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:
