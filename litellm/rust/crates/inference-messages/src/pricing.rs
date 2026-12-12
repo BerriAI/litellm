@@ -279,7 +279,6 @@ impl CallPricing {
             stop: Stop::default(),
             delta_last: false,
             read: false,
-            failed: false,
         };
         futures_util::stream::unfold((chunks, Some(watch)), |(mut chunks, watch)| async move {
             let mut watch = watch?;
@@ -288,10 +287,7 @@ impl CallPricing {
                     let chunk = watch.observe(chunk);
                     Some((Ok(chunk), (chunks, Some(watch))))
                 }
-                Some(Err(error)) => {
-                    watch.failed = true;
-                    Some((Err(error), (chunks, None)))
-                }
+                Some(Err(error)) => Some((Err(error), (chunks, None))),
                 None => None,
             }
         })
@@ -419,8 +415,6 @@ struct StreamWatch {
     recounting: Recounting,
     /// Any byte of the stream arrived. Python bills nothing for a stream it read nothing of
     read: bool,
-    /// The stream broke or carried the provider's error, which Python logs as a failure rather than prices
-    failed: bool,
 }
 
 impl StreamWatch {
@@ -495,7 +489,7 @@ impl StreamWatch {
                 }
             }
             StreamEvent::MessageStop {} => self.settle(),
-            StreamEvent::Error {} => self.failed = true,
+            StreamEvent::Error {} => self.settle_ended(),
             StreamEvent::Other => {}
         }
     }
@@ -532,11 +526,19 @@ impl StreamWatch {
         }
     }
 
-    /// Prices a stream that ended, read to its end or dropped, before its final usage, as Python prices what it read of
-    /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
-    /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
+    /// Prices the stream where it ended: at the provider's error, which the host tells of as soon as it reads it, or
+    /// where the stream closed, broke or was dropped
+    fn settle_ended(&mut self) {
+        self.settle();
+        self.settle_interrupted();
+    }
+
+    /// Prices a stream that ended, read to its end, dropped or broken, before its final usage, as Python prices what it
+    /// read of it: `message_start`'s input and cache tokens, with the output it generated counted the way
+    /// `Output::tokens` says. One whose `message_delta` already came, and was followed by more content, keeps that
+    /// reported output
     fn settle_interrupted(&mut self) {
-        if self.delta_last || self.failed || !self.read || self.meter.settled_cost().is_some() {
+        if self.delta_last || !self.read || self.meter.settled_cost().is_some() {
             return;
         }
         let output = match &self.recounting {
@@ -671,14 +673,10 @@ impl StreamWatch {
     }
 }
 
-/// A stream ends here however it ends: read to its end, dropped by its reader, or failed
+/// A stream ends here however it ends: read to its end, dropped by its reader, or broken
 impl Drop for StreamWatch {
     fn drop(&mut self) {
-        if self.failed {
-            return;
-        }
-        self.settle();
-        self.settle_interrupted();
+        self.settle_ended();
     }
 }
 
@@ -1408,7 +1406,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn a_stream_that_fails_before_message_stop_never_settles(recording: Arc<Recording>) {
+    async fn a_stream_that_breaks_after_its_final_usage_settles_on_it(recording: Arc<Recording>) {
         let case = case("anthropic_stream");
         let sse = case.sse.clone().unwrap();
         let (before_stop, _) = sse.split_once("event: message_stop").unwrap();
@@ -1425,8 +1423,10 @@ mod tests {
                 .await;
 
         assert!(delivered.last().unwrap().is_err());
-        assert_eq!(meter.settled_cost(), None);
-        assert!(recording.calls().is_empty());
+        assert_eq!(
+            meter.settled_cost().map(|priced| priced.receipt.total),
+            Some(total(&case.expected.unwrap().usage))
+        );
     }
 
     /// Prices like [`Recording`] and counts one output token per character of an interrupted stream's output, under
@@ -1559,12 +1559,17 @@ mod tests {
     )]
     #[case::a_ping_without_usage_bills_nothing(frames(&[PING]), usize::MAX, Some((0.0, Some(0))))]
     #[case::dropped_before_anything_was_read(frames(&WHOLE), 0, None)]
-    #[case::carrying_the_providers_error(frames(&[STARTED, TEXT_BLOCK, HELLO, OVERLOADED]), usize::MAX, None)]
+    #[case::carrying_the_providers_error(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, OVERLOADED]),
+        usize::MAX,
+        Some((1_010e-6, Some(5)))
+    )]
     #[case::broken_under_its_reader(
         vec![Ok(STARTED), Ok(TEXT_BLOCK), Ok(HELLO), Err(Error::InvalidProvider("cut".into()))],
         usize::MAX,
-        None
+        Some((1_010e-6, Some(5)))
     )]
+    #[case::broken_before_anything_was_read(vec![Err(Error::InvalidProvider("cut".into()))], usize::MAX, None)]
     #[tokio::test]
     async fn a_stream_cut_short_settles_what_main_bills_for_it(
         #[case] frames: Vec<Result<&'static str, Error>>,
@@ -1575,6 +1580,42 @@ mod tests {
             settled_after(Arc::new(Counting::default()), frames, read).await,
             settled
         );
+    }
+
+    /// The host tells of the provider's error as soon as it reads it, before the stream ends, so the meter has
+    /// settled by then
+    #[tokio::test]
+    async fn a_stream_carrying_the_providers_error_settles_as_the_error_is_read() {
+        let meter = StreamMeter::default();
+        let call = Arc::new(CallPricing::new(
+            Arc::new(Counting::default()),
+            PricingIdentity::default(),
+            "anthropic".into(),
+            "requested-model".into(),
+            RequestedPricing::default(),
+        ));
+        let chunks = [STARTED, TEXT_BLOCK, HELLO, OVERLOADED, WORLD]
+            .map(|frame| Ok(Bytes::from_static(frame.as_bytes())));
+        let mut stream =
+            call.metered_stream(meter.clone(), futures_util::stream::iter(chunks).boxed());
+
+        let error = stream.by_ref().take(4).collect::<Vec<_>>().await;
+
+        assert!(
+            error
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .starts_with(b"event: error")
+        );
+        assert_eq!(
+            meter
+                .settled_cost()
+                .map(|priced| (priced.receipt.total, priced.output_tokens)),
+            Some((1_010e-6, Some(5)))
+        );
+        drop(stream);
     }
 
     /// A host that counts no output, such as the Python host, prices an interrupted stream itself
