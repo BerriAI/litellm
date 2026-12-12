@@ -9106,7 +9106,7 @@ def test_transform_response_citations_content_maps_to_annotations():
                         "citationsContent": {
                             "content": [
                                 {
-                                    "text": "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+                                    "text": "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
                                 }
                             ],
                             "citations": [
@@ -9118,8 +9118,8 @@ def test_transform_response_citations_content_maps_to_annotations():
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9165,7 +9165,7 @@ def test_transform_response_citations_content_maps_to_annotations():
     )
 
     message = result.choices[0].message
-    cited = "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+    cited = "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
     assert message.content == cited + "."
     assert message.annotations is not None
     assert len(message.annotations) == 1
@@ -9173,11 +9173,11 @@ def test_transform_response_citations_content_maps_to_annotations():
     assert annotation["type"] == "url_citation"
     assert annotation["url_citation"]["start_index"] == 0
     assert annotation["url_citation"]["end_index"] == len(cited)
-    assert annotation["url_citation"]["title"] == "About Apptio"
-    assert annotation["url_citation"]["url"] == "https://www.apptio.com/about"
+    assert annotation["url_citation"]["title"] == "About Example Corp"
+    assert annotation["url_citation"]["url"] == "https://www.example.com/about"
 
 
-def _converse_response_with_content(content: list[dict]) -> dict:
+def _converse_response_with_content(content: list[dict[str, object]]) -> dict[str, object]:
     return {
         "metrics": {"latencyMs": 100},
         "output": {"message": {"role": "assistant", "content": content}},
@@ -9186,9 +9186,8 @@ def _converse_response_with_content(content: list[dict]) -> dict:
     }
 
 
-def _transform_converse_response(response_json: dict):
+def _transform_converse_response(response_json: dict[str, object]) -> ModelResponse:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-    from litellm.types.utils import ModelResponse
 
     return AmazonConverseConfig()._transform_response(
         model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -9204,7 +9203,7 @@ def _transform_converse_response(response_json: dict):
     )
 
 
-def _search_result_citation(source_text: str, search_result_index: int, start: int, end: int) -> dict:
+def _search_result_citation(source_text: str, search_result_index: int, start: int, end: int) -> dict[str, object]:
     return {
         "title": f"Source {search_result_index}",
         "source": f"https://docs.example.com/{search_result_index}",
@@ -9216,14 +9215,14 @@ def _search_result_citation(source_text: str, search_result_index: int, start: i
 def test_transform_response_interleaved_citations_keep_cited_text_and_span_each_phrase():
     """Regression LIT-11832 / LIT-11833: text and citationsContent blocks interleave, the cited
     phrases are part of the answer, and each annotation spans its cited phrase in the final content."""
-    first_cited = "XX makes calls to Bedrock via LiteLLM"
-    second_cited = "it uses passthrough APIs"
-    first_citation = _search_result_citation("XX makes calls to Bedrock via LiteLLM.", 0, 0, 1)
-    second_citations = [
+    first_cited: Final = "XX makes calls to Bedrock via LiteLLM"
+    second_cited: Final = "it uses passthrough APIs"
+    first_citation: Final = _search_result_citation("XX makes calls to Bedrock via LiteLLM.", 0, 0, 1)
+    second_citations: Final = [
         _search_result_citation("It uses passthrough APIs.", 0, 1, 2),
         _search_result_citation("Passthrough APIs are used.", 1, 0, 1),
     ]
-    content_blocks = [
+    content_blocks: Final = [
         {"text": "Based on the documentation: "},
         {"citationsContent": {"content": [{"text": first_cited}], "citations": [first_citation]}},
         {"text": ", and "},
@@ -9231,13 +9230,13 @@ def test_transform_response_interleaved_citations_keep_cited_text_and_span_each_
         {"text": "."},
     ]
 
-    message = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
 
     assert message.content == (
         "Based on the documentation: XX makes calls to Bedrock via LiteLLM, and it uses passthrough APIs."
     )
-    first_start = message.content.index(first_cited)
-    second_start = message.content.index(second_cited)
+    first_start: Final = message.content.index(first_cited)
+    second_start: Final = message.content.index(second_cited)
     assert message.annotations == [
         {
             "type": "url_citation",
@@ -9264,8 +9263,8 @@ def test_transform_response_interleaved_citations_keep_cited_text_and_span_each_
 
 
 def test_transform_response_web_citation_without_source_uses_location_url():
-    cited = "The grounded answer"
-    content_blocks = [
+    cited: Final = "The grounded answer"
+    content_blocks: Final = [
         {
             "citationsContent": {
                 "content": [{"text": cited}],
@@ -9276,7 +9275,7 @@ def test_transform_response_web_citation_without_source_uses_location_url():
         }
     ]
 
-    message = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
 
     assert message.content == cited
     assert message.annotations == [
@@ -9304,7 +9303,7 @@ def test_transform_response_citation_null_source_title_become_empty_strings():
                 "content": [
                     {
                         "citationsContent": {
-                            "content": [{"text": "Apptio is a company that makes calls to Bedrock"}],
+                            "content": [{"text": "Example Corp is a company that makes calls to Bedrock"}],
                             "citations": [
                                 {
                                     "location": {
@@ -9369,7 +9368,7 @@ def test_transform_response_citations_offset_tracks_text_only_blocks():
     from litellm.types.utils import ModelResponse
 
     leading_text = "First sentence without a citation. "
-    cited_text = "Apptio is a company that makes calls to Bedrock"
+    cited_text = "Example Corp is a company that makes calls to Bedrock"
     response_json = {
         "metrics": {"latencyMs": 100},
         "output": {
@@ -9393,8 +9392,8 @@ def test_transform_response_citations_offset_tracks_text_only_blocks():
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9460,7 +9459,7 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
                         "citationsContent": {
                             "content": [
                                 {
-                                    "text": "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+                                    "text": "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
                                 }
                             ],
                             "citations": [
@@ -9472,8 +9471,8 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9517,7 +9516,7 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
     )
 
     message = result.choices[0].message
-    cited = "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+    cited = "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
     assert message.content == cited + " ."
     assert message.annotations is not None
     assert len(message.annotations) == 1

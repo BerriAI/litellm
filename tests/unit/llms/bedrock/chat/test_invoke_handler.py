@@ -271,19 +271,19 @@ def test_bedrock_converse_streaming_consistent_id():
 def test_converse_stream_citation_annotations_match_non_streaming_response():
     """Regression LIT-11832: ConverseStream sends a cited block as a citation delta followed by
     text deltas. The streamed content and annotations must equal the non-streaming translation."""
-    first_citation = {
+    first_citation: Final = {
         "title": "About XX",
         "source": "https://www.xx.com/about",
         "sourceContent": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
         "location": {"searchResultLocation": {"searchResultIndex": 0, "start": 0, "end": 1}},
     }
-    second_citation = {
+    second_citation: Final = {
         "title": "About XX",
         "source": "https://www.xx.com/about",
         "sourceContent": [{"text": "It uses passthrough APIs."}],
         "location": {"searchResultLocation": {"searchResultIndex": 0, "start": 1, "end": 2}},
     }
-    stream_events = [
+    stream_events: Final = [
         {"delta": {"text": "Based on the documentation"}, "contentBlockIndex": 0},
         {"delta": {"text": ": "}, "contentBlockIndex": 0},
         {"contentBlockIndex": 0},
@@ -301,7 +301,7 @@ def test_converse_stream_citation_annotations_match_non_streaming_response():
         {"contentBlockIndex": 4},
         {"stopReason": "end_turn"},
     ]
-    non_streaming_content = [
+    non_streaming_content: Final = [
         {"text": "Based on the documentation: "},
         {
             "citationsContent": {
@@ -314,12 +314,14 @@ def test_converse_stream_citation_annotations_match_non_streaming_response():
         {"text": "."},
     ]
 
-    decoder = AWSEventStreamDecoder(model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0")
-    deltas = [decoder.converse_chunk_parser(event).choices[0].delta for event in stream_events]
-    streamed_content = "".join(delta.content or "" for delta in deltas)
-    streamed_annotations = [annotation for delta in deltas for annotation in getattr(delta, "annotations", None) or []]
+    decoder: Final = AWSEventStreamDecoder(model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+    deltas: Final = [decoder.converse_chunk_parser(event).choices[0].delta for event in stream_events]
+    streamed_content: Final = "".join(delta.content or "" for delta in deltas)
+    streamed_annotations: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or [] for delta in deltas)
+    )
 
-    non_streaming = (
+    non_streaming: Final = (
         litellm.AmazonConverseConfig()
         ._transform_response(
             model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
