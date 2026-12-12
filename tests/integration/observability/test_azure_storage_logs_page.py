@@ -50,7 +50,14 @@ class LoggedRequest:
     key: str
 
 
-def _rig(root: Path, general_settings: dict[str, JsonValue] | None = None) -> Iterator[Rig]:
+COLD_STORAGE: Final[dict[str, JsonValue]] = {"cold_storage_custom_logger": "azure_storage"}
+
+
+def _rig(
+    root: Path,
+    general_settings: dict[str, JsonValue] | None = None,
+    litellm_settings: dict[str, JsonValue] | None = COLD_STORAGE,
+) -> Iterator[Rig]:
     sink: Final = RecordingDataLakeSink()
     cert, cert_key = write_self_signed_cert(root, SINK_HOSTS)
     with (
@@ -59,7 +66,7 @@ def _rig(root: Path, general_settings: dict[str, JsonValue] | None = None) -> It
         wire_server(sink.respond, tls=server_context(cert, cert_key), keep_alive=True) as store,
     ):
         environment: Final = {**azure_storage_environment(store.url, cert), "DEFAULT_FLUSH_INTERVAL_SECONDS": "1"}
-        config: Final = azure_storage_config(root, general_settings=general_settings)
+        config: Final = azure_storage_config(root, litellm_settings, general_settings=general_settings)
         with (
             owned_proxy(gateway, root, environment, config=config, workers=WORKERS) as candidate,
             candidate.scenario() as scenario,
@@ -79,7 +86,8 @@ def _rig(root: Path, general_settings: dict[str, JsonValue] | None = None) -> It
 
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
-    """The proxy as an Azure customer runs it by default: bodies go to the Data Lake container only."""
+    """Bodies go to the Data Lake container only, and `cold_storage_custom_logger` names that container as the
+    place the Logs page reads them from."""
     yield from _rig(tmp_path_factory.mktemp("azure-storage-logs-page"))
 
 
@@ -123,7 +131,7 @@ def _bodies(detail: JsonValue) -> str:
 @pytest.mark.parametrize("surface", SURFACES)
 def test_logs_drawer_shows_the_request_and_response_kept_only_in_the_data_lake(rig: Rig, surface: str) -> None:
     """With prompts kept out of Postgres, opening a row on the Logs page loads its request and response from the
-    file the azure_storage callback wrote for it."""
+    file its spend log row names, which is the file the azure_storage callback wrote for it."""
     logged: Final = _send(rig, surface)
     status, detail = _open_drawer(rig, logged.request_id)
     assert status == 200, detail
@@ -210,3 +218,16 @@ def test_logs_drawer_keeps_serving_postgres_bodies_without_reading_the_data_lake
     assert isinstance(detail, dict) and sorted(detail) == ["messages", "proxy_server_request", "response"], detail
     assert logged.marker in _bodies(detail), detail
     assert stored_prompts_rig.sink.downloaded() == ()
+
+
+@pytest.fixture
+def callback_only_rig(tmp_path: Path) -> Iterator[Rig]:
+    yield from _rig(tmp_path, litellm_settings=None)
+
+
+def test_logs_drawer_stays_empty_and_reads_nothing_without_the_cold_storage_setting(callback_only_rig: Rig) -> None:
+    """`azure_storage` as a callback alone keeps its file names and the drawer keeps the empty placeholders."""
+    logged: Final = _send(callback_only_rig, "chat")
+    assert _open_drawer(callback_only_rig, logged.request_id) == (200, NO_BODIES)
+    assert callback_only_rig.sink.downloaded() == ()
+    assert [path.rpartition("/")[2] for path in callback_only_rig.sink.stored()] == [f"{logged.request_id}.json"]

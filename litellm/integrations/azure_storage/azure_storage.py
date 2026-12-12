@@ -1,17 +1,17 @@
 import asyncio
-import contextlib
+import json
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
-from typing import ClassVar, Final, Protocol, runtime_checkable
+from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
-from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
@@ -19,12 +19,9 @@ from litellm.constants import (
     AZURE_STORAGE_DEFAULT_ENDPOINT_SUFFIX,
     AZURE_STORAGE_MSFT_VERSION,
 )
-from litellm.integrations.additional_logging_utils import AdditionalLoggingUtils
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.litellm_core_utils.internal_call_metadata import (
-    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
-    logged_event_key,
-)
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.azure.common_utils import get_azure_ad_token_from_entra_id
 from litellm.llms.custom_httpx.http_handler import (
@@ -35,7 +32,6 @@ from litellm.llms.custom_httpx.http_handler import (
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
-from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
 from litellm.types.secret_managers.get_azure_ad_token_provider import (
     AzureCredentialType,
 )
@@ -44,12 +40,6 @@ from litellm.types.utils import StandardAuditLogPayload, StandardLoggingPayload
 AZURE_STORAGE_TOKEN_SCOPE: Final = "https://storage.azure.com/.default"
 _ADLS_SAFE_NAME: Final = str.maketrans("/", "_", "=")
 _DOT_OR_EMPTY_SEGMENTS: Final = frozenset(("", ".", ".."))
-AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS: Final = 5.0
-_LOG_FOLDER_DAY_OFFSETS: Final = (0, 1, -1)
-_READ_CLIENT_CLOSE_TIMEOUT_SECONDS: Final = 1.0
-_READ_CLIENT_CLOSES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: keeps each close task alive until done
-_FILE_NOT_FOUND: Final = 404
-_LOG_FILE_PAYLOAD: Final = TypeAdapter(dict[str, object])
 
 
 def adls_safe_file_name(payload_id: str | None) -> str:
@@ -64,19 +54,23 @@ def adls_safe_file_name(payload_id: str | None) -> str:
     return f"{name.translate(_ADLS_SAFE_NAME)}.json"
 
 
-def _payload_filed_under(request_id: str, content: bytes) -> dict[str, object] | None:  # mutable-ok: reader's return
-    """The log in `content` when the writer filed it under `request_id`, else None. Two ids can share one file
-    name, for example a `resp_` id and the same id with one more `=`, so the id the file records decides whose
-    file it is"""
-    payload: Final = _LOG_FILE_PAYLOAD.validate_json(content)
-    payload_id: Final = payload.get("id")
-    if isinstance(payload_id, str) and request_id in (
-        payload_id,
-        f"{payload_id}{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}",
-    ):
-        return payload
-    verbose_logger.warning("AzureBlobStorageLogger: the log file found for %s records another id", request_id)
-    return None
+_COLD_STORAGE_CALLBACK_NAME: Final = "azure_storage"
+_COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
+
+
+def cold_storage_file_path(object_key: str) -> str:
+    """The file a spend log row's `cold_storage_object_key` names. The Data Lake service rejects `=` in a name"""
+    return object_key.replace("=", "")
+
+
+def _cold_storage_path_of(payload: StandardLoggingPayload) -> str | None:
+    """With `cold_storage_custom_logger: azure_storage` a request's spend log row records where its log file is,
+    and the file is written there, so the Logs page reads the row's own file back"""
+    if litellm.cold_storage_custom_logger != _COLD_STORAGE_CALLBACK_NAME:
+        return None
+    metadata: Final = as_str_mapping(payload.get("metadata"))
+    object_key: Final = metadata.get("cold_storage_object_key") if metadata else None
+    return cold_storage_file_path(object_key) if isinstance(object_key, str) and object_key else None
 
 
 class _DataLakeFileDownload(Protocol):
@@ -125,19 +119,18 @@ class _AzureStorageLoggingKwargs(TypedDict, total=False):
 class AzureStorageLogQueueItem:
     payload: StandardLoggingPayload
     file_name: str
+    cold_storage_path: str | None = None
 
 
 def _queued_log(kwargs: Mapping[str, object], payload: StandardLoggingPayload) -> AzureStorageLogQueueItem:
     payload_id: Final = payload.get("id")
+    event_key: Final = payload_id and logged_event_key(kwargs, payload_id)
     return AzureStorageLogQueueItem(
         payload=payload,
-        file_name=adls_safe_file_name(payload_id and logged_event_key(kwargs, payload_id)),
+        file_name=adls_safe_file_name(event_key),
+        # a background cost event carries the id of the response it settles, and keeps its own file
+        cold_storage_path=_cold_storage_path_of(payload) if event_key == payload_id else None,
     )
-
-
-@runtime_checkable
-class _HasStatusCode(Protocol):
-    status_code: int | None
 
 
 @cache
@@ -148,64 +141,7 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
     )
 
 
-_URL_PATH_SAFE: Final = "/%"
-_TOKEN_REQUESTS_IN_FLIGHT: Final[  # mutable-ok: the requests in flight per event loop and owner, oldest first
-    dict[tuple[asyncio.AbstractEventLoop, object], list[asyncio.Future[str]]]
-] = {}
-_CHAIN_TOKEN_THREADS: Final = 2
-
-
-def _forget_token_request(key: tuple[asyncio.AbstractEventLoop, object], token_request: asyncio.Future[str]) -> None:
-    in_flight: Final = _TOKEN_REQUESTS_IN_FLIGHT.get(key, [])
-    if token_request in in_flight:
-        in_flight.remove(token_request)
-    if not in_flight:
-        _TOKEN_REQUESTS_IN_FLIGHT.pop(key, None)
-    if not token_request.cancelled():
-        token_request.exception()
-
-
-async def _token_from_shared_threads(
-    owner: object, request_token: Callable[[], str], *, threads: int, waiters_share_a_failure: bool
-) -> str:
-    """One owner's token requests hold at most `threads` worker threads. A caller that finds them all busy waits
-    for the newest request and takes its token, and a caller that stops waiting leaves its request running for
-    the others. An identity that fails slowly would otherwise hold one default executor thread per waiting caller,
-    and every chat completion runs on that executor too.
-
-    When the request a caller waited for fails, the caller takes that error only if `waiters_share_a_failure`.
-    Otherwise it asks again, so each caller gets a token or the error of a request made after it asked.
-
-    The credential chain gets two threads because its provider answers a second caller with the token it still
-    holds while the first caller refreshes, so a slow refresh delays only the caller that started it"""
-    key: Final = (asyncio.get_running_loop(), owner)
-    while len(in_flight := _TOKEN_REQUESTS_IN_FLIGHT.setdefault(key, [])) >= threads:
-        newest = in_flight[-1]
-        await asyncio.wait((newest,))
-        if waiters_share_a_failure or not (newest.cancelled() or newest.exception()):
-            return newest.result()
-    token_request: Final = asyncio.ensure_future(asyncio.to_thread(request_token))
-    in_flight.append(token_request)
-    token_request.add_done_callback(lambda done: _forget_token_request(key, done))
-    return await asyncio.shield(token_request)
-
-
-async def _close_quietly(service_client: _DataLakeServiceClient) -> None:
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(service_client.close(), timeout=_READ_CLIENT_CLOSE_TIMEOUT_SECONDS)
-
-
-async def _first_found(download: Callable[[str], Awaitable[bytes | None]], file_paths: tuple[str, ...]) -> bytes | None:
-    for file_path in file_paths:
-        content = await download(file_path)
-        if content is not None:
-            return content
-    return None
-
-
-class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
-    reads_only_rows_without_stored_bodies: ClassVar[bool] = True
-
+class AzureBlobStorageLogger(CustomBatchLogger):
     def __init__(
         self,
         build_credential_chain_token_provider: Callable[
@@ -319,6 +255,42 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         file_path: Final = f"audit_logs/{now.strftime('%Y-%m-%d')}/{now.strftime('%H-%M-%S')}_{audit_log['id']}.json"
         await self._upload_json_to_file_path(file_path=file_path, json_payload=safe_dumps(audit_log))
 
+    def _file_url(self, file_path: str) -> str:
+        """A `#` or `?` in a request id is percent-encoded, so it stays part of the file's name"""
+        return f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{quote(file_path)}"
+
+    async def get_proxy_server_request_from_cold_storage_with_object_key(
+        self, object_key: str
+    ) -> dict[str, object] | None:  # mutable-ok: return type set by CustomLogger
+        """The log this logger wrote for the spend log row that records `object_key`, or None when the file
+        cannot be read in time"""
+        try:
+            content: Final = await asyncio.wait_for(
+                self._download_file(cold_storage_file_path(object_key)), timeout=_COLD_STORAGE_READ_TIMEOUT_SECONDS
+            )
+            logged: Final = as_str_mapping(json.loads(content))
+        except Exception as e:  # noqa: BLE001  # no storage, auth or SDK error may fail the Logs page
+            verbose_logger.warning("AzureBlobStorageLogger: could not read the log file %s: %r", object_key, e)
+            return None
+        return None if logged is None else dict(logged)
+
+    async def _download_file(self, file_path: str) -> bytes:
+        if self.azure_storage_account_key:
+            service_client: Final = await self.get_service_client()
+            file_client: Final = service_client.get_file_system_client(
+                file_system=self.azure_storage_file_system
+            ).get_file_client(file_path)
+            return await (await file_client.download_file()).readall()
+
+        await self.set_valid_azure_ad_token()
+        async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
+        response: Final = await async_client.get(
+            self._file_url(file_path),
+            headers={"x-ms-version": AZURE_STORAGE_MSFT_VERSION, "Authorization": f"Bearer {self.azure_auth_token}"},
+        )
+        response.raise_for_status()
+        return response.content
+
     async def _upload_json_to_file_path(self, file_path: str, json_payload: str) -> None:
         payload_bytes: Final = json_payload.encode("utf-8")
         if self.azure_storage_account_key:
@@ -350,13 +322,15 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
             )
 
             for item in self.log_queue:
-                await self.async_upload_payload_to_azure_blob_storage(payload=item.payload, file_name=item.file_name)
+                await self.async_upload_payload_to_azure_blob_storage(
+                    payload=item.payload, file_name=item.file_name, cold_storage_path=item.cold_storage_path
+                )
 
         except Exception as e:
             verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
 
     async def async_upload_payload_to_azure_blob_storage(
-        self, payload: StandardLoggingPayload, file_name: str | None = None
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
     ):
         """
         Uploads the payload to Azure Blob Storage using a 3-step process:
@@ -366,15 +340,21 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         """
         try:
             if self.azure_storage_account_key:
-                await self.upload_to_azure_data_lake_with_azure_account_key(payload=payload, file_name=file_name)
+                await self.upload_to_azure_data_lake_with_azure_account_key(
+                    payload=payload, file_name=file_name, cold_storage_path=cold_storage_path
+                )
             else:
                 # Get a valid token instead of always requesting a new one
                 await self.set_valid_azure_ad_token()
                 async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
                 json_payload: Final = safe_dumps(payload) + "\n"  # Add newline for each log entry
                 payload_bytes: Final = json_payload.encode("utf-8")
-                filename: Final = file_name or adls_safe_file_name(payload.get("id"))
-                base_url = f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{filename}"
+                filename: Final = cold_storage_path or file_name or adls_safe_file_name(payload.get("id"))
+                base_url = (
+                    self._file_url(filename)
+                    if cold_storage_path
+                    else f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{filename}"
+                )
 
                 # Execute the 3-step upload process
                 await self._create_file(async_client, base_url)
@@ -439,99 +419,6 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
             verbose_logger.exception("Error flushing data: %s", e)
             raise
 
-    async def async_health_check(self) -> IntegrationHealthCheckStatus:
-        raise NotImplementedError("Azure Blob Storage does not support health check")
-
-    async def get_request_response_payload(
-        self,
-        request_id: str,
-        start_time_utc: datetime | None,
-        end_time_utc: datetime | None,
-    ) -> dict[str, object] | None:  # mutable-ok: return type set by AdditionalLoggingUtils
-        """
-        The log file this logger wrote for `request_id`, or None when it cannot be found or read in time
-
-        With an account key the file sits in a folder named after the proxy's local date at upload, so the
-        request's start day is tried first, then the day after and the day before. With Entra ID the file sits
-        at the root of the file system and needs no date
-        """
-        try:
-            content: Final = await asyncio.wait_for(
-                self._first_log_file(self._log_file_paths(request_id, start_time_utc)),
-                timeout=AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS,
-            )
-            return None if content is None else _payload_filed_under(request_id, content)
-        except ValidationError as e:
-            # the error text quotes the file, so only its kind is logged
-            verbose_logger.warning(
-                "AzureBlobStorageLogger: the log file for %s is not a JSON object (%s)",
-                request_id,
-                ", ".join(sorted({error["type"] for error in e.errors(include_input=False, include_url=False)})),
-            )
-            return None
-        except Exception as e:  # noqa: BLE001  # no storage, auth or SDK error may fail the Logs page
-            verbose_logger.warning("AzureBlobStorageLogger: could not read the log file for %s: %r", request_id, e)
-            return None
-
-    def _log_file_paths(self, request_id: str, start_time_utc: datetime | None) -> tuple[str, ...]:
-        file_name: Final = adls_safe_file_name(request_id)
-        if not self.azure_storage_account_key:
-            return (file_name,)
-        if start_time_utc is None:
-            return ()
-        local_start: Final = start_time_utc.astimezone()
-        return tuple(
-            f"{(local_start + timedelta(days=offset)).strftime('%Y-%m-%d')}/{file_name}"
-            for offset in _LOG_FOLDER_DAY_OFFSETS
-        )
-
-    async def _first_log_file(self, file_paths: tuple[str, ...]) -> bytes | None:
-        """The bytes of the first of `file_paths` that exists in the file system, or None"""
-        if not self.azure_storage_account_key:
-            return await _first_found(self._download_bytes_with_azure_ad, file_paths)
-
-        # a read gets its own client: the uploader closes and replaces the shared one when it gets old, and
-        # sharing it would let an upload close it under a read, or a read under an upload
-        service_client: Final = self._new_service_client()
-        file_system_client: Final = service_client.get_file_system_client(file_system=self.azure_storage_file_system)
-
-        async def download(file_path: str) -> bytes | None:
-            try:
-                stored: Final = await file_system_client.get_file_client(file_path).download_file()
-            except Exception as e:
-                if isinstance(e, _HasStatusCode) and e.status_code == _FILE_NOT_FOUND:
-                    return None
-                raise
-            return await stored.readall()
-
-        try:
-            return await _first_found(download, file_paths)
-        finally:
-            # closed in its own task: a slow or failing close must not cost the caller a log it already has,
-            # and the read's time limit must not cut the close short
-            closing: Final = asyncio.create_task(_close_quietly(service_client))
-            _READ_CLIENT_CLOSES.add(closing)
-            closing.add_done_callback(_READ_CLIENT_CLOSES.discard)
-
-    async def _download_bytes_with_azure_ad(self, file_path: str) -> bytes | None:
-        """The file's bytes, or None when the file system has no file at `file_path`
-
-        A `#` or `?` in the path is percent-encoded, so an id that carries one names its own file and never the
-        file of the id in front of it"""
-        await self.set_valid_azure_ad_token()
-        async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
-        response: Final = await async_client.get(
-            f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{quote(file_path, safe=_URL_PATH_SAFE)}",
-            headers={
-                "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
-                "Authorization": f"Bearer {self.azure_auth_token}",
-            },
-        )
-        if response.status_code == _FILE_NOT_FOUND:
-            return None
-        response.raise_for_status()
-        return response.content
-
     ####### Helper methods to managing Authentication to Azure Storage #######
     ##########################################################################
 
@@ -541,28 +428,20 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
 
         Without a service principal configured, the credential chain provider is read every
         time; it caches internally and refreshes against the token's real expiry. The read runs
-        in a worker thread because the chain walk (IMDS probe, CLI subprocess) is blocking, and
-        so does the service principal's token request
+        in a worker thread because the chain walk (IMDS probe, CLI subprocess) is blocking
         """
         if self.tenant_id is None and self.client_id is None and self.client_secret is None:
             token_provider: Final = self._build_credential_chain_token_provider()
-            self.azure_auth_token = await _token_from_shared_threads(
-                token_provider, token_provider, threads=_CHAIN_TOKEN_THREADS, waiters_share_a_failure=False
-            )
+            self.azure_auth_token = await asyncio.to_thread(token_provider)
             return
 
         # Check if token needs refresh
         if self._azure_ad_token_is_expired() or self.azure_auth_token is None:
             verbose_logger.debug("Azure AD token needs refresh")
-            self.azure_auth_token = await _token_from_shared_threads(
-                self,
-                lambda: self.get_azure_ad_token_from_azure_storage(
-                    tenant_id=self.tenant_id,
-                    client_id=self.client_id,
-                    client_secret=self.client_secret,
-                ),
-                threads=1,
-                waiters_share_a_failure=True,
+            self.azure_auth_token = self.get_azure_ad_token_from_azure_storage(
+                tenant_id=self.tenant_id,
+                client_id=self.client_id,
+                client_secret=self.client_secret,
             )
             # Token typically expires in 1 hour
             self.token_expiry = datetime.now() + timedelta(hours=1)
@@ -619,28 +498,25 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
                 f"AzureBlobStorageLogger is only available for premium users. {CommonProxyErrors.not_premium_user}"
             )
 
-    def _new_service_client(self) -> _DataLakeServiceClient:
+    async def get_service_client(self) -> _DataLakeServiceClient:
         from azure.storage.filedatalake.aio import DataLakeServiceClient
 
-        return DataLakeServiceClient(
-            account_url=self.azure_storage_dfs_endpoint,
-            credential=self.azure_storage_account_key,
-        )
-
-    async def get_service_client(self) -> _DataLakeServiceClient:
         # expire old clients to recover from connection issues
         if self._service_client_timeout and self._service_client and self._service_client_timeout <= self._clock():
             await self._service_client.close()
             self._service_client = None
         if not self._service_client:
-            service_client: Final = self._new_service_client()
+            service_client: Final = DataLakeServiceClient(
+                account_url=self.azure_storage_dfs_endpoint,
+                credential=self.azure_storage_account_key,
+            )
             self._service_client = service_client
             self._service_client_timeout = self._clock() + _DEFAULT_TTL_FOR_HTTPX_CLIENTS
             return service_client
         return self._service_client
 
     async def upload_to_azure_data_lake_with_azure_account_key(
-        self, payload: StandardLoggingPayload, file_name: str | None = None
+        self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
     ):
         """
         Uploads the payload to Azure Data Lake using the Azure SDK
@@ -651,10 +527,9 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         try:
             today: Final = datetime.now().strftime("%Y-%m-%d")
             resolved_file_name: Final = file_name or adls_safe_file_name(payload.get("id"))
-            await self._upload_bytes_with_account_key(
-                file_path=f"{today}/{resolved_file_name}", content=safe_dumps(payload).encode("utf-8")
-            )
-            verbose_logger.debug("Successfully uploaded and wrote to %s/%s", today, resolved_file_name)
+            file_path: Final = cold_storage_path or f"{today}/{resolved_file_name}"
+            await self._upload_bytes_with_account_key(file_path=file_path, content=safe_dumps(payload).encode("utf-8"))
+            verbose_logger.debug("Successfully uploaded and wrote to %s", file_path)
 
         except Exception as e:
             verbose_logger.exception("Error occurred: %s", e)

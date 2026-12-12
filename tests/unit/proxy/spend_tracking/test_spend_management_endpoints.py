@@ -420,7 +420,6 @@ async def test_can_team_member_view_log_none_team_id():
     # team_id=None should immediately return False
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -443,7 +442,6 @@ async def test_can_team_member_view_log_team_not_found(monkeypatch):
     # Non-existent team should return False
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -484,7 +482,6 @@ async def test_can_team_member_view_log_not_admin(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -524,7 +521,6 @@ async def test_can_team_member_view_log_admin(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -593,7 +589,6 @@ def _make_owner_lookup_prisma(rows):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -1326,7 +1321,6 @@ async def test_ui_view_spend_logs_sort_by_and_sort_order(
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1389,7 +1383,6 @@ async def test_ui_view_spend_logs_sort_validation_errors(client, monkeypatch, so
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1467,7 +1460,6 @@ async def test_ui_view_spend_logs_sort_by_request_duration_ms(client, monkeypatc
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1565,7 +1557,6 @@ async def test_ui_view_spend_logs_sort_by_model(client, monkeypatch, sort_order,
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -1679,7 +1670,6 @@ async def test_ui_view_spend_logs_sort_by_ttft_ms(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -2483,7 +2473,6 @@ async def test_ui_view_session_spend_logs_pagination(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -2537,7 +2526,6 @@ async def test_ui_view_session_spend_logs_rehydrates_metadata_jsonb_text(client,
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -2587,7 +2575,6 @@ async def test_ui_view_session_spend_logs_includes_permitted_team_logs(client, m
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
             self.db.litellm_spendlogs = self.db
@@ -3078,7 +3065,6 @@ async def test_ui_view_request_response_rejects_foreign_row_inserted_after_owner
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -3111,13 +3097,10 @@ async def test_ui_view_request_response_custom_logger_denies_foreign_payload_own
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
     class ColdStorageLogger:
-        reads_only_rows_without_stored_bodies = False
-
         async def get_request_response_payload(self, request_id, start_time_utc, end_time_utc):
             return {
                 "messages": [{"role": "user", "content": "victim prompt"}],
@@ -3180,8 +3163,6 @@ async def test_ui_view_request_response_custom_logger_is_keyed_by_callers_own_re
     requested_ids = []
 
     class ColdStorageLogger:
-        reads_only_rows_without_stored_bodies = False
-
         async def get_request_response_payload(self, request_id, start_time_utc, end_time_utc):
             requested_ids.append(request_id)
             return cold_storage.get(request_id)
@@ -4435,7 +4416,6 @@ async def test_view_spend_logs_summarize_parameter(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -4532,7 +4512,6 @@ async def test_view_spend_logs_bounds_row_count(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -4657,7 +4636,6 @@ def _tag_query_prisma_client(assert_query_raw):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -4878,7 +4856,6 @@ async def test_view_spend_logs_with_date_range_summarized(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -4942,7 +4919,6 @@ async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatc
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -5009,7 +4985,6 @@ async def test_view_spend_logs_summarize_empty_rows(client, monkeypatch):
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -5050,7 +5025,6 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MockDB()
 
@@ -5901,7 +5875,6 @@ async def test_can_team_member_view_log_with_spend_logs_permission(monkeypatch):
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -5939,7 +5912,6 @@ async def test_can_team_member_view_log_without_spend_logs_permission(monkeypatc
 
     class MockPrisma:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         class DB:
             class TeamTable:
                 async def find_unique(self, where: dict):
@@ -6398,9 +6370,7 @@ def test_org_admin_spend_logs_select_stored_organizations(
     )
 
     def filtered(where: Mapping[str, object]) -> list[dict[str, object]]:
-        organizations: Final = TypeAdapter(dict[str, tuple[str, ...]] | None).validate_python(
-            where.get("organization_id")
-        )
+        organizations: Final = TypeAdapter(dict[str, tuple[str, ...]] | None).validate_python(where.get("organization_id"))
         allowed: Final = organizations.get("in", ()) if organizations is not None else ("org-a", "org-b", None)
         own_org: Final = tuple(row for row in rows if row["organization_id"] in allowed)
         own_user: Final = tuple(row for row in own_org if where.get("user", row["user"]) == row["user"])
@@ -6994,7 +6964,6 @@ async def test_ui_view_spend_logs_rehydrates_metadata_jsonb_text(client, monkeyp
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -7080,7 +7049,6 @@ async def test_ui_view_spend_logs_metadata_invalid_json_falls_back_to_empty_dict
 
     class MockPrismaClient:
         read_db = property(lambda self: ReadTargetOf(self.db))
-
         def __init__(self):
             self.db = MagicMock()
             self.db.litellm_spendlogs = MagicMock()
@@ -8499,227 +8467,13 @@ def test_ui_view_request_response_internal_user_owner_gets_payload(client, monke
 class _RecordingAdditionalLoggingUtils:
     """Injectable custom logger that records every request_id it's asked for."""
 
-    reads_only_rows_without_stored_bodies = False
-
     def __init__(self, payload):
         self._payload = payload
         self.requested_ids = []
-        self.start_times = []
 
     async def get_request_response_payload(self, request_id, start_time_utc, end_time_utc):
         self.requested_ids.append(request_id)
-        self.start_times.append(start_time_utc)
         return self._payload
-
-
-class _RowScopedLoggingUtils(_RecordingAdditionalLoggingUtils):
-    reads_only_rows_without_stored_bodies = True
-
-
-def _spend_log_row_prisma(rows):
-    class _DB:
-        async def query_raw(self, _sql, *_args):
-            return rows
-
-    db = _DB()
-    return SimpleNamespace(db=db, read_db=ReadTargetOf(db))
-
-
-_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
-
-
-def _open_drawer_as_admin(client, monkeypatch, rows, custom_logger, request_id="req-1"):
-    return _open_drawer(client, monkeypatch, rows, [custom_logger], request_id=request_id)
-
-
-def _open_drawer(client, monkeypatch, rows, custom_loggers, request_id="req-1", caller=_ADMIN):
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _spend_log_row_prisma(rows))
-    monkeypatch.setattr(
-        litellm.logging_callback_manager,
-        "get_active_additional_logging_utils_from_custom_logger",
-        lambda: custom_loggers,
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: caller
-    try:
-        return client.get(
-            f"/spend/logs/ui/{request_id}",
-            params={"start_date": "2026-11-24 00:00:00"},
-            headers={"Authorization": "Bearer sk-test"},
-        )
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-
-
-_PAGE_FILTER_START: Final = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc)
-_STORED_PAYLOAD: Final = {
-    "id": "resp-stored",
-    "messages": [{"role": "user", "content": "from storage"}],
-    "response": {"choices": [{"message": {"content": "stored answer"}}]},
-    "metadata": {"user_api_key_hash": "hashed-key"},
-    "hidden_params": {"api_base": "https://provider.example"},
-}
-_STORED_BODIES: Final = {
-    "messages": _STORED_PAYLOAD["messages"],
-    "response": _STORED_PAYLOAD["response"],
-    "proxy_server_request": None,
-}
-
-
-def _spend_log_row(messages="{}", response="{}", metadata="{}"):
-    return {
-        "request_id": "resp-stored",
-        "messages": messages,
-        "response": response,
-        "proxy_server_request": "{}",
-        "metadata": metadata,
-        "user": "user_a",
-        "team_id": None,
-        "start_time_utc": "2026-11-30T23:10:05",
-    }
-
-
-def test_row_scoped_reader_gets_the_rows_own_start_time_when_postgres_holds_no_bodies(client, monkeypatch):
-    """The Logs page sends the start of its time filter, days before the request. A reader that finds its file by
-    the request's date is handed the row's stored start time and stored request id instead. The answer keeps the
-    three fields the row itself would have given, so nothing else in the stored payload reaches the caller. The
-    row's empty `proxy_server_request` comes back as null, because the page would show an empty object in place
-    of the messages."""
-    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
-    response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader, request_id="call-id-1")
-    assert response.status_code == 200
-    assert response.json() == _STORED_BODIES
-    assert reader.requested_ids == ["resp-stored"]
-    assert reader.start_times == [datetime.datetime(2026, 11, 30, 23, 10, 5, tzinfo=datetime.timezone.utc)]
-
-
-@pytest.mark.parametrize(
-    "stored",
-    [
-        {"messages": json.dumps([{"role": "user", "content": "from postgres"}])},
-        {"response": json.dumps({"choices": []})},
-    ],
-)
-def test_row_scoped_reader_is_not_asked_when_postgres_holds_the_bodies(client, monkeypatch, stored):
-    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
-    row = _spend_log_row(**stored)
-    response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
-    assert response.status_code == 200
-    assert response.json() == {
-        "messages": row["messages"],
-        "response": row["response"],
-        "proxy_server_request": "{}",
-    }
-    assert reader.requested_ids == []
-
-
-def test_row_scoped_reader_is_not_asked_for_a_row_that_names_a_cold_storage_object(client, monkeypatch):
-    """A row offloaded to cold storage keeps being answered from that object, as before the reader existed."""
-    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
-    row = _spend_log_row(metadata=json.dumps({"cold_storage_object_key": "2026-11-30/resp-stored.json"}))
-    response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
-    assert response.status_code == 200
-    assert reader.requested_ids == []
-
-
-def test_row_scoped_reader_is_not_asked_when_no_row_resolves(client, monkeypatch):
-    reader = _RowScopedLoggingUtils(_STORED_PAYLOAD)
-    response = _open_drawer_as_admin(client, monkeypatch, [], reader, request_id="resp-stored")
-    assert (response.json(), reader.requested_ids) == (None, [])
-
-
-def test_row_scoped_file_is_not_served_to_a_caller_whose_row_did_not_resolve(client, monkeypatch):
-    """The owner check passes on a row that is gone by the time the row itself is fetched, as when it is deleted
-    mid-request or a worker holds a stale team list. A file with no owner in it then has no row to authorize it."""
-
-    class _RowGoneAfterOwnerCheck:
-        async def query_raw(self, sql, *_args):
-            return [{"user": "user_a", "team_id": None}] if "SELECT DISTINCT" in sql else []
-
-    db = _RowGoneAfterOwnerCheck()
-    reader = _RowScopedLoggingUtils({"messages": "another tenant's prompt"})
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=db, read_db=ReadTargetOf(db)))
-    monkeypatch.setattr(
-        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: [reader]
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: _ROW_OWNER
-    try:
-        response = client.get("/spend/logs/ui/resp-of-another-tenant", headers={"Authorization": "Bearer sk-test"})
-    finally:
-        app.dependency_overrides.pop(ps.user_api_key_auth, None)
-    assert (response.status_code, response.json(), reader.requested_ids) == (200, None, [])
-
-
-def test_row_scoped_reader_without_a_file_leaves_the_postgres_placeholders(client, monkeypatch):
-    reader = _RowScopedLoggingUtils(None)
-    response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader)
-    assert response.json() == {"messages": "{}", "response": "{}", "proxy_server_request": "{}"}
-    assert reader.requested_ids == ["resp-stored"]
-
-
-def test_other_readers_are_still_asked_first_with_the_page_filter_start(client, monkeypatch):
-    """A reader that is not row scoped keeps answering before Postgres is looked at, with the caller's start date."""
-    reader = _RecordingAdditionalLoggingUtils(_STORED_PAYLOAD)
-    row = _spend_log_row(messages=json.dumps([{"role": "user", "content": "from postgres"}]))
-    response = _open_drawer_as_admin(client, monkeypatch, [row], reader)
-    assert response.json() == _STORED_PAYLOAD
-    assert (reader.requested_ids, reader.start_times) == (["resp-stored"], [_PAGE_FILTER_START])
-
-
-@pytest.mark.parametrize("configured_order", [(0, 1), (1, 0)])
-def test_row_scoped_reader_is_asked_after_the_other_readers(client, monkeypatch, configured_order):
-    """With two readers on, the one that is not row scoped keeps answering with its whole payload, as it did
-    before the row-scoped reader existed, whichever order the two were configured in."""
-    full_payload: Final = {**_STORED_PAYLOAD, "id": "from-the-other-reader"}
-    readers: Final = (_RowScopedLoggingUtils(_STORED_PAYLOAD), _RecordingAdditionalLoggingUtils(full_payload))
-    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [readers[i] for i in configured_order])
-    assert response.json() == full_payload
-    assert readers[0].requested_ids == []
-
-
-_ROW_OWNER: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user_a")
-
-
-_ROW_PLACEHOLDERS: Final = {"messages": "{}", "response": "{}", "proxy_server_request": "{}"}
-
-
-def _stored_payload_with(stored_metadata):
-    return {key: value for key, value in _STORED_PAYLOAD.items() if key != "metadata"} | (
-        {} if stored_metadata is None else {"metadata": stored_metadata}
-    )
-
-
-@pytest.mark.parametrize(
-    ("stored_metadata", "expected"),
-    [
-        pytest.param(None, (200, _ROW_PLACEHOLDERS), id="file-without-metadata"),
-        pytest.param({}, (200, _ROW_PLACEHOLDERS), id="file-with-no-owner-fields"),
-        pytest.param({"user_api_key_hash": "hashed-key"}, (200, _ROW_PLACEHOLDERS), id="file-that-names-only-a-key"),
-        pytest.param({"user_api_key_user_id": "user_a"}, (200, _STORED_BODIES), id="file-owned-by-caller"),
-        pytest.param({"user_api_key_user_id": "user_b"}, (403, None), id="file-owned-by-someone-else"),
-    ],
-)
-def test_row_owner_is_shown_a_row_scoped_file_only_when_it_names_them(client, monkeypatch, stored_metadata, expected):
-    """`standard_logging_payload_excluded_fields: ["metadata"]` writes files with no owner in them, and another
-    tenant's request can hold a row with the same request id. A caller who is not an admin keeps the bodies of
-    their own row for such a file, as they did before the storage reader existed."""
-    reader = _RowScopedLoggingUtils(_stored_payload_with(stored_metadata))
-    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [reader], caller=_ROW_OWNER)
-    expected_status, expected_body = expected
-    assert response.status_code == expected_status, response.text
-    assert expected_body is None or response.json() == expected_body
-
-
-@pytest.mark.parametrize("stored_metadata", [None, {}], ids=["file-without-metadata", "file-with-no-owner-fields"])
-def test_admin_is_shown_a_row_scoped_file_that_names_no_owner(client, monkeypatch, stored_metadata):
-    reader = _RowScopedLoggingUtils(_stored_payload_with(stored_metadata))
-    response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader)
-    assert (response.status_code, response.json()) == (200, _STORED_BODIES)
-
-
-def test_reader_that_is_not_row_scoped_still_refuses_a_payload_without_an_owner(client, monkeypatch):
-    reader = _RecordingAdditionalLoggingUtils({"messages": "no owner recorded"})
-    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [reader], caller=_ROW_OWNER)
-    assert response.status_code == 403
 
 
 def test_ui_view_request_response_internal_user_non_owner_forbidden(client, monkeypatch):
@@ -8816,9 +8570,7 @@ _FakeSpendLogRows: TypeAlias = Sequence[Mapping[str, object]]
 
 
 class _FakeRawQuery(Protocol):
-    def __call__(
-        self, statement_timeout_set: bool, sql_query: str, /, *params: object
-    ) -> Awaitable[_FakeSpendLogRows]: ...
+    def __call__(self, statement_timeout_set: bool, sql_query: str, /, *params: object) -> Awaitable[_FakeSpendLogRows]: ...
 
 
 def _started_at_or_after(row: Mapping[str, object], start: object) -> bool:
