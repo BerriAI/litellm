@@ -87,6 +87,7 @@ from litellm.types.utils import (
     Choices,
     Delta,
     GenericGuardrailAPIInputs,
+    Message,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -486,7 +487,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
                 message = messages[msg_idx]
-                if isinstance(message, dict):
+                if isinstance(message, (dict, Message)):
                     message["content"] = guardrail_response
 
             elif isinstance(content, list) and len(mapping) == 3:
