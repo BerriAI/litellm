@@ -212,10 +212,6 @@ def _bedrock_converse_handler(marker: str) -> Callable[[Request], Reply]:
         )
         assert _JSON_TOOL in tool_names, f"expected {_JSON_TOOL} in retry tools, got {tool_names}"
         answer: Final = {"city": marker}
-        if "/converse-stream" in request.target:
-            from integration.sdk.test_bedrock_native_output_fallback_sdk import _converse_stream_reply
-
-            return _converse_stream_reply(answer)
         payload: Final = {
             "output": {
                 "message": {
