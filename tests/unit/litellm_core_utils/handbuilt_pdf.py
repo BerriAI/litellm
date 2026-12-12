@@ -10,9 +10,11 @@ def pdf_base64(
     xobjects: tuple[bytes, ...] = (),
     drawing: bytes = b"",
     page_resources: str | None = None,
+    contents: str | None = None,
 ) -> str:
     """`xobjects` are numbered from 4 + 2 * len(pages), every page lists the first one as its /X0 XObject, and every
-    page's content stream ends with `drawing`. `page_resources` replaces every page's /Resources dictionary."""
+    page's content stream ends with `drawing`. `page_resources` replaces every page's /Resources dictionary and
+    `contents` every page's /Contents."""
     first_xobject: Final = 4 + 2 * len(pages)
     page_xobjects: Final = f" /XObject << /X0 {first_xobject} 0 R >>" if xobjects else ""
     resources: Final = page_resources if page_resources is not None else f"<< /Font << /F1 3 0 R >>{page_xobjects} >>"
@@ -23,7 +25,7 @@ def pdf_base64(
         content: Final = f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream"
         page: Final = (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
-            f"/Resources {resources} /Contents {4 + 2 * index} 0 R >>"
+            f"/Resources {resources} /Contents {contents if contents is not None else f'{4 + 2 * index} 0 R'} >>"
         ).encode()
         return content, page
 

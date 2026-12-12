@@ -20,6 +20,8 @@ from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, PDF_DATA_URL_PREFIX
+from litellm.litellm_core_utils.token_counter import _inline_pdf_reader
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.models.credentials import CredentialItem
@@ -55,6 +57,7 @@ from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_c
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+from tests.unit.litellm_core_utils.handbuilt_pdf import pdf_base64
 
 TOKEN_COUNTING_ROUTES: Final = (
     "/responses/input_tokens",
@@ -476,25 +479,27 @@ async def test_customer_margin_scales_the_reservation_only_for_customer_requests
     spend_counter_store, margin: float | None, customer: CustomerHierarchyAuth | None, factor: float
 ) -> None:
     router: Final = Router(model_list=[_tiered_deployment(0.1).model_dump()])
-    estimate: Final = estimate_request_max_cost(request_body=TIERED_BODY, route="/chat/completions", llm_router=router)
-    input_estimate: Final = estimate_request_input_cost(
-        request_body=TIERED_BODY, route="/chat/completions", llm_router=router
-    )
-    with patch.dict(litellm.cost_margin_config, {} if margin is None else {"customer": margin}, clear=True):
-        reservation: Final = await reserve_budget_for_request(
-            request_body=TIERED_BODY,
-            route="/chat/completions",
-            llm_router=router,
-            valid_token=UserAPIKeyAuth(token="margin-allowed", max_budget=10000, customer_hierarchy=customer),
-            team_object=None,
-            user_object=None,
-            prisma_client=None,
-            user_api_key_cache=UserApiKeyCache(),
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        )
-    assert estimate is not None and input_estimate is not None and reservation is not None
-    assert reservation["reserved_cost"] == pytest.approx(estimate * factor)
-    assert reservation["input_cost"] == pytest.approx(input_estimate * factor)
+
+    async def reserve(token: str, cost_margin_config: dict[str, float]) -> dict[str, object] | None:
+        with patch.dict(litellm.cost_margin_config, cost_margin_config, clear=True):
+            return await reserve_budget_for_request(
+                request_body=TIERED_BODY,
+                route="/chat/completions",
+                llm_router=router,
+                valid_token=UserAPIKeyAuth(token=token, max_budget=10000, customer_hierarchy=customer),
+                team_object=None,
+                user_object=None,
+                prisma_client=None,
+                user_api_key_cache=UserApiKeyCache(),
+                proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            )
+
+    unmarked: Final = await reserve("margin-unmarked", {})
+    reservation: Final = await reserve("margin-allowed", {} if margin is None else {"customer": margin})
+
+    assert unmarked is not None and reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(unmarked["reserved_cost"] * factor)
+    assert reservation["input_cost"] == pytest.approx(unmarked["input_cost"] * factor)
 
 
 def test_repeated_estimates_reuse_cached_model_cost_info() -> None:
@@ -814,9 +819,9 @@ async def test_an_openai_chat_request_reserves_what_openai_chat_bills_on_top_of_
 async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat_request_it_becomes_reserves(
     served: str,
 ) -> None:
-    from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_base64
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _pdf_base64
 
-    pdf: Final = _one_page_pdf_base64()
+    pdf: Final = _pdf_base64(page_count=1)
     question: Final = "Summarize the report."
     router: Final = _router_with_groups(("pdf-reports", served))
     chat_file: Final = {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{pdf}"}}
@@ -869,6 +874,43 @@ async def test_model_group_alias_of_an_openai_group_reserves_on_that_groups_toke
     by_name: Final = await _input_tokens(router, "gpt-6.1-sol")
 
     assert await _input_tokens(router, "prod") == {"prod": by_name["gpt-6.1-sol"]}
+
+
+@pytest.mark.asyncio
+async def test_a_responses_image_sent_through_an_alias_reserves_the_serving_models_image_estimate() -> None:
+    from litellm.litellm_core_utils.token_counter import estimate_image_tokens
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _png_header_data_url
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "<API_KEY>"},
+            }
+        ],
+        model_group_alias={"vision": "claude-sonnet-5-5"},
+    )
+    image_url: Final = _png_header_data_url(2048, 2048)
+    text: Final = {"type": "input_text", "text": "Describe it."}
+
+    async def reserved(content: list[dict[str, object]]) -> int:
+        body: Final = {"model": "vision", "input": [{"role": "user", "content": content}]}
+        counts: Final = await count_request_input_tokens(
+            request_body=body,
+            route="/v1/responses",
+            llm_router=router,
+            team_id=None,
+            raw_body=json.dumps(body).encode(),
+        )
+        tokens: Final = counts["vision"]
+        assert tokens is not None
+        return tokens
+
+    image_tokens: Final = await reserved([text, {"type": "input_image", "image_url": image_url}]) - await reserved(
+        [text]
+    )
+
+    assert image_tokens >= estimate_image_tokens("claude-sonnet-5-5", image_url)
 
 
 @pytest.mark.asyncio
@@ -1185,10 +1227,21 @@ def test_cached_content_reservation_prices_the_rest_of_the_window(
     assert reserved == pytest.approx(expected)
 
 
-def test_a_gemini_prompt_past_a_price_threshold_is_held_at_the_higher_rates() -> None:
+@pytest.mark.parametrize(
+    ("request_body", "route"),
+    [
+        (GEMINI_QUESTION | {"generationConfig": {"maxOutputTokens": 100}}, GEMINI_ROUTES[0]),
+        ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, "/v1/chat/completions"),
+        ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, "/v1/messages"),
+    ],
+    ids=["generate-content", "chat-completions", "messages"],
+)
+def test_a_counted_prompt_past_a_price_threshold_is_held_at_the_higher_rates(
+    request_body: dict[str, object], route: str
+) -> None:
     reserved: Final = max_cost_for_cost_info(
-        request_body=GEMINI_QUESTION | {"generationConfig": {"maxOutputTokens": 100}},
-        route=GEMINI_ROUTES[0],
+        request_body=request_body,
+        route=route,
         model_info=_THRESHOLD_PRICED,
         requested_output_tokens=100,
         output_multiplier=1,
@@ -1198,7 +1251,26 @@ def test_a_gemini_prompt_past_a_price_threshold_is_held_at_the_higher_rates() ->
     assert reserved == pytest.approx(250_000 * 2e-06 + 100 * 6e-06)
 
 
-def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_base_rates() -> None:
+@pytest.mark.parametrize(
+    ("request_body", "route", "input_rate"),
+    [
+        (GEMINI_QUESTION | {"generationConfig": {"maxOutputTokens": 100}}, GEMINI_ROUTES[0], 2e-06),
+        ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, "/v1/chat/completions", 1e-06),
+        ({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100}, "/v1/messages", 1e-06),
+    ],
+    ids=["generate-content", "chat-completions", "messages"],
+)
+def test_a_cancelled_call_past_a_price_threshold_settles_at_the_higher_rate_only_for_a_gemini_body(
+    request_body: dict[str, object], route: str, input_rate: float
+) -> None:
+    floor: Final = input_cost_for_cost_info(
+        request_body=request_body, route=route, model_info=_THRESHOLD_PRICED, input_tokens=250_000
+    )
+
+    assert floor == pytest.approx(250_000 * input_rate)
+
+
+def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_holds_the_rates_the_window_reaches() -> None:
     image_body: Final = {
         "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]}],
         "generationConfig": {"maxOutputTokens": 100},
@@ -1211,8 +1283,24 @@ def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_bas
     )
     floor: Final = input_cost_for_cost_info(**cost_inputs, model_info=model_info)
 
-    assert reserved == pytest.approx(300_000 * 1e-06 + 100 * 4e-06)
+    assert reserved == pytest.approx(300_000 * 2e-06 + 100 * 6e-06)
     assert floor == pytest.approx(300_000 * 1e-06)
+
+
+async def _reserve_generate_content(request_body: dict[str, object], token: str) -> dict[str, object]:
+    reservation: Final = await reserve_budget_for_request(
+        request_body=request_body,
+        route=GEMINI_ROUTES[2],
+        llm_router=None,
+        valid_token=UserAPIKeyAuth(token=token, max_budget=10000),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+    assert reservation is not None
+    return reservation
 
 
 @pytest.mark.asyncio
@@ -1228,54 +1316,30 @@ async def test_a_gemini_hold_is_sized_from_the_body_extra_body_sends(
     spend_counter_store, overrides: dict[str, object]
 ) -> None:
     requested: Final = GEMINI_QUESTION | {"generationConfig": {"maxOutputTokens": 1}}
-    sent: Final = requested | overrides
 
-    reservation: Final = await reserve_budget_for_request(
-        request_body=requested | {"extra_body": overrides},
-        route=GEMINI_ROUTES[2],
-        llm_router=None,
-        valid_token=UserAPIKeyAuth(token="extra-body-key", max_budget=10000),
-        team_object=None,
-        user_object=None,
-        prisma_client=None,
-        user_api_key_cache=UserApiKeyCache(),
-        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-    )
+    reservation: Final = await _reserve_generate_content(requested | {"extra_body": overrides}, "extra-body-key")
+    sent: Final = await _reserve_generate_content(requested | overrides, "extra-body-sent-key")
+    unmerged: Final = await _reserve_generate_content(requested, "extra-body-unmerged-key")
 
-    assert reservation is not None
-    assert reservation["reserved_cost"] == pytest.approx(
-        estimate_request_max_cost(request_body=sent, route=GEMINI_ROUTES[2], llm_router=None)
+    assert reservation["reserved_cost"] == pytest.approx(sent["reserved_cost"])
+    assert reservation["input_cost"] == pytest.approx(sent["input_cost"])
+    assert reservation["reserved_cost"] > unmerged["reserved_cost"]
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in (reservation, sent, unmerged))
     )
-    assert reservation["input_cost"] == pytest.approx(
-        estimate_request_input_cost(request_body=sent, route=GEMINI_ROUTES[2], llm_router=None)
-    )
-    assert reservation["reserved_cost"] > (
-        estimate_request_max_cost(request_body=requested, route=GEMINI_ROUTES[2], llm_router=None) or 0
-    )
-    await reconcile_budget_reservation(reservation, actual_cost=0.0)
 
 
 @pytest.mark.asyncio
 async def test_an_extra_body_generation_config_replaces_an_output_cap_sent_as_config(spend_counter_store) -> None:
     override: Final = {"generationConfig": {"maxOutputTokens": 4096}}
 
-    reservation: Final = await reserve_budget_for_request(
-        request_body=GEMINI_QUESTION | {"config": {"maxOutputTokens": 1}, "extra_body": override},
-        route=GEMINI_ROUTES[2],
-        llm_router=None,
-        valid_token=UserAPIKeyAuth(token="extra-body-config-key", max_budget=10000),
-        team_object=None,
-        user_object=None,
-        prisma_client=None,
-        user_api_key_cache=UserApiKeyCache(),
-        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    reservation: Final = await _reserve_generate_content(
+        GEMINI_QUESTION | {"config": {"maxOutputTokens": 1}, "extra_body": override}, "extra-body-config-key"
     )
+    sent: Final = await _reserve_generate_content(GEMINI_QUESTION | override, "extra-body-config-sent-key")
 
-    assert reservation is not None
-    assert reservation["reserved_cost"] == pytest.approx(
-        estimate_request_max_cost(request_body=GEMINI_QUESTION | override, route=GEMINI_ROUTES[2], llm_router=None)
-    )
-    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+    assert reservation["reserved_cost"] == pytest.approx(sent["reserved_cost"])
+    await asyncio.gather(*(reconcile_budget_reservation(held, actual_cost=0.0) for held in (reservation, sent)))
 
 
 @pytest.mark.asyncio
@@ -1295,26 +1359,12 @@ async def test_an_extra_body_that_shrinks_a_gemini_body_keeps_the_hold_of_the_bo
         "generationConfig": {"maxOutputTokens": 4096},
     }
 
-    reservation: Final = await reserve_budget_for_request(
-        request_body=requested | {"extra_body": overrides},
-        route=GEMINI_ROUTES[2],
-        llm_router=None,
-        valid_token=UserAPIKeyAuth(token="extra-body-shrink-key", max_budget=10000),
-        team_object=None,
-        user_object=None,
-        prisma_client=None,
-        user_api_key_cache=UserApiKeyCache(),
-        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-    )
+    reservation: Final = await _reserve_generate_content(requested | {"extra_body": overrides}, "extra-body-shrink-key")
+    unmerged: Final = await _reserve_generate_content(requested, "extra-body-shrink-unmerged-key")
 
-    assert reservation is not None
-    assert reservation["reserved_cost"] == pytest.approx(
-        estimate_request_max_cost(request_body=requested, route=GEMINI_ROUTES[2], llm_router=None)
-    )
-    assert reservation["input_cost"] == pytest.approx(
-        estimate_request_input_cost(request_body=requested, route=GEMINI_ROUTES[2], llm_router=None)
-    )
-    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+    assert reservation["reserved_cost"] == pytest.approx(unmerged["reserved_cost"])
+    assert reservation["input_cost"] == pytest.approx(unmerged["input_cost"])
+    await asyncio.gather(*(reconcile_budget_reservation(held, actual_cost=0.0) for held in (reservation, unmerged)))
 
 
 @pytest.mark.parametrize(
@@ -2301,6 +2351,371 @@ def test_priced_model_the_provider_resolver_rejects_still_gets_a_full_hold(monke
     assert chat_decoy == pytest.approx(chat_uncapped)
 
 
+_LONG_PROMPT: Final = "a" * 400_000
+_LONG_PROMPT_INPUT_RATE: Final = 0.0001
+
+
+def _long_prompt_body(group: str) -> dict[str, object]:
+    return {"model": group, "messages": [{"role": "user", "content": _LONG_PROMPT}], "max_tokens": 16}
+
+
+def _single_deployment_router(group: str, backend_model: str, base_model: str | None = None) -> Router:
+    return Router(
+        model_list=[
+            Deployment(
+                model_name=group,
+                litellm_params=LiteLLM_Params(model=backend_model, api_key="<API_KEY>"),
+                model_info=ModelInfo(
+                    id=f"{group}-deployment",
+                    base_model=base_model,
+                    input_cost_per_token=_LONG_PROMPT_INPUT_RATE,
+                    output_cost_per_token=0.0002,
+                    max_output_tokens=128000,
+                ),
+            ).model_dump()
+        ]
+    )
+
+
+async def _reserve_long_prompt(
+    router: Router,
+    group: str,
+    max_budget: float,
+    fail_closed: bool,
+    request_body: dict[str, object] | None = None,
+    route: str = "/v1/chat/completions",
+) -> dict[str, object] | None:
+    return await reserve_budget_for_request(
+        request_body=request_body or _long_prompt_body(group),
+        route=route,
+        llm_router=router,
+        valid_token=UserAPIKeyAuth(token=f"long-prompt-{group}-{max_budget}", max_budget=max_budget, spend=0.0),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        fail_closed_budget_enforcement=fail_closed,
+    )
+
+
+_STAND_IN_COUNTED: Final = pytest.mark.parametrize(
+    ("group", "backend_model"),
+    [
+        ("claude-haiku-5-5", "anthropic/claude-haiku-5-5"),
+        ("claude-haiku-5-5", "vertex_ai/claude-haiku-5-5"),
+        ("gemini-3.8-flash", "gemini/gemini-3.8-flash"),
+        ("priced-model", "deepseek/deepseek-chat"),
+        ("gpt-4o", "mistral/mistral-large-latest"),
+        ("gpt-4o", "groq/llama-3.3-70b-versatile"),
+    ],
+)
+
+
+@pytest.mark.asyncio
+@_STAND_IN_COUNTED
+async def test_a_strict_key_refuses_a_long_prompt_a_stand_in_tokenizer_undercounts(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str
+) -> None:
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router(group, backend_model),
+            group,
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
+@_STAND_IN_COUNTED
+async def test_a_long_prompt_holds_a_token_per_byte_while_its_cancel_floor_keeps_the_count(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str
+) -> None:
+    router: Final = _single_deployment_router(group, backend_model)
+    counted: Final = await count_request_input_tokens(
+        request_body=_long_prompt_body(group), route="/v1/chat/completions", llm_router=router, team_id=None
+    )
+
+    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=True)
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] >= len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
+    assert reservation["input_cost"] == pytest.approx(counted[group] * _LONG_PROMPT_INPUT_RATE)
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_pdf_too_big_to_read_holds_the_largest_input_window_on_a_deployment_without_one(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
+) -> None:
+    group: Final = "self-hosted"
+    pdf: Final = pdf_base64(("Cover page.",), drawing=b" n" * (BUDGET_HOLD_MAX_PDF_WORK // 2 + 1))
+    pdf_part: Final = {"type": "file", "file": {"filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}}
+    body: Final = {"model": group, "messages": [{"role": "user", "content": [pdf_part]}], "max_tokens": 16}
+    largest_window: Final = max(
+        row["max_input_tokens"] for row in litellm.model_cost.values() if isinstance(row.get("max_input_tokens"), int)
+    )
+
+    reservation: Final = await _reserve_long_prompt(
+        _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
+        group,
+        max_budget=2 * largest_window * _LONG_PROMPT_INPUT_RATE,
+        fail_closed=fail_closed,
+        request_body=body,
+    )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] >= largest_window * _LONG_PROMPT_INPUT_RATE
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_key_without_fail_closed_enforcement_holds_nothing_for_an_uncounted_request_without_a_pdf(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    group: Final = "self-hosted"
+
+    reservation: Final = await _reserve_long_prompt(
+        _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
+        group,
+        max_budget=1.0,
+        fail_closed=False,
+        request_body={"model": group, "file": "audio.wav"},
+        route="/v1/audio/transcriptions",
+    )
+
+    assert reservation is None
+
+
+@pytest.mark.asyncio
+@_STAND_IN_COUNTED
+async def test_a_key_without_fail_closed_enforcement_holds_a_long_prompt_at_its_count(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str
+) -> None:
+    router: Final = _single_deployment_router(group, backend_model)
+    counted: Final = await count_request_input_tokens(
+        request_body=_long_prompt_body(group), route="/v1/chat/completions", llm_router=router, team_id=None
+    )
+
+    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=False)
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(
+        estimate_request_max_cost(
+            request_body=_long_prompt_body(group),
+            route="/v1/chat/completions",
+            llm_router=router,
+            input_token_counts=counted,
+        )
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+_MESSAGES_QUESTION: Final = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}
+_RESPONSES_QUESTION: Final = {"input": "hi", "max_output_tokens": 16}
+_LONG_SCHEMA: Final = {"type": "object", "description": _LONG_PROMPT}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "fields"),
+    [
+        ("/v1/messages", _MESSAGES_QUESTION | {"system": _LONG_PROMPT}),
+        ("/v1/messages", _MESSAGES_QUESTION | {"system": [{"type": "text", "text": _LONG_PROMPT}]}),
+        ("/v1/responses", _RESPONSES_QUESTION | {"instructions": _LONG_PROMPT}),
+        (
+            "/v1/responses",
+            _RESPONSES_QUESTION
+            | {"tools": [{"type": "function", "name": "lookup", "description": _LONG_PROMPT, "parameters": {}}]},
+        ),
+        (
+            "/v1/chat/completions",
+            _MESSAGES_QUESTION
+            | {"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": _LONG_SCHEMA}}},
+        ),
+        ("/v1/messages", _MESSAGES_QUESTION | {"output_format": {"type": "json_schema", "schema": _LONG_SCHEMA}}),
+        (
+            "/v1/messages",
+            _MESSAGES_QUESTION | {"output_config": {"format": {"type": "json_schema", "schema": _LONG_SCHEMA}}},
+        ),
+        (
+            "/v1/responses",
+            _RESPONSES_QUESTION | {"text": {"format": {"type": "json_schema", "name": "answer", "schema": _LONG_SCHEMA}}},
+        ),
+    ],
+    ids=[
+        "messages-system",
+        "messages-system-blocks",
+        "responses-instructions",
+        "responses-tools",
+        "chat-response-format",
+        "messages-output-format",
+        "messages-output-config",
+        "responses-text-format",
+    ],
+)
+@pytest.mark.parametrize(
+    ("group", "backend_model"),
+    [("claude-haiku-5-5", "anthropic/claude-haiku-5-5"), ("gpt-5.5", "openai/gpt-5.5")],
+)
+async def test_a_strict_key_refuses_a_long_prompt_sent_in_a_field_the_count_skips(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str, route: str, fields: dict[str, object]
+) -> None:
+    billed_at_least: Final = litellm.token_counter(model=backend_model, text=_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router(group, backend_model),
+            group,
+            max_budget=billed_at_least / 2,
+            fail_closed=True,
+            request_body={"model": group} | fields,
+            route=route,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_key_refuses_a_long_prompt_to_an_azure_deployment_of_a_model_tiktoken_does_not_encode(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router("priced-model", "azure/team-mistral", base_model="azure/mistral-large-latest"),
+            "priced-model",
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_key_refuses_a_long_prompt_to_a_group_named_for_a_tokenizer_its_model_does_not_use(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router("deepseek-chat", "vertex_ai/claude-haiku-5-5"),
+            "deepseek-chat",
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group", "backend_model", "route", "fields"),
+    [
+        (
+            "gemini-3.8-flash",
+            "gemini/gemini-3.8-flash",
+            "/v1/responses",
+            {"prompt": {"id": "pmpt_template"}, "input": _LONG_PROMPT, "max_output_tokens": 16},
+        ),
+        (
+            "gpt-5.5",
+            "openai/gpt-5.5",
+            "/v1/responses",
+            {"prompt": {"id": "pmpt_template"}, "input": _LONG_PROMPT, "max_output_tokens": 16},
+        ),
+        (
+            "gpt-5.5",
+            "openai/gpt-5.5",
+            "/v1/responses",
+            {"prompt": {"id": "pmpt_template"}, "input": "hi", "instructions": _LONG_PROMPT, "max_output_tokens": 16},
+        ),
+        (
+            "gemini-3.8-flash",
+            "gemini/gemini-3.8-flash",
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+            {
+                "input": "hi",
+                "contents": [{"role": "user", "parts": [{"text": _LONG_PROMPT}]}],
+                "generationConfig": {"maxOutputTokens": 16},
+            },
+        ),
+    ],
+    ids=[
+        "gemini-responses-prompt-template",
+        "gpt-responses-prompt-template",
+        "gpt-responses-instructions-beside-prompt-template",
+        "gemini-contents-beside-input",
+    ],
+)
+async def test_a_strict_key_refuses_a_long_prompt_beside_a_prompt_field_the_count_reads_first(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str, route: str, fields: dict[str, object]
+) -> None:
+    billed_at_least: Final = litellm.token_counter(model=backend_model, text=_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router(group, backend_model),
+            group,
+            max_budget=billed_at_least / 2,
+            fail_closed=True,
+            request_body={"model": group} | fields,
+            route=route,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_key_refuses_a_long_llama_prompt_counted_offline_with_tiktoken(
+    spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await _reserve_long_prompt(
+            _single_deployment_router("llama-3.3-70b-versatile", "groq/llama-3.3-70b-versatile"),
+            "llama-3.3-70b-versatile",
+            max_budget=len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE / 2,
+            fail_closed=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group", "backend_model"),
+    [
+        ("gpt-5.5", "openai/gpt-5.5"),
+        ("priced-model", "azure/gpt-5.5"),
+        ("deepseek-chat", "deepseek/deepseek-chat"),
+        ("gpt-3.5-turbo-instruct", "text-completion-openai/gpt-3.5-turbo-instruct"),
+        ("priced-model", "text-completion-openai/davinci-002"),
+        ("priced-model", "azure/litellm-qa-custom-deployment"),
+        ("priced-model", "openai/ft:o4-mini-2025-04-16:acme::AbC123"),
+        ("priced-model", "bedrock/openai.gpt-oss-120b-1:0"),
+        ("priced-model", "bedrock/global.openai.gpt-6-sol"),
+        ("priced-model", "bedrock_mantle/openai.gpt-6-sol"),
+        ("priced-model", "databricks/databricks-gpt-oss-120b"),
+        ("priced-model", "databricks/databricks-gpt-5-4"),
+        ("priced-model", "databricks/system.ai.gpt-6-2-sol"),
+        ("priced-model", "gradient_ai/openai-o3"),
+        ("priced-model", "snowflake/openai-gpt-5"),
+        ("priced-model", "ollama/gpt-oss:120b-cloud"),
+    ],
+)
+async def test_a_long_prompt_counted_with_the_serving_models_own_tokenizer_holds_at_the_count(
+    spend_counter_store: SpendCounterStore, group: str, backend_model: str
+) -> None:
+    router: Final = _single_deployment_router(group, backend_model)
+    counted: Final = await count_request_input_tokens(
+        request_body=_long_prompt_body(group), route="/v1/chat/completions", llm_router=router, team_id=None
+    )
+
+    reservation: Final = await _reserve_long_prompt(router, group, max_budget=1000.0, fail_closed=True)
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(
+        estimate_request_max_cost(
+            request_body=_long_prompt_body(group),
+            route="/v1/chat/completions",
+            llm_router=router,
+            input_token_counts=counted,
+        )
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("token_id", "body", "expected_admitted"),
@@ -2458,6 +2873,109 @@ def test_mixed_openai_and_gemini_group_guards_decoy_and_high_gemini_cap() -> Non
     assert decoy_small == pytest.approx(uncapped)
     assert high_max_output == pytest.approx(high_max_tokens)
     assert high_max_output > uncapped
+
+
+def _priced_deployment(group: str, litellm_params: dict[str, object], prices: dict[str, float]) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": litellm_params,
+        "model_info": {"id": f"{group}-{litellm_params['model']}", **prices},
+    }
+
+
+_GPT_4O_MINI: Final = {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}
+
+
+def _vertex_claude(location: str) -> dict[str, object]:
+    return {"model": "vertex_ai/claude-haiku-5-5", "vertex_project": "p", "vertex_location": location}
+
+
+def _claude_prices(input_rate: float) -> dict[str, float]:
+    return {
+        "input_cost_per_token": input_rate,
+        "input_cost_per_token_above_100k_tokens": 5 * input_rate,
+        "output_cost_per_token": 5e-07,
+        "regional_endpoint_uplift_multiplier": 1.1,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_dearest_deployments_own_bill(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
+) -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _RASTER_IMAGE
+
+    openai_prices: Final = {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+    cheap_openai_prices: Final = {"input_cost_per_token": 1e-09, "output_cost_per_token": 1e-09}
+    router: Final = Router(
+        model_list=[
+            _priced_deployment("mixed", _GPT_4O_MINI, openai_prices),
+            _priced_deployment("mixed", _vertex_claude("global"), _claude_prices(1e-07)),
+            _priced_deployment("on-openai", _GPT_4O_MINI, openai_prices),
+            _priced_deployment("on-claude", _vertex_claude("global"), _claude_prices(1e-07)),
+            _priced_deployment("dear-claude-global", _GPT_4O_MINI, cheap_openai_prices),
+            _priced_deployment("dear-claude-global", _vertex_claude("global"), _claude_prices(1e-05)),
+            _priced_deployment("dear-claude-regional", _GPT_4O_MINI, cheap_openai_prices),
+            _priced_deployment("dear-claude-regional", _vertex_claude("us-east5"), _claude_prices(1e-05)),
+        ]
+    )
+    pdf: Final = pdf_base64(
+        tuple(f"Page {page}." for page in range(5)),
+        xobjects=(_RASTER_IMAGE,),
+        drawing=b" q 500 0 0 500 56 146 cm /X0 Do Q",
+    )
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+    reservations: Final = {
+        group: await _reserve_long_prompt(
+            router,
+            group,
+            max_budget=1000.0,
+            fail_closed=fail_closed,
+            request_body={"model": group, "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+        for group in ("mixed", "on-openai", "on-claude", "dear-claude-global", "dear-claude-regional")
+    }
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in reservations.values() if held is not None)
+    )
+
+    assert all(reservations.values())
+    assert reservations["mixed"]["reserved_cost"] == pytest.approx(
+        max(reservations["on-openai"]["reserved_cost"], reservations["on-claude"]["reserved_cost"])
+    )
+    assert reservations["dear-claude-regional"]["reserved_cost"] == pytest.approx(
+        reservations["dear-claude-global"]["reserved_cost"] * 1.1
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_strict_hold_on_a_group_whose_deployments_count_a_pdf_differently_reads_the_pdf_once(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _priced_deployment("mixed", _GPT_4O_MINI, {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}),
+            _priced_deployment("mixed", _vertex_claude("global"), _claude_prices(1e-07)),
+        ]
+    )
+    pdf: Final = pdf_base64(tuple(f"Page {page}." for page in range(5)))
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+
+    with patch("litellm.litellm_core_utils.token_counter._inline_pdf_reader", wraps=_inline_pdf_reader) as reader:
+        held: Final = await _reserve_long_prompt(
+            router,
+            "mixed",
+            max_budget=1000.0,
+            fail_closed=True,
+            request_body={"model": "mixed", "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+    assert held is not None
+    await reconcile_budget_reservation(held, actual_cost=0.0)
+
+    assert reader.call_count == 1
 
 
 @pytest.mark.asyncio

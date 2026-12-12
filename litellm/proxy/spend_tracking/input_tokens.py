@@ -13,17 +13,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+import tiktoken
 from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import OPENAI_CHAT_PDF_FILE_TOKENS, PDF_DATA_URL_PREFIX
+from litellm.constants import (
+    BUDGET_HOLD_MAX_PDF_WORK,
+    DEFAULT_IMAGE_TOKEN_COUNT,
+    OPENAI_CHAT_PDF_FILE_TOKENS,
+    PDF_DATA_URL_PREFIX,
+)
 from litellm.google_genai.adapters.transformation import (
     GOOGLE_GENAI_CONFIG_FIELDS,
     genai_media_part,
@@ -38,8 +46,15 @@ from litellm.litellm_core_utils.deployment_pricing import (
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
+    PdfCountBudgetExceeded,
+    calculate_img_tokens,
+    count_pdf_file_tokens,
     deployment_openai_model,
+    estimate_image_tokens,
+    is_openai_model,
+    max_input_tokens,
     messages_contain_input_audio_content_blocks,
+    pdf_count_budget,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
@@ -47,6 +62,11 @@ from litellm.litellm_core_utils.token_counter import (
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     billable_input_since_newest_compaction,
     holds_compaction_summary,
+)
+from litellm.responses.litellm_completion_transformation.transformation import (
+    TOOL_CALL_OUTPUT_ITEM_TYPES,
+    decode_responses_media,
+    tool_output_to_chat_content,
 )
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
@@ -57,32 +77,73 @@ from litellm.rust_bridge.token_counter import (
     native_count,
     rust_tokenizer,
 )
-from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager
+from litellm.types.utils import LlmProviders, SelectTokenizerResponse
+from litellm.utils import ProviderConfigManager, huggingface_tokenizer_kind, huggingface_tokenizer_loaded
 
 if TYPE_CHECKING:
     from litellm.router import Router
 
 TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 
+_PDF_MIME_TYPE: Final = "application/pdf"
+
 _OPENAI_PREFIX: Final = "openai/"
 
 REQUEST_BODY_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
-_INPUT_SIZE_FIELDS: Final = (
-    "messages",
-    "prompt",
-    "input",
-    "query",
-    "documents",
-    "tools",
-    "tool_choice",
-    "contents",
-    "systemInstruction",
-    "system_instruction",
-    "toolConfig",
-    "tool_config",
-    *GOOGLE_GENAI_CONFIG_FIELDS,
+_OWN_HUGGINGFACE_TOKENIZERS: Final = frozenset({"cohere", "deepseek", "llama2", "llama3"})
+
+
+@dataclass(frozen=True, slots=True)
+class _Counting:
+    custom_tokenizer: SelectTokenizerResponse | None = None
+    use_default_image_token_count: bool = False
+    max_pdf_work: int = BUDGET_HOLD_MAX_PDF_WORK
+
+
+_ESTIMATE: Final = _Counting()
+
+_UTF8_BYTE_BOUND: Final = _Counting(
+    custom_tokenizer={
+        "type": "openai_tokenizer",
+        "tokenizer": tiktoken.Encoding(
+            name="utf8_bytes",
+            pat_str=r"[\s\S]+",
+            mergeable_ranks={bytes((byte,)): byte for byte in range(256)},
+            special_tokens={},
+        ),
+    },
+    use_default_image_token_count=True,
+)
+
+_UNREAD_INPUT_FIELDS: Final = MappingProxyType(
+    {
+        "messages": ("system", "response_format", "output_format", "output_config"),
+        "input": ("instructions", "tools", "text"),
+    }
+)
+
+_INPUT_SIZE_FIELDS: Final = tuple(
+    dict.fromkeys(
+        (
+            "messages",
+            "prompt",
+            "input",
+            "query",
+            "documents",
+            "tools",
+            "tool_choice",
+            "contents",
+            "system",
+            "instructions",
+            "systemInstruction",
+            "system_instruction",
+            "toolConfig",
+            "tool_config",
+            *GOOGLE_GENAI_CONFIG_FIELDS,
+            *chain.from_iterable(_UNREAD_INPUT_FIELDS.values()),
+        )
+    )
 )
 
 
@@ -95,15 +156,46 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
 
 
+def _carries_a_pdf(request_body: Mapping[str, object]) -> bool:
+    return any(_PDF_MIME_TYPE in str(request_body.get(field, "")).lower() for field in _INPUT_SIZE_FIELDS)
+
+
+def _counts_on_event_loop(request_body: Mapping[str, object]) -> bool:
+    """Whether counting is cheap enough for the event loop: short input text and no PDF, whose page parsing time
+    no input size bounds."""
+    return _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS and not _carries_a_pdf(
+        request_body
+    )
+
+
+async def reads_a_pdf_past_its_work_limit(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
+) -> bool:
+    """Whether counting `request_body` for any of `models` stops at an inline PDF whose text takes more work to read
+    than `BUDGET_HOLD_MAX_PDF_WORK`."""
+    if not models or not _carries_a_pdf(request_body):
+        return False
+    return await asyncio.to_thread(_reads_a_pdf_past_its_work_limit, request_body, models, served_models)
+
+
+def _reads_a_pdf_past_its_work_limit(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str]
+) -> bool:
+    counts: Final = (
+        _input_tokens_or_past_pdf_work_limit(request_body, model, served_models, _ESTIMATE) for model in models
+    )
+    return any(isinstance(counted, PdfCountBudgetExceeded) for counted in counts)
+
+
 async def count_input_tokens(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     raw_body: bytes | None,
     models: Sequence[str],
     served_models: Sequence[str] = (),
 ) -> Mapping[str, int]:
     """Input-token count per model, sharing one native count across models that
-    select the same tokenizer. Inline Gemini audio counts at the highest audio rate of
-    `served_models`, the models routing can send it to, else of the counted model."""
+    select the same tokenizer. Inline Gemini audio and Responses images count at the highest rate of
+    `served_models`, the models routing can send them to, and the counted model."""
     tokenizers: Final[tuple[tuple[str, RustTokenizer | None], ...]] = tuple(
         (model, rust_tokenizer(model)) for model in models
     )
@@ -125,14 +217,14 @@ async def count_input_tokens(
 
 
 async def _count_group(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     raw_body: bytes | None,
     tokenizer: RustTokenizer | None,
     models: tuple[str, ...],
     served_models: Sequence[str],
 ) -> Mapping[str, int]:
     async def python() -> Mapping[str, int]:
-        if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+        if _counts_on_event_loop(request_body):
             return _count_input_tokens_for_models(request_body=request_body, models=models, served_models=served_models)
         return await asyncio.to_thread(
             _count_input_tokens_for_models,
@@ -171,9 +263,10 @@ async def _native_counts(
 
 
 def _count_input_tokens_for_models(
-    request_body: dict[str, object],
+    request_body: Mapping[str, object],
     models: Sequence[str],
     served_models: Sequence[str] = (),
+    counting: _Counting = _ESTIMATE,
 ) -> Mapping[str, int]:
     return MappingProxyType(
         {
@@ -181,12 +274,108 @@ def _count_input_tokens_for_models(
             for model in models
             if (
                 tokens := count_input_tokens_for_model(
-                    request_body=request_body, model=model, served_models=served_models
+                    request_body=request_body, model=model, served_models=served_models, counting=counting
                 )
             )
             is not None
         }
     )
+
+
+async def count_input_token_bounds(
+    request_body: Mapping[str, object],
+    models: Sequence[str],
+    served_models: Sequence[str] = (),
+) -> Mapping[str, int]:
+    """Input tokens per model at one token per UTF-8 byte of text, the most any byte-level tokenizer splits the text
+    into, with images at their default count and the fields `count_unread_input_tokens` reads included."""
+    if not models:
+        return MappingProxyType({})
+    count: Final = partial(_count_input_token_bounds, request_body=request_body, models=models)
+    if _counts_on_event_loop(request_body):
+        return count(served_models=served_models)
+    return await asyncio.to_thread(count, served_models=served_models)
+
+
+def _count_input_token_bounds(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str]
+) -> Mapping[str, int]:
+    bounds: Final = _count_input_tokens_for_models(
+        request_body=dict(request_body), models=models, served_models=served_models, counting=_UTF8_BYTE_BOUND
+    )
+    unread: Final = _count_unread_input_tokens(
+        request_body=request_body, models=models[:1], served_models=served_models, counting=_UTF8_BYTE_BOUND
+    )
+    return MappingProxyType({model: tokens + sum(unread.values()) for model, tokens in bounds.items()})
+
+
+async def count_unread_input_tokens(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
+) -> Mapping[str, int]:
+    """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`,
+    a response schema, a Responses `instructions` and `tools`, and every prompt field after the first it reads, such as
+    a Responses `input` beside a `prompt` template, which counts its images and PDFs as Responses input does."""
+    count: Final = partial(
+        _count_unread_input_tokens,
+        request_body=request_body,
+        models=models,
+        served_models=served_models,
+        counting=_ESTIMATE,
+    )
+    if _counts_on_event_loop(request_body):
+        return count()
+    return await asyncio.to_thread(count)
+
+
+def _count_unread_input_tokens(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str], counting: _Counting
+) -> Mapping[str, int]:
+    unread: Final = _unread_fields(request_body)
+    if not unread:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            model: tokens
+            for model in models
+            if (tokens := _unread_tokens_for_model(unread, model, served_models, counting)) is not None
+        }
+    )
+
+
+def _unread_tokens_for_model(
+    unread: Mapping[str, object], model: str, served_models: Sequence[str], counting: _Counting
+) -> int | None:
+    text: Final = tuple(value for field, value in unread.items() if field != "input")
+    text_tokens: Final = (
+        count_input_tokens_for_model(request_body={"prompt": text}, model=model, counting=counting) if text else 0
+    )
+    input_tokens: Final = (
+        _unread_responses_input_tokens(unread["input"], model, served_models, counting) if "input" in unread else 0
+    )
+    return None if text_tokens is None or input_tokens is None else text_tokens + input_tokens
+
+
+def _unread_responses_input_tokens(
+    value: object, model: str, served_models: Sequence[str], counting: _Counting
+) -> int | None:
+    responses_tokens: Final = count_input_tokens_for_model(
+        request_body={"input": value}, model=model, served_models=served_models, counting=counting
+    )
+    if responses_tokens is not None:
+        return responses_tokens
+    return count_input_tokens_for_model(
+        request_body={"prompt": (billable_input_since_newest_compaction(value),)}, model=model, counting=counting
+    )
+
+
+_PROMPT_FIELDS: Final = (("messages",), ("prompt",), ("input",), ("query", "documents"), ("contents",))
+
+
+def _unread_fields(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    present: Final = tuple(fields for fields in _PROMPT_FIELDS if not request_body.keys().isdisjoint(fields))
+    beside: Final = chain.from_iterable(_UNREAD_INPUT_FIELDS.get(fields[0], ()) for fields in present)
+    unread: Final = (*beside, *chain.from_iterable(present[1:]))
+    return MappingProxyType({field: request_body[field] for field in unread if field in request_body})
 
 
 def models_counted_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
@@ -202,6 +391,75 @@ def models_counted_for(model: str, llm_router: Router | None, team_id: str | Non
     written."""
     deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
     return tuple(dict.fromkeys(_counted_name(model, deployment) for deployment in deployments)) or (model,)
+
+
+def models_held_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
+    """The names to bound a request for `model` from `team_id` at one token per UTF-8 byte with, one per deployment
+    whose name in `models_counted_for` counts with a tokenizer that only stands in for the serving model's own, so a
+    long prompt can bill several times that count. That is any deployment serving a model tiktoken does not encode,
+    bar a Cohere, DeepSeek or Llama name served by a model whose name selects the same tokenizer, once it has loaded,
+    since offline mode or a failed load counts those names with tiktoken. An Azure OpenAI deployment serves its `base_model`, since `azure/<name>` names the deployment, so
+    one without a `base_model` keeps its count. A deployment counted under an OpenAI name is bounded under the name of
+    the model it serves, since `token_counter` keeps an OpenAI name's own encoding."""
+    deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
+    names: Final = tuple(map(partial(_held_name, model), deployments)) if deployments else (_unrouted_held_name(model),)
+    return tuple(dict.fromkeys(filter(None, names)))
+
+
+def deployment_count_names(model: str, deployment: object) -> tuple[str, str | None]:
+    """The name `models_counted_for` counts a request for `model` on `deployment` with, and the name
+    `models_held_for` bounds it with, if any."""
+    return _counted_name(model, deployment), _held_name(model, deployment)
+
+
+def _held_name(model: str, deployment: object) -> str | None:
+    counted: Final = _counted_name(model, deployment)
+    if _served_provider(deployment) in _OPENAI_TOKENIZED_PROVIDERS:
+        base_model: Final = next(iter(deployment_pricing_models(deployment)[:-1]), None)
+        return None if base_model is None else _held_served_name(base_model, counted)
+    served: Final = next(iter(deployment_pricing_models(deployment)), None)
+    return _unrouted_held_name(counted) if served is None else _held_served_name(served, counted)
+
+
+def _held_served_name(served: str, counted: str) -> str | None:
+    if _encoded_by_tiktoken(served) or _counted_with_own_tokenizer(counted, served):
+        return None
+    return served if is_openai_model(counted) else counted
+
+
+def _unrouted_held_name(model: str) -> str | None:
+    return None if _encoded_by_tiktoken(model) or _counted_with_own_tokenizer(model, model) else model
+
+
+def _encoded_by_tiktoken(model: str) -> bool:
+    name: Final = _tiktoken_model_name(model)
+    return is_openai_model(model) or is_openai_model(name) or _tiktoken_model_encoding(name) is not None
+
+
+_OPENAI_VENDOR_PREFIX: Final = re.compile(r"^(?:(?:[\w-]+\.)+(?=gpt-|o\d)|databricks-|openai-)")
+
+
+def _tiktoken_model_name(model: str) -> str:
+    name: Final = model.rsplit("/", 1)[-1]
+    fine_tuned_base: Final = name.split(":")[1] if name.startswith("ft:") else name.replace(":", "-")
+    return _OPENAI_VENDOR_PREFIX.sub("", fine_tuned_base, count=1)
+
+
+def _tiktoken_model_encoding(model: str) -> str | None:
+    try:
+        return tiktoken.encoding_name_for_model(model)
+    except KeyError:
+        return None
+
+
+def _counted_with_own_tokenizer(counted: str, served: str) -> bool:
+    kind: Final = huggingface_tokenizer_kind(counted)
+    return (
+        litellm.disable_hf_tokenizer_download is not True
+        and kind in _OWN_HUGGINGFACE_TOKENIZERS
+        and kind == huggingface_tokenizer_kind(served)
+        and huggingface_tokenizer_loaded(counted)
+    )
 
 
 def models_served_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
@@ -258,74 +516,286 @@ def _counted_name(model: str, deployment: object) -> str:
 
 
 def _served_by_openai(deployment: object) -> bool:
+    return _served_provider(deployment) == "openai"
+
+
+_OPENAI_TOKENIZED_PROVIDERS: Final = frozenset({"azure", "azure_text"})
+
+
+def _served_provider(deployment: object) -> str | None:
     params: Final = str_keyed(str_keyed(deployment).get("litellm_params"))
     model: Final = params.get("model")
     provider: Final = params.get("custom_llm_provider")
     if not isinstance(model, str):
-        return False
+        return None
     try:
         _, served_provider, _, _ = litellm.get_llm_provider(
             model=model, custom_llm_provider=provider if isinstance(provider, str) else None
         )
     except litellm.exceptions.BadRequestError:
-        return False
-    return served_provider == "openai"
+        return None
+    return served_provider
 
 
 def _as_object(value: object) -> object:
     return value
 
 
-def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
+def count_input_tokens_for_model(
+    request_body: Mapping[str, object],
+    model: str,
+    served_models: Sequence[str] = (),
+    counting: _Counting = _ESTIMATE,
+) -> int | None:
+    counted: Final = _input_tokens_or_past_pdf_work_limit(request_body, model, served_models, counting)
+    return None if isinstance(counted, PdfCountBudgetExceeded) else counted
+
+
+def _input_tokens_or_past_pdf_work_limit(
+    request_body: Mapping[str, object], model: str, served_models: Sequence[str], counting: _Counting
+) -> int | PdfCountBudgetExceeded | None:
     try:
-        if "messages" in request_body:
-            messages: Final = _as_object(request_body.get("messages"))
-            try:
-                counted: Final = litellm.token_counter(
-                    model=model,
-                    messages=request_body.get("messages") or (),
-                    tools=request_body.get("tools"),
-                    tool_choice=request_body.get("tool_choice"),
-                )
-            except ValueError:
-                return _count_text_tokens(model=model, text=messages)
-            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
-            if messages_contain_input_audio_content_blocks(messages):
-                return max(counted, _count_text_tokens(model=model, text=messages))
-            return counted
-        if "prompt" in request_body:
-            return _count_text_tokens(model=model, text=request_body.get("prompt"))
-        if "input" in request_body:
-            return _count_text_tokens(
-                model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
-            )
-        if "query" in request_body or "documents" in request_body:
-            query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))
-            document_tokens: Final = _count_text_tokens(
-                model=model,
-                text=request_body.get("documents"),
-            )
-            return query_tokens + document_tokens
-        if "contents" in request_body:
-            return _count_contents_tokens(
-                request_body=REQUEST_BODY_FIELDS.validate_python(request_body), model=model, served_models=served_models
-            )
+        return _input_tokens_for_model(dict(request_body), model, served_models, counting)
+    except PdfCountBudgetExceeded as past_work_limit:
+        return past_work_limit
     except Exception:
         verbose_proxy_logger.debug("Unable to count input tokens for budget reservation", exc_info=True)
     return None
 
 
-def _count_contents_tokens(request_body: Mapping[str, object], model: str, served_models: Sequence[str]) -> int | None:
+def _input_tokens_for_model(
+    request_body: dict,
+    model: str,
+    served_models: Sequence[str],
+    counting: _Counting,
+) -> int | None:
+    tokenizer: Final = counting.custom_tokenizer
+    with pdf_count_budget(counting.max_pdf_work):
+        if "messages" in request_body:
+            messages: Final = _as_object(request_body.get("messages"))
+            try:
+                counted: Final = litellm.token_counter(
+                    model=model,
+                    custom_tokenizer=tokenizer,
+                    messages=request_body.get("messages") or (),
+                    tools=request_body.get("tools"),
+                    tool_choice=request_body.get("tool_choice"),
+                    use_default_image_token_count=counting.use_default_image_token_count,
+                )
+            except ValueError:
+                return _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer)
+            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
+            if messages_contain_input_audio_content_blocks(messages):
+                return max(counted, _count_text_tokens(model=model, text=messages, custom_tokenizer=tokenizer))
+            return counted
+        if "prompt" in request_body:
+            return _count_text_tokens(model=model, text=request_body.get("prompt"), custom_tokenizer=tokenizer)
+        if "input" in request_body:
+            value: Final = billable_input_since_newest_compaction(request_body.get("input"))
+            try:
+                return _count_responses_input_tokens(
+                    model=model, value=value, served_models=served_models, counting=counting
+                )
+            except PdfCountBudgetExceeded:
+                as_text: Final = _count_text_tokens(model=model, text=value, custom_tokenizer=tokenizer)
+                window: Final = max_input_tokens(model)
+                if window is not None and as_text > window:
+                    return as_text
+                raise
+        if "query" in request_body or "documents" in request_body:
+            query_tokens: Final = _count_text_tokens(
+                model=model, text=request_body.get("query"), custom_tokenizer=tokenizer
+            )
+            document_tokens: Final = _count_text_tokens(
+                model=model, text=request_body.get("documents"), custom_tokenizer=tokenizer
+            )
+            return query_tokens + document_tokens
+        if "contents" in request_body:
+            return _count_contents_tokens(
+                request_body=REQUEST_BODY_FIELDS.validate_python(request_body),
+                model=model,
+                served_models=served_models,
+                counting=counting,
+            )
+    return None
+
+
+def _count_responses_input_tokens(model: str, value: object, served_models: Sequence[str], counting: _Counting) -> int:
+    text_tokens: Final = _count_text_tokens(
+        model=model, text=_without_media(value), custom_tokenizer=counting.custom_tokenizer
+    )
+    parts: Final = tuple(_responses_parts(value))
+    image_tokens: Final = sum(
+        _input_image_tokens(part, (model, *served_models), counting)
+        for part in parts
+        if _is_input_image(part) and not _inline_pdf(part)
+    )
+    pdf_tokens: Final = sum(
+        _inline_pdf_tokens(model, pdf, served_models, counting) for pdf in map(_inline_pdf, parts) if pdf
+    )
+    return text_tokens + image_tokens + pdf_tokens
+
+
+def _inline_pdf_tokens(model: str, pdf: Mapping[str, object], served_models: Sequence[str], counting: _Counting) -> int:
+    """The inline PDF's count, or the PDF counted as text where its pages cannot be read, as a Responses hold counted
+    every PDF before it read them, so an unreadable one never holds less than that."""
+    counted: Final = count_pdf_file_tokens(
+        model=model, file_value=pdf, custom_tokenizer=counting.custom_tokenizer, media_models=(model, *served_models)
+    )
+    return (
+        counted
+        if counted is not None
+        else _count_text_tokens(model=model, text=pdf, custom_tokenizer=counting.custom_tokenizer)
+    )
+
+
+def _input_image_tokens(part: Mapping[str, object], models: Sequence[str], counting: _Counting) -> int:
+    if counting.use_default_image_token_count:
+        return DEFAULT_IMAGE_TOKEN_COUNT
+    image: Final = _forwarded_image(part)
+    url: Final = image.get("url")
+    data: Final = url if isinstance(url, str) else ""
+    detail: Final = image.get("detail")
+    generic_tokens: Final = calculate_img_tokens(data=data, mode="low" if detail == "low" else "auto")
+    model_tokens: Final = estimate_image_tokens(models, data, detail if isinstance(detail, str) else "auto")
+    return max(generic_tokens or DEFAULT_IMAGE_TOKEN_COUNT, model_tokens, _gemini_image_tokens(models, detail))
+
+
+_GEMINI_MAJOR_VERSION: Final = re.compile(r"(?<![a-z0-9])gemini-(\d+)")
+
+_GEMINI_IMAGE_TOKENS: Final = 1120
+
+_GEMINI_ULTRA_HIGH_IMAGE_TOKENS: Final = 2240
+
+
+def _gemini_image_tokens(models: Sequence[str], detail: object) -> int:
+    """What Gemini 3 and later bill for one image at the media resolution `detail` asks for, the default high one
+    whatever its size, or 0 when no model in `models` is one of them."""
+    if not any(map(_bills_gemini_image_tokens, models)):
+        return 0
+    return _GEMINI_ULTRA_HIGH_IMAGE_TOKENS if detail == "ultra_high" else _GEMINI_IMAGE_TOKENS
+
+
+def _bills_gemini_image_tokens(model: str) -> bool:
+    version: Final = _GEMINI_MAJOR_VERSION.search(model.lower())
+    return version is not None and int(version.group(1)) >= 3
+
+
+_RESPONSES_PART_FIELDS: Final = ("content", "output")
+
+_RESPONSES_IMAGE_TYPES: Final = frozenset({"input_image", "image_url", "computer_screenshot"})
+
+
+def _responses_parts(items: object) -> Iterator[Mapping[str, object]]:
+    values: Final = chain.from_iterable(map(_part_fields, _as_list(items)))
+    return (str_keyed(part) for part in chain.from_iterable(map(_parts, values)))
+
+
+def _part_fields(item: object) -> tuple[object, ...]:
+    fields: Final = str_keyed(item)
+    return tuple(fields.get(field) for field in _RESPONSES_PART_FIELDS)
+
+
+def _parts(value: object) -> Sequence[object]:
+    return (value,) if str_keyed(value) else _as_list(value)
+
+
+def _without_media(value: object) -> object:
+    items: Final = _as_list(value)
+    return tuple(map(_item_without_media, items)) if isinstance(value, list) else value
+
+
+def _item_without_media(item: object) -> object:
+    forwarded: Final = _as_forwarded(item)
+    fields: Final = str_keyed(forwarded)
+    stripped: Final = {
+        field: _without_media_parts(fields[field]) for field in _RESPONSES_PART_FIELDS if field in fields
+    }
+    return {**fields, **stripped} if stripped else forwarded
+
+
+def _as_forwarded(item: object) -> object:
+    fields: Final = str_keyed(item)
+    item_type: Final = fields.get("type")
+    output: Final = fields.get("output")
+    is_tool_output: Final = isinstance(item_type, str) and item_type in TOOL_CALL_OUTPUT_ITEM_TYPES
+    if not is_tool_output or output is None or isinstance(output, str):
+        return item
+    try:
+        sent: Final = tool_output_to_chat_content(output)
+    except litellm.BadRequestError:
+        return item
+    return {**fields, "output": sent} if isinstance(sent, str) else item
+
+
+def _without_media_parts(value: object) -> object:
+    parts: Final = _as_list(value)
+    if not isinstance(value, list):
+        return None if _is_media(str_keyed(value)) else value
+    return tuple(part for part in parts if not _is_media(str_keyed(part)))
+
+
+def _is_media(part: Mapping[str, object]) -> bool:
+    if _forwarded_pdf_file(part) is not None:
+        return True
+    url: Final = _forwarded_image_url(part) if _is_input_image(part) else None
+    return url is not None and (not url.startswith("data:") or url.startswith(("data:image/", PDF_DATA_URL_PREFIX)))
+
+
+def _inline_pdf(part: Mapping[str, object]) -> Mapping[str, object] | None:
+    pdf_file: Final = _forwarded_pdf_file(part)
+    if pdf_file is not None:
+        return pdf_file
+    url: Final = _forwarded_image_url(part) if _is_input_image(part) else None
+    return {"file_data": url} if url is not None and url.startswith(PDF_DATA_URL_PREFIX) else None
+
+
+def _forwarded_pdf_file(part: Mapping[str, object]) -> Mapping[str, object] | None:
+    forwarded: Final = str_keyed(_forwarded_media(part))
+    if forwarded.get("type") != "file":
+        return None
+    file: Final = str_keyed(forwarded.get("file"))
+    file_data: Final = file.get("file_data")
+    return file if isinstance(file_data, str) and file_data.startswith(PDF_DATA_URL_PREFIX) else None
+
+
+def _forwarded_image(part: Mapping[str, object]) -> Mapping[str, object]:
+    source: Final = str_keyed(_forwarded_media(part)).get("image_url")
+    return {"url": source} if isinstance(source, str) else str_keyed(source)
+
+
+def _forwarded_image_url(part: Mapping[str, object]) -> str | None:
+    url: Final = _forwarded_image(part).get("url")
+    return url if isinstance(url, str) else None
+
+
+def _forwarded_media(part: Mapping[str, object]) -> object:
+    try:
+        return decode_responses_media(part)
+    except litellm.BadRequestError:
+        return None
+
+
+def _is_input_image(part: Mapping[str, object]) -> bool:
+    part_type: Final = part.get("type")
+    return isinstance(part_type, str) and part_type in _RESPONSES_IMAGE_TYPES
+
+
+def _count_contents_tokens(
+    request_body: Mapping[str, object], model: str, served_models: Sequence[str], counting: _Counting
+) -> int | None:
     adapter_served: Final = frozenset(map(_completion_adapter_serves, served_models or (model,)))
     if adapter_served == frozenset({True}):
-        return _count_adapted_gemini_tokens(request_body=request_body, model=model)
+        return _count_adapted_gemini_tokens(request_body=request_body, model=model, counting=counting)
     gemini_tokens: Final = _count_gemini_tokens(
         request_body=request_body,
-        counter=_GeminiCounter(model=model, audio_models=tuple(served_models) or (model,)),
+        counter=_GeminiCounter(
+            model=model, audio_models=tuple(served_models) or (model,), custom_tokenizer=counting.custom_tokenizer
+        ),
     )
     if True not in adapter_served:
         return gemini_tokens
-    adapted_tokens: Final = _count_adapted_gemini_tokens(request_body=request_body, model=model)
+    adapted_tokens: Final = _count_adapted_gemini_tokens(request_body=request_body, model=model, counting=counting)
     return max(gemini_tokens, adapted_tokens) if gemini_tokens is not None and adapted_tokens is not None else None
 
 
@@ -341,7 +811,7 @@ def _completion_adapter_serves(model: str) -> bool | None:
     return native_config is None
 
 
-def _count_adapted_gemini_tokens(request_body: Mapping[str, object], model: str) -> int | None:
+def _count_adapted_gemini_tokens(request_body: Mapping[str, object], model: str, counting: _Counting) -> int | None:
     completion: Final = generate_content_body_to_completion(body=request_body, model=model)
     if completion is None:
         return None
@@ -350,8 +820,10 @@ def _count_adapted_gemini_tokens(request_body: Mapping[str, object], model: str)
         return None
     return _sum_if_all_sized(
         (
-            count_input_tokens_for_model(request_body=dict(completion), model=model),
-            _count_text_tokens(model=model, text=completion.get("response_format")),
+            _input_tokens_for_model(dict(completion), model, (), counting),
+            _count_text_tokens(
+                model=model, text=completion.get("response_format"), custom_tokenizer=counting.custom_tokenizer
+            ),
             openai_chat_pdf_file_tokens(model, inline_pdf_file_count(messages)),
         )
     )
@@ -364,7 +836,7 @@ def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
     return part.get("type") == "text" or _is_inline_pdf_file(part)
 
 
-def _count_text_tokens(model: str, text: object) -> int:
+def _count_text_tokens(model: str, text: object, custom_tokenizer: SelectTokenizerResponse | None = None) -> int:
     if text is None:
         return 0
 
@@ -374,13 +846,15 @@ def _count_text_tokens(model: str, text: object) -> int:
         item = stack.pop()
         if item is None:
             continue
-        if isinstance(item, list):
+        if isinstance(item, (list, tuple)):
             stack.extend(item)
             continue
         if isinstance(item, dict):
-            token_count += litellm.token_counter(model=model, text=json.dumps(item))
+            token_count += litellm.token_counter(
+                model=model, custom_tokenizer=custom_tokenizer, text=json.dumps(item, ensure_ascii=False)
+            )
             continue
-        token_count += litellm.token_counter(model=model, text=str(item))
+        token_count += litellm.token_counter(model=model, custom_tokenizer=custom_tokenizer, text=str(item))
     return token_count
 
 
@@ -405,13 +879,14 @@ _GEMINI_RESPONSE_SCHEMA_FIELDS: Final = (
 class _GeminiCounter:
     model: str
     audio_models: tuple[str, ...]
+    custom_tokenizer: SelectTokenizerResponse | None = None
 
 
 def _count_gemini_tokens(request_body: Mapping[str, object], counter: _GeminiCounter) -> int | None:
     return _sum_if_all_sized(
         (
-            _gemini_function_declaration_tokens(request_body.get("tools"), counter.model),
-            _gemini_response_schema_tokens(request_body, counter.model),
+            _gemini_function_declaration_tokens(request_body.get("tools"), counter),
+            _gemini_response_schema_tokens(request_body, counter),
             *(_gemini_part_tokens(part, counter) for part in _gemini_body_parts(request_body)),
         )
     )
@@ -444,13 +919,17 @@ def _first_mapping(part: Mapping[str, object], fields: Sequence[str]) -> Mapping
     return MappingProxyType({}) if value is None else value
 
 
-def _gemini_response_schema_tokens(request_body: Mapping[str, object], model: str) -> int:
+def _gemini_response_schema_tokens(request_body: Mapping[str, object], counter: _GeminiCounter) -> int:
     configs: Final = (as_str_mapping(request_body.get(field)) for field in GOOGLE_GENAI_CONFIG_FIELDS)
-    return max((_gemini_config_response_schema_tokens(config, model) for config in configs if config), default=0)
+    return max((_gemini_config_response_schema_tokens(config, counter) for config in configs if config), default=0)
 
 
-def _gemini_config_response_schema_tokens(config: Mapping[str, object], model: str) -> int:
-    return sum(_count_text_tokens(model=model, text=config.get(field)) for field in _GEMINI_RESPONSE_SCHEMA_FIELDS)
+def _gemini_config_response_schema_tokens(config: Mapping[str, object], counter: _GeminiCounter) -> int:
+    return sum(_gemini_text_tokens(config.get(field), counter) for field in _GEMINI_RESPONSE_SCHEMA_FIELDS)
+
+
+def _gemini_text_tokens(text: object, counter: _GeminiCounter) -> int:
+    return _count_text_tokens(model=counter.model, text=text, custom_tokenizer=counter.custom_tokenizer)
 
 
 def _sum_if_all_sized(counts: Sequence[int | None]) -> int | None:
@@ -476,17 +955,17 @@ def _gemini_content_parts(content: object) -> Sequence[object]:
     return _gemini_items(fields.get("parts"))
 
 
-def _gemini_function_declaration_tokens(tools: object, model: str) -> int | None:
+def _gemini_function_declaration_tokens(tools: object, counter: _GeminiCounter) -> int | None:
     entries: Final = tuple(map(as_str_mapping, _gemini_items(tools)))
     if any(entry is None or not entry.keys() <= _GEMINI_FUNCTION_DECLARATION_FIELDS for entry in entries):
         return None
-    return _count_text_tokens(model=model, text=tools)
+    return _gemini_text_tokens(tools, counter)
 
 
 def _gemini_part_tokens(part: object, counter: _GeminiCounter) -> int | None:
     fields: Final = as_str_mapping(part)
     if fields is None:
-        return _count_text_tokens(model=counter.model, text=part)
+        return _gemini_text_tokens(part, counter)
     if any(field in fields for field in _GEMINI_FILE_DATA_FIELDS):
         return None
     has_inline_data: Final = any(field in fields for field in _GEMINI_INLINE_DATA_FIELDS)
@@ -499,7 +978,7 @@ def _gemini_part_tokens(part: object, counter: _GeminiCounter) -> int | None:
     return _sum_if_all_sized(
         (
             _gemini_inline_audio_tokens(fields, counter.audio_models) if has_inline_data else 0,
-            _count_text_tokens(model=counter.model, text=text) if isinstance(text, str) else 0,
+            _gemini_text_tokens(text, counter) if isinstance(text, str) else 0,
             _gemini_structured_part_tokens(billed, counter) if billed else 0,
             _thought_signature_tokens(fields),
         )
@@ -534,11 +1013,11 @@ def _gemini_structured_part_tokens(part: Mapping[str, object], counter: _GeminiC
     response_field: Final = next((field for field in _GEMINI_FUNCTION_RESPONSE_FIELDS if field in part), None)
     response: Final = as_str_mapping(part.get(response_field)) if response_field is not None else None
     if response_field is None or response is None:
-        return _count_text_tokens(model=counter.model, text=dict(part))
+        return _gemini_text_tokens(dict(part), counter)
     response_without_parts: Final = {key: value for key, value in response.items() if key != "parts"}
     return _sum_if_all_sized(
         (
-            _count_text_tokens(model=counter.model, text={**part, response_field: response_without_parts}),
+            _gemini_text_tokens({**part, response_field: response_without_parts}, counter),
             *(_gemini_part_tokens(nested, counter) for nested in _gemini_items(response.get("parts"))),
         )
     )

@@ -10,8 +10,10 @@ import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Mapping, Set
+from bisect import bisect_left
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from functools import partial
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
@@ -35,6 +37,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
+    PdfCountBudgetExceeded,
     PdfDocumentPricing,
     TokenCountMemo,
     UnsupportedContentTypeError,
@@ -54,6 +57,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    pdf_count_budget,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -236,6 +240,23 @@ def test_count_at_or_below_the_cap_is_exact():
 
     assert _get_extrapolating_count_function(count_exactly, max_exact_chars=5_000)("a" * 5_000) == 5_000
     assert count_exactly.call_args_list == [(("a" * 5_000,),)]
+
+
+@pytest.mark.parametrize("max_exact_chars", [64, 1_000, 2_500])
+def test_a_byte_count_above_the_cap_extrapolates_to_every_byte_of_a_mixed_width_text(max_exact_chars: int):
+    mixed_width: Final = "a" * 4_000 + "中" * 1_000
+
+    count_bytes: Final = _get_extrapolating_count_function(
+        lambda chunk: len(chunk.encode()), max_exact_chars=max_exact_chars
+    )
+
+    assert count_bytes(mixed_width) == len(mixed_width.encode())
+
+
+def test_a_count_above_the_cap_extrapolates_a_text_holding_a_lone_surrogate():
+    text: Final = "a" * 1_000 + "\ud800" + "b" * 10
+
+    assert _get_extrapolating_count_function(len, max_exact_chars=64)(text) == pytest.approx(len(text), rel=0.01)
 
 
 class _SlowEncoder:
@@ -1432,6 +1453,7 @@ from litellm.utils import (
     _return_huggingface_tokenizer,
     _select_tokenizer_helper,
     encoding,
+    huggingface_tokenizer_loaded,
     huggingface_tokenizer_may_download,
     without_huggingface_tokenizer_downloads,
 )
@@ -1748,6 +1770,29 @@ def test_a_hub_tokenizer_may_download_only_until_it_has_loaded_once():
 
     assert before_loading
     assert not huggingface_tokenizer_may_download(model, outcomes)
+
+
+def test_a_hub_tokenizer_counts_its_model_only_once_loaded_and_while_online(monkeypatch: pytest.MonkeyPatch):
+    model: Final = "meta-llama/llama-3-8b-instruct"
+    outcomes: Final = _HuggingFaceTokenizerLoadOutcomes()
+    before_loading: Final = huggingface_tokenizer_loaded(model, outcomes)
+
+    with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
+        _return_huggingface_tokenizer(model, outcomes)
+    once_loaded: Final = huggingface_tokenizer_loaded(model, outcomes)
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+
+    assert (before_loading, once_loaded, huggingface_tokenizer_loaded(model, outcomes)) == (False, True, False)
+
+
+def test_a_hub_tokenizer_that_failed_to_load_does_not_count_its_model():
+    model: Final = "meta-llama/llama-3-8b-instruct"
+    outcomes: Final = _HuggingFaceTokenizerLoadOutcomes(start_retry=_run_now)
+
+    with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=RuntimeError("HF unavailable")):
+        _return_huggingface_tokenizer(model, outcomes)
+
+    assert not huggingface_tokenizer_loaded(model, outcomes)
 
 
 def test_a_count_that_must_not_wait_on_a_download_uses_only_a_tokenizer_already_loaded():
@@ -3468,6 +3513,30 @@ def test_openai_model_reads_a_comment_in_a_content_stream_as_whitespace(drawing:
     )
 
 
+@pytest.mark.parametrize("shown", [b" BT (50%) Tj ET", b" BT (/X0 Do) Tj ET"], ids=["percent-sign", "a-draw-in-text"])
+def test_openai_model_reads_a_shown_string_as_text_that_neither_draws_nor_hides_a_later_draw(shown: bytes):
+    """A string is text, so a `%` in it starts no comment that hides the image drawn after it, and a `Do` in it
+    draws nothing."""
+    model: Final = "gpt-4o"
+
+    def cost(drawing: bytes) -> int:
+        return _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing))
+
+    assert cost(shown + b" /X0 Do") - cost(shown) == _rendered_page_cost() - 13
+
+
+@pytest.mark.parametrize("nesting", [4, 5, 40])
+def test_openai_model_prices_a_draw_after_a_nested_string_like_a_draw_before_it(nesting: int):
+    """However deep a shown string nests its parentheses, a `%` in it hides no image drawn later on its line."""
+    model: Final = "gpt-4o"
+    shown: Final = b" BT (" + b"(" * nesting + b"x" + b")" * nesting + b" 50%) Tj ET"
+
+    def cost(drawing: bytes) -> int:
+        return _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing))
+
+    assert cost(shown + b" /X0 Do") == cost(b" /X0 Do\n" + shown)
+
+
 @pytest.mark.parametrize("escaped_name", ["/Im#231", "/#C4#E3", "/caf#C3#A9"], ids=["hex_escape", "gbk", "utf8"])
 def test_openai_model_finds_an_image_drawn_by_an_escaped_name(escaped_name: str):
     """A name written with #xx escapes reads the same in the content stream and in /Resources, decoded the way pypdf
@@ -3706,6 +3775,67 @@ def test_a_line_wrapped_base64_pdf_keeps_its_page_price():
 
     assert _pdf_cost("", wrapped, _as_pdf_file) == _pdf_cost("", encoded, _as_pdf_file)
     assert _pdf_cost("", wrapped, _as_pdf_file) == _text_cost("", _REVENUE_LINE) + 2 * 1534
+
+
+def _counts_within_pdf_work(pdf_base64: str, max_work: int) -> bool:
+    with pdf_count_budget(max_work):
+        try:
+            _count_user_content([_as_pdf_document(pdf_base64)])
+        except PdfCountBudgetExceeded:
+            return False
+    return True
+
+
+def _least_pdf_work_that_counts(pdf_base64: str) -> int:
+    return bisect_left(range(10**6), True, key=partial(_counts_within_pdf_work, pdf_base64))
+
+
+def test_each_token_in_a_page_content_stream_adds_to_the_pdf_work_it_needs():
+    one_long_string: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" (" + b"a" * 9_997 + b")")
+    many_short_tokens: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" n" * 5_000)
+
+    assert _least_pdf_work_that_counts(many_short_tokens) > _least_pdf_work_that_counts(one_long_string)
+    assert _pdf_cost("", many_short_tokens) == _pdf_cost("", one_long_string)
+
+
+def test_each_stream_a_page_content_joins_adds_to_the_pdf_work_it_needs():
+    empty_stream: Final = b"<< /Length 0 >>\nstream\n\nendstream"
+    one_stream: Final = _pdf_base64((_REVENUE_LINE,), xobjects=(empty_stream,), drawing=b"\n")
+    many_streams: Final = _pdf_base64(
+        (_REVENUE_LINE,), xobjects=(empty_stream,), contents="[4 0 R" + " 6 0 R" * 100 + "]"
+    )
+
+    assert _least_pdf_work_that_counts(many_streams) > _least_pdf_work_that_counts(one_stream)
+    assert _pdf_cost("", many_streams) == _pdf_cost("", one_stream)
+
+
+def _pdf_joining(entries: Sequence[str], extra_bytes: int = 0) -> str:
+    empty_stream: Final = b"<< /Length 0 >>\nstream\n\nendstream"
+    unread_stream: Final = f"<< /Length {extra_bytes} >>\nstream\n".encode() + b"%" * extra_bytes + b"\nendstream"
+    return _pdf_base64(
+        (_REVENUE_LINE,), xobjects=(empty_stream, unread_stream), contents=f"[4 0 R {' '.join(entries)}]"
+    )
+
+
+def test_each_entry_a_page_content_cannot_join_needs_more_pdf_work_than_a_stream_it_joins():
+    streams: Final = _pdf_joining(("6 0 R",) * 20)
+    numbers: Final = _pdf_joining(("0",) * 20)
+    nulls: Final = _pdf_joining(("null",) * 20)
+
+    assert _least_pdf_work_that_counts(numbers) > _least_pdf_work_that_counts(streams)
+    assert _least_pdf_work_that_counts(nulls) <= _least_pdf_work_that_counts(streams)
+    assert _pdf_cost("", numbers) == _pdf_cost("", streams) == _pdf_cost("", nulls)
+
+
+def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_the_file():
+    looked_up: Final = tuple(f"{100 + entry} 0 R" for entry in range(20))
+
+    def lookup_work(extra_bytes: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_joining(looked_up, extra_bytes)) - _least_pdf_work_that_counts(
+            _pdf_joining(("6 0 R",) * 20, extra_bytes)
+        )
+
+    assert lookup_work(100_000) > lookup_work(0) + 10_000
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)
@@ -4063,8 +4193,6 @@ def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
     [
         ("unknown", "high"),
         ("claude-unregistered", "auto"),
-        ("gpt-4o", "original"),
-        ("gpt-5.2", "original"),
         ("gpt-6-astra", "invalid"),
     ],
 )
@@ -4072,6 +4200,14 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
     assert (
         estimate_image_tokens(model, _png_data_url(1024, 1024), detail) == litellm.constants.DEFAULT_IMAGE_TOKEN_COUNT
     )
+
+
+# OpenAI billed detail original exactly like high on these models in live /v1/responses calls on 2026-12-05
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-4o", "gpt-5.1", "gpt-4.1-mini", "gpt-5.2"])
+@pytest.mark.parametrize("side", [1024, 4096])
+def test_image_estimate_counts_original_detail_like_high_where_openai_bills_it_so(model: str, side: int) -> None:
+    data: Final = _png_data_url(side, side)
+    assert estimate_image_tokens(model, data, "original") == estimate_image_tokens(model, data, "high")
 
 
 @pytest.mark.parametrize(

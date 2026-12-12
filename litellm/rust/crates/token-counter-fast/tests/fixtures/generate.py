@@ -12,7 +12,7 @@ encoding's split pattern applied with the `regex` module tiktoken itself uses,
 so a scanner that splits differently fails even where BPE would count the same.
 `<encoding>/requests.jsonl` holds `{"body", "input_tokens"}` lines, `body` being
 the exact request bytes as a JSON string, counted with the proxy's admission
-counter (`_count_input_tokens(body, model)`) for a model Python counts with that
+counter (`count_input_tokens_for_model`) for a model Python counts with that
 encoding. Every message in the 50k-token body is shorter than the Python chunk
 size so the chunked Python count equals the exact whole-text tiktoken count the
 Rust counter produces.
@@ -31,7 +31,7 @@ import tiktoken
 
 from litellm.constants import TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS
 from litellm.litellm_core_utils.token_counter import openai_tokenizer_encoding
-from litellm.proxy.spend_tracking.budget_reservation import _count_input_tokens
+from litellm.proxy.spend_tracking.input_tokens import count_input_tokens_for_model
 
 HERE: Final = Path(__file__).resolve().parent
 MODELS: Final = {"cl100k_base": "gpt-4", "o200k_base": "gpt-4o"}
@@ -413,7 +413,7 @@ def main() -> None:
     bodies: Final = tuple(SMALL_REQUESTS) + (chat_body(rng, 50_000),)
     with (OUT / "requests.jsonl").open("w", encoding="utf-8") as handle:
         for body in bodies:
-            input_tokens = _count_input_tokens(dict(body), MODEL)
+            input_tokens = count_input_tokens_for_model(request_body=dict(body), model=MODEL)
             assert input_tokens is not None
             handle.write(json.dumps({"body": json.dumps(body), "input_tokens": input_tokens}) + "\n")
 

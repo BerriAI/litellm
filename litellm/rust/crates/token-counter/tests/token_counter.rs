@@ -168,7 +168,7 @@ mod json {
             #[case::anthropic_tools_system_discount_choice_none(super::TOOLS_ANTHROPIC_SYSTEM, 53)]
             #[case::completions_prompt(super::COMPLETIONS_PROMPT, 7)]
             #[case::completions_prompt_list(super::COMPLETIONS_PROMPT_LIST, 4)]
-            #[case::responses_input_items(super::RESPONSES_INPUT, 62)]
+            #[case::responses_input_items(super::RESPONSES_INPUT, 52)]
             #[case::embeddings_token_ids(super::EMBEDDINGS_TOKEN_IDS, 5)]
             #[case::rerank_query_and_documents(super::RERANK, 41)]
             fn count_request_matches_python_token_counter(

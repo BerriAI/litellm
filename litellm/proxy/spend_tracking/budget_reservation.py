@@ -5,9 +5,9 @@ import json
 import math
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
@@ -19,6 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.deployment_pricing import deployment_pricing
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -34,6 +35,8 @@ from litellm.litellm_core_utils.duration_parser import (
     get_budget_window_start as calendar_budget_window_start,
 )
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
+from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.token_counter import shared_pdf_reads
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -61,13 +64,18 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
     key_customer_cost_margin,
 )
 from litellm.proxy.spend_tracking.input_tokens import (
+    count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
+    count_unread_input_tokens,
+    deployment_count_names,
     gemini_body_has_inline_audio,
     inline_pdf_file_count,
     models_counted_for,
+    models_held_for,
     models_served_for,
     openai_chat_pdf_file_tokens,
+    reads_a_pdf_past_its_work_limit,
 )
 from litellm.proxy.spend_tracking.native_budgets import (
     new_reservation_id,
@@ -325,6 +333,7 @@ async def reserve_budget_for_request(
                 team_id=valid_token.team_id,
                 raw_body=raw_body if len(sent_bodies) == 1 else None,
                 path_params=path_params,
+                fail_closed_budget_enforcement=fail_closed_budget_enforcement,
             )
             for sent_body in sent_bodies
         )
@@ -380,33 +389,77 @@ async def _estimate_hold(
     team_id: str | None,
     raw_body: bytes | None,
     path_params: Mapping[str, object] | None,
+    fail_closed_budget_enforcement: bool,
 ) -> _HoldEstimate:
-    request_body: Final = dict(sent_body)
-    input_token_counts: Final = await count_request_input_tokens(
-        request_body=request_body,
-        route=route,
-        llm_router=llm_router,
-        team_id=team_id,
-        raw_body=raw_body,
-        path_params=path_params,
-    )
-    return _HoldEstimate(
-        input_token_counts=input_token_counts,
-        reservation_cost=estimate_request_max_cost(
+    with shared_pdf_reads():
+        request_body: Final = dict(sent_body)
+        model_shapes: Final = cache(partial(_model_shapes, llm_router=llm_router))
+        counted: Final = await _count_request_input_tokens(
             request_body=request_body,
             route=route,
             llm_router=llm_router,
-            input_token_counts=input_token_counts,
+            team_id=team_id,
+            raw_body=raw_body,
             path_params=path_params,
-        ),
-        input_cost=estimate_request_input_cost(
+        )
+        input_token_counts: Final = counted.by_model
+        held: Final = (
+            await _hold_request_input_tokens(
+                request_body=request_body,
+                route=route,
+                llm_router=llm_router,
+                team_id=team_id,
+                counted=counted,
+                path_params=path_params,
+            )
+            if fail_closed_budget_enforcement
+            else counted
+        )
+        held_token_counts: Final = held.by_model
+        reservation_cost: Final = estimate_request_max_cost(
             request_body=request_body,
             route=route,
             llm_router=llm_router,
-            input_token_counts=input_token_counts,
+            input_token_counts=held_token_counts,
             path_params=path_params,
-        ),
-    )
+            named_input_tokens=held,
+            model_shapes=model_shapes,
+        )
+        bounds_uncounted: Final = reservation_cost is None and (
+            fail_closed_budget_enforcement
+            or await _uncounted_past_pdf_work_limit(
+                request_body=request_body, llm_router=llm_router, team_id=team_id, input_token_counts=input_token_counts
+            )
+        )
+        return _HoldEstimate(
+            input_token_counts=input_token_counts,
+            reservation_cost=(
+                estimate_request_max_cost(
+                    request_body=request_body,
+                    route=route,
+                    llm_router=llm_router,
+                    input_token_counts=await _bound_uncounted_input_tokens(
+                        request_body=request_body,
+                        llm_router=llm_router,
+                        team_id=team_id,
+                        input_token_counts=held_token_counts,
+                    ),
+                    path_params=path_params,
+                    model_shapes=model_shapes,
+                )
+                if bounds_uncounted
+                else reservation_cost
+            ),
+            input_cost=estimate_request_input_cost(
+                request_body=request_body,
+                route=route,
+                llm_router=llm_router,
+                input_token_counts=input_token_counts,
+                path_params=path_params,
+                named_input_tokens=counted,
+                model_shapes=model_shapes,
+            ),
+        )
 
 
 def _largest_hold(estimates: Sequence[_HoldEstimate]) -> _HoldEstimate:
@@ -1324,8 +1377,10 @@ def estimate_request_max_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
+    named_input_tokens: _RequestInputTokens | None = None,
+    model_shapes: Callable[[str], _ModelShapes] | None = None,
 ) -> float | None:
-    return _bound(request_body, route, llm_router, input_token_counts, path_params)[0]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, named_input_tokens, model_shapes)[0]
 
 
 def estimate_request_input_cost(
@@ -1334,6 +1389,8 @@ def estimate_request_input_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
+    named_input_tokens: _RequestInputTokens | None = None,
+    model_shapes: Callable[[str], _ModelShapes] | None = None,
 ) -> float | None:
     """Cost of the request's input tokens alone.
 
@@ -1342,7 +1399,7 @@ def estimate_request_input_cost(
     cancelled in-flight request has already incurred. A cancelled reservation is
     reconciled to this instead of being refunded to zero.
     """
-    return _bound(request_body, route, llm_router, input_token_counts, path_params)[1]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, named_input_tokens, model_shapes)[1]
 
 
 _GroupRates = TypedDict(
@@ -1408,27 +1465,94 @@ def _bound(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None,
     path_params: Mapping[str, object] | None,
+    named_input_tokens: _RequestInputTokens | None = None,
+    model_shapes: Callable[[str], _ModelShapes] | None = None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
     requested model is held against and the highest wins."""
+    shapes_of: Final = model_shapes or partial(_model_shapes, llm_router=llm_router)
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
-    offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
+    priced: Final = tuple(
+        chain.from_iterable(
+            _priced_shapes(
+                model,
+                shapes_of(model),
+                _model_input_tokens(request_body, model, input_token_counts),
+                named_input_tokens,
+                partial(_output_caps, body, route, llm_router=llm_router),
+            )
+            for model in models
+        )
+    )
+    offsets: Final = tuple(accumulate((len(each.rows) for each in priced), initial=0))
     document: Final = _BoundDocument(
         models=tuple(
             _BoundModel(
-                counted_input=_model_input_tokens(request_body, model, input_token_counts),
-                **_output_caps(body, route, shapes.serving, llm_router),
-                shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
+                counted_input=each.counted_input,
+                **each.caps,
+                shapes=tuple(_offset_shape(shape, offset) for shape in each.shapes),
             )
-            for model, shapes, offset in zip(models, per_model, offsets)
+            for each, offset in zip(priced, offsets)
         ),
         request=_request_caps(body, route),
     )
-    return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
+    return model_cost_inputs.bound(document, tuple(chain.from_iterable(each.rows for each in priced)))
+
+
+@dataclass(frozen=True, slots=True)
+class _PricedShapes:
+    counted_input: int | None
+    caps: _OutputCaps
+    shapes: tuple[_CostShape, ...]
+    rows: tuple[Mapping[str, object], ...]
+
+
+_OWN_ROW: Final = (_CostShape(flat=_InfoRow({"from": "row", "row": 0}), tiers=None, deployments=()),)
+
+
+def _priced_shapes(
+    model: str,
+    shapes: _ModelShapes,
+    counted_input: int | None,
+    named_input_tokens: _RequestInputTokens | None,
+    output_caps: Callable[[Sequence[_ServingDeployment]], _OutputCaps],
+) -> tuple[_PricedShapes, ...]:
+    """`model`'s cost shapes at its count or, where its deployments count the request unlike each other, each
+    deployment's own row at that deployment's own count, so no count is priced at another deployment's rates."""
+    caps: Final = output_caps(shapes.serving)
+    deployment_counts: Final = _deployment_input_tokens(model, shapes.serving, named_input_tokens)
+    if deployment_counts is None:
+        return (_PricedShapes(counted_input=counted_input, caps=caps, shapes=shapes.shapes, rows=shapes.rows),)
+    billed: Final = ((count, _billed_row(deployment)) for deployment, count in zip(shapes.serving, deployment_counts))
+    distinct: Final = MappingProxyType({(count, _priced_row_key(row)): (count, row) for count, row in billed})
+    return tuple(
+        _PricedShapes(counted_input=count, caps=caps, shapes=_OWN_ROW, rows=(row,)) for count, row in distinct.values()
+    )
+
+
+def _priced_row_key(row: Mapping[str, object]) -> str:
+    return json.dumps({key: value for key, value in row.items() if key != "id"}, sort_keys=True, default=str)
+
+
+def _billed_row(serving: _ServingDeployment) -> Mapping[str, object]:
+    """`serving`'s model info at the prices billing charges it, which carry its Vertex regional uplift."""
+    params: Final = _get_value(serving.deployment, "litellm_params")
+    backend_model: Final = _get_value(params, "model")
+    provider: Final = serving.model_info.get("litellm_provider")
+    deployment_id: Final = _get_value(_get_value(serving.deployment, "model_info"), "id")
+    if not isinstance(backend_model, str) or not isinstance(provider, str):
+        return serving.model_info
+    pricing: Final = deployment_pricing(
+        provider,
+        deployment_id if isinstance(deployment_id, str) else None,
+        backend_model,
+        serving.model_info,
+        resolve_vertex_location_for_cost(provider, as_str_mapping(params), None, backend_model),
+    )
+    return serving.model_info if pricing is None else {**serving.model_info, **pricing.costs}
 
 
 def max_cost_for_cost_info(
@@ -1684,33 +1808,234 @@ async def count_request_input_tokens(
     """Input-token count per candidate model, counted once per request.
 
     The counts are reused by both the max-cost and the input-cost estimate."""
+    counted: Final = await _count_request_input_tokens(
+        request_body=request_body,
+        route=route,
+        llm_router=llm_router,
+        team_id=team_id,
+        raw_body=raw_body,
+        path_params=path_params,
+    )
+    return counted.by_model
+
+
+_NO_NAMED_TOKENS: Final[Mapping[str, int]] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestInputTokens:
+    """Each candidate model's input tokens, the largest any of its deployments counts, and the tokens under each name
+    a deployment is counted with, plus on a fail-closed hold the billed fields the count skips and each held name's
+    bound, so a group whose deployments count a request unlike each other can price each at its own count."""
+
+    by_model: Mapping[str, int | None]
+    by_name: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+    unread: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+    bounds: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+
+
+async def _count_request_input_tokens(
+    request_body: Mapping[str, object],
+    route: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    raw_body: bytes | None,
+    path_params: Mapping[str, object] | None,
+) -> _RequestInputTokens:
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     if not models:
-        return MappingProxyType({})
+        return _RequestInputTokens(by_model=MappingProxyType({}))
     counted_models: Final = MappingProxyType(
         {model: models_counted_for(model, llm_router, team_id) for model in models}
-    )
-    served_models: Final = (
-        tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
-        if "contents" in request_body
-        else ()
     )
     counts: Final = await count_input_tokens(
         request_body=request_body,
         raw_body=raw_body,
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
-        served_models=served_models,
+        served_models=_served_models(request_body, models, llm_router, team_id),
     )
     chat_pdf_files: Final = (
         inline_pdf_file_count(request_body.get("messages"))
         if CallTypes.acompletion in (get_call_types_for_route(route) or ())
         else 0
     )
-    return MappingProxyType(
-        {model: _largest_count(counts, names, chat_pdf_files) for model, names in counted_models.items()}
+    by_name: Final = MappingProxyType(
+        {name: tokens + openai_chat_pdf_file_tokens(name, chat_pdf_files) for name, tokens in counts.items()}
     )
+    return _RequestInputTokens(
+        by_model=MappingProxyType(
+            {model: _largest_count(by_name, names, 0) for model, names in counted_models.items()}
+        ),
+        by_name=by_name,
+    )
+
+
+async def hold_request_input_tokens(
+    request_body: Mapping[str, object],
+    route: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    input_token_counts: Mapping[str, int | None],
+    path_params: Mapping[str, object] | None = None,
+) -> Mapping[str, int | None]:
+    """`input_token_counts` plus the billed fields the count skips, raised to one token per UTF-8 byte of text for each
+    candidate model a deployment counts with a stand-in tokenizer, which can count a long prompt at a fraction of what
+    the provider bills. Only a fail-closed hold reads it, since a cancelled call settles at the counted input."""
+    held: Final = await _hold_request_input_tokens(
+        request_body=request_body,
+        route=route,
+        llm_router=llm_router,
+        team_id=team_id,
+        counted=_RequestInputTokens(by_model=input_token_counts),
+        path_params=path_params,
+    )
+    return held.by_model
+
+
+async def _hold_request_input_tokens(
+    request_body: Mapping[str, object],
+    route: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    counted: _RequestInputTokens,
+    path_params: Mapping[str, object] | None,
+) -> _RequestInputTokens:
+    models: Final = _get_request_models(
+        request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
+    )
+    counted_models: Final = MappingProxyType(
+        {model: models_counted_for(model, llm_router, team_id) for model in models}
+    )
+    held_models: Final = MappingProxyType({model: models_held_for(model, llm_router, team_id) for model in models})
+    served_models: Final = _served_models(request_body, models, llm_router, team_id)
+    unread: Final = await count_unread_input_tokens(
+        request_body=request_body,
+        models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
+        served_models=served_models,
+    )
+    bounds: Final = await count_input_token_bounds(
+        request_body=request_body,
+        models=tuple(dict.fromkeys(chain.from_iterable(held_models.values()))),
+        served_models=served_models,
+    )
+    return _RequestInputTokens(
+        by_model=MappingProxyType(
+            {
+                model: _held_count(
+                    tokens,
+                    _largest_count(unread, counted_models.get(model, ()), 0),
+                    _largest_count(bounds, held_models.get(model, ()), 0),
+                )
+                for model, tokens in counted.by_model.items()
+            }
+        ),
+        by_name=counted.by_name,
+        unread=unread,
+        bounds=bounds,
+    )
+
+
+def _deployment_input_tokens(
+    model: str, serving: Sequence[_ServingDeployment], named: _RequestInputTokens | None
+) -> tuple[int, ...] | None:
+    """Each of `serving`'s own input tokens for `model`, or None where any is unknown or they all agree, since then
+    the model's one count already is every deployment's."""
+    if named is None or not named.by_name:
+        return None
+    counts: Final = tuple(
+        _held_count(
+            named.by_name.get(counted_name),
+            named.unread.get(counted_name),
+            None if held_name is None else named.bounds.get(held_name),
+        )
+        for counted_name, held_name in (
+            deployment_count_names(model, deployment.deployment) for deployment in serving if deployment.deployment
+        )
+    )
+    known: Final = tuple(count for count in counts if count is not None)
+    return known if len(known) == len(serving) and len(set(known)) > 1 else None
+
+
+async def _bound_uncounted_input_tokens(
+    request_body: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+    input_token_counts: Mapping[str, int | None],
+) -> Mapping[str, int | None]:
+    """`input_token_counts` with each uncounted model held at one token per UTF-8 byte, or at the largest input window
+    in the cost map when even that cannot be read, such as a PDF past its work limit, for a hold on a deployment with
+    no context window to fall back on."""
+    uncounted: Final = tuple(model for model, tokens in input_token_counts.items() if tokens is None)
+    if not uncounted:
+        return input_token_counts
+    names: Final = MappingProxyType(
+        {
+            model: tuple(
+                dict.fromkeys(
+                    (*models_counted_for(model, llm_router, team_id), *models_held_for(model, llm_router, team_id))
+                )
+            )
+            for model in uncounted
+        }
+    )
+    bounds: Final = await count_input_token_bounds(
+        request_body=request_body,
+        models=tuple(dict.fromkeys(chain.from_iterable(names.values()))),
+        served_models=_served_models(request_body, uncounted, llm_router, team_id),
+    )
+    return MappingProxyType(
+        {
+            model: tokens
+            if tokens is not None
+            else _bound_or_largest_input_window(_largest_count(bounds, names[model], 0))
+            for model, tokens in input_token_counts.items()
+        }
+    )
+
+
+async def _uncounted_past_pdf_work_limit(
+    request_body: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+    input_token_counts: Mapping[str, int | None],
+) -> bool:
+    """Whether a model the request could not be counted for stopped at an inline PDF past its work limit, the one
+    uncounted request a proxy without fail-closed enforcement holds at the window `_bound_uncounted_input_tokens`
+    gives it."""
+    uncounted: Final = tuple(model for model, tokens in input_token_counts.items() if tokens is None)
+    if not uncounted:
+        return False
+    return await reads_a_pdf_past_its_work_limit(
+        request_body=request_body,
+        models=tuple(
+            dict.fromkeys(chain.from_iterable(models_counted_for(model, llm_router, team_id) for model in uncounted))
+        ),
+        served_models=_served_models(request_body, uncounted, llm_router, team_id),
+    )
+
+
+def _bound_or_largest_input_window(bound: int | None) -> int | None:
+    if bound is not None:
+        return bound
+    model_cost: Final = as_str_mapping(_get_value(litellm, "model_cost")) or {}
+    return max(
+        filter(None, (_non_negative_int(_get_value(row, "max_input_tokens")) for row in model_cost.values())),
+        default=None,
+    )
+
+
+def _held_count(counted: int | None, unread: int | None, bound: int | None) -> int | None:
+    return None if counted is None else max(counted + (unread or 0), bound or 0)
+
+
+def _served_models(
+    request_body: Mapping[str, object], models: Sequence[str], llm_router: Router | None, team_id: str | None
+) -> tuple[str, ...]:
+    if "contents" not in request_body and "input" not in request_body:
+        return ()
+    return tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
 
 
 def _largest_count(counts: Mapping[str, int], names: Sequence[str], chat_pdf_files: int) -> int | None:
