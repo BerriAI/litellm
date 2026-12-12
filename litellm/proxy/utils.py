@@ -7101,6 +7101,7 @@ class ProxyLogging:
                 shared=in_flight_logging_obj.span_dedupe_state(),
             ),
             "litellm_logging_obj": in_flight_logging_obj.isolated_copy(),
+            "end_time": datetime.now(timezone.utc),
         }
 
     def _defer_until_stream_success_logged(

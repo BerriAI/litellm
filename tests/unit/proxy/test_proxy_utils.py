@@ -41,7 +41,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
 )
 from litellm.router import Router
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 pytestmark = pytest.mark.xdist_group("proxy_heavy")
 
@@ -6793,6 +6793,93 @@ async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_
     assert python_rows["failure"] != python_rows["success"]
     assert call_id in (python_rows["failure"], python_rows["success"])
     assert started["failure"] == started["success"]
+
+
+class _RustRowStamp(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    utc: datetime
+
+
+class _RustRowTimes(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    end_time: _RustRowStamp
+
+
+class _RustFailureRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    row: _RustRowTimes
+
+
+_RUST_FAILURE_ROWS: Final = TypeAdapter(tuple[_RustFailureRow, ...])
+
+
+class _FailureRowEnds(CustomLogger):
+    failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.python_writer: tuple[datetime, ...] = ()
+        self.rust_writer: tuple[datetime, ...] = ()
+        self.success_logged_at: tuple[datetime, ...] = ()
+
+    async def update_database(self, end_time: datetime, **_: object) -> bool:
+        self.python_writer = (*self.python_writer, end_time.astimezone(timezone.utc))
+        return True
+
+    async def async_log_success_event(
+        self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.success_logged_at = (*self.success_logged_at, datetime.now(timezone.utc))
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        from litellm.proxy.spend_tracking.rust_spend_log_inputs import spend_log_failure_input
+
+        built: Final = spend_log_failure_input(
+            HookArgs(auth=user_api_key_dict, request=request_data, result=original_exception)
+        )
+        rows: Final = _RUST_FAILURE_ROWS.validate_python(() if built is None else built.document["rows"])
+        self.rust_writer = (*self.rust_writer, *(row.row.end_time.utc for row in rows))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize((*_STREAM_ROUTE_FIELDS, "failure"), _STREAMS_A_CALLBACK_FAILS_AFTER)
+async def test_a_stream_a_callback_fails_after_ends_its_failure_row_when_it_failed_not_when_its_success_log_finished(
+    monkeypatch: pytest.MonkeyPatch,
+    request_route: str,
+    call_type: str,
+    model: str,
+    provider: str,
+    served: Callable[[Logging], AsyncIterator[object]],
+    held: _SuccessLogHold,
+    failure: Callable[[], Exception],
+) -> None:
+    rows: Final = _FailureRowEnds()
+    _ = await _payloads_of_a_stream_a_callback_crashed_after(
+        monkeypatch,
+        request_route,
+        call_type,
+        model,
+        provider,
+        served,
+        held,
+        success_logged_first=False,
+        hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
+        loggers=(rows,),
+        failure=failure,
+    )
+    await _eventually(lambda: bool(rows.python_writer) and bool(rows.rust_writer))
+
+    [success_logged_at] = rows.success_logged_at
+    [python_row_end] = rows.python_writer
+    [rust_row_end] = rows.rust_writer
+    assert python_row_end < success_logged_at
+    assert rust_row_end < success_logged_at
 
 
 async def _served_image(call_kwargs: Mapping[str, object], logging_obj: Logging) -> None:

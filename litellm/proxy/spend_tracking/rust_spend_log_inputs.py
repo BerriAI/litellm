@@ -1,7 +1,7 @@
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Final
 
 import litellm
@@ -24,6 +24,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _is_unbilled_in_progress_interaction,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _is_unbilled_interaction_response,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _tracked_app_id,  # pyright: ignore[reportPrivateUsage]  # the cost callback's app attribution
+    failure_spend_end_time,
     failure_spend_rows,
     failure_spend_start_time,
     tracks_failure_spend,
@@ -53,10 +54,6 @@ class SpendLogCall:
     document: Mapping[str, object]
     rows: tuple[Mapping[str, object], ...]
     response: object
-
-
-def _local_now() -> datetime:
-    return datetime.now(timezone.utc).astimezone().replace(tzinfo=None)
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -228,7 +225,7 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
     track: Final = tracks_failure_spend(request, exception, auth, completed_cost)
     rows: Final = failure_spend_rows(request, exception, auth, args.traceback_str) if track else ()
     start_time: Final = failure_spend_start_time(request)
-    end_time: Final = datetime.now(timezone.utc) if completed_cost else _local_now()
+    end_time: Final = failure_spend_end_time(request, completed_cost)
     committed: Final = list(_committed_spend_scope(auth).tracked())
     document: Final = {
         "kind": "failure",
