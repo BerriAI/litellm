@@ -133,6 +133,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         ctx: Optional["RoutingContext"] = None,
         enable_global_affinity: bool = True,
         model_group_affinity_config: dict[str, list[str]] | None = None,
+        is_priority_group: Callable[[str], bool] | None = None,
         clock: Callable[[], float] = monotonic,
     ) -> None:
         super().__init__()
@@ -140,6 +141,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         self._clock = clock
         self.enable_global_affinity = enable_global_affinity
         self.model_group_affinity_config: dict[str, list[str]] = model_group_affinity_config or {}
+        self.is_priority_group = is_priority_group
 
     # ------------------------------------------------------------------
     # Helpers
@@ -488,6 +490,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         *,
         unmarked_origin: str | None,
         clock: Callable[[], float] = monotonic,
+        require_all_targets: bool = False,
     ) -> None:
         """
         Drop the encrypted reasoning that none of ``target_deployments`` minted or shares an
@@ -495,6 +498,11 @@ class EncryptedContentAffinityCheck(CustomLogger):
         carries no litellm origin marker is attributed to ``unmarked_origin``: the affinity pin
         names the deployment its marker decoded to, a fallback hop names the deployment that just
         failed, and ``None`` drops it, since no deployment is known to have minted it.
+
+        With ``require_all_targets``, keep an item only when *every* target can decrypt it.
+        The no-peer fallback returns the whole dispatch list and the router later picks one
+        deployment from it, so an item one target can decrypt may still be sent to a target
+        that cannot, which the upstream refuses with ``invalid_encrypted_content``.
         """
         target_ids: Final = frozenset(
             str(model_info["id"])
@@ -536,11 +544,44 @@ class EncryptedContentAffinityCheck(CustomLogger):
                 origin_boundary.is_shared_with(target_boundary) for target_boundary in target_boundaries()
             )
 
+        @cache
+        def target_can_decrypt_for_all(marked_origin: str | None) -> bool:
+            if not target_deployments:
+                return False
+            origin_model_id: Final = marked_origin if marked_origin is not None else unmarked_origin
+            if origin_model_id is None:
+                return False
+            origin: Final = ctx.registry().deployment(origin_model_id) if ctx is not None else None
+            origin_boundary: Final = (
+                EncryptedContentAffinityCheck._deployment_encryption_boundary(
+                    origin.litellm_params.model_dump(exclude_none=True), origin.model_info, clock
+                )
+                if origin is not None
+                else None
+            )
+            for target in target_deployments:
+                target_model_info: Final = target.get("model_info")
+                target_id: Final = target_model_info.get("id") if isinstance(target_model_info, Mapping) else None
+                if target_id is not None and str(origin_model_id) == str(target_id):
+                    continue
+                target_boundary: Final = EncryptedContentAffinityCheck._deployment_encryption_boundary(
+                    target.get("litellm_params"), target.get("model_info"), clock
+                )
+                if (
+                    origin_boundary is None
+                    or target_boundary is None
+                    or not origin_boundary.is_shared_with(target_boundary)
+                ):
+                    return False
+            return True
+
+        can_decrypt: Final = target_can_decrypt_for_all if require_all_targets else target_can_decrypt
+
         def should_strip_input_item(item: Mapping[str, object]) -> bool:
-            return not target_can_decrypt(EncryptedContentAffinityCheck._model_id_of_input_item(item))
+            return not can_decrypt(EncryptedContentAffinityCheck._model_id_of_input_item(item))
 
         def should_strip_anthropic_block(block: Mapping[str, object]) -> bool:
-            return not target_can_decrypt(EncryptedContentAffinityCheck._model_id_of_anthropic_block(block))
+            return not can_decrypt(EncryptedContentAffinityCheck._model_id_of_anthropic_block(block))
 
         ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(
             request_input, should_strip=should_strip_input_item
@@ -601,7 +642,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
         target_order: Final = typed_request_kwargs.get("_target_order")
         candidates: Final = (
             get_order_filtered_deployments(typed_healthy_deployments, target_order=target_order)
-            if isinstance(target_order, int)
+            if isinstance(target_order, int) or (self.is_priority_group is not None and self.is_priority_group(model))
             else typed_healthy_deployments
         )
 
@@ -697,17 +738,29 @@ class EncryptedContentAffinityCheck(CustomLogger):
             )
             return boundary_matches
 
-        # The origin cannot serve this turn and no peer shares its encryption boundary, so its
-        # encrypted reasoning can never decrypt here. Strip it, keep the readable history, and dispatch
-        # to the healthy pool instead of failing the request. This also denies an authenticated caller a
-        # deployment-id existence oracle: a same-group id, a cross-group id, a removed id and a forged
-        # marker all strip and dispatch rather than returning distinguishable responses.
+        # The origin cannot serve this turn and no peer shares its encryption boundary. Strip
+        # the reasoning the dispatch targets cannot decrypt, keep the readable history, and
+        # dispatch to the healthy pool instead of failing the request. This also denies an
+        # authenticated caller a deployment-id existence oracle: a same-group id, a cross-group
+        # id, a removed id and a forged marker all strip and dispatch rather than returning
+        # distinguishable responses. Keep an item only when every routable dispatch target can
+        # decrypt it, since the router picks one deployment from the returned list afterwards
+        # and an item one target can decrypt could otherwise land on a target that cannot.
         verbose_router_logger.warning(
             "EncryptedContentAffinityCheck: model_id=%s cannot serve group %s and no deployment on the same "
             "encryption boundary is configured; forwarding without its encrypted reasoning",
             model_id[:64],
             model,
         )
-        ResponsesAPIRequestUtils.strip_encrypted_reasoning_from_input(request_input)
-        strip_encrypted_reasoning_from_messages(anthropic_messages)
-        return untried_candidates if excluded_ids or retry_skipped_ids else candidates
+        dispatch: Final = untried_candidates if excluded_ids or retry_skipped_ids else candidates
+        routable_dispatch: Final = await self._tag_routable(model, dispatch, typed_request_kwargs)
+        self.strip_reasoning_the_targets_cannot_decrypt(
+            self.ctx,
+            request_input,
+            anthropic_messages,
+            routable_dispatch,
+            unmarked_origin=model_id,
+            clock=self._clock,
+            require_all_targets=True,
+        )
+        return dispatch
