@@ -972,6 +972,7 @@ from litellm.proxy.middleware.litellm_response_headers_middleware import (
     HEADER_KEEP_LISTS,
     IncludeHeaders,
     LiteLLMResponseHeadersMiddleware,
+    include_headers_setting,
     kept_headers,
     response_header_filters,
 )
@@ -5825,11 +5826,20 @@ def _db_managed_general_settings_keys() -> frozenset[str]:
     return frozenset((*ConfigGeneralSettings.model_fields, *_CLEANUP_SCHEDULE_KEYS, "allowed_ips", "email_settings"))
 
 
-def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
+_YAML_ONLY_SETTINGS: Final = MappingProxyType(
+    {
+        "general_settings": frozenset((REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns")),
+        "litellm_settings": frozenset(HEADER_KEEP_LISTS),
+    }
+)
+
+
+def _reject_yaml_only_settings_update(section_name: str, fields: Iterable[str]) -> None:
+    yaml_only: Final = _YAML_ONLY_SETTINGS.get(section_name, frozenset())
     for name in fields:
-        if name in (REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns"):
+        if name in yaml_only:
             raise HTTPException(
-                status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
+                status_code=400, detail={"error": f"{section_name}.{name} can only be set in the YAML config file."}
             )
 
 
@@ -6273,8 +6283,7 @@ class ProxyConfig:
 
     def reject_config_owned_writes(self, *, section_name: str, changed_keys: Mapping[str, JsonValue]) -> None:
         """Refuse a write to a setting the config file owns, rather than storing a value that never applies."""
-        if section_name == "general_settings":
-            _reject_yaml_only_general_settings_update(changed_keys)
+        _reject_yaml_only_settings_update(section_name, changed_keys)
         store: Final = self._settings_stores.get(cast(Section, section_name))
         if store is None:
             return
@@ -7280,14 +7289,8 @@ class ProxyConfig:
 
                     parse_budget_reset_time(value)
                     setattr(litellm, key, value)
-                elif isinstance(key, str) and key in HEADER_KEEP_LISTS and isinstance(value, list):
-                    setattr(litellm, key, HEADER_KEEP_LISTS[key].validate_python(value))
-                elif isinstance(key, str) and key in HEADER_KEEP_LISTS and not isinstance(value, bool | None):
-                    verbose_proxy_logger.warning(
-                        "litellm_settings.%s is not true, false, or a list of header names, so every header is kept",
-                        key,
-                    )
-                    setattr(litellm, key, True)
+                elif isinstance(key, str) and key in HEADER_KEEP_LISTS:
+                    setattr(litellm, key, include_headers_setting(key, _UNTYPED_VALUE.validate_python(value)))
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
                 elif key == "suppress_startup_output":
@@ -21854,7 +21857,7 @@ async def update_config(
             await request.json()
         )
         raw_general_settings: Final = as_str_mapping(request_body.get("general_settings"))
-        _reject_yaml_only_general_settings_update(raw_general_settings or ())
+        _reject_yaml_only_settings_update("general_settings", raw_general_settings or ())
         raw_router_settings: Final = request_body.get("router_settings")
         if isinstance(raw_router_settings, dict):
             supported_router_settings: Final = RUNTIME_UPDATABLE_ROUTER_SETTINGS | (
@@ -22177,7 +22180,7 @@ async def update_config_general_settings(
             detail={"error": CommonProxyErrors.not_allowed_access.value},
         )
 
-    _reject_yaml_only_general_settings_update((data.field_name,))
+    _reject_yaml_only_settings_update("general_settings", (data.field_name,))
     requested_value: Final = _requested_field_value(data)
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _persist_general_settings_ui_litellm_field(data.field_name, requested_value, user_api_key_dict)

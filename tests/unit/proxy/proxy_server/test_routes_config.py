@@ -268,6 +268,10 @@ def test_config_update_accepts_a_config_owned_success_callback_the_file_spells_i
     ({"router_settings": {"assistants_config": {"enabled": True}}}, "assistants_config"),
     *[({"general_settings": {"required_customer_headers": value}}, "required_customer_headers")
       for value in ([], ["X-Tenant-ID"])],
+    ({"litellm_settings": {"include_llm_provider_headers": ["llm_provider-retry-after"]}},
+     "litellm_settings.include_llm_provider_headers can only be set in the YAML config file"),
+    ({"litellm_settings": {"include_litellm_headers": False}},
+     "litellm_settings.include_litellm_headers can only be set in the YAML config file"),
 ])
 def test_config_update_rejects_assistants_config(client, auth_as, mock_prisma, monkeypatch, payload, field):
     from litellm.proxy import proxy_server as ps

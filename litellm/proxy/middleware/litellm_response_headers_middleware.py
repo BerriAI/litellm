@@ -10,7 +10,10 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from typing_extensions import TypeAliasType
 
-IncludeHeaders = TypeAliasType("IncludeHeaders", bool | tuple[str, ...])
+from litellm._logging import verbose_proxy_logger
+from litellm.secret_managers.main import str_to_bool
+
+IncludeHeaders = TypeAliasType("IncludeHeaders", bool | Sequence[str])
 
 _LITELLM_PREFIX: Final = "x-litellm-"
 _LLM_PROVIDER_PREFIX: Final = "llm_provider-"
@@ -33,6 +36,23 @@ HEADER_KEEP_LISTS: Final = MappingProxyType(
 )
 
 
+def include_headers_setting(setting: str, value: object) -> IncludeHeaders:
+    match value:
+        case None:
+            return True
+        case bool():
+            return value
+        case str() if (flag := str_to_bool(value)) is not None:
+            return flag
+        case list() | tuple():
+            return HEADER_KEEP_LISTS[setting].validate_python(value)
+        case _:
+            verbose_proxy_logger.warning(
+                "litellm_settings.%s is not true, false, or a list of header names, so every header is kept", setting
+            )
+            return True
+
+
 @dataclass(frozen=True, slots=True)
 class _PrefixFilter:
     prefix: bytes
@@ -46,8 +66,8 @@ def _prefix_filter(prefix: str, include: IncludeHeaders, always_kept: tuple[str,
     match include:
         case False:
             return _PrefixFilter(prefix.encode(), frozenset())
-        case tuple():
-            return _PrefixFilter(prefix.encode(), frozenset(name.lower().encode() for name in include + always_kept))
+        case tuple() | list():
+            return _PrefixFilter(prefix.encode(), frozenset(name.lower().encode() for name in (*include, *always_kept)))
         case _:
             return None
 

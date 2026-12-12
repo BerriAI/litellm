@@ -4120,6 +4120,8 @@ async def test_ProxyConfig_load_config_reads_a_flag_string_or_null_litellm_setti
         ("include_litellm_headers", "[x-litellm-call-id]", ("x-litellm-call-id",)),
         ("include_litellm_headers", "[]", ()),
         ("include_llm_provider_headers", "false", False),
+        ("include_llm_provider_headers", '"false"', False),
+        ("include_litellm_headers", "' False '", False),
     ],
 )
 async def test_ProxyConfig_load_config_reads_a_response_header_keep_list(

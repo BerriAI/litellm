@@ -105,13 +105,14 @@ _SENT_HEADERS: Final = MappingProxyType(
         ),
         ((), (), {"llm_provider-retry-after", "llm_provider-retry-after-ms"}),
         ((), False, set()),
+        (["x-litellm-call-id"], [], {"x-litellm-call-id", "llm_provider-retry-after", "llm_provider-retry-after-ms"}),
     ],
 )
 @pytest.mark.parametrize("status_code", [200, 429])
 @pytest.mark.parametrize("streaming", [True, False])
 def test_a_keep_list_keeps_only_the_named_headers_of_its_prefix(
-    include_litellm: bool | tuple[str, ...],
-    include_provider: bool | tuple[str, ...],
+    include_litellm: bool | tuple[str, ...] | list[str],
+    include_provider: bool | tuple[str, ...] | list[str],
     kept: set[str],
     status_code: int,
     streaming: bool,
