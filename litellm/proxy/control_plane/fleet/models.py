@@ -1,40 +1,23 @@
-import asyncio
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, Literal
 from uuid import uuid4
 
-from litellm.constants import CONTROL_PLANE_FLEET_CONCURRENCY
+from sqlalchemy.ext.asyncio import AsyncConnection
+
 from litellm.proxy.control_plane.audit.log import AuditLog
-from litellm.proxy.control_plane.auth.rbac import Principal, Scope
-from litellm.proxy.control_plane.common.exceptions import (
-    ControlPlaneException,
-    error_body,
-    not_found,
-    service_unavailable,
-)
+from litellm.proxy.control_plane.auth.rbac import Principal
+from litellm.proxy.control_plane.common.exceptions import error_body
 from litellm.proxy.control_plane.common.fanout import Failure, Fanout
-from litellm.proxy.control_plane.dataplanes.client import DataplaneClient
-from litellm.proxy.control_plane.dataplanes.registry import Dataplane
-from litellm.proxy.control_plane.fleet.access import (
-    STORE_ERRORS,
-    RegionalUnreachable,
-    authorize_targets,
-    can_access_targets,
-    committed_snapshot,
-    require_scope,
-    resolve_target,
-    runtime_storage,
-)
+from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
+from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
+from litellm.proxy.control_plane.fleet.access import pinned_destination, resolve_target
+from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
+from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, managed_ids, progress
 from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, lookup_model
-from litellm.proxy.control_plane.fleet.reconcile import reconcile_targets
-from litellm.proxy.control_plane.fleet.team_dataplanes import BudgetUnreachable
 from litellm.proxy.control_plane.store import fleet_models
-from litellm.proxy.control_plane.store.fleet_models import FleetModelStore, MappedModel, ModelTarget, TargetKey
-from litellm.proxy.control_plane.store.models import Change
-from litellm.proxy.control_plane.store.postgres import PostgresTransaction
+from litellm.proxy.control_plane.store.fleet import FleetTable
+from litellm.proxy.control_plane.store.fleet_models import MappedModel, ModelTarget
 from litellm.proxy.control_plane.store.runtime import RuntimeConfig
-from litellm.proxy.control_plane.store.state import Snapshot
-from litellm.proxy.control_plane.store.stream import ConfigStream
 from litellm.types.proxy.control_plane.fleet_models import (
     FleetModelAdoption,
     FleetModelConfig,
@@ -50,41 +33,80 @@ from litellm.types.proxy.control_plane.fleet_models import (
 )
 
 
-def _reject(conflicts: tuple[ModelAdoptionConflict, ...]) -> None:
-    if conflicts:
+@dataclass(frozen=True, slots=True)
+class ModelKind:
+    label: str = "model"
+    op: Literal["fleet_model"] = "fleet_model"
+    table: FleetTable[MappedModel] = field(default_factory=lambda: fleet_models.TABLE)
+    already_managed: str = "Deployment is already managed."
+    status_retry: RetryPolicy | None = None
+
+    def new_id(self) -> str:
+        return str(uuid4())
+
+    def problem(self, conflicts: tuple[Conflict, ...]) -> ModelAdoptionProblem:
         problem: Final = error_body("fleet-model-conflict", "Conflict", 409, "Fleet model target selection failed.")
-        raise ControlPlaneException(
-            ModelAdoptionProblem(
-                type=problem.type,
-                title=problem.title,
-                status=problem.status,
-                detail=problem.detail,
-                conflicts=conflicts,
-            )
+        return ModelAdoptionProblem(
+            type=problem.type,
+            title=problem.title,
+            status=problem.status,
+            detail=problem.detail,
+            conflicts=tuple(
+                ModelAdoptionConflict(dataplane_id=item.dataplane_id, reason=item.reason) for item in conflicts
+            ),
+        )
+
+    async def select(self, client: DataplaneClient, dataplane: Dataplane, name: str) -> ModelTarget | Failure:
+        return await lookup_model(client, dataplane, name)
+
+    async def insert(
+        self,
+        connection: AsyncConnection,
+        fleet_id: str,
+        name: str,
+        revision: str,
+        actor: str,
+        targets: tuple[ModelTarget, ...],
+    ) -> None:
+        await fleet_models.save(connection, fleet_id, name, None, revision, actor, targets)
+
+    def pin(self, registry: DataplaneRegistry, target: MappedModel) -> Dataplane | Failure:
+        return pinned_destination(registry, target)
+
+    async def destination(
+        self, client: DataplaneClient, registry: DataplaneRegistry, target: MappedModel
+    ) -> Dataplane | Failure:
+        return pinned_destination(registry, target)
+
+    async def read(
+        self, client: DataplaneClient, dataplane: Dataplane, target: MappedModel
+    ) -> ModelComparison | Failure:
+        return await compare(
+            client, dataplane, target.model_id, target.desired, ownership_marker=target.ownership_marker
+        )
+
+    def compare(self, target: MappedModel, observed: ModelComparison) -> ModelComparison | Failure | None:
+        if observed.exists and target.ownership_marker is not None and not observed.ownership_matches:
+            return Failure("The generated deployment ID is already in use by another deployment.")
+        return observed if _drifted(observed) else None
+
+    async def apply(
+        self, client: DataplaneClient, dataplane: Dataplane, target: MappedModel, change: ModelComparison
+    ) -> Failure | None:
+        assert target.desired is not None
+        return await apply_model(client, dataplane, target, target.desired, change)
+
+    def audit(self, target: MappedModel, change: ModelComparison | None, outcome: Failure | None) -> AuditEntry | None:
+        if change is None:
+            return None
+        return AuditEntry(
+            "PATCH" if change.exists else "POST",
+            "/model/{model_id}/update" if change.exists else "/model/new",
+            f"Fleet model revision {target.revision}.",
         )
 
 
-async def _unclaimed_conflict(
-    transaction: PostgresTransaction, model_id: str, target: ModelTarget
-) -> ModelAdoptionConflict | None:
-    owner: Final = await fleet_models.owner(transaction.connection, target)
-    if owner is not None and owner != model_id:
-        return ModelAdoptionConflict(dataplane_id=target.dataplane_id, reason="Deployment is already managed.")
-    return None
-
-
-async def _linked_model(
-    transaction: PostgresTransaction, model_id: str, principal: Principal
-) -> tuple[MappedModel, ...]:
-    linked: Final = await fleet_models.mappings(transaction.connection, model_id, include_inactive=True)
-    if not linked or not can_access_targets(
-        principal, tuple(target.dataplane_id for target in linked if target.managed)
-    ):
-        raise ControlPlaneException(not_found("Fleet model not found."))
-    return linked
-
-
-def _model_summary(linked: tuple[MappedModel, ...]) -> FleetModelSummary:
+def _summary(linked: tuple[MappedModel, ...]) -> FleetModelSummary:
     model: Final = linked[0]
     return FleetModelSummary(
         fleet_model_id=model.fleet_model_id,
@@ -92,191 +114,110 @@ def _model_summary(linked: tuple[MappedModel, ...]) -> FleetModelSummary:
         revision=model.revision,
         tpm=model.desired.tpm if model.desired is not None else None,
         rpm=model.desired.rpm if model.desired is not None else None,
-        dataplanes=tuple(target.dataplane_id for target in linked),
+        dataplanes=managed_ids(linked),
+    )
+
+
+def _managed(fleet_model_id: str, name: str, revision: str, desired: FleetModelConfig | None) -> ManagedFleetModel:
+    return ManagedFleetModel(
+        fleet_model_id=fleet_model_id,
+        model_name=name,
+        revision=revision,
+        tpm=desired.tpm if desired is not None else None,
+        rpm=desired.rpm if desired is not None else None,
+    )
+
+
+def _drifted(observed: ModelComparison) -> bool:
+    return not observed.exists or observed.name_differs or bool(observed.differing_params)
+
+
+def _observed(observation: Observation[ModelComparison]) -> ModelComparison | Failure | None:
+    return observation.value if isinstance(observation, Observed) else observation
+
+
+def _status(target: MappedModel, observed: ModelComparison | Failure | None = None) -> ModelDataplaneStatus:
+    desired, error, state = progress(
+        target,
+        failure=observed if isinstance(observed, Failure) else None,
+        drifted=_drifted(observed) if isinstance(observed, ModelComparison) else None,
+    )
+    return ModelDataplaneStatus(
+        dataplane_id=target.dataplane_id,
+        model_id=target.model_id,
+        desired_revision=desired,
+        applied_revision=target.applied_revision,
+        attempted_revision=target.attempted_revision,
+        last_error=error,
+        state=state,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class FleetModels:
-    runtime: RuntimeConfig
-    client: DataplaneClient
-    fanout: Fanout
-    audit: AuditLog
-    _status_gate: asyncio.Semaphore = field(
-        default_factory=lambda: asyncio.Semaphore(CONTROL_PLANE_FLEET_CONCURRENCY),
-        init=False,
-        repr=False,
-        compare=False,
-    )
+    service: FleetService[ModelTarget, MappedModel, ModelComparison, ModelComparison]
+
+    @classmethod
+    def build(cls, runtime: RuntimeConfig, client: DataplaneClient, fanout: Fanout, audit: AuditLog) -> "FleetModels":
+        return cls(FleetService(ModelKind(), runtime, client, fanout, audit))
 
     async def put(self, model_id: str, data: FleetModelPut, principal: Principal) -> ManagedFleetModel:
-        store, stream = runtime_storage(self.runtime)
         desired: Final = FleetModelConfig.model_validate(data.model_dump(exclude={"dataplanes"}, exclude_unset=True))
-        try:
-            async with store.transaction(fleet_model_id=model_id) as transaction:
-                snapshot: Final = await committed_snapshot(self.runtime, transaction)
-                authorize_targets(snapshot, principal, data.dataplanes)
-                existing: Final = await fleet_models.mappings(transaction.connection, model_id, include_inactive=True)
-                if not can_access_targets(
-                    principal, tuple(target.dataplane_id for target in existing if target.managed)
-                ):
-                    raise ControlPlaneException(not_found("Fleet model not found."))
-                linked: Final = {target.dataplane_id: target for target in existing}
-                destinations: Final = tuple(
-                    (
+        async with self.service.revise(model_id, data.dataplanes, principal, creates=True) as revising:
+            linked: Final = {target.dataplane_id: target for target in revising.linked}
+            destinations: Final = tuple(
+                (
+                    target_id,
+                    resolve_target(
+                        revising.snapshot.registry,
                         target_id,
-                        resolve_target(
-                            snapshot.registry,
-                            target_id,
-                            linked[target_id].dataplane_url if target_id in linked else None,
-                        ),
-                    )
-                    for target_id in data.dataplanes
+                        linked[target_id].dataplane_url if target_id in linked else None,
+                    ),
                 )
-                _reject(
-                    tuple(
-                        ModelAdoptionConflict(dataplane_id=target_id, reason=target.reason)
-                        for target_id, target in destinations
-                        if isinstance(target, Failure)
-                    )
+                for target_id in data.dataplanes
+            )
+            self.service.reject(
+                Conflict(target_id, target.reason) for target_id, target in destinations if isinstance(target, Failure)
+            )
+            selected: Final = tuple(
+                linked.get(target.id)
+                or ModelTarget(
+                    dataplane_id=target.id,
+                    dataplane_url=target.url,
+                    model_id=f"fleet-{model_id}",
+                    ownership_marker=uuid4().hex,
                 )
-                selected: Final = tuple(
-                    linked.get(target.id)
-                    or ModelTarget(
-                        dataplane_id=target.id,
-                        dataplane_url=target.url,
-                        model_id=f"fleet-{model_id}",
-                        ownership_marker=uuid4().hex,
-                    )
-                    for _, target in destinations
-                    if isinstance(target, Dataplane)
-                )
-                return await self._save(transaction, stream, model_id, desired.model_name, desired, selected, principal)
-        except STORE_ERRORS as error:
-            raise ControlPlaneException(service_unavailable("Fleet model persistence failed.")) from error
-        finally:
-            self.runtime.fleet_changed.set()
+                for _, target in destinations
+                if isinstance(target, Dataplane)
+            )
+            connection: Final = revising.transaction.connection
+            owners: Final = tuple([await fleet_models.TABLE.owner(connection, target) for target in selected])
+            self.service.reject(
+                Conflict(target.dataplane_id, "Deployment is already managed.")
+                for target, owner in zip(selected, owners, strict=True)
+                if owner is not None and owner != model_id
+            )
+            revision: Final = await self.service.commit(model_id, principal)
+            await fleet_models.save(
+                connection, model_id, desired.model_name, desired, revision, principal.subject, selected
+            )
+        return _managed(model_id, desired.model_name, revision, desired)
 
     async def adopt(self, data: FleetModelAdoption, principal: Principal) -> ManagedFleetModel:
-        store, stream = runtime_storage(self.runtime)
-        try:
-            async with store.transaction() as transaction:
-                snapshot: Final = await committed_snapshot(self.runtime, transaction)
-                authorize_targets(snapshot, principal, data.dataplanes)
-                if data.fleet_model_id is not None:
-                    await _linked_model(transaction, data.fleet_model_id, principal)
-            destinations: Final = tuple(
-                (target_id, resolve_target(snapshot.registry, target_id)) for target_id in data.dataplanes
-            )
-            gathered: Final = await self.fanout.gather(
-                tuple(target for _, target in destinations if isinstance(target, Dataplane)),
-                lambda target: lookup_model(self.client, target, data.model_name),
-            )
-            _reject(
-                (
-                    *(
-                        ModelAdoptionConflict(dataplane_id=target_id, reason=target.reason)
-                        for target_id, target in destinations
-                        if isinstance(target, Failure)
-                    ),
-                    *(
-                        ModelAdoptionConflict(dataplane_id=miss.dataplane.id, reason=miss.reason)
-                        for miss in gathered.missed
-                    ),
-                )
-            )
-            selected: Final = tuple(reached.value for reached in gathered.reached)
-            async with store.transaction(fleet_model_id=data.fleet_model_id) as transaction:
-                current: Final = await committed_snapshot(self.runtime, transaction)
-                authorize_targets(current, principal, data.dataplanes)
-                _reject(
-                    tuple(
-                        ModelAdoptionConflict(dataplane_id=target.dataplane_id, reason=result.reason)
-                        for target in selected
-                        if isinstance(
-                            result := resolve_target(current.registry, target.dataplane_id, target.dataplane_url),
-                            Failure,
-                        )
-                    )
-                )
-                if data.fleet_model_id is not None:
-                    return await self._refresh_adoption(transaction, stream, data, selected, principal)
-                return await self._save(transaction, stream, str(uuid4()), data.model_name, None, selected, principal)
-        except STORE_ERRORS as error:
-            raise ControlPlaneException(service_unavailable("Fleet model adoption failed.")) from error
-
-    async def _refresh_adoption(
-        self,
-        transaction: PostgresTransaction,
-        stream: ConfigStream,
-        data: FleetModelAdoption,
-        selected: tuple[ModelTarget, ...],
-        principal: Principal,
-    ) -> ManagedFleetModel:
-        assert data.fleet_model_id is not None
-        linked: Final = await _linked_model(transaction, data.fleet_model_id, principal)
-        model: Final = _model_summary(linked)
-        by_dataplane: Final = {target.dataplane_id: target for target in linked}
-        _reject(
-            tuple(
-                ModelAdoptionConflict(dataplane_id=target.dataplane_id, reason="Existing model link does not match.")
-                for target in selected
-                if data.model_name != model.model_name
-                or target.dataplane_id not in by_dataplane
-                or target.model_id != by_dataplane[target.dataplane_id].model_id
-            )
-        )
-        refreshed: Final = tuple(
-            target for target in selected if target.dataplane_url != by_dataplane[target.dataplane_id].dataplane_url
-        )
-        if refreshed:
-            await stream.append(Change(op="fleet_model", name=data.fleet_model_id, actor=principal.subject))
-            for target in refreshed:
-                await fleet_models.refresh_url(transaction.connection, data.fleet_model_id, target)
-        return ManagedFleetModel(
-            fleet_model_id=model.fleet_model_id,
-            model_name=model.model_name,
-            revision=model.revision,
-            tpm=model.tpm,
-            rpm=model.rpm,
-        )
-
-    async def _save(
-        self,
-        transaction: PostgresTransaction,
-        stream: ConfigStream,
-        model_id: str,
-        name: str,
-        desired: FleetModelConfig | None,
-        selected: tuple[ModelTarget, ...],
-        principal: Principal,
-    ) -> ManagedFleetModel:
-        ownership: Final = tuple([await _unclaimed_conflict(transaction, model_id, target) for target in selected])
-        _reject(tuple(conflict for conflict in ownership if conflict is not None))
-        revision: Final = await stream.append(Change(op="fleet_model", name=model_id, actor=principal.subject))
-        await fleet_models.save(transaction.connection, model_id, name, desired, revision, principal.subject, selected)
-        return ManagedFleetModel(
-            fleet_model_id=model_id,
-            model_name=name,
-            revision=revision,
-            tpm=desired.tpm if desired is not None else None,
-            rpm=desired.rpm if desired is not None else None,
+        adopted: Final = await self.service.adopt(data.model_name, data.dataplanes, data.fleet_model_id, principal)
+        return _managed(
+            adopted.fleet_id,
+            adopted.name,
+            adopted.revision,
+            adopted.current.desired if adopted.current is not None else None,
         )
 
     async def list_managed(self, principal: Principal) -> tuple[FleetModelSummary, ...]:
-        store, _ = runtime_storage(self.runtime)
-        try:
-            async with store.transaction() as transaction:
-                snapshot: Final = await committed_snapshot(self.runtime, transaction)
-                require_scope(snapshot, principal, Scope.FLEET_READ)
-                summaries: Final = tuple(map(_model_summary, await fleet_models.resources(transaction.connection)))
-                return tuple(item for item in summaries if can_access_targets(principal, item.dataplanes))
-        except STORE_ERRORS as error:
-            raise ControlPlaneException(service_unavailable("Fleet models unavailable.")) from error
+        return tuple(map(_summary, await self.service.list_managed(principal)))
 
     async def detail(self, model_id: str, principal: Principal) -> FleetModelDetail:
-        _, linked = await self._read(model_id, principal)
-        summary: Final = _model_summary(linked)
+        _, linked = await self.service.read(model_id, principal)
+        summary: Final = _summary(linked)
         return FleetModelDetail(
             fleet_model_id=summary.fleet_model_id,
             model_name=summary.model_name,
@@ -287,21 +228,8 @@ class FleetModels:
             desired=linked[0].desired,
         )
 
-    async def _read(self, model_id: str, principal: Principal) -> tuple[Snapshot, tuple[MappedModel, ...]]:
-        store, _ = runtime_storage(self.runtime)
-        try:
-            async with store.transaction() as transaction:
-                snapshot: Final = await committed_snapshot(self.runtime, transaction)
-                require_scope(snapshot, principal, Scope.FLEET_READ)
-                linked: Final = await fleet_models.mappings(transaction.connection, model_id)
-                if not linked or not can_access_targets(principal, tuple(target.dataplane_id for target in linked)):
-                    raise ControlPlaneException(not_found("Fleet model not found."))
-        except STORE_ERRORS as error:
-            raise ControlPlaneException(service_unavailable("Fleet model unavailable.")) from error
-        return snapshot, linked
-
     async def status(self, model_id: str, principal: Principal) -> FleetModelStatus:
-        snapshot, linked = await self._read(model_id, principal)
+        linked, observations = await self.service.status(model_id, principal)
         model: Final = linked[0]
         return FleetModelStatus(
             fleet_model_id=model.fleet_model_id,
@@ -309,137 +237,5 @@ class FleetModels:
             revision=model.revision,
             tpm=model.desired.tpm if model.desired is not None else None,
             rpm=model.desired.rpm if model.desired is not None else None,
-            dataplanes=tuple(await asyncio.gather(*(self._observe(target, snapshot) for target in linked))),
+            dataplanes=tuple(_status(target, _observed(observation)) for target, observation in observations),
         )
-
-    async def _observe(self, target: MappedModel, snapshot: Snapshot) -> ModelDataplaneStatus:
-        desired: Final = target.desired
-        if desired is None or target.applied_revision != target.revision:
-            return _status(target)
-        dataplane: Final = resolve_target(snapshot.registry, target.dataplane_id, target.dataplane_url)
-        async with self._status_gate:
-            observation: Final = (
-                dataplane if isinstance(dataplane, Failure) else await self._compare(dataplane, target, desired)
-            )
-        return _status(target, observation)
-
-    async def sweep(self, gate: asyncio.Semaphore) -> None:
-        store, _ = runtime_storage(self.runtime)
-        models: Final = FleetModelStore(store.engine)
-        await reconcile_targets(gate, await models.keys(), lambda key: self.reconcile(models, key))
-
-    async def reconcile(self, store: FleetModelStore, key: TargetKey) -> None:
-        async with store.claim(key) as claim:
-            if claim is None:
-                return
-            transaction, target, version = claim
-            desired: Final = target.desired
-            if desired is None:
-                return
-            snapshot: Final = await committed_snapshot(self.runtime, transaction)
-            dataplane: Final = resolve_target(snapshot.registry, target.dataplane_id, target.dataplane_url)
-        observed: Final = (
-            dataplane if isinstance(dataplane, Failure) else await self._compare(dataplane, target, desired)
-        )
-        async with store.claim(key) as confirmed:
-            if confirmed is None:
-                return
-            locked, current, current_version = confirmed
-            if current.revision != target.revision or current_version != version:
-                return
-            fresh: Final = await committed_snapshot(self.runtime, locked)
-            if resolve_target(fresh.registry, current.dataplane_id, current.dataplane_url) != dataplane:
-                return
-            outcome: Final = (
-                dataplane
-                if isinstance(dataplane, Failure)
-                else await self._apply(dataplane, current, desired, observed)
-            )
-            if outcome is None and current.applied_revision == current.revision and current.last_error is None:
-                return
-            await fleet_models.record_attempt(
-                locked.connection,
-                current,
-                outcome.reason if outcome is not None else None,
-                unreachable=isinstance(outcome, (BudgetUnreachable, RegionalUnreachable)),
-            )
-
-    async def _compare(
-        self, dataplane: Dataplane, target: MappedModel, desired: FleetModelConfig
-    ) -> ModelComparison | Failure:
-        actual: Final = await compare(
-            self.client, dataplane, target.model_id, desired, ownership_marker=target.ownership_marker
-        )
-        if isinstance(actual, Failure) or not actual.exists:
-            return actual
-        if target.ownership_marker is not None and not actual.ownership_matches:
-            return Failure("The generated deployment ID is already in use by another deployment.")
-        return actual
-
-    async def _apply(
-        self, dataplane: Dataplane, target: MappedModel, desired: FleetModelConfig, actual: ModelComparison | Failure
-    ) -> Failure | None:
-        if isinstance(actual, Failure):
-            return actual
-        if actual.exists and not actual.differing_params and not actual.name_differs:
-            return None
-        reservation: Final = self.audit.reserve()
-        if reservation is None:
-            return Failure("Audit sink backpressure.")
-        try:
-            outcome: Final = await apply_model(self.client, dataplane, target, desired, actual)
-            path: Final = "/model/{model_id}/update" if actual.exists else "/model/new"
-            self.audit.record(
-                target.updated_by,
-                None,
-                target.dataplane_id,
-                "PATCH" if actual.exists else "POST",
-                path,
-                "allowed"
-                if outcome is None
-                else "unreachable"
-                if isinstance(outcome, RegionalUnreachable)
-                else "denied",
-                detail=f"Fleet model revision {target.revision}.",
-                credential="service_token",
-                reservation=reservation,
-            )
-            return outcome
-        finally:
-            reservation.release()
-
-
-def _status(target: MappedModel, observed: ModelComparison | Failure | None = None) -> ModelDataplaneStatus:
-    desired: Final = target.revision if target.desired is not None else None
-    error: Final = (
-        observed.reason
-        if isinstance(observed, Failure)
-        else target.last_error
-        if observed is None and target.attempted_revision == desired
-        else None
-    )
-    unreachable: Final = (
-        isinstance(observed, (BudgetUnreachable, RegionalUnreachable)) if observed is not None else target.unreachable
-    )
-    drifted: Final = isinstance(observed, ModelComparison) and (
-        not observed.exists or observed.name_differs or bool(observed.differing_params)
-    )
-    return ModelDataplaneStatus(
-        dataplane_id=target.dataplane_id,
-        model_id=target.model_id,
-        desired_revision=desired,
-        applied_revision=target.applied_revision,
-        attempted_revision=target.attempted_revision,
-        last_error=error,
-        state=(
-            "unreachable"
-            if error is not None and unreachable
-            else "error"
-            if error is not None
-            else "drifted"
-            if drifted
-            else "applied"
-            if desired is not None and target.applied_revision == desired
-            else "pending"
-        ),
-    )

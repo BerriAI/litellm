@@ -15,10 +15,8 @@ from litellm.proxy.control_plane.dataplanes.dependencies import (
     selected_dataplanes,
 )
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
-from litellm.proxy.control_plane.fleet.keys import FleetKeys
-from litellm.proxy.control_plane.fleet.models import FleetModels
+from litellm.proxy.control_plane.fleet.registry import Fleet
 from litellm.proxy.control_plane.fleet.service import fetch_models, fetch_teams, group_models
-from litellm.proxy.control_plane.fleet.teams import FleetTeams
 from litellm.proxy.control_plane.store.dependencies import audited_fleet_write
 from litellm.types.proxy.control_plane.dataplanes import UnreachableDataplane
 from litellm.types.proxy.control_plane.fleet import (
@@ -62,16 +60,11 @@ FleetWrite: TypeAlias = Annotated[Principal, Security(audited_fleet_write, scope
 Selected: TypeAlias = Annotated[tuple[Dataplane, ...], Depends(selected_dataplanes)]
 
 
-def get_fleet_teams() -> FleetTeams:
-    raise RuntimeError("get_fleet_teams is not bound, build the app with create_app")
+def get_fleet() -> Fleet:
+    raise RuntimeError("get_fleet is not bound, build the app with create_app")
 
 
-def get_fleet_models() -> FleetModels:
-    raise RuntimeError("get_fleet_models is not bound, build the app with create_app")
-
-
-def get_fleet_keys() -> FleetKeys:
-    raise RuntimeError("get_fleet_keys is not bound, build the app with create_app")
+Managed: TypeAlias = Annotated[Fleet, Depends(get_fleet)]
 
 
 def _or_503(gathered: Gathered[T]) -> Gathered[T]:
@@ -127,11 +120,9 @@ async def fleet_teams(
     response_model_exclude_unset=True,
     responses={409: {"model": FleetTeamAdoptionProblem}},
 )
-async def adopt_team(
-    data: FleetTeamAdoption, principal: FleetWrite, service: Annotated[FleetTeams, Depends(get_fleet_teams)]
-) -> ManagedFleetTeam:
+async def adopt_team(data: FleetTeamAdoption, principal: FleetWrite, fleet: Managed) -> ManagedFleetTeam:
     """Link existing teams by exact alias. Supply fleet_team_id to refresh URLs for existing links only."""
-    return await service.adopt(data, principal)
+    return await fleet.teams.adopt(data, principal)
 
 
 @router.put("/teams/{fleet_team_id}", response_model=ManagedFleetTeam, response_model_exclude_unset=True)
@@ -139,30 +130,26 @@ async def put_team(
     fleet_team_id: str,
     data: FleetTeamBudget,
     principal: FleetWrite,
-    service: Annotated[FleetTeams, Depends(get_fleet_teams)],
+    fleet: Managed,
 ) -> ManagedFleetTeam:
     """Replace the managed budget fields. Omit a field to leave it unmanaged, or use null to clear it.
 
     Reconciliation reads before writing. If a worker crashes after a regional commit but before saving
     progress, a retry skips matching values. A local edit in that interval can be overwritten by the retry.
     """
-    return await service.put(fleet_team_id, data, principal)
+    return await fleet.teams.put(fleet_team_id, data, principal)
 
 
 @router.get("/teams/{fleet_team_id}/status", response_model=FleetTeamStatus, response_model_exclude_unset=True)
-async def team_status(
-    fleet_team_id: str, principal: FleetRead, service: Annotated[FleetTeams, Depends(get_fleet_teams)]
-) -> FleetTeamStatus:
+async def team_status(fleet_team_id: str, principal: FleetRead, fleet: Managed) -> FleetTeamStatus:
     """Compare applied budgets with current regional settings while reconciliation repairs drift."""
-    return await service.status(fleet_team_id, principal)
+    return await fleet.teams.status(fleet_team_id, principal)
 
 
 @router.post("/models/adopt", response_model=ManagedFleetModel, responses={409: {"model": ModelAdoptionProblem}})
-async def adopt_model(
-    data: FleetModelAdoption, principal: FleetWrite, service: Annotated[FleetModels, Depends(get_fleet_models)]
-) -> ManagedFleetModel:
+async def adopt_model(data: FleetModelAdoption, principal: FleetWrite, fleet: Managed) -> ManagedFleetModel:
     """Link exactly one existing deployment with the given name on each selected dataplane."""
-    return await service.adopt(data, principal)
+    return await fleet.models.adopt(data, principal)
 
 
 @router.put(
@@ -172,40 +159,32 @@ async def put_model(
     fleet_model_id: FleetModelId,
     data: FleetModelPut,
     principal: FleetWrite,
-    service: Annotated[FleetModels, Depends(get_fleet_models)],
+    fleet: Managed,
 ) -> ManagedFleetModel:
     """Set managed configuration and targets without deleting deployments on removed targets."""
-    return await service.put(fleet_model_id, data, principal)
+    return await fleet.models.put(fleet_model_id, data, principal)
 
 
 @router.get("/models/{fleet_model_id}/status", response_model=FleetModelStatus)
-async def model_status(
-    fleet_model_id: FleetModelId, principal: FleetRead, service: Annotated[FleetModels, Depends(get_fleet_models)]
-) -> FleetModelStatus:
+async def model_status(fleet_model_id: FleetModelId, principal: FleetRead, fleet: Managed) -> FleetModelStatus:
     """Report reconciliation progress and drift without returning credential settings."""
-    return await service.status(fleet_model_id, principal)
+    return await fleet.models.status(fleet_model_id, principal)
 
 
 @router.get("/models/managed", response_model=tuple[FleetModelSummary, ...])
-async def managed_models(
-    principal: FleetRead, service: Annotated[FleetModels, Depends(get_fleet_models)]
-) -> tuple[FleetModelSummary, ...]:
-    return await service.list_managed(principal)
+async def managed_models(principal: FleetRead, fleet: Managed) -> tuple[FleetModelSummary, ...]:
+    return await fleet.models.list_managed(principal)
 
 
 @router.get("/models/{fleet_model_id}/desired", response_model=FleetModelDetail, response_model_exclude_unset=True)
-async def model_detail(
-    fleet_model_id: FleetModelId, principal: FleetRead, service: Annotated[FleetModels, Depends(get_fleet_models)]
-) -> FleetModelDetail:
-    return await service.detail(fleet_model_id, principal)
+async def model_detail(fleet_model_id: FleetModelId, principal: FleetRead, fleet: Managed) -> FleetModelDetail:
+    return await fleet.models.detail(fleet_model_id, principal)
 
 
 @router.post("/keys/adopt", response_model=ManagedFleetKey, responses={409: {"model": KeyAdoptionProblem}})
-async def adopt_key(
-    data: FleetKeyAdoption, principal: FleetWrite, service: Annotated[FleetKeys, Depends(get_fleet_keys)]
-) -> ManagedFleetKey:
+async def adopt_key(data: FleetKeyAdoption, principal: FleetWrite, fleet: Managed) -> ManagedFleetKey:
     """Link exactly one existing virtual key with the given alias on each selected dataplane."""
-    return await service.adopt(data, principal)
+    return await fleet.keys.adopt(data, principal)
 
 
 @router.put("/keys/{fleet_key_id}", response_model=ManagedFleetKey, responses={409: {"model": KeyAdoptionProblem}})
@@ -213,29 +192,23 @@ async def put_key(
     fleet_key_id: FleetKeyId,
     data: FleetKeyPut,
     principal: FleetWrite,
-    service: Annotated[FleetKeys, Depends(get_fleet_keys)],
+    fleet: Managed,
 ) -> ManagedFleetKey:
     """Replace managed limits on selected adopted targets. Omit a field to leave it unmanaged."""
-    return await service.put(fleet_key_id, data, principal)
+    return await fleet.keys.put(fleet_key_id, data, principal)
 
 
 @router.get("/keys/{fleet_key_id}/status", response_model=FleetKeyStatus)
-async def key_status(
-    fleet_key_id: FleetKeyId, principal: FleetRead, service: Annotated[FleetKeys, Depends(get_fleet_keys)]
-) -> FleetKeyStatus:
+async def key_status(fleet_key_id: FleetKeyId, principal: FleetRead, fleet: Managed) -> FleetKeyStatus:
     """Report reconciliation progress and drift without returning any credentials."""
-    return await service.status(fleet_key_id, principal)
+    return await fleet.keys.status(fleet_key_id, principal)
 
 
 @router.get("/keys", response_model=tuple[FleetKeySummary, ...])
-async def managed_keys(
-    principal: FleetRead, service: Annotated[FleetKeys, Depends(get_fleet_keys)]
-) -> tuple[FleetKeySummary, ...]:
-    return await service.list_managed(principal)
+async def managed_keys(principal: FleetRead, fleet: Managed) -> tuple[FleetKeySummary, ...]:
+    return await fleet.keys.list_managed(principal)
 
 
 @router.get("/keys/{fleet_key_id}/desired", response_model=FleetKeyDetail, response_model_exclude_unset=True)
-async def key_detail(
-    fleet_key_id: FleetKeyId, principal: FleetRead, service: Annotated[FleetKeys, Depends(get_fleet_keys)]
-) -> FleetKeyDetail:
-    return await service.detail(fleet_key_id, principal)
+async def key_detail(fleet_key_id: FleetKeyId, principal: FleetRead, fleet: Managed) -> FleetKeyDetail:
+    return await fleet.keys.detail(fleet_key_id, principal)

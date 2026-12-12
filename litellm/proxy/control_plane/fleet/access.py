@@ -11,6 +11,7 @@ from litellm.proxy.control_plane.dataplanes.client import CallResult, DataplaneR
 from litellm.proxy.control_plane.dataplanes.credentials import Caller
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.team_dataplanes import BudgetUnreachable, service_dataplane
+from litellm.proxy.control_plane.store.fleet import Target
 from litellm.proxy.control_plane.store.postgres import PostgresStore, PostgresTransaction
 from litellm.proxy.control_plane.store.runtime import NOT_CONFIGURED, RuntimeConfig
 from litellm.proxy.control_plane.store.state import InvalidSnapshot, Snapshot
@@ -69,3 +70,11 @@ def resolve_target(
     if dataplane is None or (pinned_url is not None and dataplane.url != pinned_url):
         return BudgetUnreachable("Dataplane is missing or its registered URL changed.")
     return service_dataplane(dataplane) or BudgetUnreachable("Dataplane requires a configured service token.")
+
+
+def is_unreachable(failure: object) -> bool:
+    return isinstance(failure, (BudgetUnreachable, RegionalUnreachable))
+
+
+def pinned_destination(registry: DataplaneRegistry, target: Target) -> Dataplane | BudgetUnreachable:
+    return resolve_target(registry, target.dataplane_id, target.dataplane_url)

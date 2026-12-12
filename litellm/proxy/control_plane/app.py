@@ -28,12 +28,10 @@ from litellm.proxy.control_plane.dataplanes.dependencies import (
     get_registry,
 )
 from litellm.proxy.control_plane.dataplanes.router import router as dataplanes_router
-from litellm.proxy.control_plane.fleet.keys import FleetKeys
-from litellm.proxy.control_plane.fleet.models import FleetModels
 from litellm.proxy.control_plane.fleet.reconcile import run_reconciliation
-from litellm.proxy.control_plane.fleet.router import get_fleet_keys, get_fleet_models, get_fleet_teams
+from litellm.proxy.control_plane.fleet.registry import Fleet
+from litellm.proxy.control_plane.fleet.router import get_fleet
 from litellm.proxy.control_plane.fleet.router import router as fleet_router
-from litellm.proxy.control_plane.fleet.teams import FleetTeams
 from litellm.proxy.control_plane.health.router import router as health_router
 from litellm.proxy.control_plane.proxy.router import router as proxy_router
 from litellm.proxy.control_plane.roles.router import router as roles_router
@@ -95,9 +93,7 @@ class ControlPlaneRequestSizeLimitMiddleware:
 @dataclass(slots=True)
 class _Lifespan:
     container: Container
-    teams: FleetTeams
-    models: FleetModels
-    keys: FleetKeys
+    fleet: Fleet
     reconciliation: asyncio.Task[None] | None = None
 
     def __call__(self, app: FastAPI) -> "_Lifespan":
@@ -109,7 +105,7 @@ class _Lifespan:
         runtime: Final = self.container.runtime_config
         if isinstance(runtime.store, PostgresStore) and runtime.stream is not None:
             self.reconciliation = asyncio.create_task(
-                run_reconciliation(runtime, self.teams.sweep, self.models.sweep, self.keys.sweep),
+                run_reconciliation(runtime, *self.fleet.sweeps),
                 name="control-plane-fleet",
             )
 
@@ -138,17 +134,13 @@ def create_app(container: Container, license_check: License) -> FastAPI:
     api_prefix: Final = container.settings.api_prefix
     docs_url: Final = f"{api_prefix}/docs"
     swagger_url: Final = f"{api_prefix}/swagger"
-    fleet: Final = FleetTeams(
+    fleet: Final = Fleet.build(
         container.runtime_config, container.dataplane_client, container.fanout, container.audit_log
     )
-    models: Final = FleetModels(
-        container.runtime_config, container.dataplane_client, container.fanout, container.audit_log
-    )
-    keys: Final = FleetKeys(container.runtime_config, container.dataplane_client, container.fanout, container.audit_log)
     app: Final = FastAPI(
         title=TITLE,
         version="1",
-        lifespan=_Lifespan(container, fleet, models, keys),
+        lifespan=_Lifespan(container, fleet),
         docs_url=None,
         redoc_url=None,
         openapi_url=f"{api_prefix}/openapi.json",
@@ -164,9 +156,7 @@ def create_app(container: Container, license_check: License) -> FastAPI:
     app.dependency_overrides[get_fanout] = lambda: container.fanout
     app.dependency_overrides[get_audit_log] = lambda: container.audit_log
     app.dependency_overrides[get_runtime_config] = lambda: container.runtime_config
-    app.dependency_overrides[get_fleet_teams] = lambda: fleet
-    app.dependency_overrides[get_fleet_models] = lambda: models
-    app.dependency_overrides[get_fleet_keys] = lambda: keys
+    app.dependency_overrides[get_fleet] = lambda: fleet
     install_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(auth_router, prefix=container.settings.api_prefix)
