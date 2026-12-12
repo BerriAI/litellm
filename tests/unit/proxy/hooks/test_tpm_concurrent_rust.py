@@ -19,6 +19,7 @@ import base64
 import copy
 import io
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -2589,18 +2590,30 @@ def _voyage_content(shape: str) -> object:
     }[shape]
 
 
+# Voyage bills one token per 560 pixels and each image as 50,000 to 2,000,000 pixels, verified 2026-12-12:
+# https://docs.voyageai.com/docs/multimodal-embeddings and https://docs.voyageai.com/docs/pricing
+_VOYAGE_SQUARE_PHOTO_TOKENS: Final = math.ceil(1024 * 1024 / 560)
+_VOYAGE_LARGEST_BILLED_IMAGE_TOKENS: Final = math.ceil(2_000_000 / 560)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
 @pytest.mark.parametrize(
-    "shape",
-    ["image_url", "image_url_object", "image_url_remote", "image_base64", "text_and_image", "video_base64"],
+    ("shape", "minimum"),
+    [
+        ("image_url", _VOYAGE_SQUARE_PHOTO_TOKENS),
+        ("image_url_object", _VOYAGE_SQUARE_PHOTO_TOKENS),
+        ("image_url_remote", _VOYAGE_LARGEST_BILLED_IMAGE_TOKENS),
+        ("image_base64", _VOYAGE_SQUARE_PHOTO_TOKENS),
+        ("text_and_image", _VOYAGE_SQUARE_PHOTO_TOKENS),
+        ("video_base64", DEFAULT_IMAGE_TOKEN_COUNT),
+    ],
 )
-async def test_project_token_limit_reserves_a_voyage_content_part_as_media(limit_field: str, shape: str) -> None:
+async def test_project_token_limit_reserves_a_voyage_content_part_as_media(
+    limit_field: str, shape: str, minimum: int
+) -> None:
     await _assert_reserved_as_media(
-        limit_field,
-        ("voyage/voyage-multimodal-3.5",),
-        {"input": _voyage_content(shape)},
-        minimum=DEFAULT_IMAGE_TOKEN_COUNT,
+        limit_field, ("voyage/voyage-multimodal-3.5",), {"input": _voyage_content(shape)}, minimum=minimum
     )
 
 
@@ -2641,6 +2654,23 @@ async def test_project_token_limit_reserves_marengo_3_media_sources_as_images(
         (_MARENGO_3,),
         {"input": _EMBEDDING_CAPTION, **_marengo_media_fields(input_kind, _encoded_image(encoding))},
         minimum=DEFAULT_IMAGE_TOKEN_COUNT * image_count,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize(("input_kind", "image_count"), [("text_image", 1), ("multi_input", 2)])
+async def test_project_token_limit_reserves_marengo_3_media_sources_once_per_input_text(
+    limit_field: str, input_kind: str, image_count: int
+) -> None:
+    await _assert_reserved_as_media(
+        limit_field,
+        (_MARENGO_3,),
+        {
+            "input": [_EMBEDDING_CAPTION, _EMBEDDING_CAPTION, _EMBEDDING_CAPTION],
+            **_marengo_media_fields(input_kind, _encoded_image("s3_uri")),
+        },
+        minimum=DEFAULT_IMAGE_TOKEN_COUNT * image_count * 3,
     )
 
 

@@ -4027,6 +4027,22 @@ def test_image_estimate_uses_model_resolution_and_detail(
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
 
 
+# Voyage bills one token per 560 pixels and each image as 50,000 to 2,000,000 pixels, verified 2026-12-12:
+# https://docs.voyageai.com/docs/multimodal-embeddings and https://docs.voyageai.com/docs/pricing
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (_png_data_url(1024, 768), 1405),
+        (_png_data_url(100, 100), 90),
+        (_png_data_url(4000, 4000), 3572),
+        ("https://example.com/photo.png", 3572),
+    ],
+    ids=["mid_size", "below_billed_minimum", "above_billed_maximum", "remote_url"],
+)
+def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected: int) -> None:
+    assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
+
+
 @pytest.mark.parametrize(
     ("models", "fallback", "expected_model"),
     [

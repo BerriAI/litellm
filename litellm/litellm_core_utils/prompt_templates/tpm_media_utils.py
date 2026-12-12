@@ -303,7 +303,8 @@ def embedding_media_source_images(
         if input_type == "multi_input" and named is not None
         else ()
     )
-    return tuple(_tpm_image_part(source) for source in sources if isinstance(source, str) and source)
+    images: Final = tuple(_tpm_image_part(source) for source in sources if isinstance(source, str) and source)
+    return images * len(_embedding_items(request.get("input")))
 
 
 def anthropic_image_source_to_openai_url(image_source: Mapping[str, object]) -> str | None:

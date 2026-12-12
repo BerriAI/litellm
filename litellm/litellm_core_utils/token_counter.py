@@ -412,6 +412,8 @@ def calculate_img_tokens(
 
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
+_VOYAGE_PIXELS_PER_TOKEN: Final = 560
+_VOYAGE_BILLED_PIXEL_RANGE: Final = (50_000, 2_000_000)
 _MAX_IMAGE_PATCHES: Final = 30_000
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
@@ -563,6 +565,8 @@ def _anthropic_image_tokens(dimensions: tuple[int, int] | None, limits: tuple[in
 
 
 def _image_model_family(model: str) -> str | None:
+    if model.startswith("voyage/"):
+        return "voyage"
     provider_model: Final = _image_policy_model_name(model)
     if provider_model is None:
         return _anthropic_image_family(model)
@@ -575,9 +579,17 @@ def _image_model_family(model: str) -> str | None:
     )
 
 
+def _voyage_image_tokens(dimensions: tuple[int, int] | None) -> int:
+    fewest, most = _VOYAGE_BILLED_PIXEL_RANGE
+    pixels: Final = most if dimensions is None else min(max(dimensions[0] * dimensions[1], fewest), most)
+    return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
+
+
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
+    if family == "voyage":
+        return _voyage_image_tokens(dimensions)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
