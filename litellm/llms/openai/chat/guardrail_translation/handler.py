@@ -1666,7 +1666,9 @@ def _mirror_onto(original: Mapping[str, object], restored: object) -> None:
 
 
 def _drop_key(message: Mapping[str, object], key: str) -> None:
-    if isinstance(message, BaseModel):
+    if isinstance(message, BaseModel) and key in type(message).model_fields:
+        setattr(message, key, None)
+    elif isinstance(message, BaseModel):
         delattr(message, key)
     elif isinstance(message, MutableMapping):
         del message[key]

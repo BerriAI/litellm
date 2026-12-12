@@ -2239,6 +2239,35 @@ async def test_key_a_guardrail_drops_is_removed_from_the_callers_noted_message(
     assert noted.get("name") is None
 
 
+class _RoleAndContentRows(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = inputs.get("structured_messages") or []
+        return {**inputs, "structured_messages": [{"role": row["role"], "content": row.get("content")} for row in rows]}
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_rows_leave_the_callers_noted_message_fields_readable() -> None:
+    noted: Final = Message(role="assistant", content="2", provider_specific_fields={"commentary": "Noting"})
+    data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted]}
+
+    await OpenAIChatCompletionsHandler().process_input_messages(
+        data, _RoleAndContentRows(guardrail_name="role-and-content-rows")
+    )
+
+    assert (noted.content, noted.tool_calls, noted.function_call, message_commentary(noted)) == (
+        "2",
+        None,
+        None,
+        "Noting",
+    )
+
+
 class _StructuredHistoryRewriter(CustomGuardrail):
     def __init__(self, rows: tuple[AllMessageValues, ...]) -> None:
         super().__init__(guardrail_name="history-rewriter")
