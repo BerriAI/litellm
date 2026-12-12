@@ -43831,6 +43831,9 @@ export interface components {
              * @default false
              */
             ownership_matches: boolean;
+            /** Team Id */
+            team_id?: string | null;
+            team_model_info?: components["schemas"]["TeamModelRenameInfo"] | null;
         };
         /** ModelComparisonRequest */
         ModelComparisonRequest: {
@@ -54115,6 +54118,15 @@ export interface components {
             models: string[];
             /** Team Id */
             team_id: string;
+        };
+        /** TeamModelRenameInfo */
+        TeamModelRenameInfo: {
+            /** Db Model */
+            db_model: boolean;
+            /** Id */
+            id: string | null;
+            /** Member Auto Router */
+            member_auto_router: boolean;
         };
         /** TeamPatch */
         TeamPatch: {
