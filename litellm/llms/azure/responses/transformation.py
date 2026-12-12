@@ -445,3 +445,9 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
             raise AzureOpenAIError(message=raw_response.text, status_code=raw_response.status_code)
         return ResponsesAPIResponse.model_validate(raw_response_json)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

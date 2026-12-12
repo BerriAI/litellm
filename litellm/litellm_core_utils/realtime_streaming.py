@@ -58,7 +58,7 @@ from litellm.types.llms.openai import (
     OpenAIRealtimeTranslationClosedEvent,
     OpenAIRealtimeTranslationDurationUsage,
 )
-from litellm.types.realtime import ALL_DELTA_TYPES
+from litellm.types.realtime import ALL_DELTA_TYPES, RealtimeResponseTypedDict
 
 from .litellm_logging import Logging as LiteLLMLogging
 from .realtime_errors import client_close_code, realtime_error_event, websocket_close_reason
@@ -2005,6 +2005,30 @@ class RealTimeStreaming:
             },
         )
 
+        await self._relay_transformed_response(returned_object)
+
+    async def _cancelled_response_locally(self, message: str) -> bool:
+        if self.provider_config is None:
+            return False
+        requested_response_id: Final = _decode_json_object(message).get("response_id")
+        returned_object: Final = self.provider_config.cancel_response_locally(
+            {
+                "session_configuration_request": self.session_configuration_request,
+                "current_output_item_id": self.current_output_item_id,
+                "current_response_id": self.current_response_id,
+                "current_delta_chunks": self.current_delta_chunks,
+                "current_conversation_id": self.current_conversation_id,
+                "current_item_chunks": self.current_item_chunks,
+                "current_delta_type": self.current_delta_type,
+            },
+            requested_response_id if isinstance(requested_response_id, str) else None,
+        )
+        if returned_object is None:
+            return False
+        await self._relay_transformed_response(returned_object)
+        return True
+
+    async def _relay_transformed_response(self, returned_object: RealtimeResponseTypedDict) -> None:
         transformed_response: Final = returned_object["response"]
         self.current_output_item_id = returned_object["current_output_item_id"]
         self.current_response_id = returned_object["current_response_id"]
@@ -2740,6 +2764,8 @@ class RealTimeStreaming:
                     await self._hold_session_update(message)
                     if self._pending_messages_until_setup:
                         await self._send_held_session_update_as_setup()
+                    continue
+                if msg_type == "response.cancel" and await self._cancelled_response_locally(message):
                     continue
                 if msg_type in RealTimeStreaming._CLIENT_CONTENT_TYPES:
                     await self._send_setup_before_content(msg_type)

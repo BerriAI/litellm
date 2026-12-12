@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, get_key_object
-from litellm.proxy.auth.auth_utils import bearer_credential
+from litellm.proxy.auth.auth_utils import bearer_credential, enforce_request_key_ip_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -39,6 +39,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
 )
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
@@ -379,7 +380,7 @@ def _is_usable(stored_key: UserAPIKeyAuth) -> bool:
 
 
 async def _caller_auth_from_token(
-    decoded_payload: Mapping[str, object] | None, user_id: str | None, team_id: str | None
+    decoded_payload: Mapping[str, object] | None, user_id: str | None, team_id: str | None, request: Request
 ) -> UserAPIKeyAuth | None:
     """The caller that minted the token, read from its stored key as it is now, or None when that key is gone."""
     caller_auth: Final = None if decoded_payload is None else as_str_mapping(decoded_payload.get("caller_auth"))
@@ -388,6 +389,7 @@ async def _caller_auth_from_token(
         stored_key: Final = await _stored_key(key)
         if stored_key is None or not _is_usable(stored_key):
             return None
+        enforce_request_key_ip_allowlist(stored_key.allowed_ips, request)
         return UserAPIKeyAuth.model_validate(
             {
                 **stored_key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)),
@@ -397,7 +399,9 @@ async def _caller_auth_from_token(
         )
     if caller_auth is None:
         return UserAPIKeyAuth(user_id=user_id, team_id=team_id)
-    return UserAPIKeyAuth.model_validate({**caller_auth, "api_key": caller_auth.get("token")})
+    rebuilt_caller: Final = UserAPIKeyAuth.model_validate({**caller_auth, "api_key": caller_auth.get("token")})
+    enforce_request_key_ip_allowlist(rebuilt_caller.allowed_ips, request)
+    return rebuilt_caller
 
 
 def _header_value(headers: Mapping[str, str], name: str, default: str) -> str:
@@ -600,6 +604,7 @@ async def create_realtime_client_secret(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(
@@ -761,7 +766,7 @@ async def proxy_realtime_calls(
         team_id = None
         session_type = "realtime"
 
-    token_caller_auth: Final = await _caller_auth_from_token(decoded_payload, user_id, team_id)
+    token_caller_auth: Final = await _caller_auth_from_token(decoded_payload, user_id, team_id, request)
     if token_caller_auth is None:
         return Response(
             content=_REVOKED_KEY_REFUSAL, status_code=http_status.HTTP_401_UNAUTHORIZED, media_type="application/json"
@@ -833,6 +838,7 @@ async def proxy_realtime_calls(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(
@@ -968,6 +974,7 @@ async def create_realtime_transcription_session(
                 message=getattr(e, "detail", getattr(e, "message", str(e))),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(

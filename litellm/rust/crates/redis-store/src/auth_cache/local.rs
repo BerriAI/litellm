@@ -56,6 +56,10 @@ impl IntoValue for LocalValue {
 }
 
 impl LocalValue {
+    pub(super) fn is_bool(&self) -> bool {
+        matches!(*self.0.value.lock(), Value::Bool(_))
+    }
+
     pub(super) fn team_roster(&self) -> Option<TeamRoster> {
         let value = self.0.value.lock();
         let Value::Dict(row) = &*value else {
@@ -100,7 +104,7 @@ impl LocalValue {
         })
     }
 
-    pub(super) fn add_team_spend(&self, delta: f64) -> bool {
+    pub(super) fn add_spend(&self, delta: f64) -> bool {
         let mut value = self.0.value.lock();
         let Value::Dict(fields) = &mut *value else {
             return false;

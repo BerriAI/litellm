@@ -1392,15 +1392,20 @@ def latency_clock(monkeypatch: pytest.MonkeyPatch) -> _LatencyClock:
     return clock
 
 
-def _capped_session_router(router_settings: Mapping[str, object]) -> litellm.Router:
+def _capped_session_router(
+    router_settings: Mapping[str, object], extra_models: Sequence[Mapping[str, object]] = ()
+) -> litellm.Router:
     return litellm.Router(
         model_list=[
-            {
-                "model_name": SESSION_GROUP,
-                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key", "mock_response": "ok", "rpm": 1},
-                "model_info": {"id": deployment_id},
-            }
-            for deployment_id in ("A", "B")
+            *(
+                {
+                    "model_name": SESSION_GROUP,
+                    "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key", "mock_response": "ok", "rpm": 1},
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("A", "B")
+            ),
+            *extra_models,
         ],
         model_group_alias={SESSION_ALIAS: SESSION_GROUP},
         **router_settings,
@@ -1501,6 +1506,40 @@ async def test_a_capacity_failover_moves_the_session_pin_only_with_repinning_ena
     router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool
 ) -> None:
     router: Final = _capped_session_router({**LATENCY_SESSION, "session_affinity_repin_on_failover": repin})
+    first: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
+    second: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
+    assert {first, second} == {"A", "B"}
+
+    latency_clock.advance(timedelta(minutes=1))
+
+    assert await _session_turn(router, router_successes, SESSION_GROUP, {}) == (second if repin else first)
+
+
+COMPLEXITY_ROUTER_WITH_AFFINITY: Final = {
+    "model_name": "smart",
+    "litellm_params": {
+        "model": "auto_router/complexity_router",
+        "complexity_router_config": {
+            "tiers": {tier: SESSION_GROUP for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+            "deployment_affinity": True,
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repin", [True, False], ids=["repin-on-failover", "default"])
+async def test_a_group_session_pin_beside_a_complexity_router_with_affinity_leaves_an_exhausted_deployment(
+    router_successes: _SuccessSeen, latency_clock: _LatencyClock, repin: bool
+) -> None:
+    router: Final = _capped_session_router(
+        {
+            "routing_strategy": "latency-based-routing",
+            "model_group_affinity_config": {SESSION_GROUP: ["session_affinity"]},
+            "session_affinity_repin_on_failover": repin,
+        },
+        [COMPLEXITY_ROUTER_WITH_AFFINITY],
+    )
     first: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
     second: Final = await _session_turn(router, router_successes, SESSION_GROUP, {})
     assert {first, second} == {"A", "B"}

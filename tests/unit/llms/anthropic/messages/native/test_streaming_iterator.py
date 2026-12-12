@@ -21,6 +21,7 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
     SafeguardedAnthropicSSEStream,
     _incomplete_stream_error_sse_event,
+    anthropic_first_output_detector,
     anthropic_messages_response_as_sse_events,
     is_anthropic_content_delta_chunk,
     is_anthropic_ping_chunk,
@@ -178,6 +179,7 @@ def test_is_message_stop_chunk():
     assert is_message_stop_chunk({"type": "message_stop"}) is True
     assert is_message_stop_chunk({"type": "message_delta"}) is False
     assert is_message_stop_chunk(b"event: message_stop\ndata: {}\n\n") is True
+    assert is_message_stop_chunk(b"event:message_stop\ndata: {}\n\n") is True
     assert is_message_stop_chunk(b"raw-bytes") is False
     assert is_message_stop_chunk("message_stop") is False
 
@@ -187,6 +189,8 @@ def test_is_message_stop_chunk():
     [
         (b'event: ping\ndata: {"type": "ping"}\n\n', True),
         (b'event: ping\r\ndata: {"type": "ping"}\r\n\r\n', True),
+        (b'event:ping\ndata: {"type": "ping"}\n\n', True),
+        (b'event:ping\ndata: {"type": "ping"}\n\nevent:content_block_delta\ndata: {}\n\n', False),
         (b'event: ping\ndata: {"type": "ping"}\n\nevent: ping\ndata: {"type": "ping"}\n\n', True),
         ({"type": "ping"}, True),
         (b'event: ping\ndata: {"ty', False),
@@ -258,6 +262,52 @@ def test_decoded_sse_data_line_swallows_invalid_json():
     malformed_frame = b"event: error\ndata: {not valid json\n\n"
     assert parse_anthropic_error_event(malformed_frame) is None
     assert is_provider_error_chunk(malformed_frame) is False
+
+
+_TEXT_BLOCK_START: Final = b'event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"text"}}\n\n'
+
+
+@pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"), ids=("lf", "crlf"))
+@pytest.mark.parametrize(
+    "first_output",
+    (
+        b'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n',
+        b'event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup"}}\n\n',
+    ),
+    ids=("delta", "tool-use-start"),
+)
+def test_first_output_detector_recognizes_every_transport_split(line_ending: bytes, first_output: bytes) -> None:
+    stream: Final = (b'event: message_start\ndata: {"type":"message_start"}\n\n' + _TEXT_BLOCK_START + first_output).replace(
+        b"\n", line_ending
+    )
+    for split in range(1, len(stream)):
+        detector: Final = anthropic_first_output_detector()
+        detected_before: Final = detector(stream[:split])
+        detected_after: Final = detector(stream[split:])
+        assert detected_before or detected_after, split
+
+
+def test_first_output_detector_ignores_a_block_start_without_a_tool_call() -> None:
+    detector: Final = anthropic_first_output_detector()
+    assert not detector(_TEXT_BLOCK_START)
+    assert not detector({"type": "content_block_start", "content_block": {"type": "thinking"}})
+    assert detector({"type": "content_block_start", "content_block": {"type": "tool_use"}})
+
+
+@pytest.mark.parametrize("padding", (b"", b"x" * 100, b"x" * 70_000), ids=("empty", "carried", "past-carry-cap"))
+def test_first_output_detector_ignores_event_text_inside_data(padding: bytes) -> None:
+    detector: Final = anthropic_first_output_detector()
+    assert not detector(b'data: {"text":"' + padding)
+    assert not detector(b"event: content_block_delta")
+    assert not detector(b'"}\n\n')
+    assert detector(b"event: content_block_delta\n")
+
+
+def test_first_output_detector_accepts_dict_and_resets_pending_bytes() -> None:
+    detector: Final = anthropic_first_output_detector()
+    assert not detector(b"data: unfinished")
+    assert detector({"type": "content_block_delta"})
+    assert detector(bytearray(b"event: content_block_delta\r\n"))
 
 
 @pytest.mark.parametrize(

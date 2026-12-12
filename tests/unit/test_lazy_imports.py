@@ -68,7 +68,25 @@ def test_provider_list_lists_every_provider():
 
 @pytest.mark.parametrize(
     "name",
-    ["proxy", "guardrails", "harness", "_service_logger", "fine_tuning", "anthropic_interface", "messages"],
+    [
+        "proxy",
+        "guardrails",
+        "harness",
+        "_service_logger",
+        "fine_tuning",
+        "anthropic_interface",
+        "messages",
+        "router",
+        "router_api",
+        "router_config",
+        "router_core",
+        "router_deprecated",
+        "router_host",
+        "router_python_host",
+        "router_rust",
+        "router_strategy",
+        "router_utils",
+    ],
 )
 def test_submodule_attribute_is_the_submodule(name: str):
     assert getattr(litellm, name) is importlib.import_module(f"litellm.{name}")

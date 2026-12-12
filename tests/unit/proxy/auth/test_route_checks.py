@@ -821,6 +821,7 @@ def test_route_restricted_virtual_key_is_denied_other_spend_and_management_route
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token)
 
     assert exc_info.value.status_code == 403
+    assert exc_info.value.headers == {"x-litellm-error-code": "key_route_not_allowed"}
     assert "Virtual key is not allowed to call this route" in str(exc_info.value.detail)
 
 
@@ -1446,6 +1447,8 @@ def test_non_proxy_admin_denies_auth_pass_through_without_allowlist():
         "/watsonx/v2/projects",
         "/langfuse/api/public/traces",
         "/langfuse/api/public/ingestion",
+        "/fal_ai/fal-ai/flux/schnell",
+        "/fal_ai/fal-ai/flux/requests/some-request-id",
     ],
 )
 def test_non_proxy_admin_denies_proxy_credential_pass_through_without_allowlist(route):
@@ -1473,6 +1476,8 @@ def test_non_proxy_admin_denies_proxy_credential_pass_through_without_allowlist(
     [
         ("/watsonx/ml/v1/text/generation", "/watsonx"),
         ("/langfuse/api/public/traces", "/langfuse"),
+        ("/fal_ai/fal-ai/flux/schnell", "/fal_ai"),
+        ("/fal_ai/fal-ai/flux/schnell", "/fal_ai/fal-ai/flux"),
     ],
 )
 def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist(route, allowed_route):
@@ -1495,7 +1500,40 @@ def test_non_proxy_admin_allows_proxy_credential_pass_through_with_key_allowlist
     )
 
 
-@pytest.mark.parametrize("route", ["/watsonxyz/models", "/anthropic/v1/messages", "/openai/v1/chat/completions"])
+@pytest.mark.parametrize(
+    ("route", "metadata"),
+    [
+        ("/fal_ai/fal-ai/flux/schnell", {"allowed_passthrough_routes": ["/openai"]}),
+        ("/fal_ai/fal-ai/flux/schnell", {"allowed_passthrough_routes": ["/fal_ai/fal-ai/kling-video"]}),
+        (
+            "/fal_ai/fal-ai/flux/schnell",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux"]},
+        ),
+    ],
+)
+def test_key_route_lists_that_leave_out_a_fal_ai_route_deny_it(route, metadata):
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata=metadata,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=MagicMock(spec=Request),
+            valid_token=valid_token,
+            request_data={},
+        )
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    "route", ["/watsonxyz/models", "/fal_aix/models", "/anthropic/v1/messages", "/openai/v1/chat/completions"]
+)
 def test_other_mapped_pass_through_routes_stay_open_to_non_proxy_admin(route):
     assert RouteChecks.is_auth_enforced_pass_through_route(route=route, method="POST") is False
 
@@ -4946,6 +4984,131 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
     )
 
     _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+
+@pytest.mark.parametrize(
+    ("route", "metadata"),
+    [
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/../../flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/%2e%2e/%2e%2e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell%2F..%2F..%2Fflux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-encoded-slashes",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/%252e%252e/%252e%252e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/watsonx/../ml/v1/text/generation",
+            {"allowed_passthrough_routes": ["/watsonx/ml"]},
+            id="watsonx-grant-leading-dot-segments",
+        ),
+        pytest.param(
+            "/watsonx/ml/../../ml/v1/text/generation",
+            {"allowed_passthrough_routes": ["/watsonx/ml"]},
+            id="watsonx-grant-dot-segments-past-the-prefix",
+        ),
+        pytest.param(
+            "/watsonx/%2e%2e/ml/v1/text/generation",
+            {"allowed_passthrough_routes": ["/watsonx/ml"]},
+            id="watsonx-grant-leading-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/../fal-ai/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-leading-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai//fal-ai/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-repeated-leading-slash",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/x/%2e%2e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/x/../flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai//./flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-empty-and-single-dot-segments",
+        ),
+        pytest.param(
+            "/langfuse/api/public/ingestion/../traces",
+            {"allowed_passthrough_routes": ["/langfuse/api/public/ingestion"]},
+            id="langfuse-grant",
+        ),
+        pytest.param(
+            "/watsonx/ml/v1/text/../deployments",
+            {"allowed_passthrough_routes": ["/watsonx"], "denied_passthrough_routes": ["/watsonx/ml/v1/deployments"]},
+            id="watsonx-deny",
+        ),
+        pytest.param(
+            "/svc/public/../admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant",
+        ),
+    ],
+)
+def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
+    route: str, metadata: dict[str, list[str]]
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user", user_role=LitellmUserRoles.INTERNAL_USER.value, metadata=metadata
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    ("route", "allowed_route"),
+    [
+        ("/fal_ai/fal-ai/x/../flux/schnell", "/fal_ai/fal-ai/flux"),
+        ("/svc/admin/../public/items", "/svc/public"),
+    ],
+    ids=["fal-ai", "registered-endpoint"],
+)
+def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
+    route: str, allowed_route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": [allowed_route]},
+    )
+
+    _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [("/fal_ai/fal-ai/flux/schnell", True), ("/fal_ai/fal-ai/flux/schnell/../../flux-pro/v1.1", False)],
+    ids=["inside-the-grant", "dot-segments-leave-the-grant"],
+)
+def test_jwt_team_routes_grant_the_route_the_request_is_forwarded_as(route: str, expected: bool) -> None:
+    assert (
+        RouteChecks.jwt_team_routes_grant_pass_through(route=route, team_allowed_routes=["/fal_ai/fal-ai/flux/*"])
+        is expected
+    )
 
 
 def test_denied_passthrough_routes_do_not_restrict_proxy_admins() -> None:

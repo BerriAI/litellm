@@ -722,8 +722,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mid_conversation_output_config_keeps_its_auto_added_beta() {
+    #[rstest]
+    #[case::model_with_per_turn_effort(true, json!({"effort": "high"}))]
+    #[case::model_without_per_turn_effort(false, Value::Null)]
+    fn mid_conversation_output_config_is_sent_only_to_a_model_with_per_turn_effort(
+        #[case] supports_per_turn_effort: bool,
+        #[case] sent_output_config: Value,
+    ) {
         let (body, _) = sent(
             json!({"messages": [
                 {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
@@ -733,6 +738,10 @@ mod tests {
             ]}),
             MessagesModelCapabilities {
                 supports_mid_conversation_system: true,
+                bedrock: BedrockCapabilities {
+                    supports_per_turn_effort,
+                    ..BedrockCapabilities::default()
+                },
                 ..MessagesModelCapabilities::default()
             },
             None,
@@ -743,8 +752,11 @@ mod tests {
             json!(["mid-conversation-output-config-2026-07-01"])
         );
         assert_eq!(
-            body["messages"][2]["output_config"],
-            json!({"effort": "high"})
+            (
+                &body["messages"][2]["output_config"],
+                &body["messages"][2]["content"]
+            ),
+            (&sent_output_config, &json!("Answer briefly"))
         );
     }
 

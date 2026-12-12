@@ -116,6 +116,8 @@ pub struct Deployment {
     pub extra: Map<String, Value>,
     /// The provider the host resolved for it, when it was built through the host.
     pub resolved_provider: Option<String>,
+    /// The configured `litellm_params.model` of a copy filled from a wildcard pattern.
+    pub filled_from: Option<String>,
 }
 
 impl Deployment {
@@ -140,6 +142,7 @@ impl Deployment {
             model_info: ModelInfo::from_raw(spec.model_info),
             extra: spec.extra,
             resolved_provider: spec.provider,
+            filled_from: None,
         })
     }
 
@@ -340,17 +343,37 @@ impl Deployment {
     /// the model catalog knows, which the host decides by): `tpm` or `rpm`, `itpm` or `otpm`, on
     /// the entry itself, in `litellm_params` or in `model_info`.
     pub fn tracks_usage(&self) -> bool {
-        let declared = |section: &Map<String, Value>| {
-            ["tpm", "rpm", "itpm", "otpm"]
-                .iter()
-                .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
-        };
         self.params.tpm.is_some()
             || self.params.rpm.is_some()
-            || self.params.itpm.is_some()
+            || self.declares_any_key(&["tpm", "rpm"])
+            || self.has_io_token_limits()
+    }
+
+    /// What `total_tokens` adds to the deployment's per-minute tokens: all of them, less the
+    /// `cached_tokens` read from the provider's cache when `tpm_counts_cached_tokens` is false.
+    pub fn tpm_tokens(&self, total_tokens: u64, cached_tokens: u64) -> u64 {
+        match self.params.tpm_counts_cached_tokens {
+            Some(false) => total_tokens.saturating_sub(cached_tokens),
+            Some(true) | None => total_tokens,
+        }
+    }
+
+    /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
+    /// or in `model_info`.
+    pub fn has_io_token_limits(&self) -> bool {
+        self.params.itpm.is_some()
             || self.params.otpm.is_some()
-            || declared(&self.extra)
-            || declared(&self.model_info.raw)
+            || self.declares_any_key(&["itpm", "otpm"])
+    }
+
+    /// Whether the entry itself or its `model_info` sets one of `keys` to a value.
+    fn declares_any_key(&self, keys: &[&str]) -> bool {
+        [&self.extra, &self.model_info.raw]
+            .into_iter()
+            .any(|section| {
+                keys.iter()
+                    .any(|key| section.get(*key).is_some_and(|limit| !limit.is_null()))
+            })
     }
 }
 
@@ -362,19 +385,34 @@ pub(crate) fn routed_deployment(
     groups: &[String],
     request: &str,
 ) -> Arc<Deployment> {
+    filled_deployment(
+        deployment,
+        groups,
+        request,
+        cache_flags_left_to_the_catalog(&deployment.raw_params),
+    )
+}
+
+pub(crate) fn filled_deployment(
+    deployment: &Arc<Deployment>,
+    groups: &[String],
+    request: &str,
+    flags_left_to_the_catalog: &[&str],
+) -> Arc<Deployment> {
     let model = &deployment.params.model;
     if !model.contains('*') {
         return deployment.clone();
     }
     let named = deployment_model_name(groups, request, model);
     let mut routed = Deployment::clone(deployment);
-    for flag in cache_flags_left_to_the_catalog(&deployment.raw_params) {
+    for flag in flags_left_to_the_catalog {
         routed.model_info.raw.remove(*flag);
     }
     routed
         .raw_params
         .insert("model".to_owned(), Value::String(named.clone()));
     routed.params.model = named;
+    routed.filled_from = Some(model.clone());
     Arc::new(routed)
 }
 
@@ -855,12 +893,12 @@ impl Registry {
                 .map(|(_, _, indices)| self.at(indices)),
             None => {
                 let own: Vec<Arc<Deployment>> = self
-                    .deployments
-                    .iter()
-                    .filter(|d| {
-                        d.model_info.team_id.as_deref() == Some(team_id)
-                            && d.model_info.team_public_model_name.as_deref() == Some(name)
-                    })
+                    .by_team
+                    .get(team_id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|index| self.deployments.get(*index))
+                    .filter(|d| d.model_info.team_public_model_name.as_deref() == Some(name))
                     .cloned()
                     .collect();
                 (!own.is_empty()).then_some(own)
@@ -1217,20 +1255,25 @@ fn pattern_specificity(pattern: &str) -> (usize, usize) {
     (regex.chars().count(), complexity)
 }
 
-/// `*` matches any run of characters, as the pattern router's `(.*)` does under `re.match`:
-/// anchored at the start only, so the name may run on past the pattern's last literal.
+/// `*` matches any run of characters before `\n`, as the pattern router's `(.*)` does under
+/// `re.match`: anchored at the start only, so the name may run on past the pattern's last literal.
+/// Each `*` can be matched greedily at its earliest valid occurrence because any later start that
+/// also reaches a suffix would allow the earlier occurrence to bridge into the same suffix without
+/// crossing `\n`, so existence requires no backtracking.
 fn wildcard_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = name.strip_prefix(first) else {
         return false;
     };
-    let parts: Vec<&str> = parts.collect();
     for part in parts {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        if rest[..at].contains('\n') {
+            return false;
         }
+        rest = &rest[at + part.len()..];
     }
     true
 }
@@ -1661,6 +1704,58 @@ mod tests {
         assert_eq!(
             (next.version(), ids),
             (1, vec!["2".to_owned(), "1".to_owned()])
+        );
+    }
+
+    #[rstest]
+    #[case::matches_before_lf("openai/*", "openai/gpt-4o\nfoo", true)]
+    #[case::cannot_cross_lf("*-mini", "a\nb-mini", false)]
+    #[case::allows_cr_without_lf("*-mini", "a\rb-mini", true)]
+    fn wildcard_resolve_respects_newline_boundaries(
+        #[case] pattern: &str,
+        #[case] request: &str,
+        #[case] expected_match: bool,
+    ) {
+        let registry = Registry::build(
+            vec![spec(
+                pattern,
+                json!({"model": "openai/*"}),
+                json!({"id": "w"}),
+            )],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            registry.resolve(request, ResolveScope::default()).is_some(),
+            expected_match
+        );
+    }
+
+    #[rstest]
+    fn wildcard_resolve_rejects_backtracking_inputs_without_stalling() {
+        let pattern = "p/*/*/*/*/*/*/*/*/*/*/mini";
+        let registry = Registry::build(
+            vec![spec(
+                pattern,
+                json!({"model": "openai/*"}),
+                json!({"id": "w"}),
+            )],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let nonmatching = format!("p/{}x", "/".repeat(80));
+        assert!(
+            registry
+                .resolve(&nonmatching, ResolveScope::default())
+                .is_none()
+        );
+        let matching = format!("p/{}mini", "/".repeat(80));
+        assert!(
+            registry
+                .resolve(&matching, ResolveScope::default())
+                .is_some()
         );
     }
 }

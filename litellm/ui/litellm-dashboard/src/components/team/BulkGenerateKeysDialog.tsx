@@ -40,7 +40,7 @@ export function BulkGenerateKeysButton({ teamId, members, canEdit, onKeysCreated
   const [open, setOpen] = useState(false);
   if (!canEdit) return null;
   return (
-    <div className="mb-4 flex justify-end">
+    <>
       <Button variant="outline" onClick={() => setOpen(true)}>
         <KeyRound className="size-4" />
         {t("teams.bulkGenerateKeys.open")}
@@ -52,7 +52,7 @@ export function BulkGenerateKeysButton({ teamId, members, canEdit, onKeysCreated
         onClose={() => setOpen(false)}
         onKeysCreated={onKeysCreated}
       />
-    </div>
+    </>
   );
 }
 

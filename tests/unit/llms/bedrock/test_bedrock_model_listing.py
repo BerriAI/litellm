@@ -308,7 +308,9 @@ def test_signed_listing_request_never_follows_a_redirect_to_another_host() -> No
     assert redirect_host not in _hosts(handler)
 
 
-@pytest.mark.parametrize("control_plane_endpoint", [None, f"https://{VPC_ENDPOINT_HOST}"], ids=["regional", "configured"])
+@pytest.mark.parametrize(
+    "control_plane_endpoint", [None, f"https://{VPC_ENDPOINT_HOST}"], ids=["regional", "configured"]
+)
 def test_timed_out_listing_is_not_sent_again_by_the_next_models_request(control_plane_endpoint: str | None) -> None:
     timing_out: Final = Mock(wraps=_time_out)
     bedrock: Final = _bedrock(timing_out)
@@ -368,7 +370,9 @@ def test_regional_failure_while_the_endpoint_is_skipped_returns_listing_to_the_e
     assert set(_hosts(endpoint_only)) == {VPC_ENDPOINT_HOST}
 
 
-@pytest.mark.parametrize("control_plane_endpoint", [None, f"https://{VPC_ENDPOINT_HOST}"], ids=["regional", "configured"])
+@pytest.mark.parametrize(
+    "control_plane_endpoint", [None, f"https://{VPC_ENDPOINT_HOST}"], ids=["regional", "configured"]
+)
 def test_api_key_listing_failure_names_only_a_configured_endpoint_it_skipped(
     control_plane_endpoint: str | None,
 ) -> None:
@@ -396,7 +400,9 @@ def test_get_models_without_a_deployment_uses_ambient_credentials(monkeypatch: p
     assert _bedrock(_control_plane()).get_models() == EXPECTED_MODELS
 
 
-@pytest.mark.parametrize("control_plane_endpoint", [None, f"https://{VPC_ENDPOINT_HOST}"], ids=["regional", "configured"])
+@pytest.mark.parametrize(
+    "control_plane_endpoint", [None, f"https://{VPC_ENDPOINT_HOST}"], ids=["regional", "configured"]
+)
 def test_listing_failure_names_the_regional_host_region_and_response(control_plane_endpoint: str | None) -> None:
     def throttled(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, json={"message": "Too many requests"})
