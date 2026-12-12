@@ -2528,7 +2528,13 @@ async def test_project_token_limit_admits_an_image_marengo_is_asked_to_read_as_a
 
 def _encoded_image(encoding: str) -> str:
     uri: Final = _embedding_uri("image")
-    return uri if encoding == "data_uri" else uri.split(",", 1)[1]
+    payload: Final = uri.split(",", 1)[1]
+    return {
+        "data_uri": uri,
+        "raw_base64": payload,
+        "octet_stream_data_uri": f"data:application/octet-stream;base64,{payload}",
+        "s3_uri": "s3://bucket/photo.jpg",
+    }[encoding]
 
 
 @pytest.mark.asyncio
@@ -2620,19 +2626,79 @@ def _marengo_media_fields(input_kind: str, image: str) -> dict[str, object]:
     )
 
 
+_MARENGO_3: Final = "bedrock/twelvelabs.marengo-embed-3-0-v1:0"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
-@pytest.mark.parametrize("encoding", ["data_uri", "raw_base64"])
+@pytest.mark.parametrize("encoding", ["data_uri", "raw_base64", "octet_stream_data_uri", "s3_uri"])
 @pytest.mark.parametrize(("input_kind", "image_count"), [("text_image", 1), ("multi_input", 2)])
 async def test_project_token_limit_reserves_marengo_3_media_sources_as_images(
     limit_field: str, encoding: str, input_kind: str, image_count: int
 ) -> None:
     await _assert_reserved_as_media(
         limit_field,
-        ("bedrock/twelvelabs.marengo-embed-3-0-v1:0",),
+        (_MARENGO_3,),
         {"input": _EMBEDDING_CAPTION, **_marengo_media_fields(input_kind, _encoded_image(encoding))},
         minimum=DEFAULT_IMAGE_TOKEN_COUNT * image_count,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+async def test_project_token_limit_reserves_each_raw_base64_image_in_a_marengo_input_list(limit_field: str) -> None:
+    await _assert_reserved_as_media(
+        limit_field,
+        (_MARENGO_3,),
+        {"input": [_encoded_image("raw_base64"), _encoded_image("raw_base64")], "input_type": "image"},
+        minimum=DEFAULT_IMAGE_TOKEN_COUNT * 2,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize("encoding", ["data_uri", "raw_base64"])
+@pytest.mark.parametrize("input_kind", ["text_image", "multi_input"])
+async def test_project_token_limit_counts_marengo_3_input_text_as_text_beside_media_sources(
+    limit_field: str, encoding: str, input_kind: str
+) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call(limit_field, (_MARENGO_3,))
+
+    with pytest.raises(HTTPException) as error:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={
+                **request,
+                "input": _encoded_image(encoding),
+                **_marengo_media_fields(input_kind, _encoded_image("s3_uri")),
+            },
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_kind", ["text_image", "multi_input"])
+async def test_project_token_limit_ignores_media_sources_on_a_backend_that_is_not_marengo(input_kind: str) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call(
+        "model_tpm_limit", (_EMBEDDING_MODEL,), limit=DEFAULT_IMAGE_TOKEN_COUNT - 1
+    )
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=cache,
+        data={**request, "input": _EMBEDDING_CAPTION, **_marengo_media_fields(input_kind, _encoded_image("s3_uri"))},
+        call_type="aembedding",
+    )
+    with pytest.raises(HTTPException) as error:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={**request, "input": "word " * DEFAULT_IMAGE_TOKEN_COUNT},
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
 
 
 def _malformed_embedding_uri(shape: str) -> str:

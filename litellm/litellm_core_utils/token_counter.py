@@ -672,7 +672,6 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
 
 
 _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "voyage"})
-_TWELVELABS_IMAGE_INPUT_TYPES: Final = frozenset({"image", "text_image", "multi_input"})
 
 _DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
 
@@ -700,14 +699,14 @@ def _bedrock_data_uri_media_scope(
         case "cohere":
             return "whole_batch"
         case "twelvelabs":
-            return "per_item" if input_type in _TWELVELABS_IMAGE_INPUT_TYPES else None
+            return "per_item" if input_type == "image" else None
         case "nova" if any(map(_is_pdf_block, media)):
             return None
         case _:
             return "per_item"
 
 
-def _reads_raw_base64_images(model: str) -> bool:
+def _is_twelvelabs_embedding_model(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
     try:
@@ -745,16 +744,33 @@ def count_embedding_input_tokens(
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
     input_type: str | None = None,
+    source_images: Sequence[Mapping[str, object]] = (),
 ) -> tuple[_EmbeddingInputT, int, bool]:
     """The input left to count as text, the tokens of the media priced out of it, and whether it holds media
     no deployment prices, which stays in the text."""
+    text, media_tokens, unpriced = _count_embedding_input(value, media_models, fallback_model, input_type)
+    if not source_images:
+        return text, media_tokens, unpriced
+    models: Final = tuple(media_models())
+    if not models or not all(map(_is_twelvelabs_embedding_model, models)):
+        return text, media_tokens, unpriced
+    source_tokens: Final = sum(estimate_media_block_tokens(image, models, fallback_model) for image in source_images)
+    return text, media_tokens + source_tokens, unpriced
+
+
+def _count_embedding_input(
+    value: _EmbeddingInputT,
+    media_models: Callable[[], Sequence[str]],
+    fallback_model: str | None,
+    input_type: str | None,
+) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import raw_base64_images_as_data_uris
 
-    images: Final = raw_base64_images_as_data_uris(value)
+    images: Final = raw_base64_images_as_data_uris(value) if input_type == "image" else None
     if images is None:
         return _count_embedding_media(value, value, media_models, fallback_model, input_type)
     models: Final = tuple(media_models())
-    reads_images: Final = bool(models) and all(map(_reads_raw_base64_images, models))
+    reads_images: Final = bool(models) and all(map(_is_twelvelabs_embedding_model, models))
     return _count_embedding_media(value, images if reads_images else value, lambda: models, fallback_model, input_type)
 
 
@@ -787,8 +803,9 @@ def split_embedding_input_tokens(
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
     input_type: str | None = None,
+    source_images: Sequence[Mapping[str, object]] = (),
 ) -> tuple[_EmbeddingInputT, int]:
-    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type)
+    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type, source_images)
     return text, media_tokens
 
 

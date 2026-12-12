@@ -307,8 +307,9 @@ def raw_base64_images_as_data_uris(value: object) -> object | None:
     return converted if isinstance(value, tuple) else list(converted)
 
 
-def embedding_input_with_media_sources(request: Mapping[str, object], input_type: str | None) -> object:
-    value: Final = request.get("input")
+def embedding_media_source_images(
+    request: Mapping[str, object], input_type: str | None
+) -> tuple[Mapping[str, object], ...]:
     named: Final = as_str_mapping(request.get("media_sources"))
     sources: Final = (
         (request.get("media_source"),)
@@ -317,10 +318,7 @@ def embedding_input_with_media_sources(request: Mapping[str, object], input_type
         if input_type == "multi_input" and named is not None
         else ()
     )
-    media: Final = tuple(source for source in sources if isinstance(source, str))
-    if not media:
-        return value
-    return [*_embedding_items(value), *media]
+    return tuple(_tpm_image_part(source) for source in sources if isinstance(source, str) and source)
 
 
 def anthropic_image_source_to_openai_url(image_source: Mapping[str, object]) -> str | None:
