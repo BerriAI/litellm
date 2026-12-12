@@ -883,6 +883,75 @@ class TestPIIMaskingScenario:
 
         assert [segment["text"] for segment in result.segments] == [" [REDACTED TRANSCRIPT]", "", ""]
 
+    @staticmethod
+    def _every_text_replaced_by(message: str) -> CustomGuardrail:
+        class EveryTextReplaced(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [message for _ in inputs["texts"]]}
+
+        return EveryTextReplaced(guardrail_name="every_text_replaced")
+
+    @pytest.mark.asyncio
+    async def test_a_chinese_refusal_sharing_the_last_words_comes_back_whole_in_the_first_word(self):
+        refusal = "抱歉，根据政策，这段录音不能显示，请稍后回电话。"
+        spoken = ("你好", "我是", "李", "明", "有", "事", "请", "稍后", "回", "电话。")
+        response = TranscriptionResponse(
+            text="你好，我是李明，有事请稍后回电话。",
+            segments=[{"id": 0, "start": 0.0, "end": 3.0, "text": "你好，我是李明，有事请稍后回电话。"}],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._every_text_replaced_by(refusal)
+        )
+
+        assert [segment["text"] for segment in result.segments] == [refusal]
+        assert [word["word"] for word in result.words] == [refusal, *("" for _ in spoken[1:])]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "spoken, masked, masked_words",
+        [
+            (
+                ("hi", "Dana", "Whitfield", "555-0134"),
+                "hi [PERSON NAME] [PHONE NUMBER]",
+                ["hi", "[PERSON NAME] [PHONE NUMBER]", "", ""],
+            ),
+            (("Dana", "Whitfield"), "[FIRST_NAME] [LAST_NAME]", ["[FIRST_NAME]", "[LAST_NAME]"]),
+        ],
+    )
+    async def test_a_short_clip_masked_almost_whole_keeps_its_masks_and_other_words_in_place(
+        self, spoken: tuple[str, ...], masked: str, masked_words: List[str]
+    ):
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._every_text_replaced_by(masked)
+        )
+
+        assert [word["word"] for word in result.words] == masked_words
+
+    @pytest.mark.asyncio
+    async def test_a_chinese_block_message_comes_back_whole_in_the_first_caption(self):
+        block = "抱歉，此内容已被屏蔽。"
+        captions = ("你好，我是李明。", "今天下午我会给张明打电话。", "请注意接听，谢谢。")
+        response = TranscriptionResponse(
+            text="".join(captions),
+            segments=[
+                {"id": index, "start": index * 2.0, "end": index * 2.0 + 2.0, "text": caption}
+                for index, caption in enumerate(captions)
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, self._every_text_replaced_by(block)
+        )
+
+        assert [segment["text"] for segment in result.segments] == [block, "", ""]
+
     @pytest.mark.asyncio
     async def test_a_guardrail_returning_only_the_first_text_unchanged_keeps_every_copy(
         self,
@@ -1482,10 +1551,10 @@ class TestPIIMaskingScenario:
                 ["我", "们", "[人名]", "", "今", "天", "[人名]", ""],
             ),
             (
-                ("王", "五", "今", "天", "（", "赵", "六", "）", "张", "三"),
+                ("王", "五", "今", "天", "下", "午", "（", "赵", "六", "）", "来", "了", "张", "三"),
                 "[PERSON]",
                 "",
-                ["***", "", "今", "天", "（", "某某", "", "）", "***", ""],
+                ["***", "", "今", "天", "下", "午", "（", "某某", "", "）", "来", "了", "***", ""],
             ),
             (
                 ("王", "五", "今", "天", "（", "李", "名", "）", "张", "三"),
@@ -1651,6 +1720,32 @@ class TestPIIMaskingScenario:
         )
 
         assert [word["word"] for word in result.words] == ["bye", "[PERSON]", "bye", "bye", "[PERSON]", "bye"]
+
+    @pytest.mark.asyncio
+    async def test_a_name_masked_in_a_recording_played_several_times_is_masked_in_place_in_every_play(self):
+        recording = tuple(
+            "dana" if index == 75 else "whitfield" if index == 76 else f"word{index}" for index in range(150)
+        )
+        spoken = recording * 4
+
+        class FullNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [text.replace("dana whitfield", "[PERSON]") for text in inputs["texts"]]}
+
+        response = TranscriptionResponse(
+            text=" ".join(spoken),
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FullNameMask(guardrail_name="full_name")
+        )
+
+        assert [word["word"] for word in result.words] == [
+            {"dana": "[PERSON]", "whitfield": ""}.get(word, word) for word in spoken
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

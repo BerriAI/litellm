@@ -192,13 +192,26 @@ def _unspaced_text(texts: tuple[str, ...]) -> str:
     return "".join("".join(texts).split())
 
 
+def _matched_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...] | None:
+    opcodes: Final = SequenceMatcher(None, originals, guardrailed).get_opcodes()
+    if not any(tag == "equal" for tag, _, _, _, _ in opcodes):
+        return None
+    return tuple(
+        chain.from_iterable(
+            guardrailed[j1:j2] if tag == "equal" else _unanchored_texts(originals[i1:i2], guardrailed[j1:j2], depth + 1)
+            for tag, i1, i2, j1, j2 in opcodes
+        )
+    )
+
+
 def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
     if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
         return _merged_into_first(originals, guardrailed)
     peeled: Final = _peeled_texts(originals, guardrailed, depth)
     if peeled is not None and _unspaced_text(peeled) == _unspaced_text(guardrailed):
         return peeled
-    return _glued_texts(originals, guardrailed)
+    matched: Final = _matched_texts(originals, guardrailed, depth)
+    return _glued_texts(originals, guardrailed) if matched is None else matched
 
 
 def _runs(tokens: tuple[str, ...], width: int) -> tuple[tuple[str, ...], ...]:
@@ -537,16 +550,37 @@ def _lines_lost(texts: tuple[str, ...], joined: str, separator: str) -> bool:
     return separator == _LINE_SEPARATOR and joined.count(separator) != separator.join(texts).count(separator)
 
 
-def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
-    if _lines_lost(texts, joined, separator):
-        tokens: Final = iter(_aligned_texts(_tokens(separator.join(texts)), _tokens(joined)))
-        return (_with_tokens(text, tokens) for text in texts)
+def _token_changes(spoken: str, joined: str) -> tuple[str, ...] | None:
+    originals: Final = _tokens(spoken)
+    returned: Final = _tokens(joined)
+    changes: Final = _aligned_texts(originals, returned)
+    return changes if _mostly_kept(originals, changes, returned) else None
+
+
+def _line_tokens(spoken: str, joined: str) -> tuple[str, ...]:
+    changes: Final = _token_changes(spoken, joined)
+    return _merged_into_first(_tokens(spoken), _tokens(joined)) if changes is None else changes
+
+
+def _aligned_words(spoken: str, joined: str, separator: str) -> tuple[str, ...] | None:
+    words: Final = tuple(spoken.split(separator))
     pieces: Final = tuple(joined.split(separator))
+    changes: Final = _aligned_texts(words, pieces)
+    if len(pieces) == len(words) or not frozenset(words).isdisjoint(pieces):
+        return changes
+    return None if _token_changes(spoken, joined) is None else changes
+
+
+def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
+    spoken: Final = separator.join(texts)
+    if _lines_lost(texts, joined, separator):
+        tokens: Final = iter(_line_tokens(spoken, joined))
+        return (_with_tokens(text, tokens) for text in texts)
     aligned: Final = (
-        pieces
-        if separator == _LINE_SEPARATOR
-        else _aligned_texts(tuple(separator.join(texts).split(separator)), pieces)
+        tuple(joined.split(separator)) if separator == _LINE_SEPARATOR else _aligned_words(spoken, joined, separator)
     )
+    if aligned is None:
+        return iter(_merged_into_first(texts, (joined,)))
     return (separator.join(aligned[start:end]) for start, end in _entry_line_spans(texts, separator))
 
 
