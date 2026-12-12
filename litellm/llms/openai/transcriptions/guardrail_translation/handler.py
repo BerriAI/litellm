@@ -101,6 +101,46 @@ def _reversed_texts(texts: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(text[::-1] for text in reversed(texts))
 
 
+def _word_start(ends: tuple[int, ...], index: int) -> int:
+    return ends[index - 1] if index else 0
+
+
+def _owned_pieces(
+    opcode: tuple[str, int, int, int, int], glued: str, ends: tuple[int, ...]
+) -> Iterator[tuple[int, str]]:
+    tag, glued_start, glued_end, start, end = opcode
+    if tag != "equal":
+        owner: Final = bisect_right(ends, start if end > start else max(start - 1, 0))
+        return iter(((owner, glued[glued_start:glued_end]),))
+    return (
+        (
+            index,
+            glued[
+                glued_start + max(start, _word_start(ends, index)) - start : glued_start + min(end, ends[index]) - start
+            ],
+        )
+        for index in range(bisect_right(ends, start), bisect_right(ends, end - 1) + 1)
+    )
+
+
+def _spans_words(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...]) -> bool:
+    tag, _, _, start, end = opcode
+    return tag == "equal" and bisect_right(ends, start) != bisect_right(ends, end - 1)
+
+
+def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+    glued: Final = _joined(guardrailed)
+    ends: Final = tuple(accumulate(map(len, originals)))
+    opcodes: Final = tuple(_anchored_opcodes(tuple(glued), tuple("".join(originals)), 0, 0, 0))
+    if not any(_spans_words(opcode, ends) for opcode in opcodes):
+        return _merged_into_first(originals, guardrailed)
+    pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends) for opcode in opcodes)
+    owned: Final = MappingProxyType(
+        {index: "".join(piece for _, piece in group) for index, group in groupby(pieces, key=lambda piece: piece[0])}
+    )
+    return tuple(owned.get(index, "").strip() for index in range(len(originals)))
+
+
 def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
     if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
         return _merged_into_first(originals, guardrailed)
@@ -112,7 +152,7 @@ def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], 
     if trailing:
         kept: Final = guardrailed[-1][: len(guardrailed[-1]) - sum(map(len, originals[-trailing:]))]
         return (*_aligned_texts(originals[:-trailing], (*guardrailed[:-1], kept), depth + 1), *originals[-trailing:])
-    return _merged_into_first(originals, guardrailed)
+    return _glued_texts(originals, guardrailed)
 
 
 def _runs(tokens: tuple[str, ...], width: int) -> tuple[tuple[str, ...], ...]:

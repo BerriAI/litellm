@@ -5,6 +5,7 @@ Unit tests for OpenAI Audio Transcription Guardrail Translation Handler
 import random
 import re
 from functools import reduce
+from itertools import chain
 from typing import List, Optional, Tuple
 
 import pytest
@@ -1417,13 +1418,15 @@ class TestPIIMaskingScenario:
         assert [word["word"] for word in result.words] == [{"王晓明": "[PERSON]"}.get(word, word) for word in spoken]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("before", "after"), [(0, 199), (99, 100), (199, 0)])
+    @pytest.mark.parametrize("names_at", [(0,), (99,), (199,), (60, 140), (0, 99, 199), (50, 51, 150)])
     async def test_a_long_chinese_word_list_keeps_its_words_when_the_guardrail_drops_the_spaces_between_them(
-        self, before: int, after: int
+        self, names_at: Tuple[int, ...]
     ):
         choices = random.Random(1)
-        filler = tuple(choices.choice("我们今天下午开会讨论项目进度请大家准时参加") for _ in range(before + after))
-        spoken = (*filler[:before], "李", "培", *filler[before:])
+        filler = tuple(choices.choice("我们今天下午开会讨论项目进度请大家准时参加") for _ in range(199))
+        cuts = (0, *names_at, len(filler))
+        stretches = [filler[start:end] for start, end in zip(cuts, cuts[1:])]
+        spoken = (*chain.from_iterable((*stretch, "李", "培") for stretch in stretches[:-1]), *stretches[-1])
 
         class UnspacedNameMask(CustomGuardrail):
             async def apply_guardrail(
@@ -1440,18 +1443,33 @@ class TestPIIMaskingScenario:
             response, UnspacedNameMask(guardrail_name="unspaced_name")
         )
 
-        assert [word["word"] for word in result.words] == [*filler[:before], "[人名]", "", *filler[before:]]
+        assert [word["word"] for word in result.words] == [
+            *chain.from_iterable((*stretch, "[人名]", "") for stretch in stretches[:-1]),
+            *stretches[-1],
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("spoken", "note", "expected"),
+        ("spoken", "person", "note", "expected"),
         [
-            (("我", "们", "是", "Dana", "Whitfield"), "", ["我", "们", "是", "[PERSON]", ""]),
-            (("我", "们", "好"), "（已审核）", ["我", "们", "好（已审核）"]),
+            (("我", "们", "是", "Dana", "Whitfield"), "[PERSON]", "", ["我", "们", "是", "[PERSON]", ""]),
+            (("我", "们", "好"), "[PERSON]", "（已审核）", ["我", "们", "好（已审核）"]),
+            (
+                ("我", "们", "李", "培", "今", "天", "李", "培", "开", "会"),
+                "[PERSON]",
+                "（已审核）",
+                ["我", "们", "[人名]", "", "今", "天", "[人名]", "", "开", "会（已审核）"],
+            ),
+            (
+                ("李", "培", "ok", "今", "天", "Dana", "ok", "来", "了", "李", "培"),
+                "[PERSON NAME]",
+                "",
+                ["[人名]", "", "ok", "今", "天", "[PERSON NAME]", "ok", "来", "了", "[人名]", ""],
+            ),
         ],
     )
     async def test_a_chinese_word_list_the_guardrail_unspaces_keeps_each_returned_word_in_its_place(
-        self, spoken: Tuple[str, ...], note: str, expected: List[str]
+        self, spoken: Tuple[str, ...], person: str, note: str, expected: List[str]
     ):
         def unspaced(text: str) -> str:
             return re.sub(r"(?<=[一-鿿]) (?=[一-鿿])", "", text)
@@ -1461,7 +1479,10 @@ class TestPIIMaskingScenario:
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
                 return {
-                    "texts": [unspaced(text).replace("Dana Whitfield", "[PERSON]") + note for text in inputs["texts"]]
+                    "texts": [
+                        re.sub(r"Dana(?: Whitfield)?", person, unspaced(text)).replace("李培", "[人名]") + note
+                        for text in inputs["texts"]
+                    ]
                 }
 
         response = TranscriptionResponse(
