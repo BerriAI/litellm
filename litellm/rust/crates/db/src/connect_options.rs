@@ -29,18 +29,21 @@ pub struct ConnectOptions {
     pub pool: PoolLimits,
 }
 
-/// The schema a database URL selects. Prisma reads a URL with no `schema` as `public`, so an omitted schema and
-/// a spelled out `public` are one value and nothing downstream can treat them differently.
+/// Whether the endpoint pins the schema its operations run in. `litellm-db-resolve` decides it from the URL.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Schema {
+    /// Nothing is pinned: Prisma model operations use [`Schema::DEFAULT`] and unqualified raw queries keep the
+    /// search path the connection already has.
     #[default]
-    Public,
-    Custom(String),
+    Unpinned,
+    /// Every operation, model or raw, runs with this schema as its search path.
+    Pinned(String),
 }
 
 impl Schema {
-    pub const PUBLIC: &str = "public";
+    /// The schema Prisma qualifies model operations with when the URL names none.
+    pub const DEFAULT: &str = "public";
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -197,7 +200,7 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
-            schema: Schema::Public,
+            schema: Schema::Unpinned,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
@@ -258,8 +261,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_session_settings(Schema::Public)]
-    #[case::custom_schema(Schema::Custom("tenant".to_owned()))]
+    #[case::no_session_settings(Schema::Unpinned)]
+    #[case::custom_schema(Schema::Pinned("tenant".to_owned()))]
     #[tokio::test]
     async fn sends_only_startup_parameters_pgbouncer_accepts(
         #[case] schema: Schema,
@@ -380,7 +383,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
         let pool = ConnectOptions {
-            schema: Schema::Custom("Other Schema".to_owned()),
+            schema: Schema::Pinned("Other Schema".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
                 ("search_path".to_owned(), "overridden".to_owned()),

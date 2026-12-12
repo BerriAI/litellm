@@ -32,7 +32,7 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
-        schema: Schema::Public,
+        schema: Schema::Unpinned,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

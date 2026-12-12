@@ -151,7 +151,7 @@ impl Checkout<'static> {
     pub fn unpooled(connection: Connection) -> Self {
         Self {
             connection,
-            schema: &Schema::Public,
+            schema: &Schema::Unpinned,
             _lease: None,
         }
     }

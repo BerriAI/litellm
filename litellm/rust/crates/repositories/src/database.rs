@@ -115,7 +115,7 @@ pub(crate) struct Session<'a> {
     named: bool,
 }
 
-/// Where an operation's unqualified table names resolve when the URL selects no custom schema.
+/// Where an operation's unqualified table names resolve when the endpoint pins no schema.
 #[derive(Clone, Copy, Debug, strum::VariantArray)]
 pub(crate) enum DefaultSchema {
     /// `public`, where Prisma qualifies a model operation.
@@ -125,14 +125,12 @@ pub(crate) enum DefaultSchema {
 }
 
 impl DefaultSchema {
-    /// The search path a transaction sets for a URL selecting `schema`, `None` to keep the connection's own.
-    /// A custom schema wins for every operation. A URL that omits the schema or spells out `public` leaves a
-    /// raw query on the connection's path, so it reads and writes the tables Prisma's raw queries do.
+    /// The search path a transaction sets on an endpoint with `schema`, `None` to keep the connection's own.
     fn search_path(self, schema: &Schema) -> Option<&str> {
         match (schema, self) {
-            (Schema::Custom(name), _) => Some(name),
-            (Schema::Public, Self::Public) => Some(Schema::PUBLIC),
-            (Schema::Public, Self::SearchPath) => None,
+            (Schema::Pinned(name), _) => Some(name),
+            (Schema::Unpinned, Self::Public) => Some(Schema::DEFAULT),
+            (Schema::Unpinned, Self::SearchPath) => None,
         }
     }
 }
@@ -249,19 +247,33 @@ mod tests {
     use crate::test_support::database_pool;
 
     #[rstest]
-    #[case::a_model_operation_under_public(Schema::Public, DefaultSchema::Public, Some("public"))]
-    #[case::a_model_operation_under_a_custom_schema(
-        Schema::Custom("foo".to_owned()),
+    #[case::a_model_operation_with_nothing_pinned(
+        Schema::Unpinned,
+        DefaultSchema::Public,
+        Some("public")
+    )]
+    #[case::a_raw_query_with_nothing_pinned(Schema::Unpinned, DefaultSchema::SearchPath, None)]
+    #[case::a_model_operation_under_a_pinned_public(
+        Schema::Pinned("public".to_owned()),
+        DefaultSchema::Public,
+        Some("public")
+    )]
+    #[case::a_raw_query_under_a_pinned_public(
+        Schema::Pinned("public".to_owned()),
+        DefaultSchema::SearchPath,
+        Some("public")
+    )]
+    #[case::a_model_operation_under_a_pinned_custom_schema(
+        Schema::Pinned("foo".to_owned()),
         DefaultSchema::Public,
         Some("foo")
     )]
-    #[case::a_raw_query_under_public(Schema::Public, DefaultSchema::SearchPath, None)]
-    #[case::a_raw_query_under_a_custom_schema(
-        Schema::Custom("foo".to_owned()),
+    #[case::a_raw_query_under_a_pinned_custom_schema(
+        Schema::Pinned("foo".to_owned()),
         DefaultSchema::SearchPath,
         Some("foo")
     )]
-    fn a_transaction_sets_the_search_path_the_url_schema_and_the_operation_call_for(
+    fn a_transaction_sets_the_search_path_the_endpoint_and_the_operation_call_for(
         #[case] schema: Schema,
         #[case] default: DefaultSchema,
         #[case] search_path: Option<&str>,
