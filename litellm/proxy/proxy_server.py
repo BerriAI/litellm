@@ -5280,10 +5280,20 @@ def _kept_references(
     return litellm._redis.refreshed_reference_keys(raw_block, password_key, url_key)
 
 
+def _kept_raw_references(
+    resolved: Mapping[str, object], raw: Mapping[str, object], kept: frozenset[str]
+) -> Mapping[str, object]:
+    """The references `kept` as `raw` wrote them, each remembered with what config load resolved it to, so the Redis
+    clients built from it connect without reading the secret again."""
+    for key in kept:
+        litellm._redis.remember_kept_reference(raw[key], resolved.get(key))
+    return {key: raw[key] for key in kept}
+
+
 def _block_keeping_refreshed_reference(
     resolved_block: Mapping[str, object], raw_block: Mapping[str, object], kept: frozenset[str]
 ) -> Mapping[str, object] | None:
-    return {**resolved_block, **{key: raw_block[key] for key in kept}} if kept else None
+    return {**resolved_block, **_kept_raw_references(resolved_block, raw_block, kept)} if kept else None
 
 
 def _router_settings_keeping_refreshed_reference(
@@ -5302,7 +5312,7 @@ def _router_settings_keeping_refreshed_reference(
         return None
     return {
         **resolved,
-        **{key: raw[key] for key in kept},
+        **_kept_raw_references(resolved, raw, kept),
         **({} if kept_cache_kwargs is None else {"cache_kwargs": kept_cache_kwargs}),
     }
 
@@ -5427,11 +5437,11 @@ def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     from_environment: Final = litellm._redis._redis_kwargs_from_environment()
     if not litellm._redis.password_refresh_enabled(None):
         return build_redis_usage_cache(from_environment)
+    references: Final = {
+        key: f"os.environ/REDIS_{key.upper()}" for key in from_environment if key in _REFRESHED_ENVIRONMENT_SETTINGS
+    }
     return build_redis_usage_cache(
-        {
-            key: f"os.environ/REDIS_{key.upper()}" if key in _REFRESHED_ENVIRONMENT_SETTINGS else value
-            for key, value in from_environment.items()
-        }
+        {**from_environment, **_kept_raw_references(from_environment, references, frozenset(references))}
     )
 
 
@@ -7076,7 +7086,7 @@ class ProxyConfig:
                     verbose_proxy_logger.debug("passed cache type=%s", cache_type)
 
                     if (cache_type == "redis" or cache_type == "redis-semantic") and not without(
-                        cache_params, EXACT_CACHE_SCOPE_PARAM
+                        cache_params, EXACT_CACHE_SCOPE_PARAM, "password_refresh"
                     ):
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)
@@ -7089,7 +7099,10 @@ class ProxyConfig:
                         )
 
                         if (
-                            not (cache_type == "redis" and litellm._redis.password_refresh_enabled(None))
+                            not (
+                                cache_type == "redis"
+                                and litellm._redis.password_refresh_enabled(cache_params.get("password_refresh"))
+                            )
                             and get_secret("REDIS_PASSWORD", None) is not None
                         ):
                             cache_params.update(

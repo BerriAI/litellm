@@ -14074,6 +14074,90 @@ def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redi
     assert (resolved["host"], resolved["password"]) == ("resolved-host", expected_password)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_settings", "expected_password"),
+    [
+        pytest.param({"cache": True}, "environment-password", id="no cache_params"),
+        pytest.param({"cache": True, "cache_params": {"password_refresh": True}}, None, id="password_refresh on"),
+        pytest.param(
+            {"cache": True, "cache_params": {"password_refresh": False}},
+            "environment-password",
+            id="password_refresh off",
+        ),
+    ],
+)
+async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_cache_from_the_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_settings: dict[str, object],
+    expected_password: str | None,
+) -> None:
+    """`cache: true` with no Redis settings of its own builds a Redis cache from REDIS_*. Setting only
+    password_refresh must not turn that into an in-memory cache."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setenv("REDIS_HOST", "redis-host")
+    monkeypatch.setenv("REDIS_PORT", "6379")
+    monkeypatch.setenv("REDIS_PASSWORD", "environment-password")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
+    built_with: Final[list[dict[str, object]]] = []
+
+    def record_cache_params(self: ProxyConfig, cache_params: dict[str, object], enable_redis_auth_cache: bool) -> None:
+        built_with.append(dict(cache_params))
+
+    with (
+        patch.object(ProxyConfig, "init_cache", record_cache_params),
+        patch.object(proxy_server_module, "redis_usage_cache", None),
+    ):
+        await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    assert [(params.get("type"), params.get("host"), params.get("password")) for params in built_with] == [
+        ("redis", "redis-host", expected_password)
+    ]
+
+
+def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Redis client re-reads a kept url only through password refresh. A client built or rebuilt later must
+    connect to the url config load resolved, even when a later read of it finds nothing."""
+    litellm._redis._refreshing_password_provider.cache_clear()
+    url: Final = "redis://cache-user:" + "-".join(("loaded", "value")) + "@redis-host:6379/0"
+    monkeypatch.setenv("CACHE_REDIS_URL", url)
+    monkeypatch.setenv("MODEL_KEY", "resolved-key")
+    monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
+    raw: Final = _redis_blocks_config({"url": "os.environ/CACHE_REDIS_URL", "password_refresh": True}, {})
+    config: Final = proxy_server_module.keeping_refreshed_redis_passwords(
+        resolved=proxy_server_module.ProxyConfig()._check_for_os_environ_vars(config=raw), raw=raw
+    )
+    monkeypatch.delenv("CACHE_REDIS_URL")
+
+    redis_kwargs: Final = litellm._redis.merge_redis_kwargs(config["litellm_settings"]["cache_params"])
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert redis_kwargs["url"] == "redis://redis-host:6379/0"
+
+
+def test_environment_built_coordination_redis_keeps_the_url_it_read_when_password_refresh_is_on() -> None:
+    litellm._redis._refreshing_password_provider.cache_clear()
+    url: Final = "redis://cache-user:" + "-".join(("environment", "value")) + "@redis-host:6379/0"
+    with (
+        patch.dict(os.environ, {"REDIS_URL": url, "REDIS_PASSWORD_REFRESH": "true"}),
+        _patched_coordination_redis_module_state(
+            spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None)
+        ),
+    ):
+        usage_cache: Final = proxy_server_module._build_redis_usage_cache_from_environment()
+    with patch.dict(os.environ, {"REDIS_PASSWORD_REFRESH": "true"}):
+        redis_kwargs: Final = litellm._redis.merge_redis_kwargs(usage_cache.init_kwargs)
+    litellm._redis._refreshing_password_provider.cache_clear()
+
+    assert redis_kwargs["url"] == "redis://redis-host:6379/0"
+
+
 def _redis_blocks_config(cache_params: dict[str, object], coordination_redis: dict[str, object]) -> dict[str, object]:
     return {
         "model_list": [{"model_name": "m", "litellm_params": {"model": "openai/m", "api_key": "os.environ/MODEL_KEY"}}],
