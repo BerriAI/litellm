@@ -437,8 +437,8 @@ class AccountingDeliveryRepository:
         costs one more transaction, and if it applies the rest is halved, so an error that only looks like an outage
         cannot hold its neighbours back. The pass also stops when time runs out or the drain slots are taken. A half
         that failed with no time left to halve it waits without an attempt, so the next flush does not start on the
-        same failure, and deliveries left untried stay untouched. A batch whose transaction expired keeps halving
-        its first half past that time, so each pass still settles something."""
+        same failure, and deliveries left untried stay untouched. A batch whose transaction expired past
+        that time retries its first delivery alone, so each pass still settles something."""
         held: Final = error.group if isinstance(error, GroupLockTimeout) else None
         needs_held: Final = tuple(held is not None and held in lock_group(projection) for _, projection in claimed)
         aside: Final = tuple(claim for claim, needs in zip(claimed, needs_held) if needs)
@@ -469,15 +469,15 @@ class AccountingDeliveryRepository:
         if len(failed) == 1:
             yield await self._back_off(failed, error, halving.max_attempts)
             return
-        expired: Final = _is_transaction_expired(error)
-        if self._clock() >= halving.deadline and not expired:
+        out_of_time: Final = self._clock() >= halving.deadline
+        if out_of_time and not _is_transaction_expired(error):
             yield await self._back_off(failed, error, halving.max_attempts, out_of_time=True)
             return
         down: Final = _is_database_down(error)
-        middle: Final = len(failed) // 2
+        middle: Final = 1 if out_of_time else len(failed) // 2
         parts: Final = (failed[:1], failed[1:middle], failed[middle:]) if down else (failed[:middle], failed[middle:])
-        for index, part in enumerate(filter(None, parts)):
-            if self._clock() >= halving.deadline and not (expired and index == 0):
+        for part in filter(None, parts):
+            if self._clock() >= halving.deadline and not (out_of_time and part is parts[0]):
                 return
             outcome = await self._apply_at_once(part, halving.apply)
             results = (

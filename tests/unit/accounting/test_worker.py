@@ -570,16 +570,17 @@ async def test_a_split_under_two_held_teams_bills_the_free_team_and_backs_both_o
 
 
 @pytest.mark.asyncio
-async def test_retries_whose_batch_expired_keep_halving_the_first_half_until_one_batch_applies() -> None:
-    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "b-1", "a-2", "b-2", retried=8)
+async def test_retries_whose_halves_expire_past_the_time_limit_retry_only_the_first_delivery_alone() -> None:
+    names: Final = tuple(f"{team}-{index}" for index in range(8) for team in "ab")
+    ledger: Final = _TeamLedger(None, _lock_timeout(), *names, retried=8)
     database: Final = _SlowDatabase()
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
 
-    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
+    result: Final = await repository.apply_pending(database.apply, retry_batch_size=16, lock_group=_team_of)
 
-    assert database.batches == (4, 2, 1)
-    assert (result.applied, result.failed, result.deferred) == (1, 0, 3)
-    assert ledger.pending == {"b-1", "a-2", "b-2"}
+    assert database.batches == (16, 8, 1)
+    assert (result.applied, result.failed, result.deferred) == (1, 0, 15)
+    assert ledger.pending == set(names[1:])
     assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
 
 
