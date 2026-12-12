@@ -39,11 +39,13 @@ fn endpoint() -> Result<Endpoint, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(10.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },
