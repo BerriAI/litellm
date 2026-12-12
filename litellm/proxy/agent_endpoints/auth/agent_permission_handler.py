@@ -29,6 +29,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.change_requests.agent_grant import team_restricts_agents
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
@@ -567,7 +568,7 @@ class AgentRequestHandler:
         # 2. Also include agents from team's access_group_ids (unified access groups)
         team_access_group_ids: Final = tuple(team.access_group_ids or ())
 
-        if not direct_agents and not declared_access_groups and not team_access_group_ids:
+        if not team_restricts_agents(object_permissions, team_access_group_ids):
             return UnrestrictedAgentAccess()
 
         access_group_agents: Final = (

@@ -1,8 +1,11 @@
 import asyncio
+import os
 import uuid
 from typing import Final
 
+import psycopg
 import pytest
+from integration._support.database import read_rows
 from integration.management._change_request_world import (
     ADMIN,
     BASE_URL,
@@ -11,8 +14,11 @@ from integration.management._change_request_world import (
     VIEWER,
     agent_rows,
     isolated_world,
+    remove_team,
+    team_agents,
     versions_of,
 )
+from psycopg import sql
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry, global_agent_registry
@@ -21,17 +27,26 @@ from litellm.proxy.change_requests.types import Proposal, ProposeRequest, Refusa
 
 
 @pytest.mark.asyncio
-async def test_a_deployed_create_is_version_1_and_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_deployed_create_is_version_1_and_joins_only_the_grants_of_a_team_that_restricts_agents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async with isolated_world(monkeypatch) as world:
-        proposal: Final = await world.propose_create(await world.team())
-        deployed: Final = await world.deployed(proposal)
-        versions: Final = versions_of(proposal.resource_id)
-        written: Final = agent_rows(proposal.resource_id)
-        registered: Final = global_agent_registry.get_agent_by_id(proposal.resource_id)
-    assert (deployed.status, deployed.version, deployed.decided_by) == ("deployed", 1, "root")
-    assert versions == [(1, "deployed", 0, "ana", "root", True)]
-    assert written[0]["version"] == 1
-    assert registered is not None
+        restricted: Final = await world.team(agents=["existing-agent"])
+        unrestricted: Final = await world.team()
+        by_access_group: Final = await world.team(access_group="group-a")
+        proposals: Final = [await world.propose_create(team) for team in (restricted, unrestricted, by_access_group)]
+        deployed: Final = [await world.deployed(proposal) for proposal in proposals]
+        grants: Final = [team_agents(team) for team in (restricted, unrestricted, by_access_group)]
+        versions: Final = [versions_of(proposal.resource_id) for proposal in proposals]
+        written: Final = [agent_rows(proposal.resource_id) for proposal in proposals]
+        registered: Final = [global_agent_registry.get_agent_by_id(proposal.resource_id) for proposal in proposals]
+    assert [(proposal.status, proposal.version, proposal.decided_by) for proposal in deployed] == [
+        ("deployed", 1, "root")
+    ] * 3
+    assert grants == [["existing-agent", proposals[0].resource_id], None, [proposals[2].resource_id]]
+    assert versions == [[(1, "deployed", 0, "ana", "root", True)]] * 3
+    assert [rows[0]["version"] for rows in written] == [1, 1, 1]
+    assert all(agent is not None for agent in registered)
 
 
 @pytest.mark.asyncio
@@ -205,6 +220,68 @@ async def test_a_deploy_after_a_peer_rename_forgets_the_old_id_binding_but_keeps
     assert by_id == by_name
     assert (None if by_id is None else by_id.agent_name) == (None if delete else new)
     assert (None if previous is None else previous.agent_id) == (None if owner is None else owner.resource_id)
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_of_a_create_whose_team_was_deleted_is_a_400_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with isolated_world(monkeypatch) as world:
+        team_id: Final = await world.team(agents=["existing-agent"])
+        proposal: Final = await world.propose_create(team_id)
+        remove_team(team_id)
+        result: Final = await world.deploy(proposal)
+        written: Final = agent_rows(proposal.resource_id)
+        versions: Final = versions_of(proposal.resource_id)
+    assert isinstance(result, Refusal)
+    assert result.status_code == 400
+    assert written == []
+    assert versions == [(None, "proposed", 0, "ana", None, True)]
+
+
+@pytest.mark.asyncio
+async def test_a_grant_that_fails_rolls_the_whole_deploy_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    blocker: Final = f"cr_block_grant_{uuid.uuid4().hex}"
+    async with isolated_world(monkeypatch) as world:
+        team_id: Final = await world.team(agents=["existing-agent"])
+        proposal: Final = await world.propose_create(team_id)
+        permission_id: Final = read_rows(
+            'SELECT object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,)
+        )[0]["object_permission_id"]
+        with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
+            connection.execute(
+                sql.SQL(
+                    "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'grant blocked'; END $$ "
+                    "LANGUAGE plpgsql"
+                ).format(name=sql.Identifier(blocker))
+            )
+            connection.execute(
+                sql.SQL(
+                    'CREATE TRIGGER {name} BEFORE UPDATE ON "LiteLLM_ObjectPermissionTable" FOR EACH ROW '
+                    "WHEN (NEW.object_permission_id = {permission}) EXECUTE PROCEDURE {name}()"
+                ).format(name=sql.Identifier(blocker), permission=sql.Literal(permission_id))
+            )
+            try:
+                with pytest.raises(Exception, match="grant blocked"):
+                    await world.deploy(proposal)
+            finally:
+                connection.execute(
+                    sql.SQL('DROP TRIGGER {name} ON "LiteLLM_ObjectPermissionTable"').format(
+                        name=sql.Identifier(blocker)
+                    )
+                )
+                connection.execute(sql.SQL("DROP FUNCTION {name}()").format(name=sql.Identifier(blocker)))
+        written: Final = agent_rows(proposal.resource_id)
+        versions: Final = versions_of(proposal.resource_id)
+        grants: Final = team_agents(team_id)
+        assert global_agent_registry.get_agent_by_id(proposal.resource_id) is None
+        retried: Final = await world.deployed(proposal)
+        after_retry: Final = team_agents(team_id)
+    assert written == []
+    assert versions == [(None, "proposed", 0, "ana", None, True)]
+    assert grants == ["existing-agent"]
+    assert (retried.id, retried.version) == (proposal.id, 1)
+    assert after_retry == ["existing-agent", proposal.resource_id]
 
 
 @pytest.mark.asyncio

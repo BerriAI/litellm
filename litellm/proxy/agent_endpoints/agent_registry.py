@@ -24,6 +24,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
 from litellm.proxy.change_requests.agent_config import agent_config
+from litellm.proxy.change_requests.agent_grant import GrantTransaction, grant_agent_to_restricted_team
 from litellm.proxy.change_requests.versions import Version, VersionTransaction, record_version, version_transaction
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.object_permission_utils import (
@@ -182,8 +183,14 @@ def agent_version(row: VersionedAgentRow) -> Version | None:
     return None if agent is None else Version(row.version, agent_config(agent), row.updated_by, row.updated_at)
 
 
+def _grant_tx(tx: object) -> GrantTransaction:
+    grants: Final[GrantTransaction] = tx  # pyright: ignore[reportAssignmentType]  # prisma's generated inputs are TypedDicts; the grant passes plain mappings
+    return grants
+
+
 class AgentDeploy(NamedTuple):
     proposal_id: str
+    grant_team_id: str | None = None
 
 
 def _unreadable(row: VersionedAgentRow | None, version: Version | None) -> bool:
@@ -235,6 +242,8 @@ async def _write_agent(
                 by,
                 proposal_id=deploy.proposal_id if deploy is not None else None,
             )
+            if deploy is not None and deploy.grant_team_id is not None:
+                await grant_agent_to_restricted_team(_grant_tx(tx), deploy.grant_team_id, written.agent_id)
     await publish_config_change_for_object_type(AgentsRepository.table_name)
     return written
 
