@@ -17,14 +17,20 @@ from typing import (
 
 import httpx
 from pydantic import JsonValue
-from typing_extensions import disjoint_base
+from typing_extensions import ReadOnly, disjoint_base
 
 from litellm.integrations.custom_logger_v2.rust import RustHandle
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_OrganizationTable, LiteLLM_ProjectTableCachedObj
+from litellm.proxy._types import (
+    BaseDailySpendTransaction,
+    DBSpendUpdateTransactions,
+    LiteLLM_JWTAuth,
+    LiteLLM_OrganizationTable,
+    LiteLLM_ProjectTableCachedObj,
+)
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.redis.store_settings import RedisBreakerSettings, RedisStoreSettings
 from litellm.redis.stores.auth_cache.handle import TeamRoster
@@ -2327,8 +2333,33 @@ class RustDatabase:
     def health_check(self) -> Future[None]: ...
     def close(self) -> Future[None]: ...
 
+class _LegacyDailyCounts(TypedDict):
+    api_requests: ReadOnly[int]
+    successful_requests: ReadOnly[int]
+    failed_requests: ReadOnly[int]
+    total_response_time_ms: ReadOnly[int]
+    timed_requests: ReadOnly[int]
+
+class _LegacyDailyCharge(TypedDict):
+    row: ReadOnly[BaseDailySpendTransaction]
+    attributions: ReadOnly[Sequence[Mapping[str, str | None]]]
+
+class _LegacyEntries(TypedDict):
+    balances: ReadOnly[list[tuple[str, str]]]
+    daily: ReadOnly[list[tuple[str, dict[str, BaseDailySpendTransaction]]]]
+
 @final
 class RustSpendLogWriter:
+    @staticmethod
+    def legacy_daily_counts(
+        *, caller_request: bool, successful: bool, duration_ms: int | None
+    ) -> _LegacyDailyCounts: ...
+    @staticmethod
+    def legacy_balances(updates: Sequence[tuple[str, str, float]]) -> DBSpendUpdateTransactions: ...
+    @staticmethod
+    def legacy_entries(
+        *, targets: Mapping[str, str | Sequence[str] | None] | None = None, daily: _LegacyDailyCharge | None = None
+    ) -> _LegacyEntries: ...
     def __new__(
         cls,
         database: RustDatabase,
