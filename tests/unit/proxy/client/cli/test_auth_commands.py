@@ -1475,10 +1475,11 @@ class TestKeychainBackedCommands:
 
         with time_machine.travel(RELOGIN_CLOCK, tick=False):
             result = self._login_whose_token_file_cannot_be_replaced(vault)
+            later_key = self._key_later_commands_get(vault).stdout.strip()
 
         assert result.exit_code == 0, result.output
         assert "Error: The new login was not fully saved" not in result.output
-        assert self._key_later_commands_get(vault).stdout.strip() == "sk-relogin"
+        assert later_key == "sk-relogin"
 
     def test_a_relogin_the_keychain_kept_succeeds_when_the_credential_store_cannot_be_locked_after_the_save(
         self, isolated_home, secret_vault_factory
@@ -1493,19 +1494,18 @@ class TestKeychainBackedCommands:
             lock_file.mkdir()
             raise OSError(errno.EBUSY, "Device or resource busy")
 
-        with (
-            time_machine.travel(RELOGIN_CLOCK, tick=False),
-            patch(
+        with time_machine.travel(RELOGIN_CLOCK, tick=False):
+            with patch(
                 "litellm.litellm_core_utils.cli_token_utils.commit_staged_json",
                 side_effect=refuse_the_token_file_and_leave_the_lock_unusable,
-            ),
-        ):
-            result = self._login(vault, key="sk-relogin")
-        lock_file.rmdir()
+            ):
+                result = self._login(vault, key="sk-relogin")
+            lock_file.rmdir()
+            later_key = self._key_later_commands_get(vault).stdout.strip()
 
         assert result.exit_code == 0, result.output
         assert "Error: The new login was not fully saved" not in result.output
-        assert self._key_later_commands_get(vault).stdout.strip() == "sk-relogin"
+        assert later_key == "sk-relogin"
 
     @pytest.mark.parametrize(
         "earlier_logins",
@@ -1522,10 +1522,11 @@ class TestKeychainBackedCommands:
 
         with time_machine.travel(RELOGIN_CLOCK, tick=False):
             result = self._login_whose_token_file_cannot_be_replaced(vault)
+            later_output = self._key_later_commands_get(vault).stdout
 
         assert result.exit_code == 1, result.output
         assert "Error: The new login was not fully saved" in result.output
-        assert "sk-relogin" not in self._key_later_commands_get(vault).stdout
+        assert "sk-relogin" not in later_output
 
     @pytest.mark.parametrize("args", [["--pkce"], ["--no-pkce"]], ids=["pkce-relogin", "device-code-relogin"])
     def test_a_relogin_over_a_pkce_login_fails_when_only_the_keychain_took_it(
