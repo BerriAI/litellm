@@ -167,6 +167,8 @@ FROM deferred
 WHERE delivery.delivery_id = deferred.delivery_id"""
 _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
+_LOCK_MARGIN_SECONDS: Final = 5.0
+_SHORTEST_TRANSACTION_SECONDS: Final = 1.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
 _LOCK_TIMEOUT: Final = "LockTimeout"
@@ -300,6 +302,7 @@ class AccountingDeliveryRepository:
         clock: Callable[[], float] = time.monotonic,
         drain_lock: DrainLock | None = None,
         transaction_timeout: timedelta = timedelta(seconds=60),
+        drain_deadline: float | None = None,
     ) -> None:
         if transaction_timeout <= timedelta(0):
             raise ValueError("Accounting delivery transaction timeout must be positive")
@@ -308,6 +311,22 @@ class AccountingDeliveryRepository:
         self._drain_lock = drain_lock
         self._holds_drain_lock: bool | None = None
         self._transaction_timeout = transaction_timeout
+        self._drain_deadline = drain_deadline
+        self._lock_ends: float | None = None
+
+    def _split_deadline(self) -> float:
+        """When a failed batch stops being split, which is never later than the flush's own deadline on this
+        repository's clock, so a split does not keep opening transactions after the drain lock may have expired."""
+        split: Final = self._clock() + _SPLIT_SECONDS
+        return split if self._drain_deadline is None else min(split, self._drain_deadline)
+
+    def _ledger_timeout(self) -> timedelta:
+        """How long a transaction that applies deliveries may run, which ends it a margin before this flush's drain
+        lock expires so that it rolls back whole instead of committing while another pod drains."""
+        if self._lock_ends is None:
+            return self._transaction_timeout
+        left: Final = max(self._lock_ends - _LOCK_MARGIN_SECONDS - self._clock(), _SHORTEST_TRANSACTION_SECONDS)
+        return min(self._transaction_timeout, timedelta(seconds=left))
 
     async def _drains(self) -> bool:
         """Takes the drain lock for this repository's flush unless an unexpired one exists, this pod's own included.
@@ -316,6 +335,7 @@ class AccountingDeliveryRepository:
         if self._drain_lock is None:
             return True
         if self._holds_drain_lock is None:
+            self._lock_ends = self._clock() + self._drain_lock.expiry.total_seconds()
             async with self._database.tx(timeout=self._transaction_timeout) as transaction:
                 self._holds_drain_lock = bool(
                     await transaction.query_raw(
@@ -401,7 +421,7 @@ class AccountingDeliveryRepository:
         if not await self._drains():
             return None
         try:
-            async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            async with self._database.tx(timeout=self._ledger_timeout()) as transaction:
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
@@ -434,7 +454,7 @@ class AccountingDeliveryRepository:
         timed_out: Final = tuple(group for group in groups if held in lock_group(group[0][1]))
         for aside in timed_out:
             yield await self._defer(aside, error)
-        deadline: Final = self._clock() + _SPLIT_SECONDS
+        deadline: Final = self._split_deadline()
         waiting: Final = tuple(group for group in groups if held not in lock_group(group[0][1]))
         contended = int(bool(timed_out))  # rebind-ok: each held group costs the remaining ones another lock wait
         for index, group in enumerate(waiting):
@@ -497,7 +517,7 @@ class AccountingDeliveryRepository:
         )
         if isinstance(outcome, DeliveryBatchResult):
             return _combined((*deferred, outcome))
-        halving: Final = _Halving(apply, max_attempts, lock_group, self._clock() + _SPLIT_SECONDS)
+        halving: Final = _Halving(apply, max_attempts, lock_group, self._split_deadline())
         settled: Final = tuple([result async for result in self._halve(rest, outcome, halving)])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
             deferred=len(rest) - _settled(settled),
@@ -571,7 +591,7 @@ class AccountingDeliveryRepository:
     ) -> DeliveryBatchResult[_Applied] | Exception:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in claims})
         try:
-            async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            async with self._database.tx(timeout=self._ledger_timeout()) as transaction:
                 rows: Final = _DELIVERIES.validate_python(
                     await transaction.query_raw(_RECLAIM, _snapshot(row for row, _ in claims))
                 )
