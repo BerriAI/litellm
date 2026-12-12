@@ -376,6 +376,8 @@ def _carried_token(copy: str, original: str, change: str) -> str:
         return copy
     if copy == original:
         return change
+    if change.startswith(original):
+        return copy + change.removeprefix(original)
     copy_lead, copy_trail = _punctuation_around(copy)
     original_lead, original_trail = _punctuation_around(original)
     return copy_lead + change.removeprefix(original_lead).removesuffix(original_trail) + copy_trail
@@ -549,9 +551,15 @@ def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...
     return _with_tokens(copy, iter(carried))
 
 
-def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned: tuple[str, ...]) -> bool:
-    kept: Final = sum(original == change for original, change in zip(_normalized(originals), _normalized(changes)))
+def _keeps_most(originals: tuple[str, ...], placed: tuple[str, ...], returned: tuple[str, ...]) -> bool:
+    kept: Final = sum(original == change for original, change in zip(_normalized(originals), _normalized(placed)))
     return 2 * kept >= min(len(originals), len(returned))
+
+
+def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned: tuple[str, ...]) -> bool:
+    return _keeps_most(originals, changes, returned) or _keeps_most(
+        originals, _aligned_texts(originals, returned, keep_added=False), returned
+    )
 
 
 def _places_every_word(originals: tuple[str, ...], returned: tuple[str, ...]) -> bool:

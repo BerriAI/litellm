@@ -660,20 +660,28 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("spoken", "name", "mask", "masked_segment", "masked_words"),
+        ("spoken", "name", "mask", "note", "masked_segment", "masked_words"),
         [
-            (["Call", "Dana", "Smith"], "Dana Smith", "[PERSON]", " Call [PERSON].", ["Call", "[PERSON]", ""]),
-            (["Hi", "Dana"], "Dana", "[PERSON NAME]", " Hi [PERSON NAME].", ["Hi", "[PERSON NAME]"]),
+            (["Call", "Dana", "Smith"], "Dana Smith", "[PERSON]", "", " Call [PERSON].", ["Call", "[PERSON]", ""]),
+            (["Hi", "Dana"], "Dana", "[PERSON NAME]", "", " Hi [PERSON NAME].", ["Hi", "[PERSON NAME]"]),
+            (
+                ["Call", "Dana", "back"],
+                "Dana",
+                "[PERSON]",
+                " (reviewed)",
+                " Call [PERSON] back. (reviewed)",
+                ["Call", "[PERSON]", "back (reviewed)"],
+            ),
         ],
     )
     async def test_a_short_transcript_mostly_masked_by_a_one_text_guardrail_keeps_its_segments_and_words(
-        self, spoken, name, mask, masked_segment, masked_words
+        self, spoken, name, mask, note, masked_segment, masked_words
     ):
         class FirstTextOnlyMask(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
-                return {"texts": [inputs["texts"][0].replace(name, mask)]}
+                return {"texts": [inputs["texts"][0].replace(name, mask) + note]}
 
         sentence = " ".join(spoken) + "."
         response = TranscriptionResponse(
