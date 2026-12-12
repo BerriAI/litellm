@@ -1,7 +1,10 @@
 mod support;
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,10 +22,10 @@ use litellm_redis_store::{
     },
     router_cooldowns::RouterCooldowns,
 };
-use litellm_redis_testing::{RedisDeployment, TcpProxy, Topology};
+use litellm_redis_testing::{RedisDeployment, RedisServer, TcpProxy, Topology};
 use litellm_tracing::{Level, Logger, Metadata, Record, Sink};
 use rstest::rstest;
-use support::{COOLDOWN_POLICY, connect, connect_observed, remote, within};
+use support::{COOLDOWN_POLICY, connect, connect_observed, connect_port, remote, within};
 use tokio::runtime::Handle;
 
 const SLOT_TTL: Duration = Duration::from_secs(3600);
@@ -1003,7 +1006,7 @@ async fn scripts_need_redis() {
             .is_none()
     );
     assert!(!limits.token_increment_post_call(&request, Vec::new()));
-    assert!(!limits.parallel_release_post_call(&request, &[scope("api_key", "k")], "slot"));
+    assert!(!limits.parallel_release_post_call(&request, &[scope("api_key", "k")], "slot", || ()));
     assert_eq!(
         limits.slot_groups(&[scope("a", "1"), scope("b", "2")], false),
         vec![vec![0, 1]]
@@ -1199,7 +1202,7 @@ async fn a_post_call_release_that_times_out_logs_from_its_store_to_the_requests_
         .scope(|| RequestRedis::new(Handle::current(), Duration::from_secs(60)));
     let limits = RateLimits::new(Some(remote(client)), None);
 
-    assert!(limits.parallel_release_post_call(&request, &[scope("api_key", "k")], "slot"));
+    assert!(limits.parallel_release_post_call(&request, &[scope("api_key", "k")], "slot", || ()));
     request.flush_post().await;
 
     let logged = std::mem::take(&mut *lines.0.lock().unwrap());
@@ -1215,4 +1218,33 @@ async fn a_post_call_release_that_times_out_logs_from_its_store_to_the_requests_
         "{}",
         logged[0].file
     );
+}
+
+#[rstest]
+#[case::redis_did_not_get_it(true)]
+#[case::redis_accepted_it(false)]
+#[tokio::test]
+async fn a_post_call_release_is_handed_back_to_its_caller_only_when_redis_did_not_accept_it(
+    #[case] redis_is_away: bool,
+) {
+    let server = RedisServer::start().await.unwrap();
+    let proxy = TcpProxy::start(server.port()).await.unwrap();
+    let client = connect_port(proxy.port());
+    client.send(commands::get::<String>("warm")).await.unwrap();
+    if redis_is_away {
+        proxy.blackhole_open_connections();
+    }
+    let request = RequestRedis::new(Handle::current(), Duration::from_secs(60));
+    let limits = RateLimits::new(Some(remote(client)), None);
+    let handed_back = Arc::new(AtomicBool::new(false));
+
+    assert!(
+        limits.parallel_release_post_call(&request, &[scope("api_key", "k")], "slot", {
+            let handed_back = handed_back.clone();
+            move || handed_back.store(true, Ordering::SeqCst)
+        })
+    );
+    request.flush_post().await;
+
+    assert_eq!(handed_back.load(Ordering::SeqCst), redis_is_away);
 }
