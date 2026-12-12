@@ -2432,6 +2432,29 @@ class TestEventTypeLogging:
         assert ["blocked by parent" in str(entry["guardrail_response"]) for entry in logged] == [True, False]
 
     @pytest.mark.asyncio
+    async def test_text_masked_before_the_parent_call_is_logged_after_the_parent_entry(self):
+        class ParentGuardrail(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        class ChildGuardrail(ParentGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return await super().apply_guardrail(
+                    inputs={"texts": ["[REDACTED]"]},
+                    request_data=request_data,
+                    input_type=input_type,
+                    logging_obj=logging_obj,
+                )
+
+        request_data = {"metadata": {}}
+        await ChildGuardrail(guardrail_name="child").apply_guardrail(
+            inputs={"texts": ["my card number"]}, request_data=request_data, input_type="request"
+        )
+
+        logged = request_data["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_response"] for entry in logged] == ["allow", "mask"]
+
+    @pytest.mark.asyncio
     async def test_run_that_calls_the_parent_once_per_text_logs_each_scan_and_the_combined_result(self):
         class ParentGuardrail(CustomGuardrail):
             async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
