@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -170,6 +171,7 @@ _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
 _LOCK_TIMEOUT: Final = "LockTimeout"
+_SQLSTATE: Final = re.compile(r"[0-9A-Z]{5}")
 _DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
@@ -228,7 +230,13 @@ def _is_contention(error: Exception) -> bool:
 
 
 def _error_label(error: Exception) -> str:
-    return _LOCK_TIMEOUT if _is_lock_timeout(error) else type(error).__name__
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    if _is_lock_timeout(error):
+        return _LOCK_TIMEOUT
+    sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
+    name: Final = type(error).__name__
+    return f"{name}:{sqlstate}" if sqlstate is not None and _SQLSTATE.fullmatch(sqlstate) else name
 
 
 def _snapshot(deliveries: Iterable[_Delivery]) -> str:

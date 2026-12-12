@@ -472,7 +472,7 @@ async def test_a_retry_that_fails_on_its_own_sql_error_still_parks_alone_while_a
     ).fetchall() == [
         ("hot-1", "pending", 1, "LockTimeout"),
         ("idle-1", "applied", 1, None),
-        ("idle-bad", "parked", 2, "RawQueryError"),
+        ("idle-bad", "parked", 2, "RawQueryError:22012"),
     ], "the delivery whose own write fails is retried alone and parks, and the held team's retry only waits"
     assert delivery_database.execute("SELECT team, spend FROM team_totals ORDER BY team").fetchall() == [
         ("hot", 0.0),
