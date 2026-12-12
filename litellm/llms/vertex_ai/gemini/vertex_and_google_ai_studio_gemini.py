@@ -124,7 +124,7 @@ from litellm.utils import (
 
 from ....utils import remove_additional_properties, remove_strict_from_schema
 from ..common_utils import (
-    MAX_ANYOF_MERGE_GROWTH_BYTES,
+    AnyOfMergeBudget,
     VertexAIError,
     build_json_schema,
     build_vertex_schema,
@@ -1700,7 +1700,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keep_search_tools_with_functions: bool = False,
     ) -> list[Tools]:
         return with_merges_that_fit(
-            lambda anyof_merges_copy_enums: self._build_function_tools(
+            lambda may_copy_enums: self._build_function_tools(
                 value,
                 optional_params,
                 send_integer_enums,
@@ -1709,7 +1709,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 outside_declarations,
                 tool_choice,
                 keep_search_tools_with_functions,
-                anyof_merges_copy_enums,
+                may_copy_enums,
             )
         )
 
@@ -1723,8 +1723,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
-        anyof_merges_copy_enums: bool = True,
-    ) -> list[Tools]:
+        may_copy_enums: bool = True,
+    ) -> tuple[list[Tools], AnyOfMergeBudget]:
         """
         Map OpenAI-style tools/functions to Vertex AI format.
 
@@ -1735,10 +1735,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             pin_consts: Whether to send each scalar `const` as a one-value enum
             allow_parameters_json_schema: Whether a tool whose parameters root Vertex cannot take as `parameters`
                 goes as `parametersJsonSchema`
-            anyof_merges_copy_enums: Whether an `anyOf` merge may copy enum values into several branches
+            may_copy_enums: Whether an `anyOf` merge may add enum values to the request
 
         Returns:
-            List of mapped tools in Vertex AI format
+            List of mapped tools in Vertex AI format, and the merge budget the tools left
 
         Side effects:
             May add 'toolConfig' with 'retrievalConfig' to optional_params if
@@ -1766,7 +1766,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         remove_strict_from_schema(schema_value)
 
         inlined_tools: Final = _with_namespace_members_inlined(schema_value, outside_declarations)
-        anyof_merge_bytes_left = MAX_ANYOF_MERGE_GROWTH_BYTES  # rebind-ok: the request's tools share one merge budget
+        merge_budget = AnyOfMergeBudget(  # rebind-ok: the request's tools share one merge budget
+            may_copy_enums=may_copy_enums
+        )
         for index, parameters_json_schema in enumerate(parameters_json_schemas):
             tool = cast(list[dict], inlined_tools)[index]  # cast-ok: a deep copy keeps the caller's tool shape
             openai_function_object: ChatCompletionToolParamFunctionChunk | None = None
@@ -1779,12 +1781,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     and _openai_function_object["parameters"] is not None
                     and isinstance(_openai_function_object["parameters"], dict)
                 ):  # OPENAI accepts JSON Schema, Google accepts OpenAPI schema.
-                    built_parameters, anyof_merge_bytes_left = build_vertex_schema_within(
+                    built_parameters, merge_budget = build_vertex_schema_within(
                         _openai_function_object["parameters"],
-                        anyof_merge_bytes_left,
+                        merge_budget,
                         send_integer_enums=send_integer_enums,
                         pin_consts=pin_consts,
-                        anyof_merges_copy_enums=anyof_merges_copy_enums,
                     )
                     _openai_function_object["parameters"] = built_parameters
 
@@ -1928,7 +1929,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["toolConfig"] = {}
             optional_params["toolConfig"]["retrievalConfig"] = google_maps_retrieval_config
 
-        return _tools_list
+        return _tools_list, merge_budget
 
     def map_function(
         self,

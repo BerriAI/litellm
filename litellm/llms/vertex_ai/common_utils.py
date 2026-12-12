@@ -899,6 +899,18 @@ def _integer_enums_fit(schema: JsonValue) -> bool:
 
 
 _GeminiRequestPart = TypeVar("_GeminiRequestPart")
+MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 10_000
+
+
+@dataclass(frozen=True, slots=True)
+class AnyOfMergeBudget:
+    bytes_left: int = MAX_ANYOF_MERGE_GROWTH_BYTES
+    may_copy_enums: bool = True
+    copied_enums: bool = False
+    skipped_a_merge: bool = False
+
+
+_FULL_MERGE_BUDGET: Final = AnyOfMergeBudget()
 
 
 def with_integer_enums_that_fit(
@@ -929,15 +941,17 @@ def with_pins_that_fit(build: Callable[[bool], _GeminiRequestPart], pin_consts: 
     return build(False)
 
 
-def with_merges_that_fit(build: Callable[[bool], _GeminiRequestPart]) -> _GeminiRequestPart:
-    copying: Final = build(True)
-    if enums_fit(cast(JsonValue, copying)):  # cast-ok: built tools and schemas are JSON
+def with_merges_that_fit(
+    build: Callable[[bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
+) -> _GeminiRequestPart:
+    copying, budget = build(True)
+    if not budget.copied_enums or enums_fit(cast(JsonValue, copying)):  # cast-ok: built tools and schemas are JSON
         return copying
     verbose_logger.debug(
         "Gemini anyOf merges that copy enum values skipped: the request's enum values exceed %s bytes",
         GEMINI_MAX_ENUM_BYTES,
     )
-    return build(False)
+    return build(False)[0]
 
 
 def with_enums_that_fit(
@@ -1142,25 +1156,23 @@ def build_vertex_schema(
         dict - the built schema, leaving `parameters` unchanged
     """
     return with_merges_that_fit(
-        lambda anyof_merges_copy_enums: build_vertex_schema_within(
+        lambda may_copy_enums: build_vertex_schema_within(
             deepcopy(parameters),
-            MAX_ANYOF_MERGE_GROWTH_BYTES,
+            AnyOfMergeBudget(may_copy_enums=may_copy_enums),
             add_property_ordering=add_property_ordering,
             send_integer_enums=send_integer_enums,
             pin_consts=pin_consts,
-            anyof_merges_copy_enums=anyof_merges_copy_enums,
-        )[0]
+        )
     )
 
 
 def build_vertex_schema_within(
     parameters: dict[str, object],
-    anyof_merge_bytes_left: int,
+    merge_budget: AnyOfMergeBudget,
     add_property_ordering: bool = False,
     send_integer_enums: bool = False,
     pin_consts: bool = True,
-    anyof_merges_copy_enums: bool = True,
-) -> tuple[dict[str, object], int]:
+) -> tuple[dict[str, object], AnyOfMergeBudget]:
     # Get valid fields from Schema TypedDict
     valid_schema_fields: Final = set(get_type_hints(Schema).keys())
 
@@ -1176,7 +1188,7 @@ def build_vertex_schema_within(
             pins_empty_string=False,
         )
 
-    converted, bytes_left = _convert_schema_types(parameters, anyof_merge_bytes_left, anyof_merges_copy_enums)
+    converted, budget_left = _convert_schema_types(parameters, merge_budget)
     converted_parameters: Final = dict(converted)
 
     # 5. Nullable fields:
@@ -1202,7 +1214,7 @@ def build_vertex_schema_within(
     if add_property_ordering:
         set_schema_property_ordering(filtered)
 
-    return filtered, bytes_left
+    return filtered, budget_left
 
 
 _build_vertex_schema = build_vertex_schema
@@ -1285,28 +1297,31 @@ def _forces(function_calling_config: JsonValue, name: JsonValue) -> bool:
 
 
 def _vertex_parameters(
-    json_schema: Mapping[str, JsonValue], send_integer_enums: bool, anyof_merge_bytes_left: int
-) -> tuple[Mapping[str, JsonValue], int]:
+    json_schema: Mapping[str, JsonValue], send_integer_enums: bool, merge_budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, JsonValue], AnyOfMergeBudget]:
     stripped: Final = remove_strict_from_schema(remove_additional_properties(deepcopy(dict(json_schema))))
-    built, bytes_left = build_vertex_schema_within(
-        {**stripped}, anyof_merge_bytes_left, send_integer_enums=send_integer_enums, pin_consts=False
+    built, budget_left = build_vertex_schema_within(
+        {**stripped}, merge_budget, send_integer_enums=send_integer_enums, pin_consts=False
     )
-    return _JSON_SCHEMA.validate_python(built), bytes_left
+    return _JSON_SCHEMA.validate_python(built), budget_left
 
 
 def _declaration_for(
-    declaration: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool, anyof_merge_bytes_left: int
-) -> tuple[JsonValue, int]:
+    declaration: JsonValue,
+    function_calling_config: JsonValue,
+    send_integer_enums: bool,
+    merge_budget: AnyOfMergeBudget,
+) -> tuple[JsonValue, AnyOfMergeBudget]:
     if not isinstance(declaration, dict):
-        return declaration, anyof_merge_bytes_left
+        return declaration, merge_budget
     json_schema: Final = declaration.get("parametersJsonSchema")
     if not isinstance(json_schema, dict) or not has_bare_root_union(json_schema):
-        return declaration, anyof_merge_bytes_left
+        return declaration, merge_budget
     if not _forces(function_calling_config, declaration.get("name")):
-        return declaration, anyof_merge_bytes_left
+        return declaration, merge_budget
     kept: Final = {key: value for key, value in declaration.items() if key != "parametersJsonSchema"}
-    parameters, bytes_left = _vertex_parameters(json_schema, send_integer_enums, anyof_merge_bytes_left)
-    return {**kept, "parameters": dict(parameters)}, bytes_left
+    parameters, budget_left = _vertex_parameters(json_schema, send_integer_enums, merge_budget)
+    return {**kept, "parameters": dict(parameters)}, budget_left
 
 
 def _tool_for(tool: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool) -> JsonValue:
@@ -1316,7 +1331,7 @@ def _tool_for(tool: JsonValue, function_calling_config: JsonValue, send_integer_
     converted: Final = accumulate(
         declarations,
         lambda done, item: _declaration_for(item, function_calling_config, send_integer_enums, done[1]),
-        initial=(tool, MAX_ANYOF_MERGE_GROWTH_BYTES),
+        initial=(tool, AnyOfMergeBudget()),
     )
     return {**tool, "function_declarations": [declaration for declaration, _ in islice(converted, 1, None)]}
 
@@ -1746,7 +1761,6 @@ def _branches_for_types(branch: object, type_branches: Sequence[Mapping[str, obj
     return tuple(candidate for candidate in candidates if candidate is not None)
 
 
-MAX_ANYOF_MERGE_GROWTH_BYTES: Final = 10_000
 _END_OF_BRANCHES: Final = object()
 
 
@@ -1790,23 +1804,17 @@ def _enum_bytes_within(schemas: Sequence[object]) -> int:
     return sum(map(_enum_bytes, _json_nodes(cast(JsonValue, list(schemas)))))  # cast-ok: JSON Schema branches
 
 
-@dataclass(frozen=True, slots=True)
-class _MergeBudget:
-    bytes_left: int
-    copies_enums: bool = True
-    skipped_a_merge: bool = False
-
-
 def _merged_branches(
     node: Mapping[str, object],
     type_branches: Sequence[Mapping[str, object]],
     existing_branches: Sequence[object],
-    budget: _MergeBudget,
-) -> tuple[Sequence[object], int] | None:
+    budget: AnyOfMergeBudget,
+) -> tuple[Sequence[object], int, bool] | None:
     parent_fields: Final = _fields_for_anyof_branches(node)
     with_parent_fields: Final = tuple({**_without_enum(parent_fields), **type_branch} for type_branch in type_branches)
     branches: Final = (dict[str, object](),) if any(map(_is_vacuous, existing_branches)) else existing_branches
-    todays_bytes: Final = _json_bytes(type_branches if len(type_branches) > 1 else existing_branches)
+    todays_branches: Final = type_branches if len(type_branches) > 1 else existing_branches
+    todays_bytes: Final = _json_bytes(todays_branches)
     built: Final = _within_bytes(
         chain.from_iterable(_branches_for_types(branch, with_parent_fields) for branch in branches),
         todays_bytes + budget.bytes_left,
@@ -1814,36 +1822,34 @@ def _merged_branches(
     if built is None:
         return None
     merged, merged_bytes = built
-    adds_enum_copies: Final = _enum_bytes_within(merged) > _enum_bytes_within((*type_branches, *existing_branches))
-    if adds_enum_copies and not budget.copies_enums:
-        return (), 0
-    return tuple(map(deepcopy, merged)), max(merged_bytes - todays_bytes, 0)
+    adds_enum_bytes: Final = _enum_bytes_within(merged) > _enum_bytes_within(todays_branches)
+    if adds_enum_bytes and not budget.may_copy_enums:
+        return (), 0, False
+    return tuple(map(deepcopy, merged)), max(merged_bytes - todays_bytes, 0), adds_enum_bytes
 
 
 def _convert_schema_types(
-    schema: Mapping[str, object],
-    anyof_merge_bytes_left: int = MAX_ANYOF_MERGE_GROWTH_BYTES,
-    anyof_merges_copy_enums: bool = True,
-) -> tuple[Mapping[str, object], int]:
+    schema: Mapping[str, object], budget: AnyOfMergeBudget = _FULL_MERGE_BUDGET
+) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
     """
     Convert type arrays and lowercase types for Vertex AI compatibility.
 
     Transforms OpenAI-style schemas to Vertex AI format by converting type arrays
     like ["string", "number"] to anyOf format and converting all types to uppercase.
     """
-    converted, budget = _converted_node(
-        schema, 0, _MergeBudget(anyof_merge_bytes_left, copies_enums=anyof_merges_copy_enums)
-    )
-    if budget.skipped_a_merge:
+    converted, budget_left = _converted_node(schema, 0, budget)
+    if budget_left.skipped_a_merge and not budget.skipped_a_merge:
         verbose_logger.warning(
             "Vertex AI: left some anyOf branches next to a type unmerged, "
             "since merging them would send over %s more bytes of tool schema in this request than before",
             MAX_ANYOF_MERGE_GROWTH_BYTES,
         )
-    return converted, budget.bytes_left
+    return converted, budget_left
 
 
-def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudget) -> tuple[object, _MergeBudget]:
+def _convert_schema_types_within(
+    schema: object, depth: int, budget: AnyOfMergeBudget
+) -> tuple[object, AnyOfMergeBudget]:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError(
             f"Max depth of {DEFAULT_MAX_RECURSE_DEPTH} exceeded while processing schema. Please check the schema for excessive nesting."
@@ -1854,11 +1860,11 @@ def _convert_schema_types_within(schema: object, depth: int, budget: _MergeBudge
 
 
 def _converted_children(
-    children: Collection[object], depth: int, budget: _MergeBudget
-) -> tuple[tuple[object, ...], _MergeBudget]:
+    children: Collection[object], depth: int, budget: AnyOfMergeBudget
+) -> tuple[tuple[object, ...], AnyOfMergeBudget]:
     if not children:
         return (), budget
-    seed: Final[tuple[object, _MergeBudget]] = (None, budget)
+    seed: Final[tuple[object, AnyOfMergeBudget]] = (None, budget)
     steps: Final = tuple(
         accumulate(
             children,
@@ -1870,8 +1876,8 @@ def _converted_children(
 
 
 def _converted_node(
-    node: Mapping[str, object], depth: int, budget: _MergeBudget
-) -> tuple[Mapping[str, object], _MergeBudget]:
+    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
     type_val: Final = node.get("type")
     type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
@@ -1884,9 +1890,11 @@ def _converted_node(
         else ()
     )
     attempt: Final = (
-        _merged_branches(node, type_branches, existing_branches, budget) if tries_merge and type_branches else ((), 0)
+        _merged_branches(node, type_branches, existing_branches, budget)
+        if tries_merge and type_branches
+        else ((), 0, False)
     )
-    merged, growth = ((), 0) if attempt is None else attempt
+    merged, growth, adds_enum_bytes = ((), 0, False) if attempt is None else attempt
     merges: Final = not all(map(_is_null_branch, merged))
     new_branches: Final = (
         list(merged) if merges else (list(map(_detached, type_branches)) if len(type_names) > 1 else None)
@@ -1907,7 +1915,15 @@ def _converted_node(
     budget_after: Final = (
         replace(budget, skipped_a_merge=True)
         if attempt is None
-        else (replace(budget, bytes_left=budget.bytes_left - growth) if merges and growth else budget)
+        else (
+            replace(
+                budget,
+                bytes_left=budget.bytes_left - growth,
+                copied_enums=budget.copied_enums or adds_enum_bytes,
+            )
+            if merges
+            else budget
+        )
     )
     properties: Final = _dict_field(reshaped, "properties")
     converted_properties, after_properties = _converted_children(properties.values(), depth, budget_after)

@@ -3322,6 +3322,51 @@ def test_map_function_merges_anyof_branches_only_while_their_enum_copies_leave_c
     assert len(declarations[1]["parameters"]["properties"]["entry"]["anyOf"]) == branches
 
 
+_OPTIONS_A_TYPE_LIST_DROPS: Final[dict[str, JsonValue]] = {
+    "type": "array",
+    "items": {
+        "type": ["object", "null"],
+        "anyOf": [{"properties": {"name": {"const": f"capability_{i:02d}"}}} for i in range(16)],
+    },
+}
+_PARENT_FIELDS_A_SINGLE_TYPE_DROPS: Final[dict[str, JsonValue]] = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["status_value_a", "status_value_b", "status_value_c"]},
+        "kind": {"type": "string"},
+    },
+    "anyOf": [{"properties": {"kind": {"const": "kind_0"}}}],
+}
+
+
+@pytest.mark.parametrize(
+    "field",
+    [_OPTIONS_A_TYPE_LIST_DROPS, _PARENT_FIELDS_A_SINGLE_TYPE_DROPS],
+    ids=["type_list_options", "single_type_parent_fields"],
+)
+def test_map_function_keeps_consts_pinned_when_an_anyof_merge_would_send_enums_todays_output_drops(
+    field: dict[str, JsonValue],
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    region: Final[JsonValue] = {"type": "string", "enum": [f"region_{i:02d}".ljust(32, "x") for i in range(61)]}
+
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [
+            _tool("lookup", {"field": field}),
+            _tool("pick_region", {"region": region}),
+            _tool("set_mode", {"mode": {"const": "v2-strict"}}),
+        ],
+        {},
+    )
+
+    assert enums_fit(TypeAdapter(JsonValue).validate_python(mapped))
+    assert mapped[0]["function_declarations"][2]["parameters"]["properties"]["mode"] == {
+        "type": "string",
+        "enum": ["v2-strict"],
+    }
+
+
 _ENTRY_PROPERTIES: Final[dict[str, JsonValue]] = {
     "kind": {"type": "string"},
     **{f"field_{i}": {"type": "string", "description": "x" * 40} for i in range(10)},
