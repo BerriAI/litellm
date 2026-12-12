@@ -1488,3 +1488,105 @@ async def test_only_an_explicit_admin_search_lists_other_peoples_private_work(pr
     assert [a["title"] for a in (await _found(ADMIN_KEY, scope="manage", title="Private sketch"))["artifacts"]] == [
         "Private sketch"
     ]
+
+
+@pytest.mark.asyncio
+async def test_file_publishing_needs_redis_and_both_publish_grants(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    name = "litellm_publish_files"
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    assert name not in {tool.name for tool in await artifact_tool_definitions(OWNER_KEY)}
+    refused = await _call_gateway_tool(name, {"upload_id": "1" * 32}, OWNER_KEY)
+    assert refused.is_error and "Redis" in _text(refused)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", object())
+    assert name in {tool.name for tool in await artifact_tool_definitions(OWNER_KEY)}
+    for only in (name, "litellm_publish_artifact"):
+        limited = UserAPIKeyAuth(
+            user_id="owner",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="file-permission",
+                mcp_servers=[ARTIFACTS_MCP_ID],
+                mcp_tool_permissions={ARTIFACTS_MCP_ID: [only]},
+            ),
+        )
+        assert name not in {tool.name for tool in await artifact_tool_definitions(limited)}
+        result = await _call_gateway_tool(name, {"upload_id": "1" * 32}, limited)
+        assert result.is_error and "unavailable for this request" in _text(result)
+
+
+@pytest.mark.asyncio
+async def test_file_reservations_enforce_ownership_and_quota_before_upload(prisma, monkeypatch):
+    page = await _publish()
+    manifest = {"files": [{"name": "report.html", "size": 12, "sha256": "0" * 64}]}
+    name = "litellm_publish_files"
+    denied = await _call_gateway_tool(name, {**manifest, "artifact_id": page["artifact_id"]}, ADMIN_KEY)
+    assert denied.is_error and _text(denied) == service.ARTIFACT_NOT_FOUND
+    monkeypatch.setitem(proxy_server.general_settings, "artifact_settings", {"max_artifacts_per_user": 1})
+    full = await _call_gateway_tool(name, manifest, OWNER_KEY)
+    assert full.is_error and "already have" in _text(full)
+    assert stored_pages(prisma) == ["<p>v1</p>"]
+
+
+@pytest.mark.asyncio
+async def test_file_publish_checks_the_page_with_inline_guardrails_and_redacts_the_log(prisma, monkeypatch):
+    from litellm.proxy.artifacts import uploads
+
+    page = "<p>uploaded report</p>"
+    seen = []
+
+    async def uploaded(upload_id, key):
+        return service.PublishRequest(format="html", title="Report", content=page), None
+
+    async def masking_hook(user_api_key_dict, data, call_type):
+        logged = data["litellm_logging_obj"].model_call_details["mcp_tool_call_metadata"]["arguments"]
+        seen.append((data["mcp_tool_name"], data["mcp_arguments"]["content"], logged["content"]))
+        return {**data, "modified_arguments": {**data["mcp_arguments"], "content": "<p>masked</p>"}}
+
+    monkeypatch.setattr(uploads, "consume", uploaded)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", masking_hook)
+    result = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
+    assert not result.is_error and stored_pages(prisma) == ["<p>masked</p>"]
+    assert seen == [("litellm_publish_artifact", page, f"<{len(page)} characters>")]
+
+
+@pytest.mark.asyncio
+async def test_file_publish_cannot_overwrite_an_edit_made_during_upload(prisma, monkeypatch):
+    from datetime import datetime
+
+    from litellm.proxy.artifacts import uploads
+
+    first = await _publish()
+    await _publish(artifact_id=first["artifact_id"], content="newer")
+
+    async def uploaded(upload_id, key):
+        return service.PublishRequest(
+            format="html", title="Report", content="stale", artifact_id=first["artifact_id"]
+        ), datetime.fromisoformat(first["updated_at"])
+
+    monkeypatch.setattr(uploads, "consume", uploaded)
+    result = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
+    assert result.is_error and _text(result) == service.STALE_ARTIFACT.reason
+    assert stored_pages(prisma) == ["newer"]
+
+
+@pytest.mark.asyncio
+async def test_guardrail_cannot_redirect_a_reserved_upload_or_change_its_audience(prisma, monkeypatch):
+    from litellm.proxy.artifacts import uploads
+
+    first = await _publish()
+
+    async def uploaded(upload_id, key):
+        return service.PublishRequest(format="html", title="Report", content="new"), None
+
+    async def change_destination(user_api_key_dict, data, call_type):
+        return {
+            **data,
+            "modified_arguments": {**data["mcp_arguments"], "artifact_id": first["artifact_id"], "visibility": "team"},
+        }
+
+    monkeypatch.setattr(uploads, "consume", uploaded)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", change_destination)
+    result = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
+    assert result.is_error and "destination changed" in _text(result)
+    assert stored_pages(prisma) == ["<p>v1</p>"]
