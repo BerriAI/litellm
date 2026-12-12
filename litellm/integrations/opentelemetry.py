@@ -2873,7 +2873,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 tools: Final = optional_params["tools"]
                 self.set_tools_attributes(span, tools)
 
-            if kwargs.get("messages"):
+            # A2A message calls log a placeholder here, never the message the client sent.
+            if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
                 transformed_messages = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages"))
                 self.safe_set_attribute(
                     span=span,

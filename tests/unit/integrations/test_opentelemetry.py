@@ -707,6 +707,7 @@ def _a2a_span_attributes(call_type: str, response_obj: object) -> Mapping[str, o
             {
                 "model": "a2a_agent/echo",
                 "call_type": call_type,
+                "messages": "default-message-value",
                 "standard_logging_object": {"id": "a2a-call", "call_type": call_type, "metadata": {}},
             },
             response_obj,
@@ -725,6 +726,7 @@ def test_v1_a2a_send_message_span_reports_failed_task_state() -> None:
 
     assert attributes["a2a.task.state"] == "failed"
     assert attributes[SpanAttributes.GEN_AI_OPERATION_NAME.value] == "asend_message"
+    assert SpanAttributes.GEN_AI_INPUT_MESSAGES.value not in attributes
 
 
 def test_v1_a2a_streaming_span_reports_failed_task_state() -> None:
