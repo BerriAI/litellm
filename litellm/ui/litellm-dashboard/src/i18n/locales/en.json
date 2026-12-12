@@ -12495,6 +12495,9 @@
         },
         "crowdstrikeAidr": {
           "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
+        },
+        "realmlabs": {
+          "description": "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow."
         }
       },
       "subcategories": {
