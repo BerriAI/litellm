@@ -1004,6 +1004,30 @@ _STRING_PROPERTIES_FIELD_SCHEMA: Final = {
         "schema": {"type": "object", "properties": {"properties": {"type": "string"}}, "required": ["properties"]},
     },
 }
+_PALETTE_MAP_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palettes",
+        "schema": {
+            "type": "object",
+            "$defs": {"Palette": _PALETTE_DEFINITION},
+            "properties": {"properties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Palette"}}},
+            "required": ["properties"],
+        },
+    },
+}
+_PALETTE_ALIAS_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palette",
+        "schema": {
+            "type": "object",
+            "$defs": {"Inner": {"$ref": "#/$defs/Palette"}, "Palette": _PALETTE_DEFINITION},
+            "properties": {"properties": {"$ref": "#/$defs/Inner"}},
+            "required": ["properties"],
+        },
+    },
+}
 
 
 def _noted_palette_schema(required: Sequence[str]) -> Mapping[str, object]:
@@ -1167,6 +1191,8 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
         ),
         (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
         (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
+        (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"properties": {"color": "blue"}}}),
+        (_schema_with_a_defined_properties_field({"$ref": "#/$defs/Inner"}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
     ],
     ids=[
         "properties_field",
@@ -1184,6 +1210,8 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
         "properties_field_with_pattern_keys",
         "properties_field_whose_unwrapped_value_cannot_fit",
         "string_properties_field",
+        "model_map_properties_field_holding_a_properties_key",
+        "properties_field_whose_ref_points_at_itself",
     ],
 )
 def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
@@ -1251,6 +1279,15 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
         (_noted_palette_schema(["properties"]), {**_PALETTE_ANSWER, "note": "x"}),
         (_noted_palette_schema([]), {"note": "x"}),
         (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                {"$ref": "#/$defs/Inner"},
+            ),
+            {"properties": {"color": "red"}},
+        ),
+        (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"sky": {"color": "blue"}}}),
+        (_PALETTE_ALIAS_FIELD_SCHEMA, _PALETTE_ANSWER),
     ],
     ids=[
         "inline_field",
@@ -1266,6 +1303,9 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
         "field_beside_an_optional_field",
         "optional_field_beside_an_optional_field",
         "field_holding_a_string_properties_field",
+        "optional_string_map_field",
+        "model_map_field",
+        "field_aliased_through_a_second_ref",
     ],
 )
 def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(

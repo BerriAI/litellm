@@ -21,7 +21,7 @@ from pydantic import BaseModel, JsonValue, PositiveFloat, TypeAdapter, Validatio
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a message to its system member by the role literal
 
 from litellm._logging import verbose_logger
-from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
+from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX, DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -227,38 +227,22 @@ def _json_types(value: object) -> frozenset[str]:
 
 
 @dataclass(frozen=True, slots=True)
-class ObjectShape:
-    required_names: frozenset[str]
-    value_types: Mapping[str, frozenset[str]]
-    undeclared_value_types: frozenset[str] | None
-
-    def holds(self, value: Mapping[str, object]) -> bool:
-        return self.required_names.issubset(value) and all(
-            self._holds_entry(key, entry) for key, entry in value.items()
-        )
-
-    def _holds_entry(self, key: str, entry: object) -> bool:
-        types: Final = self.value_types.get(key, self.undeclared_value_types)
-        return types is not None and (not types or not types.isdisjoint(_json_types(entry)))
-
-
-_ANY_OBJECT: Final = ObjectShape(frozenset(), MappingProxyType({}), frozenset())
-
-
-@dataclass(frozen=True, slots=True)
 class ResponseFormatSchema:
     declared_names: frozenset[str]
+    document: Mapping[str, JsonValue]
     required_names: frozenset[str] = frozenset()
     allows_undeclared_keys: bool = False
-    shape: ObjectShape = _ANY_OBJECT
-    properties_field_shapes: tuple[ObjectShape, ...] = (_ANY_OBJECT,)
 
     @property
     def accepts_a_lone_undeclared_key(self) -> bool:
         return self.allows_undeclared_keys and not self.required_names
 
-    def properties_field_holds(self, value: Mapping[str, object]) -> bool:
-        return any(shape.holds(value) for shape in self.properties_field_shapes)
+    def fits_as_the_whole_answer(self, value: Mapping[str, JsonValue]) -> bool:
+        return _fits_schema(self.document, self.document, value, _OWN_KEYS_AND_THEIR_VALUE_TYPES)
+
+    def properties_field_holds(self, value: Mapping[str, JsonValue]) -> bool:
+        properties: Final = as_json_object(self.document.get("properties")) or {}
+        return _fits_schema(self.document, properties.get("properties"), value, DEFAULT_MAX_RECURSE_DEPTH)
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -355,8 +339,7 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
         declared_names=frozenset(properties) | required_names,
         required_names=required_names,
         allows_undeclared_keys=_allows_undeclared_keys(document),
-        shape=_object_shape(document, document) or _ANY_OBJECT,
-        properties_field_shapes=_properties_field_shapes(document, properties),
+        document=document,
     )
 
 
@@ -366,54 +349,74 @@ def _local_definition(document: Mapping[str, JsonValue], reference: str) -> Mapp
     return None if definitions is None else as_json_object(definitions.get(name))
 
 
-def _resolved_schema(document: Mapping[str, JsonValue], schema: object) -> Mapping[str, JsonValue] | None:
-    written: Final = as_json_object(schema)
-    reference: Final = None if written is None else written.get("$ref")
-    return _local_definition(document, reference) if isinstance(reference, str) else written
-
-
-def _schema_types(schema: Mapping[str, JsonValue] | None) -> frozenset[str]:
-    schema_type: Final = None if schema is None else schema.get("type")
+def _schema_types(schema: Mapping[str, JsonValue]) -> frozenset[str]:
+    schema_type: Final = schema.get("type")
     return _names([schema_type] if isinstance(schema_type, str) else schema_type)
 
 
-def _undeclared_value_types(schema: Mapping[str, JsonValue], declared_any: bool) -> frozenset[str] | None:
+_OWN_KEYS_AND_THEIR_VALUE_TYPES: Final = 2
+_ANY_SCHEMA: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
+def _alternatives(schema: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+    alternatives: Final = schema.get("anyOf", schema.get("oneOf"))
+    return tuple(alternatives) if isinstance(alternatives, list) else ()
+
+
+def _undeclared_entry_schema(
+    schema: Mapping[str, JsonValue], declared: Mapping[str, JsonValue]
+) -> Mapping[str, JsonValue] | None:
     additional_properties: Final = schema.get("additionalProperties")
-    open_by_default: Final = additional_properties is None and not declared_any
+    open_by_default: Final = additional_properties is None and not declared
     if additional_properties is True or open_by_default or as_json_object(schema.get("patternProperties")):
-        return frozenset()
-    additional_schema: Final = as_json_object(additional_properties)
-    return None if additional_schema is None else _schema_types(additional_schema)
+        return _ANY_SCHEMA
+    return as_json_object(additional_properties)
 
 
-def _object_shape(document: Mapping[str, JsonValue], schema: Mapping[str, JsonValue] | None) -> ObjectShape | None:
-    if schema is None:
-        return _ANY_OBJECT
-    types: Final = _schema_types(schema)
-    if types and "object" not in types:
-        return None
+def _entry_fits(
+    document: Mapping[str, JsonValue],
+    declared: Mapping[str, JsonValue],
+    undeclared: Mapping[str, JsonValue] | None,
+    entry: tuple[str, JsonValue],
+    levels: int,
+) -> bool:
+    key, value = entry
+    if key in declared:
+        return _fits_schema(document, declared[key], value, levels)
+    return undeclared is not None and _fits_schema(document, undeclared, value, levels)
+
+
+def _object_fits(
+    document: Mapping[str, JsonValue], schema: Mapping[str, JsonValue], value: Mapping[str, JsonValue], levels: int
+) -> bool:
     declared: Final = as_json_object(schema.get("properties")) or {}
-    return ObjectShape(
-        required_names=_names(schema.get("required", ())),
-        value_types=MappingProxyType(
-            {name: _schema_types(_resolved_schema(document, value)) for name, value in declared.items()}
-        ),
-        undeclared_value_types=_undeclared_value_types(schema, bool(declared)),
+    undeclared: Final = _undeclared_entry_schema(schema, declared)
+    return _names(schema.get("required", ())).issubset(value) and all(
+        _entry_fits(document, declared, undeclared, entry, levels) for entry in value.items()
     )
 
 
-def _properties_field_shapes(
-    document: Mapping[str, JsonValue], properties: Mapping[str, JsonValue]
-) -> tuple[ObjectShape, ...]:
-    field_schema: Final = _resolved_schema(document, properties.get("properties"))
-    alternatives: Final = None if field_schema is None else field_schema.get("anyOf", field_schema.get("oneOf"))
-    branches: Final = (
-        tuple(_resolved_schema(document, branch) for branch in alternatives)
-        if isinstance(alternatives, list) and alternatives
-        else (field_schema,)
-    )
-    shapes: Final = (_object_shape(document, branch) for branch in branches)
-    return tuple(shape for shape in shapes if shape is not None)
+def _fits_schema(
+    document: Mapping[str, JsonValue],
+    schema: JsonValue | Mapping[str, JsonValue],
+    value: JsonValue | Mapping[str, JsonValue],
+    levels: int,
+    seen_references: frozenset[str] = frozenset(),
+) -> bool:
+    if not isinstance(schema, Mapping):
+        return True
+    reference: Final = schema.get("$ref")
+    if isinstance(reference, str):
+        return reference in seen_references or _fits_schema(
+            document, _local_definition(document, reference), value, levels, seen_references | {reference}
+        )
+    alternatives: Final = _alternatives(schema)
+    if alternatives:
+        return any(_fits_schema(document, branch, value, levels, seen_references) for branch in alternatives)
+    types: Final = _schema_types(schema)
+    if types and types.isdisjoint(_json_types(value)):
+        return False
+    return levels <= 1 or not isinstance(value, Mapping) or _object_fits(document, schema, value, levels - 1)
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})

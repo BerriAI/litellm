@@ -89,6 +89,9 @@ from litellm.llms.base_llm.base_utils import (
     response_format_answer_json,
     response_format_schema,
 )
+from litellm.llms.base_llm.base_utils import (
+    as_json_object as as_json_value_object,
+)
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
@@ -266,8 +269,8 @@ def _wraps_only_properties(json_object: Mapping[str, object]) -> bool:
 def _answers_with_its_properties_field(schema: ResponseFormatSchema | None, wrapped: object) -> bool:
     if schema is None or "properties" not in schema.declared_names or not schema.required_names <= {"properties"}:
         return False
-    inner: Final = as_json_object(wrapped)
-    return inner is None or not schema.shape.holds(inner) or schema.properties_field_holds(inner)
+    inner: Final = as_json_value_object(wrapped)
+    return inner is None or not schema.fits_as_the_whole_answer(inner) or schema.properties_field_holds(inner)
 
 
 CLAUDE_ON_BEDROCK_INVOKE_REMEDY: Final = " This model runs tool search on Bedrock through `bedrock/invoke/<model>`."
