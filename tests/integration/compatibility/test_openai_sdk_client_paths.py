@@ -1059,6 +1059,7 @@ def test_s02_chat_completions_upstream_429_keeps_retry_after_through_raw_httpx(g
         response: Final = _chat(gateway, model)
         assert response.status_code == 429, response.text
         assert response.headers.get("llm_provider-retry-after") == "7", dict(response.headers)
+        assert response.headers.get("retry-after") == "7", dict(response.headers)
         assert "scripted 429" in _error_message(response), response.text
         assert _routes(_served(wire)) == (("POST", "/v1/chat/completions"),)
 
