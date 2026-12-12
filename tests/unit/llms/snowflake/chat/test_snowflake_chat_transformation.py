@@ -8,12 +8,14 @@ import os
 import copy
 import uuid
 import json
+from collections.abc import Mapping
 from typing import Any, Dict, Final, List
 
 from unittest.mock import AsyncMock, patch, Mock, MagicMock
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import completion, acompletion
@@ -1124,3 +1126,75 @@ async def test_snowflake_claude_async_completion_inlines_remote_images_off_the_e
     assert async_only_image_fetch.fetched == [image_url]
     assert image_url not in captured["body"]
     assert async_only_image_fetch.base64_png in captured["body"]
+
+
+_SHARED_OPENAI_PARAMS: Final = {
+    "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}},
+    "n": 2,
+    "parallel_tool_calls": False,
+}
+_NON_REASONING_OPENAI_PARAMS: Final = {
+    "stop": ["END"],
+    "frequency_penalty": 0.5,
+    "presence_penalty": 0.5,
+    "logprobs": True,
+    "top_logprobs": 2,
+    "logit_bias": {"50256": -100},
+}
+
+
+def _cortex_completion(model: str, params: Mapping[str, object]) -> None:
+    completion(
+        model=f"snowflake/{model}",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="pat/fake-token",
+        api_base="https://acct.snowflakecomputing.com/api/v2",
+        **params,
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        ("openai-gpt-4.1", {**_SHARED_OPENAI_PARAMS, **_NON_REASONING_OPENAI_PARAMS}),
+        ("openai-gpt-5", {**_SHARED_OPENAI_PARAMS, "reasoning_effort": "low"}),
+        ("openai-gpt-5-mini", {**_SHARED_OPENAI_PARAMS, "reasoning_effort": "low"}),
+    ],
+)
+def test_openai_models_send_the_params_cortex_supports_for_them(
+    respx_mock: respx.MockRouter, model: str, params: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post("https://acct.snowflakecomputing.com/api/v2/cortex/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    _cortex_completion(model, params)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {key: sent.get(key) for key in params} == params
+
+
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        ("openai-gpt-5", {"stop": ["END"]}),
+        ("openai-gpt-5", {"logprobs": True}),
+        ("openai-gpt-4.1", {"reasoning_effort": "low"}),
+        ("llama3.1-70b", {"stop": ["END"]}),
+        ("llama3.1-70b", {"response_format": {"type": "json_object"}}),
+    ],
+)
+def test_params_cortex_or_openai_would_not_honor_are_still_rejected(model: str, params: Mapping[str, object]) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _cortex_completion(model, params)
