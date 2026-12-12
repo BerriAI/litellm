@@ -1,5 +1,5 @@
 //! Turning a queued request into what the repository writes: the typed `LiteLLM_SpendLogs` record
-//! with its metadata cut to the retained fields, and its `LiteLLM_SpendLogDelivery` row.
+//! with its metadata cut to the retained fields, and its `LiteLLM_SpendLedger` row.
 
 use chrono::{DateTime, NaiveDateTime};
 use litellm_python_compat::Value;

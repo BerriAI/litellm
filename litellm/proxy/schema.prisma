@@ -2552,6 +2552,40 @@ model LiteLLM_SpendLogDelivery {
   @@index([request_id])
 }
 
+model LiteLLM_SpendLedger {
+  seq                BigInt   @id @default(autoincrement())
+  txid               BigInt   @default(dbgenerated("txid_current()"))
+  delivery_id        String   @unique
+  request_id         String
+  accounting_payload Json
+  is_batch           Boolean
+  created_at         DateTime @default(now())
+
+  @@index([txid, seq])
+  @@index([request_id])
+  @@index([is_batch, created_at])
+}
+
+model LiteLLM_SpendLedgerWatermark {
+  id         Int      @id @default(1)
+  txid       BigInt   @default(0)
+  seq        BigInt   @default(0)
+  updated_at DateTime @default(now())
+}
+
+model LiteLLM_SpendLedgerDeadLetter {
+  seq                BigInt    @id
+  delivery_id        String
+  request_id         String
+  accounting_payload Json
+  error              String
+  created_at         DateTime  @default(now())
+  resolved_at        DateTime?
+
+  @@index([request_id])
+  @@index([resolved_at])
+}
+
 model LiteLLM_SubscriptionAccountTable {
   subscription_account_id String @id @default(uuid())
   custom_llm_provider String

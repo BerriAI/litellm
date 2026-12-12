@@ -1,5 +1,5 @@
 //! The spend log writer: a byte-bounded queue of request logs and the flusher that commits them
-//! to `LiteLLM_SpendLogs` and `LiteLLM_SpendLogDelivery` through the spend log repository's ledger
+//! to `LiteLLM_SpendLogs` and `LiteLLM_SpendLedger` through the spend log repository's ledger
 //! transaction (`litellm-repositories`).
 //!
 //! It ports the ledger-on half of the Python proxy's spend log path (`enqueue_spend_logs`,

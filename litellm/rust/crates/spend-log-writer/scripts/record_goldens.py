@@ -2,7 +2,7 @@
 
 `queue.json` holds the byte count `spend_log_row_bytes` gives each row and its accounting-only row, and
 the queue `enqueue_spend_logs` leaves after an overflow. `stored.json` holds the `LiteLLM_SpendLogs` and
-`LiteLLM_SpendLogDelivery` rows `ProxyUpdateSpend.update_spend_logs` stores for a flush that is replayed
+`LiteLLM_SpendLedger` rows `ProxyUpdateSpend.update_spend_logs` stores for a flush that is replayed
 once, which needs a Prisma-migrated database in DATABASE_URL.
 
 Run from the repository root:
@@ -196,13 +196,13 @@ async def _stored(url: str) -> Mapping[str, object]:
         ).fetchall()
         deliveries: Final = await (
             await connection.execute(
-                """SELECT to_jsonb(d) - 'created_at' - 'next_attempt_at' AS row FROM "LiteLLM_SpendLogDelivery" d """
+                """SELECT to_jsonb(d) - 'created_at' - 'seq' - 'txid' AS row FROM "LiteLLM_SpendLedger" d """
                 "WHERE request_id LIKE %s ORDER BY delivery_id",
                 (f"{PREFIX}-%",),
             )
         ).fetchall()
         await connection.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id LIKE %s', (f"{PREFIX}-%",))
-        await connection.execute('DELETE FROM "LiteLLM_SpendLogDelivery" WHERE request_id LIKE %s', (f"{PREFIX}-%",))
+        await connection.execute('DELETE FROM "LiteLLM_SpendLedger" WHERE request_id LIKE %s', (f"{PREFIX}-%",))
     return {"logs": [row["row"] for row in logs], "deliveries": [row["row"] for row in deliveries]}
 
 

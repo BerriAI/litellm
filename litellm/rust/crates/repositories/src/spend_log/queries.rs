@@ -1,6 +1,6 @@
 //! Sums of `LiteLLM_SpendLogs.spend` for one key, team or user since a window start
 //!
-//! The spend log ledger's statements on `LiteLLM_SpendLogs` and `LiteLLM_SpendLogDelivery` sit here too,
+//! The spend log ledger's statements on `LiteLLM_SpendLogs` and `LiteLLM_SpendLedger` sit here too,
 //! mirroring the Python ledger writer (`SpendLogsRepository._insert_ledger`).
 
 use chrono::NaiveDateTime;
@@ -54,45 +54,19 @@ pub(super) async fn insert_spend_log_rows(
     .await?)
 }
 
-/// Inserts the deliveries in `payloads` (a JSON array of delivery rows), skipping any
-/// `delivery_id` already stored, and returns the ids it accepted.
-pub(super) async fn insert_spend_log_deliveries(
+/// Appends the deliveries in `payloads` (a JSON array of delivery rows) to the spend ledger and returns the ids
+/// it accepted. A `delivery_id` already in the ledger is skipped, and so is a batch or video job that the
+/// delivery table or a paid request log from before the ledger already charged.
+pub(super) async fn insert_spend_ledger_rows(
     executor: impl PgExecutor<'_>,
     payloads: Value,
 ) -> Result<Vec<String>, Error> {
     Ok(sqlx::query_file_scalar!(
-        "src/spend_log/queries/insert_spend_log_deliveries.sql",
+        "src/spend_log/queries/insert_spend_ledger_rows.sql",
         payloads
     )
     .fetch_all(executor)
     .await?)
-}
-
-/// Which of the settle-once `request_ids` a pre-ledger cost row already charged.
-pub(super) async fn spend_log_jobs_charged_by_legacy(
-    executor: impl PgExecutor<'_>,
-    request_ids: &[String],
-) -> Result<Vec<String>, Error> {
-    Ok(sqlx::query_file_scalar!(
-        "src/spend_log/queries/select_spend_log_jobs_charged_by_legacy.sql",
-        request_ids
-    )
-    .fetch_all(executor)
-    .await?)
-}
-
-/// Removes the deliveries in `delivery_ids`.
-pub(super) async fn delete_spend_log_deliveries(
-    executor: impl PgExecutor<'_>,
-    delivery_ids: &[String],
-) -> Result<(), Error> {
-    sqlx::query_file!(
-        "src/spend_log/queries/delete_spend_log_deliveries.sql",
-        delivery_ids
-    )
-    .execute(executor)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

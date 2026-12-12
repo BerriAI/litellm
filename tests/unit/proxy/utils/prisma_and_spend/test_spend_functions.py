@@ -876,7 +876,7 @@ async def test_redis_replay_applies_current_policy_and_keeps_the_delivery(
     await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
 
     delivery_sql, delivery_json = query.await_args_list[0].args
-    assert '"LiteLLM_SpendLogDelivery"' in delivery_sql
+    assert 'INSERT INTO "LiteLLM_SpendLedger"' in delivery_sql
     assert json.loads(delivery_json) == [
         {
             "delivery_id": "parked-delivery",

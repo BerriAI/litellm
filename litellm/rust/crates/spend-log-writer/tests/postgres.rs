@@ -170,7 +170,7 @@ impl Database {
     async fn clean(&self) -> Result<(), Box<dyn StdError>> {
         for query in [
             r#"DELETE FROM "LiteLLM_SpendLogs" WHERE request_id LIKE $1"#,
-            r#"DELETE FROM "LiteLLM_SpendLogDelivery" WHERE request_id LIKE $1"#,
+            r#"DELETE FROM "LiteLLM_SpendLedger" WHERE request_id LIKE $1"#,
         ] {
             #[expect(
                 clippy::disallowed_methods,
@@ -186,7 +186,7 @@ impl Database {
 }
 
 const LOGS: &str = r#"SELECT to_jsonb(s) - 'created_at' - 'updated_at' FROM "LiteLLM_SpendLogs" s WHERE request_id LIKE $1 ORDER BY request_id"#;
-const DELIVERIES: &str = r#"SELECT to_jsonb(d) - 'created_at' - 'next_attempt_at' FROM "LiteLLM_SpendLogDelivery" d WHERE request_id LIKE $1 ORDER BY delivery_id"#;
+const DELIVERIES: &str = r#"SELECT to_jsonb(d) - 'created_at' - 'seq' - 'txid' FROM "LiteLLM_SpendLedger" d WHERE request_id LIKE $1 ORDER BY delivery_id"#;
 
 #[rstest]
 #[tokio::test]

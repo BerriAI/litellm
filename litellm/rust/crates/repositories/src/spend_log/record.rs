@@ -1,5 +1,5 @@
 //! The rows the spend log repository writes: a `LiteLLM_SpendLogs` request log, and the
-//! `LiteLLM_SpendLogDelivery` row that carries its accounting work to the ledger worker.
+//! `LiteLLM_SpendLedger` row that carries its accounting work to the ledger worker.
 
 use chrono::NaiveDateTime;
 use serde::{Serialize, Serializer};
