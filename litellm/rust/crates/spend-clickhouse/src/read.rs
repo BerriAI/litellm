@@ -211,6 +211,10 @@ macro_rules! filter {
 
 /// One `ORDER BY` for every sort the Logs page offers. A row with no time to first token sorts
 /// last in both directions, and start time then the sorting key break ties.
+///
+/// The model key of the other sorts is `materialize('')` because ClickHouse 26.9 returns the
+/// wrong rows for a page thousands deep when a constant string sits between two sorting keys
+/// that vary.
 macro_rules! order {
     ($direction:literal) => {
         concat!(
@@ -225,7 +229,7 @@ macro_rules! order {
              toFloat64(ifNull(toUnixTimestamp64Milli(completion_start_time), 0) \
              - toUnixTimestamp64Milli(start_time)), 0.) ",
             $direction,
-            ", if({sort_by:String} = 'model', model, '') ",
+            ", if({sort_by:String} = 'model', model, materialize('')) ",
             $direction,
             ", start_time ",
             $direction,
