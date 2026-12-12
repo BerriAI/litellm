@@ -208,6 +208,25 @@ def test_additional_drop_params_keep_only_string_paths(configured: object, expec
     assert settings["additional_drop_params"] == expected
 
 
+def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_fields() -> None:
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        body: Final = messages_host.body_params(
+            {
+                "model": "claude-sonnet-4-5",
+                "messages": [],
+                "max_tokens": 8,
+                "metadata": {"user_id": "caller-id"},
+                "additional_drop_params": ["metadata", ".metadata..user_id"],
+            },
+            asynchronous=True,
+        )
+        settings: Final = messages_host.settings({"additional_drop_params": ["metadata", ".metadata..user_id"]})
+
+    assert body["metadata"] == {"user_id": "authenticated-id"}
+    assert settings["additional_drop_params"] == ()
+
+
 def test_native_request_rejections_map_to_the_public_400() -> None:
     from types import MappingProxyType
 
