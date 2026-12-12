@@ -3215,6 +3215,19 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "deleted. Only historical tag usage analytics are affected; tag budgets read the lifetime counter."
         ),
     )
+    maximum_daily_spend_retention_period: str | None = Field(
+        None,
+        description=(
+            "Maximum retention period for the per-day spend rows of users, teams, organizations, agents, customer "
+            "members, and the proxy-wide global total (e.g., '90d'). The spend log cleanup job permanently deletes "
+            "rows whose day is older than this, on that job's schedule. Unset means nothing is deleted. Everything "
+            "that reads this data loses the older days, including the usage pages and APIs, manual CloudZero and "
+            "Vantage/Focus export backfills, Slack per-user spend alerts, and other reports that look back over "
+            "recent days. The per-day rows of customers (end users) are not deleted because budget resets depend on "
+            "them. Budgets themselves read the stored spend counters. Key owner recovery reads the user rows, so it "
+            "loses the older days too."
+        ),
+    )
     maximum_spend_logs_size: str | None = Field(
         None,
         description=(
