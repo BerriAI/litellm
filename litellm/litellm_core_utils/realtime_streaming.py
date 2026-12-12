@@ -1977,6 +1977,12 @@ class RealTimeStreaming:
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block
+        self._violation_count += 1
+        verbose_logger.warning(
+            "[realtime guardrail] BLOCKED transcript (violation %d): %r",
+            self._violation_count,
+            " ".join(texts)[:80],
+        )
         try:
             await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
         finally:
@@ -1984,16 +1990,9 @@ class RealTimeStreaming:
         if not self._is_transcription_session:
             await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
 
-        self._violation_count += 1
         if block.ends_session(self._violation_count):
             verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
             await self.backend_ws.close()
-
-        verbose_logger.warning(
-            "[realtime guardrail] BLOCKED transcript (violation %d): %r",
-            self._violation_count,
-            " ".join(texts)[:80],
-        )
         return block
 
     async def _handle_provider_config_message(self, raw_response: str) -> None:

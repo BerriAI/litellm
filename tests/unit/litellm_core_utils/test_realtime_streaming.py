@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
@@ -1167,8 +1168,8 @@ def _blocking_transcription_guardrail() -> CustomGuardrail:
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_spoken_turn_still_reaches_the_client_as_a_violation_when_the_provider_refuses_its_cancel(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_the_provider_refuses_its_cancel(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [_blocking_transcription_guardrail()])
     client_ws: Final = MagicMock()
@@ -1192,7 +1193,13 @@ async def test_a_blocked_spoken_turn_still_reaches_the_client_as_a_violation_whe
     logging_obj.model_call_details = {}
     logging_obj.dispatch_success_handlers = AsyncMock()
 
-    await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        await asyncio.wait_for(
+            RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5
+        )
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
 
     sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert [event["error"]["type"] for event in sent if event["type"] == "error"] == [
@@ -1200,6 +1207,7 @@ async def test_a_blocked_spoken_turn_still_reaches_the_client_as_a_violation_whe
         "invalid_request_error",
     ]
     assert client_ws.close.await_args.kwargs["code"] == 1008
+    assert "[realtime guardrail] BLOCKED transcript (violation 1): 'zebrafruit'" in caplog.messages
 
 
 @pytest.mark.asyncio

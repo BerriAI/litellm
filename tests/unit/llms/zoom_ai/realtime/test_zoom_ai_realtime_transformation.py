@@ -771,6 +771,53 @@ async def test_the_10_mb_limit_still_holds_after_the_guardrail_update_goes_to_zo
 
 
 @pytest.mark.asyncio
+async def test_input_waiting_for_zoom_may_hold_10_000_events_and_the_next_event_is_refused() -> None:
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket())
+    commit: Final = {"type": "input_audio_buffer.commit"}
+
+    await _send_all(backend, *(commit,) * 10_000)
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="10,000 events"):
+        await _send_all(backend, commit)
+
+
+@pytest.mark.asyncio
+async def test_input_waiting_for_zoom_to_confirm_a_later_guardrail_update_stops_at_10_mb() -> None:
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket(_SESSION_UPDATED))
+    await _send_all(backend, _APPEND)
+    await backend.recv()
+    await _send_all(backend, _GUARDRAIL_UPDATE)
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await _send_all(backend, _append_of_size(10 * 1024 * 1024 + 1))
+
+
+@pytest.mark.asyncio
+async def test_input_queued_behind_a_session_update_zoom_has_not_answered_stops_at_10_mb() -> None:
+    update: Final = {"type": "session.update", "session": {"instructions": "Answer in one word"}}
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket(_SESSION_UPDATED))
+    await _send_all(backend, _APPEND)
+    await backend.recv()
+    await _send_all(backend, update, update)
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await _send_all(backend, _append_of_size(10 * 1024 * 1024))
+
+
+@pytest.mark.asyncio
+async def test_one_event_over_10_mb_goes_to_zoom_when_nothing_waits_for_zoom() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    over_10_mb: Final = _append_of_size(10 * 1024 * 1024 + 1)
+
+    await _send_all(backend, _APPEND)
+    await backend.recv()
+    await _send_all(backend, over_10_mb)
+
+    assert zoom.sent_events()[1:] == [_APPEND, over_10_mb]
+
+
+@pytest.mark.asyncio
 async def test_when_zoom_refuses_the_default_session_too_waiting_events_reach_zoom_without_another_retry() -> None:
     zoom: Final = _FakeZoomSocket(_REFUSED_VOICE, json.dumps({"type": "error", "error": {"message": "bad BYOL key"}}))
     backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)
