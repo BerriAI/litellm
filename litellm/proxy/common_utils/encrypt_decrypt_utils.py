@@ -315,7 +315,7 @@ def _decrypt_aes_gcm(value: str, signing_key: str) -> str:
 
 def encrypt_bearer_token(value: str, prefix: str) -> str:
     """AES-256-GCM as unpadded base64url behind ``prefix``, which binds the token to its kind as the AAD, or with
-    general_settings.fips_mode on as the KBKDF context of the key the FIPS provider seals it under."""
+    fips_mode on as the KBKDF context of the key the FIPS provider seals it under."""
     salt_key: Final = get_salt_key()
     if not isinstance(salt_key, str):
         raise ValueError("Set LITELLM_SALT_KEY or a master key to mint bearer tokens")
