@@ -3891,11 +3891,11 @@ class TestStructuredMessagesWriteBack:
         assert "instructions" not in result
 
     @pytest.mark.asyncio
-    async def test_a_rewrite_never_turns_a_resent_gemini_web_search_into_text(self):
+    async def test_a_rewrite_never_turns_a_resent_gemini_web_search_into_text(self) -> None:
         searches: Final = [
             search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree", "fig tree"])
         ]
-        data = {
+        data: Final = {
             "model": "gemini/gemini-3.8-flash",
             "input": [
                 {"role": "user", "content": "memo " * 400},

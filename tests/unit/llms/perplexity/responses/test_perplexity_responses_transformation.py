@@ -363,7 +363,7 @@ class TestPerplexityResponsesTransformation:
         assert data["input"][0]["role"] == "user"
 
     @pytest.mark.parametrize("model", ["preset/pro-search", "perplexity/openai/gpt-6.2-sol"])
-    def test_resent_gemini_web_searches_are_not_sent(self, model: str):
+    def test_resent_gemini_web_searches_are_not_sent(self, model: str) -> None:
         config: Final = PerplexityResponsesConfig()
         follow_up: Final = {"type": "message", "role": "user", "content": "Which fruit?"}
         search: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump()

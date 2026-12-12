@@ -1296,7 +1296,7 @@ async def test_an_extra_body_generation_config_replaces_an_output_cap_sent_as_co
     ],
 )
 async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them(
-    spend_counter_store, route: str, sends_the_searches: bool
+    spend_counter_store: SpendCounterStore, route: str, sends_the_searches: bool
 ) -> None:
     follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
     searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree " * 200])]
@@ -1327,7 +1327,7 @@ async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them
 
 @pytest.mark.asyncio
 async def test_a_resent_gemini_web_search_before_a_compaction_is_held_like_any_other_cut_item(
-    spend_counter_store,
+    spend_counter_store: SpendCounterStore,
 ) -> None:
     def history(search_id: str) -> list[Mapping[str, object]]:
         return [

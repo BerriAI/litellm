@@ -650,7 +650,7 @@ def _input_tokens_billed_on_disconnect(
 
 
 @pytest.mark.parametrize("config", [OpenAIResponsesAPIConfig(), XAIResponsesAPIConfig()], ids=["openai", "xai"])
-def test_a_disconnect_bills_no_input_for_resent_gemini_searches(config: OpenAIResponsesAPIConfig):
+def test_a_disconnect_bills_no_input_for_resent_gemini_searches(config: OpenAIResponsesAPIConfig) -> None:
     question: Final = {"role": "user", "content": "Find a fruit tree"}
     follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
     searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]

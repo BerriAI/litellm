@@ -1195,7 +1195,7 @@ async def test_reads_and_cancels_of_a_response_the_session_already_holds_replay_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_in", ["input", "output"])
-async def test_previous_response_history_leaves_out_the_web_searches_gemini_ran(stored_in: str):
+async def test_previous_response_history_leaves_out_the_web_searches_gemini_ran(stored_in: str) -> None:
     searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_gemini", ["persimmon", "fig"])]
     prompt: Final = [{"role": "user", "content": "Find a fruit tree"}]
     answer: Final = [_identified_output_message("msg_answer", "A persimmon.")]

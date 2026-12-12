@@ -1435,7 +1435,7 @@ class TestOpenAIResponsesAPIConfig:
     )
     def test_every_native_route_drops_gemini_web_searches_and_only_openai_hosts_drop_bridge_reasoning(
         self, config: OpenAIResponsesAPIConfig, model: str, keeps_bridge_reasoning: bool, as_json: bool
-    ):
+    ) -> None:
         gemini_searches: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])
         bridge_reasoning: Final = [
             item.model_dump() for item in self._claude_turn_bridged_to_responses_output() if item.type == "reasoning"

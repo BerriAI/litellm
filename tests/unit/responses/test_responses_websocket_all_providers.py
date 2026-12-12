@@ -4870,7 +4870,7 @@ class TestNativeWebSocketDeploymentDefaults:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
-    async def test_resent_gemini_web_searches_are_left_out_of_the_forwarded_frame(self, nested: bool):
+    async def test_resent_gemini_web_searches_are_left_out_of_the_forwarded_frame(self, nested: bool) -> None:
         handler: Final = _make_streaming(authorized_model="gpt-6.2-sol", custom_llm_provider="openai")
         question: Final = {"role": "user", "content": "Find a fruit tree"}
         follow_up: Final = {"role": "user", "content": "Which one fruits first?"}

@@ -1033,7 +1033,7 @@ def test_reservation_skips_the_history_a_compaction_item_replaces(rate_limiter):
     )
 
 
-def test_reservation_skips_resent_gemini_web_searches(rate_limiter):
+def test_reservation_skips_resent_gemini_web_searches(rate_limiter: tuple[RateLimitHandler, DualCache]) -> None:
     handler, _cache = rate_limiter
     question: Final = {"role": "user", "content": "Find a fruit tree"}
     follow_up: Final = {"role": "user", "content": "Which one fruits first?"}

@@ -5207,8 +5207,8 @@ def test_count_pre_call_check_tokens_skips_the_history_a_compaction_item_replace
     )
 
 
-def test_count_pre_call_check_tokens_skips_resent_gemini_web_searches():
-    router = litellm.Router(model_list=[{"model_name": "m", "litellm_params": {"model": "gpt-3.5-turbo"}}])
+def test_count_pre_call_check_tokens_skips_resent_gemini_web_searches() -> None:
+    router: Final = litellm.Router(model_list=[{"model_name": "m", "litellm_params": {"model": "gpt-3.5-turbo"}}])
     question: Final = {"role": "user", "content": "Find a fruit tree"}
     follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
     searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]

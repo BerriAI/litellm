@@ -2219,7 +2219,7 @@ async def test_responses_pin_goes_only_to_a_deployment_whose_model_caches_the_pr
 
 
 @pytest.mark.asyncio
-async def test_resent_gemini_web_searches_do_not_make_a_short_responses_prompt_cacheable():
+async def test_resent_gemini_web_searches_do_not_make_a_short_responses_prompt_cacheable() -> None:
     queries: Final = [f"fruit tree {index}" for index in range(60)]
     searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", queries)]
     request_input: Final = [
