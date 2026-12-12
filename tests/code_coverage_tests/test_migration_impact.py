@@ -944,3 +944,21 @@ def test_report_counts_a_unique_key_dropped_in_an_earlier_file_of_the_same_upgra
     report = impact.build_report(repo, "keyed-base", "HEAD")
     finding = next(f for f in report.findings if 'CREATE UNIQUE INDEX "wider_key"' in f.statement)
     assert finding.severity != impact.WRITE_REJECT
+
+
+def test_set_not_null_on_an_optional_base_column_stays_breaking_despite_a_redeclared_default() -> None:
+    finding = _classify(
+        'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "key_name" SET NOT NULL',
+        schema=_base_schema(),
+        defaulted=frozenset({("LiteLLM_VerificationToken", "key_name")}),
+    )
+    assert finding.severity == impact.BREAKING
+
+
+def test_unique_index_reads_the_column_before_a_quoted_collation() -> None:
+    finding = _classify(
+        'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"(key_name COLLATE "C", team_id "text_pattern_ops")',
+        schema=_base_schema(),
+    )
+    assert finding.severity == impact.WRITE_REJECT
+    assert "`key_name`, `team_id` unique" in finding.effect

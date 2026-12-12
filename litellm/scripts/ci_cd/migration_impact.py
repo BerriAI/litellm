@@ -185,6 +185,7 @@ _DROP_INDEX_NAME: Final = re.compile(
     r'\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?"?(?P<index>\w+)"?', re.IGNORECASE
 )
 _QUOTED_IDENTIFIER: Final = re.compile(r'"(?P<name>\w+)"')
+_LEADING_NAME: Final = re.compile(r'\s*"?(?P<name>\w+)"?')
 _BARE_WORD: Final = re.compile(r"\b(?P<name>[A-Za-z_]\w*)\b")
 _ADDED_COLUMN_NAME: Final = re.compile(r'\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<column>\w+)"?', re.IGNORECASE)
 _INDEX_NAME: Final = re.compile(
@@ -517,8 +518,8 @@ def _index_columns(statement: str) -> tuple[str, ...]:
     match: Final = _INDEX_COLUMNS.search(statement)
     if match is None:
         return ()
-    names: Final = (_identifiers(element)[:1] for element in match.group("columns").split(","))
-    return tuple(dict.fromkeys(chain.from_iterable(names)))
+    leading: Final = (_LEADING_NAME.match(element) for element in match.group("columns").split(","))
+    return tuple(dict.fromkeys(name.group("name") for name in leading if name is not None))
 
 
 def _alias_map(body: str) -> tuple[Mapping[str, str], tuple[str, ...]]:
@@ -669,8 +670,11 @@ def _rule_not_null(site: _Site) -> Finding | None:
         unguarded: Final = [
             column
             for column in required
-            if (site.table, column) not in site.context.defaulted_columns
-            and ((known := site.context.column(site.table, column)) is None or not known.required)
+            if not (
+                known.required
+                if (known := site.context.column(site.table, column)) is not None
+                else (site.table, column) in site.context.defaulted_columns
+            )
         ]
         if unguarded or site.context.schema is None:
             return site.rate(
