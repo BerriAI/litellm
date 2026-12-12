@@ -279,6 +279,35 @@ def test_update_settings_keeps_per_group_encrypted_content_affinity_when_global_
     assert affinity_checks[0].enable_global_affinity is False
 
 
+def _encrypted_content_affinity_checks(callbacks: list[object] | None) -> list[EncryptedContentAffinityCheck]:
+    return [callback for callback in callbacks or [] if isinstance(callback, EncryptedContentAffinityCheck)]
+
+
+@pytest.mark.parametrize("synced_checks", [[], ["responses_api_deployment_check"]])
+def test_update_settings_reuses_the_per_group_encrypted_content_affinity_check_across_syncs(synced_checks: list[str]):
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-fake", "api_base": "http://localhost:9999"},
+            }
+        ],
+        optional_pre_call_checks=synced_checks,
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    (built_at_startup,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+
+    router.update_settings(optional_pre_call_checks=synced_checks)
+    router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+    router.update_settings(optional_pre_call_checks=synced_checks)
+
+    (owned_after_syncs,) = _encrypted_content_affinity_checks(router.optional_callbacks)
+    (listed_after_syncs,) = _encrypted_content_affinity_checks(litellm.callbacks)
+    assert owned_after_syncs is built_at_startup
+    assert listed_after_syncs is built_at_startup
+    assert built_at_startup.enable_global_affinity is False
+
+
 @pytest.mark.asyncio
 async def test_update_settings_preserves_router_budget_limiting_when_omitted(monkeypatch):
     async def _disable_periodic_sync(*args, **kwargs):

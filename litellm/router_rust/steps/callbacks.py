@@ -327,10 +327,7 @@ class OptionalChecks:
 
     def _add_encrypted_content_affinity(self, enable_global_affinity: bool) -> None:
         """``_add_encrypted_content_affinity_check``."""
-        if not (
-            enable_global_affinity
-            or EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
-        ):
+        if not (enable_global_affinity or self._model_group_affinity_needs_encrypted_content()):
             return
         if self.optional_callbacks is None:
             self.optional_callbacks = []
@@ -395,9 +392,21 @@ class OptionalChecks:
         listed: Final[tuple[object, ...]] = tuple(checks) if isinstance(checks, list | tuple) else ()  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # names as given
         requested: Final = frozenset(listed)
         for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
-            if name not in requested:
-                self._remove_of_type(callback_cls)
+            if name in requested:
+                continue
+            if callback_cls is EncryptedContentAffinityCheck and self._model_group_affinity_needs_encrypted_content():
+                self._turn_off_global_encrypted_content_affinity()
+                continue
+            self._remove_of_type(callback_cls)
         self.add(listed)
+
+    def _model_group_affinity_needs_encrypted_content(self) -> bool:
+        return EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
+
+    def _turn_off_global_encrypted_content_affinity(self) -> None:
+        for callback in self.optional_callbacks or ():
+            if isinstance(callback, EncryptedContentAffinityCheck):
+                callback.enable_global_affinity = False
 
     def _remove_of_type(self, callback_cls: type[CustomLogger]) -> None:
         """``_remove_optional_callbacks_of_type``: kept on the host while any other live router of
