@@ -115,6 +115,8 @@ litellm_spend_metric_total{api_key_alias="alias",api_provider="line\nbreak",clie
 # TYPE litellm_guardrail_errors_total counter
 # HELP litellm_guardrail_requests_total Total number of guardrail invocations
 # TYPE litellm_guardrail_requests_total counter
+# HELP litellm_guardrail_actions_total Total number of guardrail actions taken
+# TYPE litellm_guardrail_actions_total counter
 # HELP litellm_provider_remaining_budget_metric Remaining budget for provider - used when you set provider budget limits
 # TYPE litellm_provider_remaining_budget_metric gauge
 # HELP litellm_deployment_state LLM Deployment Analytics - The state of the deployment: 0 = healthy, 1 = partial outage, 2 = complete outage

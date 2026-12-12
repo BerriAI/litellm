@@ -1070,6 +1070,10 @@ class TestEstimateCostPeriodTotals:
         assert response.daily_cost == pytest.approx(0.22)
 
 
+A_SERVED_BEDROCK_MODEL = "anthropic.estimate-profile-test"
+A_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/estimate-profile-test"
+
+
 class TestEstimateCostBedrockProfileBaseModel:
     @pytest.mark.asyncio
     async def test_a_bedrock_profile_base_model_without_prices_estimates_at_the_served_model_rates(self, monkeypatch):
@@ -1106,6 +1110,64 @@ class TestEstimateCostBedrockProfileBaseModel:
         assert response.input_cost_per_token == pytest.approx(0.03)
         assert response.output_cost_per_token == pytest.approx(0.04)
         assert response.cost_per_request == pytest.approx(INPUT_TOKENS * 0.03 + OUTPUT_TOKENS * 0.04)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("profile_row", "row_cost"),
+        (
+            ({"cache_read_input_token_cost": 0.0005}, 800 * 0.0005),
+            (
+                {"input_cost_per_token": 0.003, "output_cost_per_token": 0.015, "cache_read_input_token_cost": 0.0003},
+                (INPUT_TOKENS - 800) * 0.003 + 800 * 0.0003 + OUTPUT_TOKENS * 0.015,
+            ),
+        ),
+        ids=("cache-only-row", "full-row"),
+    )
+    async def test_a_bedrock_prefixed_profile_base_model_estimates_and_bills_at_its_row_prices(
+        self, monkeypatch: pytest.MonkeyPatch, profile_row: dict[str, float], row_cost: float
+    ) -> None:
+        from litellm.cost.entry import completion_cost
+        from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+
+        served: Final = f"bedrock/converse/{A_SERVED_BEDROCK_MODEL}"
+        base_model: Final = f"bedrock/{A_PROFILE_ARN}"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                A_SERVED_BEDROCK_MODEL: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "cache_read_input_token_cost": 0.0001,
+                },
+                A_PROFILE_ARN: {"litellm_provider": "bedrock", "mode": "chat", **profile_row},
+            },
+        )
+        mock_router: Final = MagicMock()
+        mock_router.registry.return_value.deployments.return_value = [
+            {
+                "model_name": AN_ALIAS,
+                "litellm_params": {"model": served, "aws_region_name": "us-east-1"},
+                "model_info": {"id": "estimate-profile-deployment", "base_model": base_model},
+            }
+        ]
+        usage: Final = Usage(
+            prompt_tokens=INPUT_TOKENS,
+            completion_tokens=OUTPUT_TOKENS,
+            total_tokens=INPUT_TOKENS + OUTPUT_TOKENS,
+            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=800),
+        )
+        billed: Final = completion_cost(
+            completion_response=ModelResponse(model=served, usage=usage), model=served, base_model=base_model
+        )
+
+        response: Final = await _estimate(mock_router, cache_read_input_tokens=800)
+
+        assert billed == pytest.approx(row_cost)
+        assert response.cost_per_request == pytest.approx(row_cost)
 
 
 CACHE_READ_TOKENS = 800
