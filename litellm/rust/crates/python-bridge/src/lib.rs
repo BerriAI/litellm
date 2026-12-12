@@ -337,6 +337,7 @@ mod tests {
                 "AttemptShape",
                 "SelectorKey",
                 "NameServing",
+                "fips_build",
                 "gil_stats",
                 "rust_log_lines_delivered",
                 "process_state_started",
