@@ -1060,10 +1060,25 @@ async def test_cold_storage_read_gives_up_when_storage_does_not_answer_in_time(m
     assert (found, store.asked_for) == (None, ["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"])
 
 
+class _LockThatSeesEveryReadArrive(asyncio.Lock):
+    def __init__(self, reads: int) -> None:
+        super().__init__()
+        self.still_to_arrive = reads
+        self.every_read_arrived: Final = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        self.still_to_arrive -= 1
+        if self.still_to_arrive == 0:
+            self.every_read_arrived.set()
+        return await super().acquire()
+
+
 @pytest.mark.asyncio
 async def test_cold_storage_reads_ask_the_identity_for_a_token_one_at_a_time(workload_identity_env_vars, monkeypatch):
     monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: _DataLakeOverRest())
     logger: Final = AzureBlobStorageLogger()
+    token_lock: Final = _LockThatSeesEveryReadArrive(reads=3)
+    monkeypatch.setattr(logger, "_cold_storage_token_lock", token_lock)
     first_asked: Final = threading.Event()
     identity_answers: Final = threading.Event()
     counting: Final = threading.Lock()
@@ -1085,9 +1100,8 @@ async def test_cold_storage_reads_ask_the_identity_for_a_token_one_at_a_time(wor
         asyncio.create_task(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY))
         for _ in range(3)
     ]
+    await asyncio.wait_for(token_lock.every_read_arrived.wait(), timeout=4)
     await asyncio.to_thread(first_asked.wait, 30)
-    for _ in range(50):
-        await asyncio.sleep(0)
     identity_answers.set()
     await asyncio.gather(*reads)
 
