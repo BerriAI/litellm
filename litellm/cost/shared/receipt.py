@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from litellm import verbose_logger
-from litellm.cost.shared.utils import BilledTokenRates
+from litellm.cost.shared.token_cost import BilledTokenRates
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
