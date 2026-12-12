@@ -103,7 +103,7 @@ class RuntimeConfig:
                 await self.store.close()
 
     async def process(self, entry: Entry) -> bool:
-        if entry.change.op == "fleet_team":
+        if entry.change.op in ("fleet_team", "fleet_model", "fleet_key"):
             if self.store is None:
                 return False
             async with self.store.transaction():

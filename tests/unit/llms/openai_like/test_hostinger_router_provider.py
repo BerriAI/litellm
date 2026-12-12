@@ -66,7 +66,7 @@ HOSTINGER_ROUTER_CHAT_MODELS = tuple(
 
 @pytest.mark.parametrize("model", HOSTINGER_ROUTER_CHAT_MODELS)
 def test_hostinger_router_model_cost_and_capabilities(model: str):
-    from litellm.cost_calculator import cost_per_token
+    from litellm.cost.dispatch import cost_per_token
 
     prompt_cost, completion_cost = cost_per_token(
         model=model,

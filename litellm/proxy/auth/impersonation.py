@@ -150,11 +150,12 @@ def _email_matches(claimed: str | None, actual: str | None) -> bool:
 
 
 def _as_subject(actor: UserAPIKeyAuth, subject: LiteLLM_UserTable, grants: _SubjectGrants) -> UserAPIKeyAuth:
-    """Only the key identity survives, while subject grants and budgets come from the user row."""
+    """Keep the key identity and IP restriction while taking grants and budgets from the subject."""
     return UserAPIKeyAuth(
         api_key=None,
         token=actor.token,
         key_alias=actor.key_alias,
+        allowed_ips=actor.allowed_ips,
         allowed_routes=None,
         user_id=subject.user_id,
         user_email=subject.user_email,

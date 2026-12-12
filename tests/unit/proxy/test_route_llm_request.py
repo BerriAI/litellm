@@ -28,9 +28,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import model_less_team_de
 from litellm.proxy.route_llm_request import (
     JSON_OBJECT_ADAPTER,
     ProxyCommaSeparatedModelsStreamError,
+    ProxyMistypedBodyParamError,
     ProxyModelNotFoundError,
     UserConfigRouters,
     endpoint_unsupported_by_model,
+    raise_if_body_param_mistyped,
     route_request,
     user_config_routers,
 )
@@ -1580,6 +1582,92 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
     from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 
     assert raise_if_required_body_param_missing(route_type="acreate_interaction", data=data, llm_router=None) is None
+
+
+@pytest.mark.parametrize(
+    ("route_type", "data", "message"),
+    [
+        (
+            "acompletion",
+            {"messages": 123},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got an integer instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": True},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got a boolean instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": "Hello"},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": {"role": "user", "content": "Hello"}},
+            "/chat/completions: Invalid type for 'messages': expected an array, but got an object instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": 123, "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got an integer instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": "Hello", "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": None, "max_tokens": 16},
+            "anthropic_messages: Invalid type for 'messages': expected an array, but got null instead.",
+        ),
+        (
+            "aresponses",
+            {"input": 123},
+            "/responses: Invalid type for 'input': expected a string or an array, but got an integer instead.",
+        ),
+        (
+            "aresponses",
+            {"input": 1.5},
+            "/responses: Invalid type for 'input': expected a string or an array, but got a decimal instead.",
+        ),
+        (
+            "aresponses",
+            {"input": False},
+            "/responses: Invalid type for 'input': expected a string or an array, but got a boolean instead.",
+        ),
+    ],
+)
+def test_wrong_typed_conversation_field_is_a_400_naming_it(
+    route_type: str, data: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.param == next(iter(data))
+    assert exc_info.value.message == message
+
+
+@pytest.mark.parametrize(
+    ("route_type", "data"),
+    [
+        ("acompletion", {"messages": [{"role": "user", "content": "Hello"}]}),
+        ("acompletion", {"messages": []}),
+        ("acompletion", {"messages": None}),
+        ("acompletion", {}),
+        ("anthropic_messages", {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16}),
+        ("aresponses", {"input": "Hello"}),
+        ("aresponses", {"input": [{"role": "user", "content": "Hello"}]}),
+        ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
+        ("aresponses", {"previous_response_id": "resp_1"}),
+        ("atext_completion", {"messages": 123}),
+    ],
+)
+def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
+    assert raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data}) is None
 
 
 def test_create_interaction_without_input_or_continuation_token_names_input() -> None:

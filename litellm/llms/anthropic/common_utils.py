@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse
+from itertools import chain, filterfalse, takewhile
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -1377,13 +1377,18 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
+        deployment_capabilities: Container[str] = frozenset(),
     ) -> None:
         thinking: Final = optional_params.get("thinking")
         if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
             return
-        if not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
+        if "thinking_always_on" not in deployment_capabilities and not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ):
             return
-        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+        if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
+            model, "supports_between_tools_thinking", custom_llm_provider
+        ):
             optional_params["thinking"] = AnthropicThinkingParam(type="between_tools")  # rebind-ok: in-place out-param
             return
         litellm.verbose_logger.warning(DROP_DISABLED_THINKING_WARNING, model)
@@ -2283,6 +2288,59 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     return "must contain thinking" in lower
 
 
+def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
+    return "must start with a thinking block" in error_text
+
+
+def _is_unsigned_thinking_block(block: object) -> bool:
+    match block:
+        case {"type": "thinking", "signature": str() as signature} if signature:
+            return False
+        case {"type": "thinking"}:
+            return True
+        case _:
+            return False
+
+
+def _is_tool_result(block: object) -> bool:
+    match block:
+        case {"type": "tool_result"}:
+            return True
+        case _:
+            return False
+
+
+def _continues_the_final_turn(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    if fields is None or fields.get("role") != "user":
+        return True
+    return any(map(_is_tool_result, as_object_list(fields.get("content")) or ()))
+
+
+def _is_assistant(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    return fields is not None and fields.get("role") == "assistant"
+
+
+def _opens_with_unsigned_thinking(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    return _is_unsigned_thinking_block(next(iter(content or ()), None))
+
+
+def _final_turn_opens_with_unsigned_thinking(messages: Sequence[object]) -> bool:
+    final_turn: Final = tuple(takewhile(_continues_the_final_turn, reversed(messages)))
+    return _opens_with_unsigned_thinking(next(filter(_is_assistant, reversed(final_turn)), None))
+
+
+def stripped_the_unsigned_thinking_that_opened_the_final_turn(
+    caller_messages: Sequence[object], sent_messages: object
+) -> bool:
+    return _final_turn_opens_with_unsigned_thinking(caller_messages) and not _final_turn_opens_with_unsigned_thinking(
+        as_object_list(sent_messages) or ()
+    )
+
+
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
     r"(?:tool_use\.id|tool_result\.tool_use_id): String should match pattern"
 )
@@ -2439,6 +2497,140 @@ def strip_encrypted_reasoning_blocks_from_anthropic_messages(
     return [m for m in stripped if m is not None]
 
 
+def _is_clear_thinking_edit(edit: object) -> bool:
+    match edit:
+        case {"type": str(edit_type)}:
+            return edit_type.startswith("clear_thinking_")
+        case _:
+            return False
+
+
+def requests_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "enabled" | "adaptive"}:
+            return True
+        case _:
+            return False
+
+
+def disables_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "disabled"}:
+            return True
+        case _:
+            return False
+
+
+def drop_clear_thinking_edits(params: MutableMapping[str, object]) -> bool:  # mutable-ok: edits in place
+    raw_context_management: Final = params.get("context_management")
+    if not isinstance(raw_context_management, dict):
+        return False
+    context_management: Final = OBJECT_MAPPING_ADAPTER.validate_python(raw_context_management)
+    raw_edits: Final = context_management.get("edits")
+    if not isinstance(raw_edits, list):
+        return False
+    edits: Final = OBJECT_LIST_ADAPTER.validate_python(raw_edits)
+    kept_edits: Final = [edit for edit in edits if not _is_clear_thinking_edit(edit)]
+    if len(kept_edits) == len(edits):
+        return False
+    if not kept_edits and len(context_management) == 1:
+        params.pop("context_management")
+        return True
+    params["context_management"] = {  # rebind-ok: callers mutate their request params in place
+        **context_management,
+        "edits": kept_edits,
+    }
+    return True
+
+
+def drop_clear_thinking_edits_for_model(
+    params: MutableMapping[str, object],  # mutable-ok: edits in place
+    model: str,
+    custom_llm_provider: str,
+    *,
+    warn: bool = True,
+    effort_decided: bool = False,
+) -> None:
+    if (
+        not has_clear_thinking_edit(params)
+        or _thinking_keeps_clear_thinking_edits(params, model, custom_llm_provider)
+        or not drop_clear_thinking_edits(params)
+    ):
+        return
+    if not warn:
+        return
+    model_default_decided: Final = not effort_decided and "thinking" not in params and "reasoning_effort" not in params
+    litellm.verbose_logger.warning(
+        "litellm removed the clear_thinking context-management edit for model %s because the request goes out with "
+        "thinking off.%s",
+        model,
+        " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
+        if model_default_decided
+        else "",
+    )
+
+
+def _thinking_keeps_clear_thinking_edits(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    match params.get("thinking"):
+        case {"type": "between_tools"}:
+            return False
+        case _:
+            return AnthropicModelInfo.will_think(model, custom_llm_provider, params)
+
+
+def drop_clear_thinking_edits_for_dropped_thinking(
+    params: MutableMapping[str, object],  # mutable-ok: edits in place
+    model: str,
+    custom_llm_provider: str,
+) -> None:
+    if not has_clear_thinking_edit(params) or _effort_decides_thinking(params, model, custom_llm_provider):
+        return
+    drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
+
+
+def effort_none_pin_drops_clear_thinking_edits(
+    model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
+) -> bool:
+    if not has_clear_thinking_edit(request_params):
+        return False
+    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.utils import ProviderConfigManager
+
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model=model, provider=provider)
+    return isinstance(
+        config, AnthropicMessagesConfig
+    ) and not AnthropicMessagesConfig().keeps_clear_thinking_edits_under_effort_none(
+        request_params["context_management"],
+        model,
+        custom_llm_provider,
+        max_tokens if isinstance(max_tokens, int) else None,
+    )
+
+
+def _effort_decides_thinking(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    output_config: Final = as_str_mapping(params.get("output_config"))
+    if output_config is None or output_config.get("effort") is None:
+        return False
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    return not AnthropicConfig.is_adaptive_thinking_model(
+        model, custom_llm_provider
+    ) and not AnthropicConfig.model_supports_effort_param(model, custom_llm_provider)
+
+
+def has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, object]) -> bool:
+    raw_context_management: Final = params.get("context_management")
+    if not isinstance(raw_context_management, dict):
+        return False
+    raw_edits: Final = OBJECT_MAPPING_ADAPTER.validate_python(raw_context_management).get("edits")
+    if not isinstance(raw_edits, list):
+        return False
+    return any(_is_clear_thinking_edit(edit) for edit in OBJECT_LIST_ADAPTER.validate_python(raw_edits))
+
+
 def _without_unsignable_thinking(
     message: dict[str, object],  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
 ) -> dict[str, object] | None:  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
@@ -2514,17 +2706,19 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
 ) -> None:
     """
     Mutate an Anthropic Messages-style request dict: strip thinking blocks from
-    ``messages`` and remove the top-level ``thinking`` extended-thinking param.
+    ``messages`` and remove ``thinking`` unless a ``clear_thinking_*`` edit needs it.
     """
     msgs: Final = data.get("messages")
     if isinstance(msgs, list):
         data["messages"] = strip_thinking_blocks_from_anthropic_messages(msgs)
-    data.pop("thinking", None)
+    if not has_clear_thinking_edit(data):
+        data.pop("thinking", None)
 
 
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
-    return "thinking" in request_body or (
+    drops_thinking: Final = "thinking" in request_body and not has_clear_thinking_edit(request_body)
+    return drops_thinking or (
         messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
     )
 
@@ -2790,6 +2984,15 @@ def tool_calls_with_server_tool_calls(
 def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:
     fields: Final = validated_object_mapping(message_field(holder, "provider_specific_fields")) or {}
     return MappingProxyType({key: fields[key] for key in _SERVER_CALL_FIELD_KEYS if fields.get(key)})
+
+
+def is_signed_or_visible_thinking_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return (
+        fields is not None
+        and fields.get("type") == "thinking"
+        and bool(fields.get("thinking") or fields.get("signature"))
+    )
 
 
 def message_dict_with_server_tool_calls(message: object) -> object:

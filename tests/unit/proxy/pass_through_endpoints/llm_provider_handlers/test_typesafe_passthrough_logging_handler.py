@@ -355,7 +355,35 @@ def test_success_handler_dispatches_openrouter_to_the_shared_handler():
     assert normalized["kwargs"]["model"] == "openrouter/typesafe/jev-1.13-20260917"
 
 
-def test_success_handler_skips_typesafe_pricing_for_non_decisions_openrouter_routes():
+@pytest.mark.parametrize("route", ["alpha/decisions", "alpha/extractions"])
+def test_success_handler_bills_openrouter_alpha_routes_from_the_reported_cost(route: str) -> None:
+    cost: Final = 8.36e-6
+    normalized: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=_response(),
+        response_body={
+            "model": "typesafe/jev-1.13-20260917",
+            "usage": {"input_tokens": 209, "output_tokens": 3, "cost": cost},
+        },
+        request_body={"model": "typesafe/jev-1.13"},
+        logging_obj=_logging_obj(),
+        url_route=f"https://openrouter.ai/api/{route}",
+        result="{}",
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+        cache_hit=False,
+        custom_llm_provider="openrouter",
+    )
+
+    logged: Final = normalized["kwargs"]["standard_logging_object"]
+    assert (logged["model"], logged["response_cost"], logged["prompt_tokens"], logged["completion_tokens"]) == (
+        "openrouter/typesafe/jev-1.13-20260917",
+        cost,
+        209,
+        3,
+    ), route
+
+
+def test_success_handler_skips_typesafe_pricing_for_other_openrouter_routes():
     logging_obj = _logging_obj()
     normalized = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
         httpx_response=_response(),

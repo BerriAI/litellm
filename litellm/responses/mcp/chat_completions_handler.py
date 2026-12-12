@@ -383,10 +383,12 @@ async def acompletion_with_mcp(
                     try:
                         return await self._next_chunk()
                     except StopAsyncIteration:
-                        usage_chunk: Final = round_billing.finish()
-                        if usage_chunk is None:
+                        finished: Final = round_billing.finish()
+                        if finished.billed_cost is not None:
+                            self.stream_wrapper.hidden_params["response_cost"] = finished.billed_cost
+                        if finished.usage_chunk is None:
                             raise
-                        return usage_chunk
+                        return finished.usage_chunk
                     except asyncio.CancelledError:
                         with anyio.CancelScope(shield=True):
                             await round_billing.bill_in_flight_round()

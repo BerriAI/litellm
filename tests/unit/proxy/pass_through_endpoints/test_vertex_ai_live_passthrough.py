@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import uuid
 from collections.abc import Mapping, Sequence
@@ -7,22 +8,37 @@ from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
-import litellm
 import pytest
 import respx
 from fastapi import Request, Response
 from starlette.types import Message
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
-    VertexAILivePassthroughLoggingHandler,
-)
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_proxy_route
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
+    FORWARDED_LIVE_AUDIO_KWARG,
+    LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY,
+    LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY,
+    LIVE_TRANSCRIPTION_USAGE_STATUS_KEY,
+    NO_FORWARDED_LIVE_AUDIO,
+    ForwardedLiveAudio,
+    MeasuredLiveAudio,
+    UnmeasurableLiveAudio,
+    VertexAILivePassthroughLoggingHandler,
+    live_audio_of_client_frame,
+)
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
-from litellm.types.utils import CostBreakdown, LlmProviders, StandardLoggingPayload, Usage
+from litellm.types.utils import (
+    CostBreakdown,
+    LlmProviders,
+    ModelResponse,
+    StandardLoggingPayload,
+    Usage,
+)
 
 
 class _LiveTurn(TypedDict):
@@ -313,7 +329,7 @@ class TestVertexAILivePassthroughLoggingHandler:
         messages: list[dict[str, object]],
         model: str,
     ) -> float:
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse
 
         usage = cls._session_usage(handler, mock_logging_obj, messages, model)
@@ -637,7 +653,7 @@ class TestVertexAILivePassthroughLoggingHandler:
         so this stays correct as prices move, and it is asserted exactly, so dropping a
         modality and double-charging one both fail.
         """
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
         from litellm.types.utils import ModelResponse
         from litellm.utils import get_model_info
 
@@ -990,3 +1006,324 @@ async def test_vertex_ai_generate_content_spendlog(
     assert logged["custom_llm_provider"] == "vertex_ai"
     assert logged["prompt_tokens"] == 9
     assert logged["completion_tokens"] == 6
+
+
+def _pcm_blob(mime_type: str, byte_count: int) -> dict[str, str]:
+    return {"mimeType": mime_type, "data": base64.b64encode(bytes(byte_count)).decode()}
+
+
+def _audio_frame(*blobs: Mapping[str, str]) -> str:
+    return json.dumps({"realtimeInput": {"mediaChunks": list(blobs)}})
+
+
+@pytest.mark.parametrize(
+    "frame, expected",
+    [
+        pytest.param(
+            json.dumps({"realtimeInput": {"audio": _pcm_blob("audio/pcm;rate=16000", 32000)}}),
+            MeasuredLiveAudio(seconds=1.0),
+            id="audio-blob",
+        ),
+        pytest.param(
+            json.dumps({"realtimeInput": {"audio": _pcm_blob("audio/pcm;rate=16000", 32000)}}).encode(),
+            MeasuredLiveAudio(seconds=1.0),
+            id="binary-json-frame",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "realtime_input": {
+                        "media_chunks": [
+                            {"mime_type": "audio/pcm; rate=24000", "data": base64.b64encode(bytes(12000)).decode()}
+                        ]
+                    }
+                }
+            ),
+            MeasuredLiveAudio(seconds=0.25),
+            id="snake-case-fields",
+        ),
+        pytest.param(
+            _audio_frame(_pcm_blob("image/jpeg", 9000), _pcm_blob("audio/pcm;rate=8000", 8000)),
+            MeasuredLiveAudio(seconds=0.5),
+            id="video-chunk-is-not-audio",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "realtimeInput": {
+                        "audio": {
+                            "mimeType": "audio/pcm;rate=24000",
+                            "data": base64.urlsafe_b64encode(b"\xfb\xff\xbf" * 16000).decode(),
+                        }
+                    }
+                }
+            ),
+            MeasuredLiveAudio(seconds=1.0),
+            id="url-safe-base64",
+        ),
+        pytest.param(_audio_frame(_pcm_blob("audio/pcm", 32000)), UnmeasurableLiveAudio(), id="no-declared-rate"),
+        pytest.param(_audio_frame(_pcm_blob("audio/pcm;rate=0", 32000)), UnmeasurableLiveAudio(), id="zero-rate"),
+        pytest.param(
+            _audio_frame(_pcm_blob("audio/pcm;channels=16000", 32000)), UnmeasurableLiveAudio(), id="not-a-rate"
+        ),
+        pytest.param(_audio_frame(_pcm_blob("audio/opus", 32000)), UnmeasurableLiveAudio(), id="not-pcm"),
+        pytest.param(
+            _audio_frame({"mimeType": "audio/pcm;rate=16000", "data": "not base64!"}),
+            UnmeasurableLiveAudio(),
+            id="undecodable-data",
+        ),
+        pytest.param(
+            _audio_frame(_pcm_blob("audio/pcm;rate=16000", 32000), _pcm_blob("audio/pcm", 32000)),
+            UnmeasurableLiveAudio(),
+            id="one-unmeasurable-chunk-taints-the-frame",
+        ),
+        pytest.param(
+            json.dumps({"setup": {"model": "projects/p/locations/l/publishers/google/models/m"}}),
+            NO_FORWARDED_LIVE_AUDIO,
+            id="setup-frame",
+        ),
+        pytest.param("not json", NO_FORWARDED_LIVE_AUDIO, id="not-json"),
+        pytest.param(
+            json.dumps({"realtimeInput": {"mediaChunks": [None]}}),
+            UnmeasurableLiveAudio(),
+            id="malformed-media-chunk",
+        ),
+        pytest.param(
+            _audio_frame(_pcm_blob("audio/pcm;rate=16000", 32001)),
+            MeasuredLiveAudio(seconds=1.0),
+            id="partial-sample-is-not-counted",
+        ),
+        pytest.param(
+            _audio_frame({"mimeType": "audio/pcm;rate=16000", "data": "AAAA\u00e9AAA"}),
+            UnmeasurableLiveAudio(),
+            id="non-ascii-data",
+        ),
+        pytest.param(
+            _audio_frame(_pcm_blob("audio/pcm;rate=" + "9" * 5000, 32000)),
+            UnmeasurableLiveAudio(),
+            id="rate-text-too-long",
+        ),
+        pytest.param(
+            _audio_frame(_pcm_blob("audio/pcm;rate=96000", 32000)),
+            MeasuredLiveAudio(seconds=1 / 6),
+            id="declared-96khz-rate",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    "clientContent": {
+                        "turns": [
+                            {
+                                "role": "user",
+                                "parts": [{"text": "hi"}, {"inlineData": _pcm_blob("audio/pcm;rate=16000", 32000)}],
+                            }
+                        ]
+                    }
+                }
+            ),
+            MeasuredLiveAudio(seconds=1.0),
+            id="client-content-inline-pcm",
+        ),
+        pytest.param(
+            json.dumps({"client_content": {"turns": [{"parts": [{"inline_data": _pcm_blob("audio/mp3", 32000)}]}]}}),
+            UnmeasurableLiveAudio(),
+            id="client-content-inline-non-pcm-audio",
+        ),
+    ],
+)
+def test_live_audio_of_client_frame_reads_the_declared_pcm_duration(
+    frame: str | bytes, expected: ForwardedLiveAudio
+) -> None:
+    assert live_audio_of_client_frame(frame) == expected
+
+
+def test_audio_meter_marks_usage_unavailable_when_the_decoder_fails() -> None:
+    frame: Final = _audio_frame(_pcm_blob("audio/pcm;rate=16000", 32000))
+    with patch(f"{live_audio_of_client_frame.__module__}.loads_json_object", side_effect=RuntimeError):
+        assert live_audio_of_client_frame(frame) == UnmeasurableLiveAudio()
+
+
+_TRANSCRIPT_FRAME: Final[dict[str, object]] = {"serverContent": {"inputTranscription": {"text": "hello"}}}
+_ZERO_USAGE_FRAME: Final[dict[str, object]] = {
+    "usageMetadata": {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
+}
+
+
+def _register_live_model(monkeypatch: pytest.MonkeyPatch, row: Mapping[str, object]) -> str:
+    model: Final = f"transcribe-live-test-{uuid.uuid4().hex}"
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"litellm_provider": "vertex_ai", **row})
+    return model
+
+
+_PER_SECOND_TRANSCRIPTION_ROW: Final[Mapping[str, object]] = {
+    "mode": "audio_transcription",
+    "input_cost_per_second": 0.25,
+    "input_cost_per_audio_token": 1e-06,
+    "output_cost_per_token": 1e-05,
+}
+
+
+_HANDSHAKE_BODY: Final = "switching to the live session"
+
+
+async def _dispatched_session(
+    model: str,
+    frames: list[dict[str, object]],
+    forwarded_audio: ForwardedLiveAudio | None,
+    litellm_params: Mapping[str, object] | None = None,
+) -> tuple[Mapping[str, object], ...]:
+    dispatched: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects what the dispatch receives
+
+    async def capture(**kwargs: object) -> None:
+        dispatched.append(kwargs)
+
+    handshake: Final = httpx.Response(
+        101,
+        content=_HANDSHAKE_BODY.encode(),
+        request=httpx.Request("GET", "https://example.invalid/vertex_ai/live"),
+    )
+    start: Final = datetime(2026, 1, 1)
+    await PassThroughEndpointLogging(log_dispatch=capture).pass_through_async_success_handler(
+        httpx_response=handshake,
+        response_body=frames,
+        logging_obj=MagicMock(
+            spec=LiteLLMLoggingObj,
+            model_call_details={} if litellm_params is None else {"litellm_params": litellm_params},
+            response_cost_calculator=MagicMock(return_value=None),
+        ),
+        url_route="/vertex_ai/live",
+        result="",
+        start_time=start,
+        end_time=start,
+        cache_hit=False,
+        request_body={},
+        passthrough_logging_payload={},
+        custom_llm_provider="vertex_ai",
+        model=model,
+        **({} if forwarded_audio is None else {FORWARDED_LIVE_AUDIO_KWARG: forwarded_audio}),
+    )
+    return tuple(dispatched)
+
+
+def _model_call_details(dispatched: Mapping[str, object]) -> Mapping[str, object]:
+    return cast(LiteLLMLoggingObj, dispatched["logging_obj"]).model_call_details
+
+
+def _spend_logs_metadata(dispatched: Mapping[str, object]) -> Mapping[str, object]:
+    return _model_call_details(dispatched)["litellm_params"]["metadata"]["spend_logs_metadata"]
+
+
+def _assert_baseline_generic_response(dispatched: Mapping[str, object]) -> None:
+    record: Final = dispatched["standard_logging_response_object"]
+    assert type(record) is dict
+    assert record == {"response": _HANDSHAKE_BODY}
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_without_provider_usage_bills_the_forwarded_audio_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = _register_live_model(monkeypatch, _PER_SECOND_TRANSCRIPTION_ROW)
+
+    dispatched: Final = await _dispatched_session(model, [_TRANSCRIPT_FRAME], MeasuredLiveAudio(seconds=1.5))
+
+    assert len(dispatched) == 1
+    _assert_baseline_generic_response(dispatched[0])
+    assert _model_call_details(dispatched[0])["response_cost"] == 1.5 * 0.25
+    assert dispatched[0]["model"] == model
+    assert FORWARDED_LIVE_AUDIO_KWARG not in dispatched[0]
+    assert _spend_logs_metadata(dispatched[0]) == {
+        LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "forwarded_audio_duration",
+        LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: 1.5,
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_keeps_caller_spend_logs_metadata_over_its_own_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = _register_live_model(monkeypatch, _PER_SECOND_TRANSCRIPTION_ROW)
+    caller_metadata: Final = {
+        "user_api_key_alias": "caller-key",
+        "spend_logs_metadata": {"cost_center": "research", LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "caller-value"},
+    }
+
+    dispatched: Final = await _dispatched_session(
+        model, [_TRANSCRIPT_FRAME], MeasuredLiveAudio(seconds=1.5), {"metadata": caller_metadata}
+    )
+
+    assert len(dispatched) == 1
+    metadata: Final = _model_call_details(dispatched[0])["litellm_params"]["metadata"]
+    assert metadata["user_api_key_alias"] == "caller-key"
+    assert metadata["spend_logs_metadata"] == {
+        "cost_center": "research",
+        LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "caller-value",
+        LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: 1.5,
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_provider_usage_wins_over_forwarded_audio_even_when_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = _register_live_model(monkeypatch, _PER_SECOND_TRANSCRIPTION_ROW)
+
+    dispatched: Final = await _dispatched_session(
+        model, [_TRANSCRIPT_FRAME, _ZERO_USAGE_FRAME], MeasuredLiveAudio(seconds=1.5)
+    )
+
+    assert len(dispatched) == 1
+    record: Final = dispatched[0]["standard_logging_response_object"]
+    assert isinstance(record, ModelResponse)
+    assert record.usage.total_tokens == 0
+    assert "litellm_params" not in _model_call_details(dispatched[0])
+    assert "response_cost" not in _model_call_details(dispatched[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row, forwarded_audio, reason",
+    [
+        pytest.param(
+            {"mode": "audio_transcription", "input_cost_per_audio_token": 1e-06},
+            MeasuredLiveAudio(seconds=1.5),
+            "no_per_second_price",
+            id="no-per-second-price",
+        ),
+        pytest.param(_PER_SECOND_TRANSCRIPTION_ROW, UnmeasurableLiveAudio(), "unmeasurable_audio", id="unmeasurable"),
+        pytest.param(_PER_SECOND_TRANSCRIPTION_ROW, NO_FORWARDED_LIVE_AUDIO, "no_forwarded_audio", id="no-audio"),
+        pytest.param(_PER_SECOND_TRANSCRIPTION_ROW, None, "audio_not_metered", id="no-measurement"),
+    ],
+)
+async def test_live_transcription_without_provider_usage_records_why_usage_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    row: Mapping[str, object],
+    forwarded_audio: ForwardedLiveAudio | None,
+    reason: str,
+) -> None:
+    model: Final = _register_live_model(monkeypatch, row)
+
+    dispatched: Final = await _dispatched_session(model, [_TRANSCRIPT_FRAME], forwarded_audio)
+
+    assert len(dispatched) == 1
+    _assert_baseline_generic_response(dispatched[0])
+    assert FORWARDED_LIVE_AUDIO_KWARG not in dispatched[0]
+    assert "response_cost" not in _model_call_details(dispatched[0])
+    assert _spend_logs_metadata(dispatched[0]) == {
+        LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: "unavailable",
+        LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY: reason,
+    }
+
+
+@pytest.mark.asyncio
+async def test_live_chat_session_without_provider_usage_is_logged_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = _register_live_model(
+        monkeypatch, {"mode": "chat", "input_cost_per_second": 0.25, "output_cost_per_token": 1e-05}
+    )
+
+    dispatched: Final = await _dispatched_session(model, [_TRANSCRIPT_FRAME], MeasuredLiveAudio(seconds=1.5))
+
+    assert len(dispatched) == 1
+    _assert_baseline_generic_response(dispatched[0])
+    assert "litellm_params" not in _model_call_details(dispatched[0])
+    assert "response_cost" not in _model_call_details(dispatched[0])

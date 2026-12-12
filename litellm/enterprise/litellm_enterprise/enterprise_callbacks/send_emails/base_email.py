@@ -6,6 +6,7 @@ Base class for sending emails to user after creating keys or invite links
 import html
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Final, List, Literal, Optional
 
@@ -48,6 +49,7 @@ from litellm.integrations.email_templates.user_invitation_email import (
     USER_INVITATION_INSTRUCTIONS,
     USER_INVITATION_MESSAGE,
 )
+from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_alert_type
 from litellm.proxy._types import (
     CallInfo,
     InvitationNew,
@@ -91,11 +93,33 @@ def _render_email_body(
     )
 
 
+def _key_budget_identity(event: WebhookEvent) -> str:
+    if event.event_group != Litellm_EntityType.KEY:
+        return ""
+    if event.key_alias and event.key_alias.strip():
+        return f"<b>Key alias:</b> {html.escape(event.key_alias)} <br />"
+    if event.token and re.fullmatch(r"[a-f0-9]{64}", event.token):
+        return f"<b>Key hash prefix:</b> {event.token[:12]} <br />"
+    return ""
+
+
 def _max_budget_alert_id(user_info: CallInfo) -> str:
     if user_info.event_group == Litellm_EntityType.TEAM:
         return f"team:{user_info.team_id}"
     if user_info.event_group == Litellm_EntityType.TEAM_MEMBER:
         return f"team_member:{user_info.user_id}:{user_info.team_id}"
+    return user_info.token or user_info.user_id or "default_id"
+
+
+def _soft_budget_alert_id(user_info: CallInfo) -> str:
+    if user_info.event_group == Litellm_EntityType.PROJECT and user_info.project_id:
+        return f"{get_budget_alert_type('soft_budget').get_id(user_info)}:{user_info.user_email or user_info.user_id}"
+    if user_info.event_group == Litellm_EntityType.TEAM:
+        return user_info.team_id or "default_id"
+    if user_info.event_group == Litellm_EntityType.ORGANIZATION:
+        return user_info.organization_id or "default_id"
+    if user_info.event_group == Litellm_EntityType.USER:
+        return user_info.user_id or "default_id"
     return user_info.token or user_info.user_id or "default_id"
 
 
@@ -310,6 +334,7 @@ class BaseEmailLogger(CustomLogger):
             max_budget_info = f"<b>Maximum Budget:</b> ${event.max_budget} <br />"
 
         email_html_content = SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+            key_identity=_key_budget_identity(event),
             email_logo_url=email_params.logo_url,
             recipient_email=email_params.recipient_email,
             soft_budget=soft_budget_str,
@@ -447,9 +472,6 @@ class BaseEmailLogger(CustomLogger):
                 user_email=event.user_email or recipient_emails[0],
                 event_message=event.event_message,
             )
-            greeting = html.escape(
-                event.user_email or event.key_alias or event.token or ""
-            )
             if event.event_group == Litellm_EntityType.TEAM_MEMBER:
                 email_html_content = TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
                     email_logo_url=email_params.logo_url,
@@ -477,8 +499,9 @@ class BaseEmailLogger(CustomLogger):
                 )
             else:
                 email_html_content = MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+                    key_identity=_key_budget_identity(event),
                     email_logo_url=email_params.logo_url,
-                    recipient_email=greeting,
+                    recipient_email=html.escape(event.user_email or "there"),
                     percentage=percentage,
                     spend=spend_str,
                     max_budget=max_budget_str,
@@ -502,6 +525,7 @@ class BaseEmailLogger(CustomLogger):
                 event_message=event.event_message,
             )
             email_html_content = MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+                key_identity=_key_budget_identity(event),
                 email_logo_url=email_params.logo_url,
                 recipient_email=email_params.recipient_email,
                 percentage=percentage,
@@ -574,18 +598,8 @@ class BaseEmailLogger(CustomLogger):
                 user_info.soft_budget is not None
                 and user_info.spend >= user_info.soft_budget
             ):
-                # Generate cache key based on event type and identifier
-                # Use appropriate ID based on event_group to ensure unique cache keys per entity type
-                if user_info.event_group == Litellm_EntityType.TEAM:
-                    _id = user_info.team_id or "default_id"
-                elif user_info.event_group == Litellm_EntityType.ORGANIZATION:
-                    _id = user_info.organization_id or "default_id"
-                elif user_info.event_group == Litellm_EntityType.USER:
-                    _id = user_info.user_id or "default_id"
-                else:
-                    # For KEY and other types, use token or user_id
-                    _id = user_info.token or user_info.user_id or "default_id"
-                _cache_key = f"email_budget_alerts:soft_budget_crossed:{_id}"
+                soft_budget_id: Final = _soft_budget_alert_id(user_info)
+                _cache_key = f"email_budget_alerts:soft_budget_crossed:{soft_budget_id}"
 
                 send_count = await _cache.async_increment_cache(
                     key=_cache_key,
@@ -607,6 +621,7 @@ class BaseEmailLogger(CustomLogger):
                         team_id=user_info.team_id,
                         team_alias=user_info.team_alias,
                         organization_id=user_info.organization_id,
+                        project_id=user_info.project_id,
                         user_email=user_info.user_email,
                         key_alias=user_info.key_alias,
                         projected_exceeded_date=user_info.projected_exceeded_date,

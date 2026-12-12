@@ -406,7 +406,9 @@ def test_query_builders_reject_nonpositive_limits(builder) -> None:
         (ExportType.DAILY_WITH_MODELS, "COALESCE(NULLIF(model, ''), 'unknown-model')", "api_key <> $3", ""),
         (
             ExportType.DAILY_WITH_USERS,
-            "COALESCE(vt.user_id, dvt.user_id, '')",
+            "COALESCE(CASE WHEN NULLIF(COALESCE(vt.user_id, dvt.user_id), '') IS NOT NULL "
+            "AND NULLIF(scoped.user_id, '') IS NOT NULL THEN scoped.user_id "
+            "ELSE COALESCE(vt.user_id, dvt.user_id) END, '')",
             "api_key <> $3",
             'LEFT JOIN "LiteLLM_VerificationToken"',
         ),

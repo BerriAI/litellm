@@ -194,6 +194,8 @@ async def _read(
     )
     if not read.hit:
         return None
+    if read.model_prefix is not None:
+        logging_obj.record_cached_model_prefix(read.model_prefix)
     _remember(logging_obj, read.cached_result)
     return read.cached_result
 

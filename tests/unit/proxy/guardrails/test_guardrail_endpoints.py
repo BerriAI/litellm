@@ -181,7 +181,7 @@ MOCK_CONFIG_GUARDRAIL = {
     "guardrail_id": "test-config-guardrail",
     "guardrail_name": "Test Config Guardrail",
     "litellm_params": {
-        "guardrail": "custom_guardrail.myCustomGuardrail",
+        "guardrail": "hide-secrets",
         "mode": "during_call",
     },
     "guardrail_info": {"description": "Test guardrail from config"},
@@ -197,7 +197,7 @@ MOCK_CREATE_REQUEST = CreateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_UPDATE_REQUEST = UpdateGuardrailRequest(guardrail=MOCK_GUARDRAIL)
 MOCK_PATCH_REQUEST = PatchGuardrailRequest(
     guardrail_name="Updated Test Guardrail",
-    litellm_params={"guardrail": "updated.guardrail", "mode": "post_call"},
+    litellm_params={"guardrail": "presidio", "mode": "post_call"},
     guardrail_info={"description": "Updated test guardrail"},
 )
 
@@ -1343,7 +1343,7 @@ async def test_create_guardrail_endpoint(
         assert result["guardrail_name"] == "Test DB Guardrail"
 
         mock_guardrail_registry.add_guardrail_to_db.assert_called_once_with(
-            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY
+            guardrail=MOCK_CREATE_REQUEST.guardrail, prisma_client=mocker.ANY, activated_mounted_class=None
         )
 
         mock_in_memory_handler.initialize_guardrail.assert_called_once()
@@ -1478,6 +1478,8 @@ async def test_update_guardrail_endpoint(
             guardrail_id="test-guardrail-id",
             guardrail=MOCK_UPDATE_REQUEST.guardrail,
             prisma_client=mocker.ANY,
+            activated_mounted_class=None,
+            preserve_activation=False,
         )
 
         mock_in_memory_handler.sync_guardrail_from_db.assert_called_once_with(
@@ -2590,6 +2592,27 @@ class _InputDirectionGuardrail(_NativeFindingGuardrail):
         return {"texts": [input_type]}
 
 
+class _BusyGuardrail(_NativeFindingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise HTTPException(
+            status_code=429,
+            detail="busy, retry later",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Access-Control-Allow-Origin": "*",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
+                "X-Busy-Reason": "queue full \u2192 retry",
+            },
+        )
+
+
 async def _apply_finding_guardrail_over_http(
     mocker: MockerFixture,
     findings: tuple[object, ...],
@@ -2629,6 +2652,19 @@ async def test_apply_guardrail_native_response_preserves_structured_findings(
     )
     assert result.status_code == 200
     assert result.json() == findings
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_answers_with_the_retry_after_a_busy_guardrail_raised(mocker: MockerFixture) -> None:
+    result: Final = await _apply_finding_guardrail_over_http(
+        mocker, (), {"guardrail_name": "grounding", "text": "hi"}, guardrail=_BusyGuardrail(())
+    )
+
+    assert result.status_code == 429, result.text
+    assert result.headers.get("retry-after") == "3", result.headers
+    assert result.headers.get("content-length") == str(len(result.content)), result.headers
+    assert "access-control-allow-origin" not in result.headers, result.headers
+    assert "authorization" not in result.headers, result.headers
 
 
 @pytest.mark.asyncio

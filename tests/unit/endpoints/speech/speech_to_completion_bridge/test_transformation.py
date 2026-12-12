@@ -1,6 +1,7 @@
 import base64
 import io
 import wave
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -243,7 +244,9 @@ def test_non_gemini_response_keeps_original_bytes_and_mpeg_content_type() -> Non
     ("requested_model", "served_model"),
     [(GEMINI_TTS_MODEL, "served-speech-alias"), ("requested-speech-alias", GEMINI_TTS_MODEL)],
 )
-def test_gemini_response_wraps_wav_when_either_model_name_is_gemini_tts(requested_model: str, served_model: str) -> None:
+def test_gemini_response_wraps_wav_when_either_model_name_is_gemini_tts(
+    requested_model: str, served_model: str
+) -> None:
     response: Final = SpeechToCompletionBridgeTransformationHandler().transform_response(
         model_response=_model_response(served_model, PCM_BYTES),
         model=requested_model,
@@ -252,3 +255,134 @@ def test_gemini_response_wraps_wav_when_either_model_name_is_gemini_tts(requeste
 
     assert response.response.content[:4] == b"RIFF"
     assert response.response.headers["content-type"] == "audio/wav"
+
+
+def _bridge_request_with_instructions(
+    instructions: object,
+    custom_llm_provider: str,
+    model: str,
+    drop_params: bool = False,
+    voice: str | Mapping[str, object] = "Kore",
+) -> dict[str, object]:
+    return SpeechToCompletionBridgeTransformationHandler().transform_request(
+        model=model,
+        input="Hello from LiteLLM",
+        voice=voice,
+        optional_params={"instructions": instructions, "response_format": "wav"},
+        litellm_params={"drop_params": True} if drop_params else {},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+        custom_llm_provider=custom_llm_provider,
+    )
+
+
+def _declare_speech_metadata(monkeypatch: pytest.MonkeyPatch, model: str, vertex: bool, ai_studio: bool) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {"supports_speech_metadata": vertex})
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_speech_metadata": ai_studio})
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "vertex_ai_beta", "gemini"])
+def test_gemini_tts_request_sends_instructions_as_speech_metadata_style(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str
+) -> None:
+    _declare_speech_metadata(monkeypatch, GEMINI_TTS_MODEL, vertex=True, ai_studio=True)
+    request: Final = _bridge_request_with_instructions("Whisper, slowly", custom_llm_provider, GEMINI_TTS_MODEL)
+
+    assert "instructions" not in request
+    assert request["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello from LiteLLM", "speech_metadata": {"style": "Whisper, slowly"}}
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("instructions", "custom_llm_provider", "model"),
+    [
+        pytest.param("Whisper, slowly", "openai", "gpt-4o-audio-preview", id="not-gemini"),
+        pytest.param("", "vertex_ai", GEMINI_TTS_MODEL, id="empty-instructions"),
+        pytest.param(None, "vertex_ai", GEMINI_TTS_MODEL, id="no-instructions"),
+    ],
+)
+def test_request_keeps_plain_text_input_when_instructions_have_no_speech_metadata_target(
+    instructions: object, custom_llm_provider: str, model: str
+) -> None:
+    request: Final = _bridge_request_with_instructions(instructions, custom_llm_provider, model)
+
+    assert "instructions" not in request
+    assert request["messages"] == [{"role": "user", "content": "Hello from LiteLLM"}]
+
+
+@pytest.mark.parametrize(
+    ("instructions", "custom_llm_provider", "vertex", "ai_studio", "message"),
+    [
+        pytest.param("Whisper", "gemini", True, False, "does not support instructions", id="ai-studio-flag-false"),
+        pytest.param("Whisper", "vertex_ai", False, True, "does not support instructions", id="vertex-flag-false"),
+        pytest.param("Whisper", "vertex_ai_beta", False, True, "does not support instructions", id="vertex-beta"),
+        pytest.param({"style": "Whisper"}, "vertex_ai", True, True, "needs instructions to be a string", id="not-str"),
+    ],
+)
+def test_gemini_tts_request_rejects_instructions_the_model_cannot_follow_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    instructions: object,
+    custom_llm_provider: str,
+    vertex: bool,
+    ai_studio: bool,
+    message: str,
+) -> None:
+    _declare_speech_metadata(monkeypatch, GEMINI_TTS_MODEL, vertex=vertex, ai_studio=ai_studio)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=message) as error:
+        _bridge_request_with_instructions(instructions, custom_llm_provider, GEMINI_TTS_MODEL)
+    assert error.value.status_code == 400
+
+    dropped: Final = _bridge_request_with_instructions(
+        instructions, custom_llm_provider, GEMINI_TTS_MODEL, drop_params=True
+    )
+    assert dropped["messages"] == [{"role": "user", "content": "Hello from LiteLLM"}]
+
+
+def test_gemini_tts_request_sends_instructions_to_a_model_missing_from_the_cost_map() -> None:
+    request: Final = _bridge_request_with_instructions("Whisper", "vertex_ai", "gemini-speech-style-unlisted-tts")
+
+    assert request["messages"] == [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Hello from LiteLLM", "speech_metadata": {"style": "Whisper"}}],
+        }
+    ]
+
+
+MULTI_SPEAKER_VOICES: Final = (
+    {"speaker": "Joe", "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}},
+    {"speaker": "Jane", "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}}},
+)
+
+
+@pytest.mark.parametrize(
+    "voice",
+    [
+        pytest.param({"multiSpeakerVoiceConfig": {"speakerVoiceConfigs": MULTI_SPEAKER_VOICES}}, id="camel-case"),
+        pytest.param({"multi_speaker_voice_config": {"speaker_voice_configs": MULTI_SPEAKER_VOICES}}, id="snake-case"),
+        pytest.param(
+            {"speechConfig": {"multiSpeakerVoiceConfig": {"speakerVoiceConfigs": MULTI_SPEAKER_VOICES}}},
+            id="speech-config-wrapper",
+        ),
+    ],
+)
+def test_gemini_tts_request_rejects_instructions_with_a_multi_speaker_voice_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch, voice: Mapping[str, object]
+) -> None:
+    _declare_speech_metadata(monkeypatch, GEMINI_TTS_MODEL, vertex=True, ai_studio=True)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="with a multi-speaker voice") as error:
+        _bridge_request_with_instructions("Whisper", "vertex_ai", GEMINI_TTS_MODEL, voice=voice)
+    assert error.value.status_code == 400
+
+    dropped: Final = _bridge_request_with_instructions(
+        "Whisper", "vertex_ai", GEMINI_TTS_MODEL, drop_params=True, voice=voice
+    )
+    assert dropped["messages"] == [{"role": "user", "content": "Hello from LiteLLM"}]
