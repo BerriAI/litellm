@@ -1040,9 +1040,9 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def _prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
-        from litellm.proxy.prometheus_cleanup import prometheus_callback_configured
+        from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
 
-        return prometheus_callback_configured(litellm_settings)
+        return prometheus_scrape_configured(litellm_settings)
 
     @staticmethod
     def maybe_setup_prometheus_multiproc_dir(

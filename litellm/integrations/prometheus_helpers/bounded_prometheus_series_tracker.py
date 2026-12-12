@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
 from typing import Final, Protocol
@@ -101,6 +102,24 @@ class BoundedPrometheusSeriesTracker:
     def forget_series(self, metric_name: str, label_values: tuple[str | None, ...]) -> None:
         with self.lock:
             self._series.get(metric_name, OrderedDict()).pop(label_values, None)
+
+    def forget_metrics(self, metric_names: frozenset[str]) -> None:
+        """Start these metrics' series counts over, for metrics whose series are emptied on every OTLP push."""
+        with self.lock:
+            for metric_name in metric_names:
+                self._series.pop(metric_name, None)
+
+    def forget_expired(
+        self, expired: Mapping[str, tuple[tuple[str | None, ...], ...]], idle_for_seconds: float
+    ) -> None:
+        """Give back the slots of series an OTLP push expired. A series admitted again since it expired is kept,
+        because a request can refresh it between the push expiring it and this call."""
+        now: Final = time.monotonic()
+        with self.lock:
+            for metric_name, expired_series in expired.items():
+                for label_values in expired_series:
+                    if now - self._series.get(metric_name, OrderedDict()).get(label_values, now) > idle_for_seconds:
+                        del self._series[metric_name][label_values]
 
     def remove_series(self, metric: _RemovableMetric, label_values: tuple[str | None, ...]) -> bool:
         """Drop one child series, True when it is gone (removed or never existed)."""
