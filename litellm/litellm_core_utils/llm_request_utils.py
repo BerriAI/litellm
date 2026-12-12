@@ -239,12 +239,18 @@ _UNIT_PRICE_FIELDS: Final = (
     "input_cost_per_image",
     "ocr_cost_per_page",
 )
-_PRICE_FIELDS: Final = (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS, "tiered_pricing")
+_PRICE_FIELDS: Final = (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS)
 
 
 class _CostMapTier(TypedDict):
     input_cost_per_token: NotRequired[ReadOnly[float | None]]
     output_cost_per_token: NotRequired[ReadOnly[float | None]]
+    input_cost_per_query: NotRequired[ReadOnly[float | None]]
+    input_cost_per_second: NotRequired[ReadOnly[float | None]]
+    output_cost_per_second: NotRequired[ReadOnly[float | None]]
+    input_cost_per_character: NotRequired[ReadOnly[float | None]]
+    input_cost_per_image: NotRequired[ReadOnly[float | None]]
+    ocr_cost_per_page: NotRequired[ReadOnly[float | None]]
 
 
 class _CostMapTiers(TypedDict):
@@ -269,8 +275,12 @@ def _listed_price(model_info: "ModelInfo") -> float:
         _token_price(model_info)
         or sum(model_info.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
         or sum(first_tier.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
+        or sum(first_tier.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
     )
-    return price if price or any(cost_map_row.get(field) is not None for field in _PRICE_FIELDS) else math.inf
+    is_listed: Final = any(cost_map_row.get(field) is not None for field in _PRICE_FIELDS) or any(
+        first_tier.get(field) is not None for field in _PRICE_FIELDS
+    )
+    return price if price or is_listed else math.inf
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:

@@ -366,10 +366,11 @@ class HealthCheckHelpers:
         input: Sequence[object] | None,
     ) -> tuple[Callable[[], Awaitable[object]], ...]:
         provider_prefix: Final = f"{custom_llm_provider}/"
+        walked_params: Final = {key: value for key, value in model_params.items() if key != "fallbacks"}
         probe_params: Final = (
-            {**model_params, "max_tokens": model_params.get("max_tokens", WILDCARD_HEALTH_CHECK_MAX_TOKENS)}
+            {**walked_params, "max_tokens": model_params.get("max_tokens", WILDCARD_HEALTH_CHECK_MAX_TOKENS)}
             if handler_mode in _WILDCARD_TOKEN_CAPPED_MODES
-            else model_params
+            else walked_params
         )
         return tuple(
             handler

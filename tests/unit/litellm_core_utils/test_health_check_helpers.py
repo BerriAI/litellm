@@ -2703,6 +2703,8 @@ async def test_rerank_mode_wildcard_health_check_tries_query_priced_models_cheap
         "rerank-fixture-a": {"input_cost_per_query": 2e-3},
         "rerank-fixture-b": {},
         "rerank-fixture-c": {"input_cost_per_query": 1e-3},
+        "rerank-fixture-d": {"tiered_pricing": [{"input_cost_per_query": 3e-3, "max_results_range": [0, 10]}]},
+        "rerank-fixture-e": {"tiered_pricing": [{"max_results_range": [0, 10]}]},
     }
     for model, prices in rows.items():
         monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "cohere", "mode": "rerank", **prices})
@@ -2718,7 +2720,13 @@ async def test_rerank_mode_wildcard_health_check_tries_query_priced_models_cheap
     )
 
     assert "error" in response, response
-    assert _sent_models(upstream) == ["rerank-fixture-c", "rerank-fixture-a", "rerank-fixture-b"]
+    assert _sent_models(upstream) == [
+        "rerank-fixture-c",
+        "rerank-fixture-a",
+        "rerank-fixture-d",
+        "rerank-fixture-b",
+        "rerank-fixture-e",
+    ]
 
 
 @pytest.mark.asyncio
@@ -2867,6 +2875,36 @@ async def test_text_generating_mode_wildcard_health_check_caps_the_probe_output_
 
     assert "error" not in response, response
     assert json.loads(upstream.calls.last.request.content)[token_cap_param] == 16
+
+
+def _text_completion_from_the_fallback_model_only(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] != "gpt-fixture-fallback":
+        return _model_not_found(request)
+    return httpx.Response(200, json=dict(_TEXT_COMPLETION_BODY))
+
+
+@pytest.mark.asyncio
+async def test_text_completion_wildcard_health_check_reports_its_own_model_whatever_the_deployment_fallbacks(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(monkeypatch, "openai", {"openai/gpt-fixture-mini": ("completion", 1e-9)})
+    completions_route: Final = respx_mock.post("https://api.openai.com/v1/completions").mock(
+        side_effect=_text_completion_from_the_fallback_model_only
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {
+            "model": "openai/gpt-fixture-*",
+            "api_key": "fake-key",
+            "fallbacks": [{"model": "openai/gpt-fixture-fallback", "api_key": "fake-key"}],
+        },
+        mode="completion",
+    )
+
+    assert "gpt-fixture-mini does not exist" in response.get("error", ""), response
+    assert _sent_models(completions_route) == ["gpt-fixture-mini"]
+    assert not chat_route.called
 
 
 @pytest.mark.asyncio
