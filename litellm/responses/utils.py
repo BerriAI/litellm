@@ -175,6 +175,69 @@ def _prompt_tokens_details_wrapper(details: object) -> PromptTokensDetailsWrappe
     )
 
 
+_RESPONSES_EXTRA_BODY_PROMOTED_FIELDS: Final[frozenset[str]] = frozenset(("input", "instructions"))
+_RequestValueT = TypeVar("_RequestValueT")
+
+
+def normalize_responses_request_extra_body(
+    data: Mapping[str, _RequestValueT],
+) -> dict[str, _RequestValueT]:  # mutable-ok: proxy request pipeline mutates the returned dict
+    extra_body_mapping: Final = as_str_mapping(data.get("extra_body"))
+    if extra_body_mapping is None:
+        return data if isinstance(data, dict) else dict(data)
+    promoted: Final[dict[str, object]] = {  # mutable-ok: temporary dict unpacked into normalized copy
+        key: extra_body_mapping[key] for key in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS if key in extra_body_mapping
+    }
+    if not promoted:
+        return data if isinstance(data, dict) else dict(data)
+    remaining_extra_body: Final = {
+        key: value for key, value in extra_body_mapping.items() if key not in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS
+    }
+    base: Final = {key: value for key, value in data.items() if key != "extra_body"}
+    normalized: Final = (
+        {**base, **promoted, "extra_body": remaining_extra_body} if remaining_extra_body else {**base, **promoted}
+    )
+    return cast("dict[str, _RequestValueT]", normalized)  # cast-ok: promoted fields match request value type
+
+
+def normalize_responses_input_and_extra_body(
+    *,
+    input: str | ResponseInputParam,
+    instructions: str | None,
+    extra_body: object,
+    model: str,
+    custom_llm_provider: str | None = None,
+) -> tuple[str | ResponseInputParam, str | None, Mapping[str, object] | None]:
+    if extra_body is None:
+        return input, instructions, None
+    extra_body_mapping: Final = as_str_mapping(extra_body)
+    if extra_body_mapping is None:
+        detail: Final = (
+            "expected a string-keyed object"
+            if isinstance(extra_body, Mapping)
+            else f"expected an object, got {type(extra_body).__name__}"
+        )
+        raise litellm.BadRequestError(
+            message=f"Invalid type for 'extra_body': {detail}",
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
+    effective_input: Final = cast(  # cast-ok: wire override validated downstream
+        "str | ResponseInputParam", extra_body_mapping.get("input", input)
+    )
+    effective_instructions: Final = (
+        cast("str | None", extra_body_mapping["instructions"])  # cast-ok: wire override validated downstream
+        if "instructions" in extra_body_mapping
+        else instructions
+    )
+    remaining_extra_body: Final = {
+        key: value for key, value in extra_body_mapping.items() if key not in _RESPONSES_EXTRA_BODY_PROMOTED_FIELDS
+    }
+    if not remaining_extra_body:
+        return effective_input, effective_instructions, None
+    return effective_input, effective_instructions, remaining_extra_body
+
+
 def normalize_responses_api_stream_options(
     stream_options: object,
 ) -> ResponsesAPIStreamOptions | None:
@@ -251,7 +314,8 @@ class ResponsesAPIRequestUtils:
             return []
         if isinstance(input, str):
             return [{"role": "user", "content": input}]
-        return [item for item in input if isinstance(item, dict) and "role" in item]
+        items: Final = (input,) if isinstance(input, Mapping) else input
+        return [item for item in items if isinstance(item, dict) and "role" in item]
 
     @staticmethod
     def merge_prompt_management_input(
@@ -263,7 +327,7 @@ class ResponsesAPIRequestUtils:
         if isinstance(original_input, str):
             return [shape(message) for message in merged_input]
 
-        original_items: Final = tuple(original_input)
+        original_items: Final = (original_input,) if isinstance(original_input, Mapping) else tuple(original_input)
         client_item_ids: Final = frozenset(id(item) for item in client_input)
         message_positions = tuple(index for index, item in enumerate(original_items) if id(item) in client_item_ids)
 

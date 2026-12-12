@@ -1507,7 +1507,9 @@ async def test_route_request_pass_through_never_falls_back_to_the_global_model_f
     with respx.mock(assert_all_called=False) as respx_mock:
         requested: Final = respx_mock.post(
             "https://api.openai.com/v1/chat/completions", json__model="gpt-pass-through"
-        ).mock(return_value=httpx.Response(404, json={"error": {"message": "no such model", "code": "model_not_found"}}))
+        ).mock(
+            return_value=httpx.Response(404, json={"error": {"message": "no such model", "code": "model_not_found"}})
+        )
         not_granted: Final = respx_mock.post(
             "https://api.openai.com/v1/chat/completions", json__model="gpt-not-granted"
         ).mock(return_value=_chat_completion_response("gpt-not-granted"))
@@ -1637,6 +1639,11 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
             {"input": False},
             "/responses: Invalid type for 'input': expected a string or an array, but got a boolean instead.",
         ),
+        (
+            "aresponses",
+            {"extra_body": ["not", "an", "object"]},
+            "/responses: Invalid type for 'extra_body': expected an object, but got an array instead.",
+        ),
     ],
 )
 def test_wrong_typed_conversation_field_is_a_400_naming_it(
@@ -1663,6 +1670,8 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ("aresponses", {"input": [{"role": "user", "content": "Hello"}]}),
         ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
         ("aresponses", {"previous_response_id": "resp_1"}),
+        ("aresponses", {"extra_body": {"temperature": 0.5}}),
+        ("aresponses", {"extra_body": None}),
         ("atext_completion", {"messages": 123}),
     ],
 )
@@ -2127,7 +2136,9 @@ async def test_route_request_refuses_a_model_name_holding_a_newline() -> None:
     messages: Final = [{"role": "user", "content": "hi"}]
 
     with pytest.raises(ProxyModelNotFoundError) as exc_info:
-        await route_request({"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion")
+        await route_request(
+            {"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion"
+        )
 
     assert exc_info.value.status_code == 400
     assert "model=openai/gpt-5.4-mini\nfoo" in exc_info.value.detail["error"]
@@ -2855,7 +2866,9 @@ async def test_missing_vector_store_files_do_not_cool_down_the_team_deployment(
 
     with respx.mock(assert_all_called=True) as respx_mock:
         file_route: Final = respx_mock.route(method=method, url=f"{_TEAM_OPENAI_BASE}{path}").mock(
-            return_value=httpx.Response(404, json={"error": {"message": "No file found", "type": "invalid_request_error"}})
+            return_value=httpx.Response(
+                404, json={"error": {"message": "No file found", "type": "invalid_request_error"}}
+            )
         )
         chat_route: Final = respx_mock.post(f"{_TEAM_OPENAI_BASE}/chat/completions").mock(
             return_value=_chat_completion_response("gpt-5.4-mini")
@@ -3084,7 +3097,6 @@ async def test_registered_store_credential_wins_over_the_team_deployment_on_a_mo
     assert route.calls.last.request.headers["Authorization"] == "Bearer store-credential-key"
 
 
-
 @pytest.mark.asyncio
 async def test_a_model_less_file_call_leaves_the_team_credential_headers_intact_for_later_file_uploads(
     monkeypatch: pytest.MonkeyPatch,
@@ -3147,6 +3159,7 @@ async def test_a_model_less_file_call_leaves_the_team_credential_headers_intact_
     assert upload.calls.last.request.headers["Content-Type"].startswith("multipart/form-data")
     assert upload.calls.last.request.headers["X-Team"] == "team-a"
 
+
 @pytest.fixture(autouse=True)
 def discard_cached_user_config_routers() -> Iterator[None]:
     yield
@@ -3197,7 +3210,9 @@ async def _settle_router_accounting() -> None:
             await GLOBAL_LOGGING_WORKER.flush()
         finally:
             await GLOBAL_LOGGING_WORKER.stop()
-        while pending := {task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)}:
+        while pending := {
+            task for task in asyncio.all_tasks() - {asyncio.current_task()} if not _is_periodic_sync(task)
+        }:
             _, still_running = await asyncio.wait(pending, timeout=5)
             assert not still_running, still_running
         if GLOBAL_LOGGING_WORKER.pending_count == 0:

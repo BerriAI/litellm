@@ -256,6 +256,7 @@ from litellm.responses.streaming_iterator import (
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
 )
+from litellm.responses.utils import normalize_responses_request_extra_body
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
@@ -270,6 +271,11 @@ _LlmCallT = TypeVar("_LlmCallT")
 _ResponseT = TypeVar("_ResponseT")
 _ChunkT = TypeVar("_ChunkT")
 _ProcessedT = TypeVar("_ProcessedT")
+
+
+def _prepare_request_data_for_setup(route_type: str, data: Mapping[str, _ProcessedT]) -> Mapping[str, _ProcessedT]:
+    return normalize_responses_request_extra_body(data) if route_type == "aresponses" else data
+
 
 KNOWN_PROXY_ROUTES: Final = frozenset(
     route for member in LiteLLMRoutes for route in member.value if route.startswith("/")
@@ -3895,7 +3901,10 @@ class ProxyBaseLLMRequestProcessing:
             original_function=route_type,
             rules_obj=litellm.utils.Rules(),
             start_time=start_time,
-            **self.data,
+            **_prepare_request_data_for_setup(
+                route_type,
+                self.data,  # pyright: ignore[reportUnknownArgumentType]  # self.data is untyped dict on ProxyBaseLLMRequestProcessing
+            ),
         )
 
         self.data["litellm_logging_obj"] = logging_obj
