@@ -54,17 +54,24 @@ class _FaultySink:
         self.mode = "ok"
         self.release = threading.Event()
         self._held_count = 0
+        self._active_held = 0
         self._failed_count = 0
 
     def set_mode(self, mode: str) -> None:
         with self._lock:
             self.mode = mode
-        if mode != "hold":
+        if mode == "hold":
+            self.release.clear()
+        else:
             self.release.set()
 
     def stalled_count(self) -> int:
         with self._lock:
             return self._held_count
+
+    def active_held_count(self) -> int:
+        with self._lock:
+            return self._active_held
 
     def failed_count(self) -> int:
         with self._lock:
@@ -82,7 +89,12 @@ class _FaultySink:
         if mode == "hold":
             with self._lock:
                 self._held_count += 1
-            self.release.wait(timeout=3.0)
+                self._active_held += 1
+            try:
+                self.release.wait(timeout=15.0)
+            finally:
+                with self._lock:
+                    self._active_held -= 1
             with self._lock:
                 mode = self.mode
         if mode == "fail":
@@ -187,10 +199,11 @@ def test_sink_stalling_and_503_mid_burst_recovers_without_deadlock_or_duplicates
             try:
                 with ThreadPoolExecutor(max_workers=len(calls)) as pool:
                     futures_one: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in wave_one)
-                    eventually(probe_fault.stalled_count, lambda count: count >= 1, seconds=60)
-                    eventually(generic_fault.failed_count, lambda count: count >= 1, seconds=60)
+                    eventually(probe_fault.active_held_count, lambda count: count >= 1, seconds=60)
                     liveliness_while_stalled: Final = proxy.client.get("/health/liveliness").status_code
+                    assert probe_fault.active_held_count() >= 1, probe_fault.active_held_count()
                     probe_fault.set_mode("fail")
+                    eventually(generic_fault.failed_count, lambda count: count >= 1, seconds=60)
                     futures_two: Final = tuple(pool.submit(_send_chaos_call, proxy, call) for call in wave_two)
                     eventually(probe_fault.failed_count, lambda count: count >= 1, seconds=60)
                     probe_fault.set_mode("ok")
