@@ -3149,6 +3149,15 @@ def _missing_provider_key_error(ctx: CompletionDispatchContext) -> Authenticatio
         return AuthenticationError(
             message="Set BIGMODEL_API_KEY or pass api_key", llm_provider="bigmodel", model=ctx.model
         )
+    # A JSON provider with `require_api_key` gets its own key or nothing: without this, the
+    # callers' fallbacks can send litellm.api_key or OpenAI credentials to the provider's host.
+    json_provider: Final = None if ctx.api_key else JSONProviderRegistry.get(ctx.custom_llm_provider)
+    if json_provider is not None and json_provider.special_handling.get("require_api_key"):
+        return AuthenticationError(
+            message=f"Set {json_provider.api_key_env} or pass api_key",
+            llm_provider=ctx.custom_llm_provider,
+            model=ctx.model,
+        )
     return missing_json_provider_key_error(
         ctx.custom_llm_provider,
         ctx.model,
