@@ -22,7 +22,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -47,6 +47,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    assignable,
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
@@ -87,7 +88,6 @@ from litellm.types.utils import (
     Choices,
     Delta,
     GenericGuardrailAPIInputs,
-    Message,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -327,7 +327,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         guardrail: "CustomGuardrail",
         logging_obj: "LiteLLMLoggingObj | None",
     ) -> dict[str, object]:
-        rows: Final = tuple(chain.from_iterable(_guardrail_rows(message) for message in messages))
+        rows: Final = tuple(chain.from_iterable(_guardrail_rows(_as_plain_message(m)) for m in messages))
         original_notes: Final = tuple(row.get("content") if is_note else None for row, is_note in rows)
         projected: Final = {**data, "messages": [row for row, _ in rows]}
         guarded: Final = await self.process_input_messages(projected, guardrail, logging_obj)
@@ -486,9 +486,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
-                message = messages[msg_idx]
-                if isinstance(message, (dict, Message)):
-                    message["content"] = guardrail_response
+                assignable(messages[msg_idx])["content"] = guardrail_response
 
             elif isinstance(content, list) and len(mapping) == 3:
                 content[mapping[1]]["speech_metadata"] = with_speech_style(
@@ -1620,6 +1618,10 @@ class _BlockedChunk(TypedDict):
 
 def _chat_sse_chunk(payload: _BlockedChunk) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+def _as_plain_message(message: Mapping[str, object]) -> Mapping[str, object]:
+    return message.model_dump(exclude_unset=True) if isinstance(message, BaseModel) else message
 
 
 def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str, object], bool]]:

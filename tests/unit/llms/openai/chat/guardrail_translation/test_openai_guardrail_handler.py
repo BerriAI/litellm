@@ -17,7 +17,7 @@ from litellm import stream_chunk_builder
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
-from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite, message_commentary
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
@@ -629,12 +629,15 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
         assert data["messages"][1]["content"] == "HI THERE!"
 
     @pytest.mark.asyncio
-    async def test_input_guardrail_rewrite_lands_on_a_litellm_message_in_history(self):
+    @pytest.mark.parametrize("message_type", [Message, Delta])
+    async def test_input_guardrail_rewrite_lands_on_a_litellm_message_in_history(
+        self, message_type: type[Message] | type[Delta]
+    ):
         handler: Final = OpenAIChatCompletionsHandler()
         data: Final = {
             "messages": [
                 {"role": "user", "content": "Hello"},
-                Message(role="assistant", content="Hi there!"),
+                message_type(role="assistant", content="Hi there!"),
             ]
         }
 
@@ -2152,6 +2155,29 @@ async def test_replayed_commentary_masked_without_changing_answer_or_other_field
         {"role": "user", "content": f"Hello {masked}"},
         {**message, "provider_specific_fields": {"commentary": f"Checking {masked}", "phase": "final_answer"}},
         {"role": "user", "content": "Next?"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replayed_commentary_masked_when_history_holds_litellm_messages() -> None:
+    data: Final = {
+        "messages": [
+            {"role": "user", "content": "Hi world"},
+            Message(role="assistant", content="Hello world"),
+            Message(role="assistant", content='{"ok":true}', provider_specific_fields={"commentary": "Checking world"}),
+            {"role": "user", "content": "Next?"},
+        ]
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(
+        data, TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail()
+    )
+
+    assert [(message["content"], message_commentary(message)) for message in data["messages"]] == [
+        ("Hi [MASKED]", None),
+        ("Hello [MASKED]", None),
+        ('{"ok":true}', "Checking [MASKED]"),
+        ("Next?", None),
     ]
 
 

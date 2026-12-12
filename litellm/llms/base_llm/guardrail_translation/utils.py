@@ -7,9 +7,11 @@ from types import MappingProxyType
 from typing import (
     Final,
     Literal,
+    Protocol,
     TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
+    runtime_checkable,
 )
 
 from openai.types.responses import ResponseFunctionWebSearch
@@ -683,3 +685,14 @@ class UnappliableRequestRewrite(Exception):
 
 def unappliable_request_rewrite(guardrail_name: str | None) -> UnappliableRequestRewrite:
     return UnappliableRequestRewrite(guardrail_name or "unknown")
+
+
+@runtime_checkable
+class SupportsSetItem(Protocol):
+    def __setitem__(self, key: str, value: object, /) -> None: ...
+
+
+def assignable(item: object) -> SupportsSetItem:
+    if isinstance(item, SupportsSetItem):
+        return item
+    raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
