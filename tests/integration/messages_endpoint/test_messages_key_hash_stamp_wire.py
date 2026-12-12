@@ -731,13 +731,16 @@ def test_sad_upstream_errors_and_unknown_model_reach_caller_and_leave_other_keys
         assert object_value(_JSON.validate_json(sent_ok.body)["metadata"])["user_id"] == hash_b
 
 
+_MISSING_METADATA: Final = object()
+
+
 @pytest.mark.parametrize(
     "metadata_field",
-    [None, {}, {"user_id": ""}, {"user_id": None}],
-    ids=["missing", "empty_dict", "empty_user_id", "null_user_id"],
+    [_MISSING_METADATA, None, {}, {"user_id": ""}, {"user_id": None}],
+    ids=["missing", "null_metadata", "empty_dict", "empty_user_id", "null_user_id"],
 )
 def test_edge_missing_empty_or_null_metadata_still_stamps_key_hash(
-    stamped_rig: Rig, metadata_field: Mapping[str, JsonValue] | None
+    stamped_rig: Rig, metadata_field: Mapping[str, JsonValue] | object | None
 ) -> None:
     nonce: Final = f"meta-edge-{uuid.uuid4().hex}"
     with stamped_rig.gateway.scenario() as scenario:
@@ -748,7 +751,9 @@ def test_edge_missing_empty_or_null_metadata_still_stamps_key_hash(
             "max_tokens": 32,
             "messages": [{"role": "user", "content": f"edge {nonce}"}],
         }
-        if metadata_field is not None:
+        if metadata_field is None:
+            body["metadata"] = None
+        elif isinstance(metadata_field, Mapping):
             body["metadata"] = dict(metadata_field)
         status, text = stamped_rig.post_raw("/v1/messages", body, key=vkey)
         assert status == 200, text

@@ -19,7 +19,7 @@ import pytest
 from integration._support.anthropic_sse import message_json, message_stream
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.openai_wire import answering_model_discovery, responses_reply
-from integration._support.process import owned_proxy_process
+from integration._support.process import WorkerHealthcheck, owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
 
@@ -164,13 +164,16 @@ async def test_worker_sigkill_mid_burst_keeps_stamping_key_hash_without_bleed(
 
     with wire_server(answering_model_discovery(held)) as wire:
         cfg: Final = _config(tmp_path, wire.url)
-        with owned_proxy_process(gateway, tmp_path, {}, config=cfg, workers=2) as owned:
+        with owned_proxy_process(
+            gateway, tmp_path, {}, config=cfg, workers=2, healthcheck=WorkerHealthcheck.LENIENT
+        ) as owned:
             candidate: Final = owned.gateway
             workers: Final = eventually(
                 lambda: tuple(int(found.group(1)) for found in _STARTED_WORKER.finditer(owned.log.read_text())),
                 lambda pids: len(pids) == 2,
                 seconds=30,
             )
+            victim_pid, survivor_pid = sorted(workers)
             with candidate.scenario() as scenario:
                 vkey_a: Final = scenario.key()
                 vkey_b: Final = scenario.key()
@@ -187,23 +190,40 @@ async def test_worker_sigkill_mid_burst_keeps_stamping_key_hash_without_bleed(
                     )
                     for i in range(24)
                 )
+                victim_calls: Final = calls[:12]
+                survivor_calls: Final = calls[12:]
                 by_marker: Final = {call.marker: call for call in calls}
 
-                burst: Final = asyncio.create_task(
-                    _run_burst(str(candidate.client.base_url), calls, tolerate_transport_errors=True)
-                )
-                await asyncio.to_thread(eventually, held_markers.qsize, lambda size: size == 24, 60)
-                held_by: Final = MappingProxyType({pid: _open_upstream_connections(pid, wire.url) for pid in workers})
-                assert sum(held_by.values()) == 24, held_by
-                victim_pid, survivor_pid = sorted(workers, key=held_by.__getitem__)
+                try:
+                    with owned.suspended(survivor_pid):
+                        victim_burst: Final = asyncio.create_task(
+                            _run_burst(str(candidate.client.base_url), victim_calls, tolerate_transport_errors=True)
+                        )
+                        await asyncio.to_thread(eventually, held_markers.qsize, lambda size: size == 12, 60)
 
-                with owned.replacing_worker(victim_pid) as kill:
-                    kill.freeze()
-                    await asyncio.to_thread(kill)
+                    with owned.suspended(victim_pid):
+                        survivor_burst: Final = asyncio.create_task(
+                            _run_burst(str(candidate.client.base_url), survivor_calls, tolerate_transport_errors=True)
+                        )
+                        await asyncio.to_thread(eventually, held_markers.qsize, lambda size: size == 24, 60)
+
+                    held_by: Final = MappingProxyType(
+                        {pid: _open_upstream_connections(pid, wire.url) for pid in workers}
+                    )
+                    assert held_by[victim_pid] == 12 and held_by[survivor_pid] == 12, held_by
+
+                    with owned.replacing_worker(victim_pid) as kill:
+                        kill.freeze()
+                        await asyncio.to_thread(kill)
+                        release.set()
+                        served_victim, served = await asyncio.gather(victim_burst, survivor_burst)
+                        assert len(served_victim) == 0, served_victim
+                        assert len(served) == 12, (held_by, len(served))
+                finally:
                     release.set()
-                    served: Final = await burst
-                    assert held_by[survivor_pid] >= 12, held_by
-                    assert len(served) == held_by[survivor_pid], (held_by, len(served))
+
+                (replacement_pid,) = owned.worker_pids() - {survivor_pid}
+                assert replacement_pid != victim_pid, (replacement_pid, victim_pid)
 
                 follow_ups: Final = (
                     _BurstCall(
@@ -215,7 +235,8 @@ async def test_worker_sigkill_mid_burst_keeps_stamping_key_hash_without_bleed(
                 )
                 for item in follow_ups:
                     by_marker[item.marker] = item
-                served_after: Final = await _run_burst(str(candidate.client.base_url), follow_ups)
+                with owned.suspended(survivor_pid):
+                    served_after: Final = await _run_burst(str(candidate.client.base_url), follow_ups)
                 assert len(served_after) == 2
 
                 received: Final = tuple(req for req in wire.drain() if req.method == "POST")
