@@ -695,6 +695,31 @@ async def test_events_sent_before_zoom_answers_the_first_update_wait_for_an_acce
 
 
 @pytest.mark.asyncio
+async def test_input_past_10_mb_waiting_for_zoom_is_refused_and_what_waited_still_reaches_zoom_in_order() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    chunk: Final = {"type": "input_audio_buffer.append", "audio": "A" * (4 * 1024 * 1024)}
+
+    await _send_all(backend, chunk, chunk)
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await _send_all(backend, {**chunk, "event_id": "evt_refused"})
+    await backend.recv()
+
+    assert zoom.sent_events()[1:] == [chunk, chunk]
+
+
+@pytest.mark.asyncio
+async def test_a_session_update_waiting_for_zoom_counts_toward_the_10_mb_limit() -> None:
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket())
+    long_instructions: Final = {"type": "session.update", "session": {"instructions": "A" * (6 * 1024 * 1024)}}
+
+    await _send_all(backend, {"type": "session.update", "session": {}}, long_instructions)
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await _send_all(backend, {"type": "input_audio_buffer.append", "audio": "A" * (5 * 1024 * 1024)})
+
+
+@pytest.mark.asyncio
 async def test_when_zoom_refuses_the_default_session_too_waiting_events_reach_zoom_without_another_retry() -> None:
     zoom: Final = _FakeZoomSocket(_REFUSED_VOICE, json.dumps({"type": "error", "error": {"message": "bad BYOL key"}}))
     backend: Final = ZoomAIVoiceAgentBackend(zoom, think_provider=_BYOL)

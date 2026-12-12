@@ -35,6 +35,11 @@ ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE: Final = (
 ZOOM_AI_AUTO_RESPONSE_KEPT_MESSAGE: Final = (
     "Zoom AI Voice Agent kept answering speech on its own, so the realtime_input_transcription guardrail cannot run"
 )
+ZOOM_AI_HELD_INPUT_FULL_MESSAGE: Final = (
+    "Zoom AI Voice Agent has not finished setting up the session and the input waiting for it passed 10 MB, "
+    "so this message was not sent"
+)
+_MAX_HELD_BYTES: Final = 10 * 1024 * 1024
 
 _GA_TO_ZOOM_THINK_FIELDS: Final = MappingProxyType(
     {
@@ -392,6 +397,12 @@ class _HonoredSessionUpdate:
 _HeldMessage: TypeAlias = _ClientMessage | _HonoredSessionUpdate
 
 
+def _held_size(message: _HeldMessage) -> int:
+    if isinstance(message, _ClientMessage):
+        return len(message.raw)
+    return len(_json(message.event))
+
+
 class ZoomAIVoiceAgentBackend:
     """The Zoom websocket, seen by the rest of LiteLLM as an OpenAI Realtime GA backend
 
@@ -404,6 +415,7 @@ class ZoomAIVoiceAgentBackend:
     rides in every update until then rather than taking that place itself, and follows on its own when Zoom
     accepts an update sent before it arrived. Once the guardrail asks, client events reach Zoom only after Zoom's
     session.updated shows create_response false, and the session ends when Zoom keeps answering on its own.
+    Client events waiting on Zoom stop at 10 MB, and each event past that is refused.
     """
 
     def __init__(
@@ -462,6 +474,8 @@ class ZoomAIVoiceAgentBackend:
         await self._hold(_HonoredSessionUpdate(event, session))
 
     async def _hold(self, message: _HeldMessage) -> None:
+        if sum(map(_held_size, (*self._held, message))) > _MAX_HELD_BYTES:
+            raise RealtimeTranscriptionProtocolError(ZOOM_AI_HELD_INPUT_FULL_MESSAGE)
         self._held = (*self._held, message)
         await self._forward_held()
 
