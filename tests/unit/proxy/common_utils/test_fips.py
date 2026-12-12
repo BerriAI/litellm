@@ -39,7 +39,7 @@ _HEX_SALT_KEY: Final = "sk-" + bytes(range(32)).hex()
 @pytest.fixture(autouse=True)
 def _fips_mode_off_after_each_test() -> Iterator[None]:
     yield
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
 
 def _fake_openssl(monkeypatch: pytest.MonkeyPatch, *, fips_flag: int, scrypt_refused: bool) -> None:
@@ -145,7 +145,7 @@ def test_enforce_fips_mode(
     monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
 
     with pytest.raises(FipsModeError, match=refusal) if refusal else nullcontext():
-        enforce_fips_mode(general_settings, master_key=None)
+        enforce_fips_mode(general_settings)
 
 
 @pytest.mark.parametrize(
@@ -159,14 +159,14 @@ def test_fips_mode_active_follows_the_setting_the_gate_accepted(
     _fake_openssl(monkeypatch, fips_flag=1, scrypt_refused=True)
     monkeypatch.setattr(rust_openssl, "is_fips_enabled", lambda: True)
     monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
-    enforce_fips_mode(general_settings, master_key=None)
+    enforce_fips_mode(general_settings)
     assert fips_mode_active() is active
 
 
 def test_fips_mode_stays_inactive_on_a_refused_boot(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_openssl(monkeypatch, fips_flag=0, scrypt_refused=False)
     with pytest.raises(FipsModeError):
-        enforce_fips_mode({"fips_mode": True}, master_key=None)
+        enforce_fips_mode({"fips_mode": True})
     assert fips_mode_active() is False
 
 
@@ -219,7 +219,7 @@ def test_key_derivation_key_refuses_a_salt_key_under_112_bits(salt_key: str) -> 
 )
 def test_fips_mode_starts_with_a_salt_key_of_at_least_112_bits(monkeypatch: pytest.MonkeyPatch, salt_key: str) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
-    enforce_fips_mode({"fips_mode": True}, master_key=None)
+    enforce_fips_mode({"fips_mode": True})
     assert fips_mode_active() is True
 
 
@@ -230,7 +230,7 @@ def test_fips_mode_refuses_to_start_with_a_salt_key_under_112_bits(
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
     with pytest.raises(FipsModeError) as refused:
-        enforce_fips_mode({"fips_mode": True}, master_key=None)
+        enforce_fips_mode({"fips_mode": True})
     assert str(refused.value) == (
         "general_settings.fips_mode is on but LITELLM_SALT_KEY is too short. fips_mode derives its encryption keys "
         "from it, so it must be at least 112 bits (14 bytes). Set LITELLM_SALT_KEY=sk-$(openssl rand -hex 32), or "
@@ -243,7 +243,7 @@ def test_fips_mode_refuses_to_start_with_a_salt_key_under_112_bits(
 def test_fips_mode_refuses_to_start_without_a_salt_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
     with pytest.raises(FipsModeError) as refused:
-        enforce_fips_mode({"fips_mode": True}, master_key=None)
+        enforce_fips_mode({"fips_mode": True})
     assert str(refused.value) == (
         "general_settings.fips_mode is on but LITELLM_SALT_KEY is not set. fips_mode derives its encryption keys "
         "from it and never from the master key, which also signs tokens. Set "
@@ -257,7 +257,7 @@ def test_fips_mode_refuses_to_start_without_a_salt_key(monkeypatch: pytest.Monke
 def test_the_fips_mode_salt_key_refusal_does_not_print_the_key(monkeypatch: pytest.MonkeyPatch, salt_key: str) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
     with pytest.raises(FipsModeError) as refused:
-        enforce_fips_mode({"fips_mode": True}, master_key=None)
+        enforce_fips_mode({"fips_mode": True})
     assert salt_key not in str(refused.value)
     assert salt_key[3:] not in str(refused.value)
 
@@ -277,7 +277,7 @@ def test_a_refused_fips_mode_boot_leaves_the_salt_key_in_no_frame_local(
     monkeypatch.setattr(rust_openssl, "is_fips_enabled", lambda: cryptography_fips)
     monkeypatch.setenv("LITELLM_SALT_KEY", _FRAME_SECRET)
     with pytest.raises(FipsModeError) as refused:
-        enforce_fips_mode({"fips_mode": True}, master_key=None)
+        enforce_fips_mode({"fips_mode": True})
     held_by: Final = tuple(
         frame.f_code.co_name for frame, _ in walk_tb(refused.tb) if _FRAME_SECRET in repr(frame.f_locals)
     )
@@ -298,7 +298,7 @@ def test_standard_mode_starts_whatever_the_salt_key_looks_like(
         monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
     else:
         monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
-    enforce_fips_mode(general_settings, master_key=None)
+    enforce_fips_mode(general_settings)
     assert fips_mode_active() is False
 
 
@@ -386,7 +386,7 @@ def test_every_master_key_fips_mode_starts_with_signs_a_dashboard_session(
 @pytest.mark.usefixtures("fips_openssl_on_both_sides")
 def test_fips_mode_leaves_an_unset_master_key_to_the_master_key_boot_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
-    enforce_fips_mode({"fips_mode": True}, master_key=None)
+    enforce_fips_mode({"fips_mode": True})
     assert fips_mode_active() is True
 
 
@@ -415,7 +415,7 @@ def test_a_master_key_refusal_neither_prints_the_key_nor_leaves_it_in_a_frame_lo
 
 
 def test_turning_fips_mode_off_gives_jwt_its_own_hmac_back(fips_mode: None, hmac_digest: MagicMock) -> None:
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
     token: Final = jwt.encode({"sub": "u"}, _SHORT_HMAC_KEY, algorithm="HS256")
 
@@ -448,7 +448,7 @@ def test_fips_mode_computes_every_sigv4_hmac_with_hmac_digest_and_the_same_signa
     fips_mode: None, sigv4_hmac_digest: MagicMock
 ) -> None:
     signature: Final = _sigv4_signature(_AWS_SECRET_KEY)
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
     assert signature == _sigv4_signature(_AWS_SECRET_KEY)
     assert [call.args[2] for call in sigv4_hmac_digest.call_args_list] == ["sha256"] * 5
@@ -506,7 +506,7 @@ def test_fips_mode_signs_boto3_requests_with_hmac_digest_where_botocore_picked_c
 def test_turning_fips_mode_off_gives_botocore_its_crt_signers_and_its_own_hmac_back(
     crt_signers: None, fips_mode: None, sigv4_hmac_digest: MagicMock
 ) -> None:
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
     assert [botocore.auth.AUTH_TYPE_MAPS[name] for name in _V4_SIGNER_NAMES] == [_CrtSigner] * 4
     assert len(_sigv4_signature(_SHORT_AWS_SECRET_KEY)) == 64
@@ -518,7 +518,7 @@ def fips_mode_env_var(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("LITELLM_FIPS_MODE", "true")
     yield
     monkeypatch.delenv("LITELLM_FIPS_MODE")
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
 
 def _signs_with_hmac_digest(sigv4_hmac_digest: MagicMock) -> bool:
@@ -606,7 +606,7 @@ def test_a_fips_mode_refusal_names_what_turned_fips_mode_on(
     with monkeypatch.context() as environment:
         environment.setenv("LITELLM_FIPS_MODE", "true")
 
-        refusal: Final = fips_mode_refusal(general_settings, master_key=None)
+        refusal: Final = fips_mode_refusal(general_settings)
 
     assert refusal is not None
     assert refusal.startswith(f"{source} is on but LITELLM_SALT_KEY is not set.")
@@ -618,12 +618,12 @@ def test_a_fips_mode_refusal_names_what_turned_fips_mode_on(
 def test_the_fips_mode_environment_variable_turns_fips_mode_on_where_the_config_leaves_it_off(
     fips_mode: None, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], env: str
 ) -> None:
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
     with monkeypatch.context() as environment:
         environment.setenv("LITELLM_FIPS_MODE", env)
         environment.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
 
-        enforce_fips_mode(general_settings, master_key=None)
+        enforce_fips_mode(general_settings)
 
     assert fips_mode_active()
 
@@ -635,7 +635,7 @@ def test_a_fips_mode_environment_variable_that_is_not_true_leaves_fips_mode_to_t
     with monkeypatch.context() as environment:
         environment.setenv("LITELLM_FIPS_MODE", env)
 
-        enforce_fips_mode({}, master_key=None)
+        enforce_fips_mode({})
 
     assert not fips_mode_active()
 
@@ -647,7 +647,7 @@ def test_the_fips_mode_environment_variable_does_not_accept_a_fips_mode_that_is_
         environment.setenv("LITELLM_FIPS_MODE", "true")
 
         with pytest.raises(FipsModeError, match="is not a boolean"):
-            enforce_fips_mode({"fips_mode": "yes"}, master_key=None)
+            enforce_fips_mode({"fips_mode": "yes"})
 
 
 class _OperatorHS256(HMACAlgorithm):
@@ -661,7 +661,7 @@ def operator_hs256() -> Iterator[_OperatorHS256]:
     jwt.unregister_algorithm("HS256")
     jwt.register_algorithm("HS256", operator)
     yield operator
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
     jwt.unregister_algorithm("HS256")
     jwt.register_algorithm("HS256", stock)
 
@@ -678,7 +678,7 @@ def hs384_unregistered() -> Iterator[None]:
 def test_fips_mode_off_leaves_an_algorithm_the_operator_registered_in_place(
     operator_hs256: _OperatorHS256, general_settings: Mapping[str, object]
 ) -> None:
-    enforce_fips_mode(general_settings, master_key=None)
+    enforce_fips_mode(general_settings)
 
     assert jwt.get_algorithm_by_name("HS256") is operator_hs256
 
@@ -688,7 +688,7 @@ def test_turning_fips_mode_off_puts_back_the_algorithm_the_operator_registered(
 ) -> None:
     assert jwt.get_algorithm_by_name("HS256") is not operator_hs256
 
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
     assert jwt.get_algorithm_by_name("HS256") is operator_hs256
 
@@ -697,7 +697,7 @@ def test_turning_fips_mode_off_puts_back_the_algorithm_the_operator_registered(
 def test_fips_mode_off_leaves_an_algorithm_the_operator_unregistered_out(
     hs384_unregistered: None, general_settings: Mapping[str, object]
 ) -> None:
-    enforce_fips_mode(general_settings, master_key=None)
+    enforce_fips_mode(general_settings)
 
     with pytest.raises(NotImplementedError):
         jwt.get_algorithm_by_name("HS384")

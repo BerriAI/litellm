@@ -2030,7 +2030,7 @@ async def test_proxy_startup_starts_fips_mode_with_a_salt_key_and_master_key_of_
         async with proxy_startup_event(FastAPI()):
             started_in_fips_mode: Final = fips_mode_active()
     finally:
-        enforce_fips_mode({}, master_key=None)
+        enforce_fips_mode({})
     assert started_in_fips_mode is True
 
 
