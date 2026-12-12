@@ -4,6 +4,9 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Literal
 
+import httpx
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
     HEADER_PRESENT_PLACEHOLDER,
@@ -18,6 +21,22 @@ from litellm.types.proxy.guardrails.guardrail_hooks.realmlabs import (
 
 APP_ID_PARAM: Final = "realm_app_id"
 APP_ID_HEADER: Final = "x-realm-appid"
+
+
+class _RealmGuardVerdict(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    enforcement_time_per_policy: tuple[JsonValue, ...] | None = None
+
+
+def _ran_no_policy(response: httpx.Response) -> bool:
+    if not response.is_success:
+        return False
+    try:
+        verdict: Final = _RealmGuardVerdict.model_validate_json(response.content)
+    except ValidationError:
+        return False
+    return verdict.enforcement_time_per_policy == ()
 
 
 def _names_an_app(guardrail_request: GenericGuardrailAPIRequest) -> bool:
@@ -88,11 +107,32 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
                 message=(
                     f"Guardrail '{self.guardrail_name}' has no {APP_ID_PARAM} for this request. Set {APP_ID_PARAM} "
                     f"under additional_provider_specific_params in the guardrail config, or forward an {APP_ID_HEADER} "
-                    "header by listing it in extra_headers"
+                    f"header by listing it in extra_headers. A {APP_ID_PARAM} sent in the request's extra_body is read "
+                    "only with a LiteLLM Enterprise license"
                 ),
                 should_wrap_with_default_message=False,
             )
         return super()._request_body(guardrail_request, structured_messages)
+
+    async def _post_check(
+        self,
+        payload: Mapping[str, object],
+        headers: Mapping[str, str],
+        retries_left: int,
+        fresh: bool = False,
+    ) -> httpx.Response:
+        response: Final = await super()._post_check(payload, headers, retries_left, fresh)
+        if _ran_no_policy(response):
+            raise GuardrailRaisedException(
+                guardrail_name=self.guardrail_name,
+                message=(
+                    f"Guardrail '{self.guardrail_name}' ran no RealmGuard policy for this request, so RealmGuard "
+                    f"does not know the app it was sent or that app has no policies. Check the {APP_ID_PARAM} in the "
+                    f"guardrail config, or the {APP_ID_HEADER} header or {APP_ID_PARAM} the caller sent"
+                ),
+                should_wrap_with_default_message=False,
+            )
+        return response
 
     @staticmethod
     def get_config_model() -> type[RealmLabsGuardrailConfigModel] | None:

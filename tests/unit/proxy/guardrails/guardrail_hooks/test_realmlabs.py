@@ -58,6 +58,19 @@ SERVICE_BLOCKS: Final[Mapping[str, str]] = {
 }
 
 
+APP_POLICIES: Final = [
+    {"name": "Redact email addresses", "type": "redact", "duration_ms": 0.12},
+    {"name": "Block forbidden numbers", "type": "block", "duration_ms": 0.06},
+]
+UNKNOWN_APP_ID: Final = "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e5"
+
+
+def _app_named(check: Mapping[str, object]) -> object:
+    params: Final = TypeAdapter(dict[str, object]).validate_python(check.get("additional_provider_specific_params") or {})
+    headers: Final = TypeAdapter(dict[str, str]).validate_python(check.get("request_headers") or {})
+    return params.get("realm_app_id") or headers.get("x-realm-appid")
+
+
 def _rewritten(text: str) -> str:
     return reduce(lambda rewritten, rule: rewritten.replace(*rule), SERVICE_REWRITES.items(), text)
 
@@ -72,13 +85,21 @@ class _RealmLabsService:
         check: Final = json.loads(request.content)
         self.checks = (*self.checks, check)
         texts: Final[list[str]] = check["texts"] or []
+        if _app_named(check) != APP_ID:
+            return httpx.Response(
+                HTTPStatus.OK, json={"action": "NONE", "enforcement_time_per_policy": [], "texts": texts}
+            )
         checked: Final = " ".join(texts)
         blocked_reason: Final = next((reason for word, reason in SERVICE_BLOCKS.items() if word in checked), None)
         if blocked_reason is not None:
-            return httpx.Response(HTTPStatus.OK, json={"action": "BLOCKED", "blocked_reason": blocked_reason})
+            return httpx.Response(
+                HTTPStatus.OK,
+                json={"action": "BLOCKED", "blocked_reason": blocked_reason, "enforcement_time_per_policy": APP_POLICIES},
+            )
         answer: Final = {
             "action": "NONE" if _rewritten(checked) == checked else "GUARDRAIL_INTERVENED",
             "texts": [_rewritten(text) for text in texts],
+            "enforcement_time_per_policy": APP_POLICIES,
         }
         return httpx.Response(HTTPStatus.OK, json=answer)
 
@@ -308,6 +329,48 @@ async def test_app_the_client_names_in_a_forwarded_header_is_enough_to_ask_the_s
 
     [check] = service.checks
     assert check["request_headers"] == {"x-realm-appid": APP_ID, "x-request-id": "[present]"}
+
+
+@pytest.mark.parametrize(
+    ("config", "header_app"),
+    [
+        pytest.param(CUSTOMER_CONFIG.replace(APP_ID, UNKNOWN_APP_ID), APP_ID, id="mistyped_config_app"),
+        pytest.param(
+            CONFIG_WITHOUT_APP_SETTINGS + "  extra_headers: [x-realm-appid]\n", UNKNOWN_APP_ID, id="made_up_header_app"
+        ),
+    ],
+)
+async def test_app_the_service_runs_no_policy_for_refuses_the_request(config: str, header_app: str) -> None:
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond, config)
+    request: Final = CHAT.request("Is invoice 8841 paid?")
+
+    with pytest.raises(
+        GuardrailRaisedException, match=r"^Guardrail 'realmguard' ran no RealmGuard policy for this request"
+    ):
+        await CHAT.pre_call({**request, "proxy_server_request": {"headers": {"x-realm-appid": header_app}}})
+
+    assert len(service.checks) == 1
+
+
+async def test_answer_that_lists_no_policy_timings_is_applied_as_usual() -> None:
+    service: Final = _RealmLabsService()
+
+    def respond_without_timings(request: httpx.Request) -> httpx.Response:
+        answer: Final = TypeAdapter(dict[str, object]).validate_json(service.respond(request).content)
+        return httpx.Response(
+            HTTPStatus.OK, json={key: value for key, value in answer.items() if key != "enforcement_time_per_policy"}
+        )
+
+    _customer_guardrail(respond_without_timings)
+
+    reply: Final = await CHAT.post_call(
+        CHAT.request("Where did the receipt go?"), _chat_text_reply("The receipt was sent to alex@example.com.")
+    )
+
+    assert isinstance(reply, ModelResponse)
+    assert isinstance(choice := reply.choices[0], Choices)
+    assert choice.message.content == "The receipt was sent to [email]."
 
 
 @pytest.mark.parametrize(
