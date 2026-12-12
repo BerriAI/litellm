@@ -39,14 +39,10 @@ def response_time_ms_for_cost(
     return litellm_logging_obj.get_response_ms()
 
 
-_MAX_RESPONSE_CHARS_IN_ERROR: Final = 100_000
-
-
 def _response_text(completion_response: object) -> str:
     if isinstance(completion_response, (bytes, bytearray)):
         return f"<{len(completion_response)} bytes>"
-    text: Final = str(completion_response)
-    return text if len(text) <= _MAX_RESPONSE_CHARS_IN_ERROR else f"<{len(text)} characters>"
+    return str(completion_response)
 
 
 def model_is_none_error(completion_response: object, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
