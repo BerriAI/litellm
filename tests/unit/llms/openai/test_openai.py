@@ -3618,3 +3618,63 @@ async def test_openai_async_streaming_422_retry_records_recovered_error_and_pres
     assert recorded[0]["trigger"] == "unprocessable_entity_param_drop"
     assert logging_obj.model_call_details["additional_args"]["complete_input_dict"]["top_p"] == 0.9
     assert "top_p" not in logging_obj.model_call_details["retried_request_body"]
+
+
+def test_openai_sync_completion_retries_when_messages_contain_uncopyable_model(
+    respx_mock: respx.MockRouter,
+) -> None:
+    import threading
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from openai import OpenAI
+    from pydantic import BaseModel, PrivateAttr
+
+    class _UncopyableMessage(BaseModel):
+        role: str = "user"
+        content: str = "hi"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(422, json=_openai_422_for_param("seed")),
+            httpx.Response(200, json=_openai_chat_ok()),
+        ]
+    )
+    messages: Final[list[object]] = [_UncopyableMessage()]
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.4",
+        messages=messages,
+        stream=False,
+        call_type="completion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-openai-sync-uncopyable",
+        function_id="fn-openai-sync-uncopyable",
+    )
+
+    with httpx.Client() as http_client:
+        response: Final = OpenAIChatCompletion().completion(
+            model_response=litellm.ModelResponse(),
+            timeout=5.0,
+            optional_params={"seed": 7},
+            litellm_params={},
+            logging_obj=logging_obj,
+            model="gpt-5.4",
+            messages=messages,
+            print_verbose=None,
+            api_key="<API_KEY>",
+            api_base="https://api.openai.com/v1",
+            acompletion=False,
+            client=OpenAI(
+                api_key="<API_KEY>",
+                base_url="https://api.openai.com/v1",
+                http_client=http_client,
+                max_retries=0,
+            ),
+            drop_params=True,
+        )
+
+    assert route.call_count == 2
+    assert response.choices[0].message.content == "ok"
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
+    assert "seed" not in logging_obj.model_call_details["retried_request_body"]

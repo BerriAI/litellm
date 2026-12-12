@@ -1,6 +1,7 @@
 import copy
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+import pickle
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -124,6 +125,42 @@ def build_recovered_provider_error_from_exception(
     )
 
 
+_T = TypeVar("_T")
+
+
+def _try_deepcopy(value: _T) -> _T | None:
+    try:
+        return copy.deepcopy(value)
+    except (TypeError, copy.Error, pickle.PickleError, AttributeError, RecursionError, NotImplementedError) as exc:
+        verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
+        return None
+
+
+def copy_mapping_for_retry(request_data: Mapping[str, _T]) -> Mapping[str, _T]:
+    copied: Final = _try_deepcopy(request_data)
+    if copied is not None:
+        return copied
+    return dict(request_data)
+
+
+def copy_request_for_retry(
+    request_data: Mapping[str, _T],
+) -> dict[str, _T]:  # mutable-ok: retry transforms a detached copy
+    copied: Final = _try_deepcopy(request_data)
+    if copied is not None:
+        return copied if isinstance(copied, dict) else dict(copied)
+    return dict(request_data)
+
+
+def copy_messages_for_retry(
+    messages: Sequence[_T],
+) -> list[_T]:  # mutable-ok: retry transforms a detached copy
+    copied: Final = _try_deepcopy(messages)
+    if copied is not None:
+        return copied if isinstance(copied, list) else list(copied)
+    return list(messages)
+
+
 def snapshot_original_request_before_retry(
     logging_obj: "LiteLLMLoggingObj",
     request_body: Mapping[str, object],
@@ -135,10 +172,15 @@ def snapshot_original_request_before_retry(
     target_messages: Final[object] = messages if messages is not None else request_messages
 
     if target_messages is not None:
-        if details.get("messages") is target_messages:
-            details.update({"messages": copy.deepcopy(target_messages)})
-        if details.get("input") is target_messages:
-            details.update({"input": copy.deepcopy(target_messages)})
+        alias_messages: Final = details.get("messages") is target_messages
+        alias_input: Final = details.get("input") is target_messages
+        if alias_messages or alias_input:
+            copied_messages: Final = _try_deepcopy(target_messages)
+            if copied_messages is not None:
+                if alias_messages:
+                    details.update({"messages": copied_messages})
+                if alias_input:
+                    details.update({"input": copied_messages})
 
     additional_args: Final[object] = details.get("additional_args")
     if (
@@ -146,7 +188,9 @@ def snapshot_original_request_before_retry(
         and "complete_input_dict" in additional_args
         and additional_args["complete_input_dict"] is request_body
     ):
-        additional_args["complete_input_dict"] = copy.deepcopy(request_body)
+        copied_body: Final = _try_deepcopy(request_body)
+        if copied_body is not None:
+            additional_args["complete_input_dict"] = copied_body
 
 
 def log_recovered_provider_error_retry(

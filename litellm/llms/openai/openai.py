@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import inspect
 import json
 import time
@@ -68,6 +67,7 @@ from litellm.litellm_core_utils.logging_utils import (
 )
 from litellm.litellm_core_utils.recovered_provider_errors import (
     build_recovered_provider_error_from_exception,
+    copy_messages_for_retry,
     log_recovered_provider_error_retry,
     snapshot_original_request_before_retry,
 )
@@ -1142,7 +1142,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                             next_attempt=attempt + 2,
                             max_attempts=2,
                         )
-                        current_messages = copy.deepcopy(current_messages)
+                        current_messages = copy_messages_for_retry(current_messages)
                         litellm.remove_index_from_tool_calls(messages=current_messages)
                     else:
                         raise e

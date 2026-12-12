@@ -133,6 +133,7 @@ from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.recovered_provider_errors import (
     build_recovered_provider_error,
     build_recovered_provider_error_from_exception,
+    copy_request_for_retry,
     log_recovered_provider_error_retry,
     snapshot_original_request_before_retry,
 )
@@ -1125,7 +1126,7 @@ class BaseLLMHTTPHandler:
                     failed_attempt = len(recovered_records) + 1
                     if failed_attempt == 1:
                         snapshot_original_request_before_retry(logging_obj, request_data)
-                        request_data = copy.deepcopy(request_data)
+                        request_data = copy_request_for_retry(request_data)
                     if logging_obj.baseline_cache_context is not None:
                         await logging_obj.invalidate_baseline_cache_estimate("retried_request")
                     trigger = provider_config.get_http_error_retry_trigger(e=e)
@@ -1204,7 +1205,7 @@ class BaseLLMHTTPHandler:
                     failed_attempt = len(recovered_records) + 1
                     if failed_attempt == 1:
                         snapshot_original_request_before_retry(logging_obj, request_data)
-                        request_data = copy.deepcopy(request_data)
+                        request_data = copy_request_for_retry(request_data)
                     trigger = provider_config.get_http_error_retry_trigger(e=e)
                     record = build_recovered_provider_error_from_exception(
                         error=e,

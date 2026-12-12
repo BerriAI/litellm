@@ -547,3 +547,77 @@ def test_aiohttp_common_sync_call_records_recovered_provider_4xx_and_preserves_o
     }
     assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
     assert logging_obj.model_call_details["recovered_provider_errors"][0]["trigger"] == "extra_params_drop"
+
+
+def test_aiohttp_common_sync_call_retries_when_request_data_has_uncopyable_value() -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    class _UncopyableFormValue:
+        def __str__(self) -> str:
+            return "form-value"
+
+        def __deepcopy__(self, memo: dict[int, object]) -> object:
+            raise TypeError("cannot deepcopy _UncopyableFormValue")
+
+    url: Final = "https://azure-ai.example.test/models/chat/completions"
+    uncopyable: Final = _UncopyableFormValue()
+    working_body: Final[dict[str, object]] = {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream_options": {"include_usage": True},
+        "custom": uncopyable,
+    }
+    first_response: Final = httpx.Response(
+        422,
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+            }
+        },
+        request=httpx.Request("POST", url),
+    )
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-aio-2", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    sync_client: Final = Mock(spec=HTTPHandler)
+    sync_client.post = Mock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="Kimi-K2.6",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-aio-sync-uncopyable",
+        function_id="fn-aio-sync-uncopyable",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    resp: Final = BaseLLMAIOHTTPHandler()._make_common_sync_call(
+        sync_httpx_client=sync_client,
+        provider_config=AzureAIStudioConfig(),
+        api_base=url,
+        headers={},
+        data=working_body,
+        timeout=5.0,
+        litellm_params={"drop_params": True},
+        logging_obj=logging_obj,
+    )
+
+    assert resp.status_code == 200
+    assert sync_client.post.call_count == 2
+    assert "stream_options" in working_body
+    assert "stream_options" not in logging_obj.model_call_details["retried_request_body"]
+    assert logging_obj.model_call_details["retried_request_body"]["custom"] is uncopyable
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1

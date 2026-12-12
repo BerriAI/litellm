@@ -1,5 +1,4 @@
 import codecs
-import copy
 import ssl
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
@@ -15,6 +14,7 @@ import litellm.types.utils
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, dict_from_pairs
 from litellm.litellm_core_utils.recovered_provider_errors import (
     build_recovered_provider_error_from_exception,
+    copy_request_for_retry,
     log_recovered_provider_error_retry,
     snapshot_original_request_before_retry,
 )
@@ -289,7 +289,7 @@ class BaseLLMAIOHTTPHandler:
                     if failed_attempt == 1:
                         if logging_obj is not None:
                             snapshot_original_request_before_retry(logging_obj, request_data)
-                        request_data = copy.deepcopy(request_data)
+                        request_data = copy_request_for_retry(request_data)
                     trigger = provider_config.get_http_error_retry_trigger(e=e)
                     record = build_recovered_provider_error_from_exception(
                         error=e,
