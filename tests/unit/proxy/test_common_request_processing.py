@@ -6237,19 +6237,46 @@ class TestHandleLLMApiExceptionProviderOverload:
 
 
 class TestHandleLLMApiExceptionCreateMayExist:
-    async def _invoke(self, exc: Exception, route_type: str, monkeypatch: pytest.MonkeyPatch) -> ProxyException:
+    class _ReplacingFailureHook(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict,
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> HTTPException:
+            return HTTPException(status_code=503, detail="Video service is busy")
+
+    async def _invoke(
+        self,
+        exc: Exception,
+        route_type: str,
+        monkeypatch: pytest.MonkeyPatch,
+        callbacks: tuple[CustomLogger, ...] = (),
+    ) -> ProxyException:
         processor: Final = ProxyBaseLLMRequestProcessing(data={})
         processor.route_type = route_type
-        monkeypatch.setattr(litellm, "callbacks", [])
+        monkeypatch.setattr(litellm, "callbacks", list(callbacks))
 
         with pytest.raises(ProxyException) as raised:
             await processor.handle_llm_api_exception(
                 e=exc,
-                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
                 proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
             )
 
         return raised.value
+
+    async def test_a_failure_hook_that_replaces_the_timeout_still_tells_the_caller_not_to_send_it_again(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
+
+        proxy_exc: Final = await self._invoke(exc, "avideo_generation", monkeypatch, (self._ReplacingFailureHook(),))
+
+        assert proxy_exc.code == "503"
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert "The provider may already have created this video," in proxy_exc.message
 
     @pytest.mark.parametrize(
         ("route_type", "created"),
