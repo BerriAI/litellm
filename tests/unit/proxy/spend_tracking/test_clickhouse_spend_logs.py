@@ -1468,7 +1468,7 @@ def test_page_the_newest_slice_fills_is_read_from_that_slice_alone() -> None:
     assert (stored.page_reads, stored.count_reads) == ([_NEWEST[0]], [_NEWEST[0]])
 
 
-def test_page_grows_until_a_slice_fills_it_and_the_count_until_it_passes_the_cap() -> None:
+def test_page_and_count_the_sized_slice_does_not_settle_read_the_whole_window_next() -> None:
     stored: Final = StoredLogs(
         [
             *(_log(f"first-{index}", _END_MS - index) for index in range(2)),
@@ -1479,7 +1479,8 @@ def test_page_grows_until_a_slice_fills_it_and_the_count_until_it_passes_the_cap
     body: Final = _read(stored, _request())
     assert _ids(body) == ["first-0", "first-1", "third"]
     assert (body["total"], body["total_is_capped"]) == (5, True)
-    assert (stored.page_reads, stored.count_reads) == (list(_NEWEST[:3]), list(_NEWEST[:4]))
+    assert stored.page_reads == [_NEWEST[0], _NEWEST[1], _WHOLE]
+    assert stored.count_reads == [_NEWEST[0], _NEWEST[2], _WHOLE]
 
 
 def test_slice_holding_exactly_the_cap_does_not_settle_the_count() -> None:
@@ -1488,17 +1489,17 @@ def test_slice_holding_exactly_the_cap_does_not_settle_the_count() -> None:
     )
     body: Final = _read(stored, _request())
     assert (body["total"], body["total_is_capped"]) == (5, True)
-    assert stored.count_reads == list(_NEWEST)
+    assert stored.count_reads == [_NEWEST[0], _NEWEST[1], _WHOLE]
 
 
-def test_window_with_too_few_rows_is_read_to_its_start() -> None:
+def test_window_whose_newest_slice_is_empty_is_read_whole_next() -> None:
     stored: Final = StoredLogs(
         [_log("only", _SLICED_START_MS), _log("before", _SLICED_START_MS - 1), _log("after", _END_MS + 1)]
     )
     body: Final = _read(stored, _request())
     assert _ids(body) == ["only"]
     assert (body["total"], body["total_is_capped"]) == (1, False)
-    assert (stored.page_reads, stored.count_reads) == (list(_NEWEST), list(_NEWEST))
+    assert (stored.page_reads, stored.count_reads) == ([_NEWEST[0], _WHOLE], [_NEWEST[0], _WHOLE])
 
 
 def test_oldest_first_page_grows_from_the_start_of_the_window() -> None:
@@ -1507,7 +1508,7 @@ def test_oldest_first_page_grows_from_the_start_of_the_window() -> None:
     )
     body: Final = _read(stored, _request(sort_order="asc"))
     assert _ids(body) == ["a", "b", "c"]
-    assert (stored.page_reads, stored.count_reads) == (list(_OLDEST[:2]), list(_NEWEST))
+    assert (stored.page_reads, stored.count_reads) == (list(_OLDEST[:2]), [_NEWEST[0], _NEWEST[2], _WHOLE])
 
 
 def test_later_page_needs_a_slice_that_holds_the_pages_before_it() -> None:
@@ -1617,7 +1618,7 @@ def test_slice_holding_exactly_a_page_of_sessions_does_not_settle_the_page() -> 
     )
     body: Final = _read(stored, _request(group_by_session=True))
     assert (_ids(body), body["has_more"]) == (["new-0", "new-1", "new-2"], True)
-    assert stored.session_reads == list(_NEWEST)
+    assert stored.session_reads == [_NEWEST[0], _NEWEST[1], _WHOLE]
     assert stored.picked_reads == []
 
 
@@ -1627,15 +1628,44 @@ def test_sessions_the_whole_window_was_read_for_are_not_read_again() -> None:
     data: Final = body["data"]
     assert isinstance(data, list)
     assert (_ids(body), data[0]["session_total_count"], body["has_more"]) == (["a"], 2, False)
-    assert (stored.session_reads, stored.session_count_reads) == (list(_NEWEST), list(_NEWEST))
+    assert stored.session_reads == stored.session_count_reads == [_NEWEST[0], _NEWEST[2], _WHOLE]
     assert stored.picked_reads == []
 
 
-def test_session_count_settles_on_the_first_slice_past_the_cap() -> None:
-    stored: Final = StoredLogs([_log(f"new-{index}", _NEWEST[1][0] + index) for index in range(6)])
+def test_session_count_settles_on_the_slice_sized_from_what_the_newest_slice_held() -> None:
+    stored: Final = StoredLogs(
+        [
+            *(_log(f"new-{index}", _END_MS - index) for index in range(2)),
+            *(_log(f"older-{index}", _NEWEST[2][0] + index) for index in range(4)),
+        ]
+    )
     body: Final = _read(stored, _request(group_by_session=True))
     assert (body["total"], body["total_is_capped"]) == (5, True)
-    assert stored.session_count_reads == list(_NEWEST[:2])
+    assert stored.session_count_reads == [_NEWEST[0], _NEWEST[2]]
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
+@pytest.mark.parametrize("sort_order", ["desc", "asc"])
+@pytest.mark.parametrize("every_ms", [_MINUTE_MS // 2, 5 * _MINUTE_MS, 6 * 60 * _MINUTE_MS, 20 * _DAY_MS])
+def test_window_of_any_length_is_read_in_at_most_three_statements_each_for_page_and_count(
+    grouped: bool, sort_order: str, every_ms: int
+) -> None:
+    start_ms: Final = _END_MS - 30 * _DAY_MS
+    logs: Final = [_log(f"log-{at_ms}", at_ms) for at_ms in range(_END_MS, start_ms, -every_ms)][:2000]
+    stored: Final = StoredLogs(logs)
+    request: Final = _request(
+        start=_EPOCH + timedelta(milliseconds=start_ms),
+        group_by_session=grouped,
+        sort_order=sort_order,
+        page_size=50,
+        count_cap=10_000,
+    )
+    assert len(slices(start_ms, _END_MS, _END_MS, newest_first=True)) == 8
+    body: Final = _read(stored, request)
+    assert len(stored.page_reads + stored.session_reads) <= 3
+    assert len(stored.count_reads + stored.session_count_reads) <= 3
+    in_order: Final = logs if sort_order == "desc" else logs[::-1]
+    assert (_ids(body), body["total"]) == ([log["request_id"] for log in in_order[:50]], len(logs))
 
 
 def test_cursor_page_is_sliced_back_from_the_cursor_to_the_window_end() -> None:

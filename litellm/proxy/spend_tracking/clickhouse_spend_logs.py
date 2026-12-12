@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from itertools import chain
-from math import isfinite
+from math import ceil, isfinite, log
 from types import MappingProxyType
 from typing import Final, Protocol, TypeVar
 
@@ -42,6 +42,7 @@ _READ_BUDGET_SECONDS: Final = 15.0
 _FIRST_SLICE_MS: Final = 60_000
 _SLICE_GROWTH: Final = 4
 _SLICE_GROWTHS: Final = 7
+_SLICE_MARGIN: Final = 2
 _Read = TypeVar("_Read")
 _DATETIME64_MS: Final = (-2_208_988_800_000, 10_413_791_999_999)
 _INT64_MAX: Final = 2**63 - 1
@@ -493,14 +494,38 @@ def _within(request: SpendLogListRequest, start_ms: int, end_ms: int) -> SpendLo
     )
 
 
+def _sized(windows: int, held: float) -> int:
+    """Which window to read after the first held ``held`` of what the read looks for: the narrowest one expected
+    to hold twice that, or the last when the first held nothing to size from."""
+    return min(windows - 1, ceil(log(_SLICE_MARGIN / held, _SLICE_GROWTH))) if held > 0 else windows - 1
+
+
 async def _grown(
     windows: Sequence[tuple[int, int]],
     read: Callable[[int, int], Awaitable[_Read]],
-    settled: Callable[[_Read], bool],
+    held: Callable[[_Read], float],
 ) -> _Read:
-    """What ``read`` returns for the first window that settles it, or for the last window."""
+    """What ``read`` returns for the first window that holds all it looks for, in at most three reads however
+    long the window is: the first window, the one sized from the share the first held, then the last."""
     found: Final = await read(*windows[0])
-    return found if settled(found) or len(windows) == 1 else await _grown(windows[1:], read, settled)
+    share: Final = held(found)
+    if share >= 1 or len(windows) == 1:
+        return found
+    sized: Final = _sized(len(windows), share)
+    if sized == len(windows) - 1:
+        return await read(*windows[-1])
+    again: Final = await read(*windows[sized])
+    return again if held(again) >= 1 else await read(*windows[-1])
+
+
+def _share_of_page(found: int, skipped: int, wanted: int) -> float:
+    """How much of the rows a page needs a window held, the rows before the page included. A window that held
+    none of the page says nothing about how many rows it has."""
+    return (skipped + found) / (skipped + wanted) if found else 0.0
+
+
+def _share_of_cap(total: int | None, cap: int) -> float:
+    return 1.0 if total is None else total / (cap + 1)
 
 
 def _counted(counts: Sequence[Mapping[str, object]]) -> int | None:
@@ -547,7 +572,7 @@ async def _read(
             if sliced and request.sort_by == "startTime"
             else whole,
             page,
-            lambda found: len(found) >= request.page_size,
+            lambda found: _share_of_page(len(found), (request.page - 1) * request.page_size, request.page_size),
         )
         if not request.session_totals:
             return found
@@ -561,7 +586,7 @@ async def _read(
                 _grown(
                     slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,
                     count,
-                    lambda total: total is None or total > request.count_cap,
+                    lambda total: _share_of_cap(total, request.count_cap),
                 ),
             ),
             _READ_BUDGET_SECONDS,
@@ -720,7 +745,9 @@ async def _read_sessions(
             if sliced and descending and pages_by_cursor(request)
             else whole,
             pick,
-            lambda found: len(found[1]) > request.page_size,
+            lambda found: _share_of_page(
+                len(found[1]), 0 if cursor else (request.page - 1) * request.page_size, request.page_size + 1
+            ),
         )
         shown: Final = picked if picked_from_ms == start_ms else await _whole_sessions(reader, sessions, picked)
         return shown if sessions == unfiltered else await _with_membership(reader, unfiltered, shown)
@@ -743,7 +770,7 @@ async def _read_sessions(
                 _grown(
                     slices(start_ms, end_ms, reach_ms, newest_first=True) if sliced else whole,
                     count,
-                    lambda total: total is None or total > request.count_cap,
+                    lambda total: _share_of_cap(total, request.count_cap),
                 ),
             ),
             _READ_BUDGET_SECONDS,
