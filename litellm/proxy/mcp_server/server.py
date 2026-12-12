@@ -582,6 +582,7 @@ if MCP_AVAILABLE:
         METHOD_NOT_FOUND,
         CallToolRequest,
         GetPromptRequest,
+        Icon,
         JSONRPCRequest,
         ListPromptsRequest,
         ListResourcesRequest,
@@ -648,6 +649,21 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.sse_transport import SseServerTransport
 
+    _scoped_icon: Final = contextvars.ContextVar[Icon | None]("mcp_scoped_icon", default=None)
+
+    def _gateway_icon(src: object) -> Icon | None:
+        from urllib.parse import urlsplit
+
+        if not isinstance(src, str) or any(c.isspace() for c in src):
+            return None
+        try:
+            url: Final = urlsplit(src)
+            if url.scheme == "https" and url.hostname and url.username is None and url.password is None:
+                return Icon(src=src)
+        except ValueError:
+            return None
+        return None
+
     def _gateway_create_initialization_options(
         self: "MCPProtocolServer[object]",
         notification_options: NotificationOptions | None = None,
@@ -674,13 +690,15 @@ if MCP_AVAILABLE:
             if _mcp_proxy_mode.get()
             else base_options
         )
-        updates: Final[dict[str, str]] = {}
+        updates: Final[dict[str, str | list[Icon]]] = {}
         merged: Final = mcp_gateway_initialize_instructions.get()
         if merged is not None:
             updates["instructions"] = merged
         scoped_server_name: Final = mcp_gateway_server_name.get()
         if scoped_server_name is not None:
             updates["server_name"] = scoped_server_name
+        if (icon := _scoped_icon.get()) is not None:
+            updates["icons"] = [icon]
         return opts.model_copy(update=updates) if updates else opts
 
     ########################################################
@@ -1169,7 +1187,19 @@ if MCP_AVAILABLE:
 
     async def discover(ctx: ServerRequestContext, params: RequestParams) -> DiscoverResult:
         async with _legacy_operation_context(ctx, trace=False) as context:
-            return await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
+            result: Final = await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
+            icon: Final = _scoped_icon.get()
+            name: Final = mcp_gateway_server_name.get()
+            if icon is None or name is None:
+                return result
+            identity: Final = server.server_info.model_copy(update={"name": name, "icons": [icon]})
+            meta: Final = {
+                **(result.meta or {}),
+                "io.modelcontextprotocol/serverInfo": identity.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                ),
+            }
+            return result.model_copy(update={"meta": meta})
 
     from mcp.types import (
         EmptyResult,
@@ -1343,18 +1373,22 @@ if MCP_AVAILABLE:
             )
         merged: Final = operations._merge_gateway_initialize_instructions(allowed_mcp_servers=allowed)
         scoped_server_name = None
+        icon = None
         if scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]
+            icon = _gateway_icon((scoped_server.mcp_info or {}).get("logo_url"))
             scoped_server_name = (
                 scoped_server.alias or scoped_server.server_name or scoped_server.name or scoped_server.server_id
             )
         instructions_token: Final = mcp_gateway_initialize_instructions.set(merged)
+        icon_token: Final = _scoped_icon.set(icon)
         server_name_token: Final = mcp_gateway_server_name.set(scoped_server_name)
         try:
             yield
         finally:
             mcp_gateway_initialize_instructions.reset(instructions_token)
             mcp_gateway_server_name.reset(server_name_token)
+            _scoped_icon.reset(icon_token)
 
     from litellm.proxy.mcp_server.operations import (
         _MCP_CREDENTIAL_REQUEST_FIELDS,
