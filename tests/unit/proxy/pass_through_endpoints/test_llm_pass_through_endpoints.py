@@ -12453,6 +12453,7 @@ class TestTinyFishProxyRoute:
 
         assert (response.status_code, response.json()["run_id"]) == (200, "run-1")
         assert route.calls.last.request.headers["x-api-key"] == "sk-tf-upstream"
+        assert route.calls.last.request.headers["x-tf-client-name"] == "litellm"
 
     @pytest.mark.parametrize(
         "method,path",

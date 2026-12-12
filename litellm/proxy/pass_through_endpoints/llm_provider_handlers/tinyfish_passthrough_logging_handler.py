@@ -26,6 +26,8 @@ from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_AGENT_DEFAULT_API_BASE,
+    TINYFISH_CLIENT_NAME,
+    TINYFISH_CLIENT_NAME_HEADER,
     TINYFISH_DEFAULT_COST_PER_STEP,
     TINYFISH_MAX_CONSECUTIVE_POLL_FAILURES,
     TINYFISH_MAX_POLLING_SECONDS,
@@ -318,7 +320,7 @@ class TinyFishPassthroughLoggingHandler:
             # screenshots=none keeps the poll payload small (no per-step screenshot URLs needed)
             response: Final = await resolved_client.get(
                 f"{resolve_tinyfish_agent_api_base()}/v1/runs/{safe_run_id}?screenshots=none",
-                headers={"X-API-Key": api_key},
+                headers={"X-API-Key": api_key, TINYFISH_CLIENT_NAME_HEADER: TINYFISH_CLIENT_NAME},
             )
             if not (200 <= response.status_code < 300):
                 verbose_proxy_logger.warning(

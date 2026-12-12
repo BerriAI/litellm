@@ -85,6 +85,7 @@ class TestTinyfishSearch:
 
             headers = call_args.kwargs.get("headers", {})
             assert headers["X-API-Key"] == "sk-tinyfish-test"
+            assert headers["X-TF-Client-Name"] == "litellm"
 
             assert hasattr(response, "results")
             assert response.object == "search"

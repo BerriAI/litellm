@@ -4,6 +4,8 @@ from typing_extensions import ReadOnly, TypedDict
 
 TINYFISH_AGENT_DEFAULT_API_BASE: Final = "https://agent.tinyfish.ai"
 TINYFISH_AGENT_DOCS_URL: Final = "https://docs.tinyfish.ai/agent-api"
+TINYFISH_CLIENT_NAME_HEADER: Final = "X-TF-Client-Name"
+TINYFISH_CLIENT_NAME: Final = "litellm"
 # TinyFish's published Agent API rate (USD per run step); override with env TINYFISH_COST_PER_STEP
 TINYFISH_DEFAULT_COST_PER_STEP: Final = 0.016
 TINYFISH_MODEL_NAME: Final = "tinyfish/automation-run"
