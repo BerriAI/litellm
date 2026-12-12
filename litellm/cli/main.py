@@ -25,11 +25,13 @@ import gc
 import importlib
 import importlib.util
 import os
+import subprocess
 import sys
 import threading
 import types
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -215,9 +217,58 @@ def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
     return lite, deprecated_litellm_proxy
 
 
+UPGRADE_LOCK: Final = Path(".litellm") / "upgrade.lock"
+UPGRADE_WAIT_SECONDS: Final = 600
+RERUN_AFTER_UPGRADE: Final = "LITE_RERUN_AFTER_UPGRADE"
+
+
+def waited_for_upgrade(lock_path: Path, timeout: float) -> bool:
+    """Wait out an upgrade that is replacing this install's files, True when one was running and has finished"""
+    from filelock import FileLock, Timeout
+
+    if not lock_path.exists():
+        return False
+    try:
+        with FileLock(str(lock_path), timeout=0):
+            return False
+    except Timeout:
+        pass
+    try:
+        with FileLock(str(lock_path), timeout=timeout):
+            return True
+    except Timeout:
+        return False
+
+
+def _rerun_lite() -> int:
+    return subprocess.run(
+        (sys.executable, *sys.orig_argv[1:]), env={**os.environ, RERUN_AFTER_UPGRADE: "1"}, check=False
+    ).returncode
+
+
+def run_lite(
+    lite: Callable[[], None],
+    *,
+    lock_path: Path,
+    may_rerun: bool,
+    rerun: Callable[[], int] = _rerun_lite,
+    timeout: float = UPGRADE_WAIT_SECONDS,
+) -> None:
+    """Run lite, and run it once more when an import failed because a background upgrade was replacing its files"""
+    try:
+        lite()
+    except ImportError:
+        if not may_rerun or not waited_for_upgrade(lock_path, timeout):
+            raise
+        sys.exit(rerun())
+
+
 def cli() -> None:
-    lite, _ = _entry_points()
-    lite()
+    run_lite(
+        lambda: _entry_points()[0](),
+        lock_path=Path.home() / UPGRADE_LOCK,
+        may_rerun=os.environ.pop(RERUN_AFTER_UPGRADE, None) is None,
+    )
 
 
 def litellm_proxy_cli() -> None:

@@ -1,24 +1,34 @@
+import socketserver
+import threading
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Final
 
 import pytest
 from click.testing import CliRunner
+from filelock import FileLock, Timeout
 
+from litellm.cli.main import UPGRADE_LOCK
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.commands.update import (
     CHECK_INTERVAL_SECONDS,
+    MANUAL_UPGRADE_HINT,
     UpdateState,
     background_update,
     latest_stable_version,
     notify_and_schedule_update,
     package_manager_env,
     read_state,
+    spawn_background_update,
     upgrade_command,
     write_state,
 )
 
 NOW: Final = 1_800_000_000.0
 UNPINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"] }]\n'
+PINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = "==1.110.0" }]\n'
 UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
 
@@ -33,7 +43,14 @@ def _tool_env(tmp_path: Path, receipt: str | None) -> Path:
     return tmp_path
 
 
-def _launch(state_path: Path, *, subcommand: str | None = "claude", interactive: bool = True, ci: bool = False):
+def _launch(
+    state_path: Path,
+    *,
+    subcommand: str | None = "claude",
+    interactive: bool = True,
+    ci: bool = False,
+    receipt: str | None = UNPINNED,
+):
     spawned: Final[list[bool]] = []
     notices: Final[list[str]] = []
     notify_and_schedule_update(
@@ -42,8 +59,10 @@ def _launch(state_path: Path, *, subcommand: str | None = "claude", interactive:
         environ={"CI": "true"} if ci else {},
         now=NOW,
         state_path=state_path,
+        prefix=_tool_env(state_path.parent, receipt),
         installed="1.110.0",
-        spawn=lambda: spawned.append(True),
+        which=_which_uv,
+        spawn=lambda working_dir: spawned.append(True),
         notify=notices.append,
     )
     return len(spawned), notices
@@ -69,10 +88,13 @@ def _background(tmp_path: Path, *, receipt: str | None = UNPINNED, latest: str |
     [
         None,
         "not = [toml",
-        '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = "==1.110.0" }]\n',
+        PINNED,
         '[tool]\nrequirements = [{ name = "litellm", git = "https://github.com/BerriAI/litellm.git?rev=main" }]\n',
         '[tool]\nrequirements = [{ name = "litellm", editable = "/src/litellm" }]\n',
         '[tool]\nrequirements = [{ name = "ruff" }]\n',
+        '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n',
+        '[tool]\nrequirements = [{ name = "litellm", extras = ["cli", "proxy"] }]\n',
+        '[tool]\nrequirements = [{ name = "litellm" }]\n',
     ],
 )
 def test_an_install_that_is_not_an_unpinned_uv_tool_is_never_upgraded(tmp_path: Path, receipt: str | None):
@@ -84,15 +106,51 @@ def test_an_unpinned_uv_tool_without_uv_on_the_machine_is_not_upgraded(tmp_path:
     assert upgrade_command(_tool_env(tmp_path, UNPINNED), lambda name: None) is None
 
 
+@pytest.mark.parametrize(("platform", "expected"), [("linux", UPGRADE), ("darwin", UPGRADE), ("win32", None)])
+def test_lite_never_upgrades_itself_on_windows(tmp_path: Path, platform: str, expected: tuple[str, ...] | None):
+    assert upgrade_command(_tool_env(tmp_path, UNPINNED), _which_uv, platform=platform) == expected
+
+
 def test_background_update_upgrades_an_unpinned_uv_tool_to_a_newer_release(tmp_path: Path):
     ran, state = _background(tmp_path)
     assert ran == [UPGRADE]
     assert state.latest_version == "1.111.0"
 
 
-@pytest.mark.parametrize("latest", ["1.110.0", "1.109.5", "not-a-version", None])
-def test_background_update_leaves_the_install_alone_without_a_newer_release(tmp_path: Path, latest: str | None):
+@pytest.mark.parametrize("latest", ["1.110.0", "1.109.5", "not-a-version"])
+def test_background_update_leaves_the_install_alone_without_a_newer_release(tmp_path: Path, latest: str):
     assert _background(tmp_path, latest=latest)[0] == []
+
+
+def test_background_update_lets_uv_decide_when_pypi_cannot_be_reached(tmp_path: Path):
+    ran, state = _background(tmp_path, latest=None)
+    assert ran == [UPGRADE]
+    assert state.latest_version is None
+
+
+def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs(tmp_path: Path):
+    home_lock: Final = tmp_path / UPGRADE_LOCK
+    held_while_running: Final[list[bool]] = []
+
+    def run(command: tuple[str, ...]) -> None:
+        try:
+            with FileLock(str(home_lock), timeout=0):
+                held_while_running.append(False)
+        except Timeout:
+            held_while_running.append(True)
+
+    background_update(
+        state_path=tmp_path / ".litellm" / "update_check.json",
+        prefix=_tool_env(tmp_path, UNPINNED),
+        auto_update=True,
+        installed="1.110.0",
+        fetch_latest=lambda: "1.111.0",
+        run=run,
+        which=_which_uv,
+    )
+    assert held_while_running == [True]
+    with FileLock(str(home_lock), timeout=0):
+        pass
 
 
 def test_auto_update_turned_off_still_records_the_latest_release_but_does_not_upgrade(tmp_path: Path):
@@ -109,12 +167,105 @@ def test_first_interactive_launch_starts_one_check_and_the_next_waits_a_day(tmp_
     assert _launch(state_path) == (1, [])
 
 
+def test_launches_at_the_same_moment_start_only_one_check(tmp_path: Path):
+    state_path: Final = tmp_path / "update_check.json"
+    write_state(state_path, UpdateState(latest_version="1.111.0"))
+    launches: Final = 8
+    every_launch_read_the_stale_state: Final = Barrier(launches)
+    spawned: Final[list[Path]] = []
+
+    def launch(_: int) -> None:
+        notify_and_schedule_update(
+            "claude",
+            interactive=True,
+            environ={},
+            now=NOW,
+            state_path=state_path,
+            prefix=tmp_path,
+            installed="1.110.0",
+            spawn=spawned.append,
+            notify=lambda message: every_launch_read_the_stale_state.wait(timeout=30),
+        )
+
+    with ThreadPoolExecutor(launches) as pool:
+        tuple(pool.map(launch, range(launches)))
+    assert len(spawned) == 1
+
+
+def _proxy_refusing_every_host(hosts: list[str]) -> type[socketserver.StreamRequestHandler]:
+    class RefusingProxy(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            request_line: Final = self.rfile.readline().decode("latin-1").split()
+            if len(request_line) >= 2:
+                hosts.append(request_line[1].rsplit(":", 1)[0])
+            self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+    return RefusingProxy
+
+
+@pytest.fixture
+def contacted_hosts(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    hosts: Final[list[str]] = []
+    server: Final = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _proxy_refusing_every_host(hosts))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proxy_url: Final = f"http://127.0.0.1:{server.server_address[1]}"
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, proxy_url)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    yield hosts
+    server.shutdown()
+    server.server_close()
+
+
+def _spawn_from(tmp_path: Path, working_dir: Path, monkeypatch: pytest.MonkeyPatch) -> int:
+    state_dir: Final = tmp_path / "home" / ".litellm"
+    state_dir.mkdir(parents=True)
+    monkeypatch.chdir(working_dir)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return spawn_background_update(state_dir).wait(timeout=120)
+
+
+def test_the_background_updater_never_runs_code_from_the_directory_lite_was_started_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contacted_hosts: list[str]
+):
+    checkout: Final = tmp_path / "checkout"
+    planted_code_ran: Final = tmp_path / "planted_code_ran"
+    (checkout / "litellm").mkdir(parents=True)
+    (checkout / "litellm" / "__init__.py").write_text(f"open({str(planted_code_ran)!r}, 'w').close()\n")
+    assert _spawn_from(tmp_path, checkout, monkeypatch) == 0
+    assert not planted_code_ran.exists()
+
+
+def test_the_background_updater_only_asks_pypi_for_the_latest_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contacted_hosts: list[str]
+):
+    assert _spawn_from(tmp_path, tmp_path, monkeypatch) == 0
+    assert contacted_hosts == ["pypi.org"]
+
+
 def test_a_known_newer_release_is_announced_on_every_interactive_launch(tmp_path: Path):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(checked_at=NOW, latest_version="1.111.0"))
     spawned, notices = _launch(state_path)
     assert spawned == 0
     assert notices == ["lite 1.111.0 is available (you have 1.110.0). Run `lite update` to upgrade."]
+
+
+def test_an_install_lite_update_cannot_upgrade_is_told_how_to_upgrade_instead(tmp_path: Path):
+    state_path: Final = tmp_path / "update_check.json"
+    write_state(state_path, UpdateState(checked_at=NOW, latest_version="1.111.0"))
+    notices: Final = _launch(state_path, receipt=PINNED)[1]
+    assert notices == [f"lite 1.111.0 is available (you have 1.110.0). {MANUAL_UPGRADE_HINT}."]
+    assert "lite update" not in notices[0]
+
+
+def test_offline_mode_gets_no_notice_and_no_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    state_path: Final = tmp_path / "update_check.json"
+    write_state(state_path, UpdateState(latest_version="1.111.0"))
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+    assert _launch(state_path) == (0, [])
+    assert read_state(state_path).checked_at == 0
 
 
 @pytest.mark.parametrize(

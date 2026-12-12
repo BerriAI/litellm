@@ -1,11 +1,13 @@
 import sys
+import threading
 from pathlib import Path
 from typing import Final
 
 import pytest
+from filelock import FileLock
 
 import litellm
-from litellm.cli.main import cli
+from litellm.cli.main import cli, run_lite
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -13,6 +15,66 @@ else:
     import tomli as tomllib
 
 _PYPROJECT: Final = Path(__file__).resolve().parents[2] / "pyproject.toml"
+
+
+def _lite_missing_a_module() -> None:
+    raise ModuleNotFoundError("No module named 'litellm.proxy.client.cli.commands.auth'")
+
+
+def _hold_upgrade_lock(lock_path: Path, stop: threading.Event) -> tuple[threading.Thread, threading.Event]:
+    held: Final = threading.Event()
+    finished: Final = threading.Event()
+
+    def hold() -> None:
+        with FileLock(str(lock_path), timeout=0):
+            held.set()
+            stop.wait(30)
+            finished.set()
+
+    holder: Final = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(10)
+    return holder, finished
+
+
+def test_lite_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(tmp_path: Path):
+    lock_path: Final = tmp_path / "upgrade.lock"
+    stop: Final = threading.Event()
+    holder, finished = _hold_upgrade_lock(lock_path, stop)
+    threading.Timer(0.5, stop.set).start()
+    reruns: Final[list[bool]] = []
+
+    def rerun() -> int:
+        reruns.append(finished.is_set())
+        return 3
+
+    with pytest.raises(SystemExit) as exited:
+        run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
+    holder.join()
+    assert exited.value.code == 3
+    assert reruns == [True]
+
+
+def test_an_import_error_with_no_upgrade_running_is_not_retried(tmp_path: Path):
+    lock_path: Final = tmp_path / "upgrade.lock"
+    with pytest.raises(ModuleNotFoundError):
+        run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+    lock_path.touch()
+    with pytest.raises(ModuleNotFoundError):
+        run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+
+
+def test_lite_that_already_ran_again_after_an_upgrade_never_runs_a_third_time(tmp_path: Path):
+    lock_path: Final = tmp_path / "upgrade.lock"
+    stop: Final = threading.Event()
+    holder, finished = _hold_upgrade_lock(lock_path, stop)
+    try:
+        with pytest.raises(ModuleNotFoundError):
+            run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=False, rerun=lambda: 0, timeout=30)
+        assert not finished.is_set()
+    finally:
+        stop.set()
+        holder.join()
 
 
 def test_lite_keeps_an_sdk_that_was_already_imported(

@@ -105,6 +105,12 @@ def test_a_top_level_line_inside_a_group_leaves_the_group(leaving_line, requests
     assert credentials_endpoint.call_count == 0
 
 
+def test_the_shell_help_lists_the_update_command():
+    result: Final = _shell("help")
+
+    assert any(line.split()[:1] == ["update"] for line in result.output.splitlines())
+
+
 def test_help_inside_a_group_shows_that_group_and_keeps_it(credentials_endpoint):
     result: Final = _shell("credentials", "--help", "list")
 

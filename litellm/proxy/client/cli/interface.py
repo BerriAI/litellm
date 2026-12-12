@@ -100,6 +100,7 @@ def show_commands():
     ]
     commands += [(c.name, c.get_short_help_str()) for c in agent_commands()]
     commands += [
+        ("update", "Upgrade lite to the latest release"),
         ("version", "Show version information"),
         ("help", "Show this help message"),
         ("quit", "Exit the interactive session"),

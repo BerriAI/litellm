@@ -1,4 +1,4 @@
-"""`lite update`, the update notice, and the daily background upgrade of an unpinned uv tool install."""
+"""`lite update`, the update notice, and the daily background upgrade of an unpinned `litellm[cli]` uv tool install."""
 
 import os
 import shutil
@@ -12,11 +12,13 @@ from typing import Final
 import click
 import requests
 import tomlkit
+from filelock import FileLock, Timeout
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from tomlkit.exceptions import TOMLKitError
 
 from litellm._version import version as litellm_version
+from litellm.litellm_core_utils.offline_mode import is_offline_mode
 from litellm.litellm_core_utils.private_json import ensure_private_dir, write_private_json
 
 from .config import auto_update_enabled
@@ -25,9 +27,15 @@ CHECK_INTERVAL_SECONDS: Final = 24 * 60 * 60
 PYPI_URL: Final = "https://pypi.org/pypi/litellm/json"
 UPGRADE_TIMEOUT_SECONDS: Final = 600
 BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
+UPGRADE_LOCK_NAME: Final = "upgrade.lock"
+MANUAL_UPGRADE_HINT: Final = (
+    "Upgrade it the way you installed it, for example `uv tool install --force 'litellm[cli]'`, "
+    "`brew upgrade lite` or `pip install --upgrade 'litellm[cli]'`"
+)
 MANUAL_UPGRADE_HELP: Final = (
-    "lite only upgrades itself when it was installed as an unpinned uv tool, and this install is not one. "
-    "Upgrade it the way you installed it, for example `pip install --upgrade 'litellm[cli]'`, or reinstall with "
+    "lite only upgrades itself on macOS and Linux when it was installed as an unpinned `litellm[cli]` uv tool, "
+    "and this install is not one. "
+    f"{MANUAL_UPGRADE_HINT}, or reinstall with "
     "`curl -fsSL https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/scripts/install-cli.sh | sh`"
 )
 
@@ -92,19 +100,21 @@ def newer_version(installed: str, latest: str | None) -> str | None:
 
 
 def is_unpinned_uv_tool(receipt: str) -> bool:
-    """Whether a uv tool receipt installs litellm from the index with no version, git, url or path pin"""
+    """Whether a uv tool receipt installs `litellm[cli]` from the index with no version, git, url or path pin"""
     try:
         parsed: Final = _Receipt.model_validate(_OBJECT.validate_python(tomlkit.parse(receipt).unwrap()))
     except (TOMLKitError, ValidationError):
         return False
-    return any(
-        requirement.get("name") == "litellm" and set(requirement) <= {"name", "extras"}
-        for requirement in parsed.tool.requirements
-    )
+    return any(dict(requirement) == {"name": "litellm", "extras": ["cli"]} for requirement in parsed.tool.requirements)
 
 
-def upgrade_command(prefix: Path, which: Callable[[str], str | None] = shutil.which) -> tuple[str, ...] | None:
-    """The uv command that upgrades this install, or None when it is not ours to change"""
+def upgrade_command(
+    prefix: Path, which: Callable[[str], str | None] = shutil.which, platform: str = sys.platform
+) -> tuple[str, ...] | None:
+    """The uv command that upgrades this install, or None when it is not ours to change. Windows cannot replace
+    files a running lite holds open, so it is never upgraded from inside lite"""
+    if platform == "win32":
+        return None
     try:
         receipt: Final = (prefix / "uv-receipt.toml").read_text(encoding="utf-8")
     except OSError:
@@ -133,10 +143,13 @@ def package_manager_env(environ: Mapping[str, str]) -> Mapping[str, str]:
     return {name: value for name, value in environ.items() if not name.startswith("LITELLM_")}
 
 
-def _spawn_background_update() -> None:
-    subprocess.Popen(
+def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
+    """Start the updater outside the caller's directory, since `-m` puts the working directory first on sys.path.
+    Its plain import loads the SDK, which would download the model price list without the local-map setting"""
+    return subprocess.Popen(
         (sys.executable, "-m", BACKGROUND_MODULE),
-        env=package_manager_env(os.environ),
+        cwd=working_dir,
+        env={**package_manager_env(os.environ), "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -147,12 +160,27 @@ def _spawn_background_update() -> None:
 def _run_quietly(command: tuple[str, ...]) -> None:
     subprocess.run(
         command,
+        env=package_manager_env(os.environ),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=UPGRADE_TIMEOUT_SECONDS,
         check=False,
     )
+
+
+def claim_daily_check(state_path: Path, now: float) -> bool:
+    """Record this launch as the day's check unless another launch already has, so only one updater starts"""
+    ensure_private_dir(state_path.parent)
+    try:
+        with FileLock(f"{state_path}.lock", timeout=0, mode=0o600):
+            state: Final = read_state(state_path)
+            if now - state.checked_at < CHECK_INTERVAL_SECONDS:
+                return False
+            write_state(state_path, state.model_copy(update={"checked_at": now}))
+            return True
+    except Timeout:
+        return False
 
 
 def notify_and_schedule_update(
@@ -162,22 +190,27 @@ def notify_and_schedule_update(
     environ: Mapping[str, str],
     now: float,
     state_path: Path,
+    prefix: Path,
     installed: str = litellm_version,
-    spawn: Callable[[], None] = _spawn_background_update,
+    which: Callable[[str], str | None] = shutil.which,
+    spawn: Callable[[Path], object] = spawn_background_update,
     notify: Callable[[str], None] = lambda message: click.secho(message, fg="yellow", err=True),
 ) -> None:
     """On an interactive launch, say when a newer `lite` exists and start at most one background check a day"""
-    if invoked_subcommand == "update" or not interactive or environ.get("CI"):
+    if invoked_subcommand == "update" or not interactive or environ.get("CI") or is_offline_mode():
         return
     state: Final = read_state(state_path)
     newer: Final = newer_version(installed, state.latest_version)
     if newer is not None:
-        notify(f"lite {newer} is available (you have {installed}). Run `lite update` to upgrade.")
+        how: Final = (
+            "Run `lite update` to upgrade" if upgrade_command(prefix, which) is not None else MANUAL_UPGRADE_HINT
+        )
+        notify(f"lite {newer} is available (you have {installed}). {how}.")
     if now - state.checked_at < CHECK_INTERVAL_SECONDS:
         return
     try:
-        write_state(state_path, state.model_copy(update={"checked_at": now}))
-        spawn()
+        if claim_daily_check(state_path, now):
+            spawn(state_path.parent)
     except OSError:
         return
 
@@ -192,13 +225,16 @@ def background_update(
     run: Callable[[tuple[str, ...]], None] = _run_quietly,
     which: Callable[[str], str | None] = shutil.which,
 ) -> None:
-    """Record the latest release, then upgrade an unpinned uv tool install when one is newer"""
+    """Record the latest release, then upgrade an unpinned uv tool install when one is newer. When pypi.org cannot
+    be reached, uv decides, since it may install from a mirror the machine is configured for"""
     latest: Final = fetch_latest()
-    if latest is None:
-        return
-    write_state(state_path, read_state(state_path).model_copy(update={"latest_version": latest}))
+    if latest is not None:
+        write_state(state_path, read_state(state_path).model_copy(update={"latest_version": latest}))
     command: Final = upgrade_command(prefix, which) if auto_update else None
-    if command is not None and newer_version(installed, latest) is not None:
+    if command is None or (latest is not None and newer_version(installed, latest) is None):
+        return
+    ensure_private_dir(state_path.parent)
+    with FileLock(str(state_path.parent / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
         run(command)
 
 
@@ -208,7 +244,14 @@ def update() -> None:
     command: Final = upgrade_command(Path(sys.prefix))
     if command is None:
         raise click.ClickException(MANUAL_UPGRADE_HELP)
-    sys.exit(subprocess.run(command, env=package_manager_env(os.environ), check=False).returncode)
+    state_dir: Final = update_state_path().parent
+    ensure_private_dir(state_dir)
+    try:
+        with FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
+            returncode: Final = subprocess.run(command, env=package_manager_env(os.environ), check=False).returncode
+    except Timeout:
+        raise click.ClickException("Another lite upgrade is still running, try again in a few minutes")
+    sys.exit(returncode)
 
 
 def launch_hook(invoked_subcommand: str | None) -> None:
@@ -218,6 +261,7 @@ def launch_hook(invoked_subcommand: str | None) -> None:
         environ=os.environ,
         now=time.time(),
         state_path=update_state_path(),
+        prefix=Path(sys.prefix),
     )
 
 
