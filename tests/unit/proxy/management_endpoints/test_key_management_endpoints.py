@@ -26482,7 +26482,7 @@ class TestAutomaticKeyAliasGeneration:
     async def test_appends_hashed_user_id_without_revalidating_generated_suffix(self, monkeypatch):
         import hashlib
         import re
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy.management_endpoints import key_management_endpoints as key_module
 
@@ -26490,9 +26490,10 @@ class TestAutomaticKeyAliasGeneration:
         # The user's raw alias matches this pattern; the generated suffix intentionally does not.
         monkeypatch.setattr(litellm, "key_alias_pattern", r"^[a-z]+$")
         key_module._validate_key_alias_format("minimax")
-        enforce_unique = AsyncMock()
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(return_value=None)
         prisma_client = object()
-        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
 
         alias = await key_module._prepare_key_alias_for_generation(
             key_alias="minimax",
@@ -26505,19 +26506,20 @@ class TestAutomaticKeyAliasGeneration:
         expected_hash = hashlib.sha256(b"user-123").hexdigest()[:8]
         assert alias is not None
         assert re.fullmatch(rf"minimax-u{expected_hash}-[0-9a-f]{{6}}", alias)
-        enforce_unique.assert_awaited_once_with(key_alias=alias, prisma_client=prisma_client)
+        prisma_table.find_first.assert_awaited_once_with(where={"key_alias": alias})
 
     @pytest.mark.asyncio
     async def test_team_owned_key_hash_is_stable_across_different_actors(self, monkeypatch):
         import hashlib
         import re
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy.management_endpoints import key_management_endpoints as key_module
 
         monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
-        enforce_unique = AsyncMock()
-        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(return_value=None)
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
 
         aliases = []
         for actor_user_id in ("admin-one", "admin-two"):
@@ -26526,7 +26528,7 @@ class TestAutomaticKeyAliasGeneration:
                 user_id=None,
                 team_id="team-shared",
                 actor_user_id=actor_user_id,
-                prisma_client=None,
+                prisma_client=object(),
             )
             assert alias is not None
             aliases.append(alias)
@@ -26535,56 +26537,65 @@ class TestAutomaticKeyAliasGeneration:
         for alias in aliases:
             assert re.fullmatch(rf"minimax-u{expected_team_hash}-[0-9a-f]{{6}}", alias)
         assert aliases[0] != aliases[1]
-        assert enforce_unique.await_count == 2
+        assert prisma_table.find_first.await_count == 2
 
     @pytest.mark.asyncio
     async def test_retries_when_generated_alias_collides(self, monkeypatch):
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy.management_endpoints import key_management_endpoints as key_module
 
         monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
-        conflict = key_module.KeyAliasConflictError(
-            message="duplicate",
-            type=key_module.ProxyErrorTypes.bad_request_error,
-            param="key_alias",
-            code=400,
-        )
-        enforce_unique = AsyncMock(side_effect=[conflict, None])
-        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(side_effect=[object(), None])
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
 
         alias = await key_module._prepare_key_alias_for_generation(
             key_alias="minimax",
             user_id="user-123",
             team_id=None,
             actor_user_id=None,
-            prisma_client=None,
+            prisma_client=object(),
         )
 
         assert alias is not None
-        assert enforce_unique.await_count == 2
-        first_alias = enforce_unique.await_args_list[0].kwargs["key_alias"]
-        second_alias = enforce_unique.await_args_list[1].kwargs["key_alias"]
+        assert prisma_table.find_first.await_count == 2
+        first_alias = prisma_table.find_first.await_args_list[0].kwargs["where"]["key_alias"]
+        second_alias = prisma_table.find_first.await_args_list[1].kwargs["where"]["key_alias"]
         assert first_alias != second_alias
 
     @pytest.mark.asyncio
     async def test_disabled_generation_preserves_alias_and_existing_uniqueness_check(self, monkeypatch):
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy.management_endpoints import key_management_endpoints as key_module
 
         monkeypatch.setattr(litellm, "key_alias_generation", {})
-        enforce_unique = AsyncMock()
-        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+        prisma_table = MagicMock()
+        prisma_table.find_first = AsyncMock(return_value=None)
+        monkeypatch.setattr(key_module, "_prisma_table", lambda _repository: prisma_table)
 
         alias = await key_module._prepare_key_alias_for_generation(
             key_alias="minimax",
             user_id="user-123",
             team_id=None,
             actor_user_id=None,
-            prisma_client=None,
+            prisma_client=object(),
         )
 
         assert alias == "minimax"
-        enforce_unique.assert_awaited_once_with(key_alias="minimax", prisma_client=None)
+        prisma_table.find_first.assert_awaited_once_with(where={"key_alias": "minimax"})
+
+    def test_generated_alias_is_copied_to_request_for_secret_manager_hook(self):
+        from litellm.proxy._types import GenerateKeyRequest
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        data = GenerateKeyRequest(key_alias="minimax")
+        data_json = data.model_dump(exclude_unset=True, exclude_none=True)
+        generated_alias = "minimax-u12345678-abcdef"
+
+        key_module._apply_generated_key_alias(data=data, data_json=data_json, key_alias=generated_alias)
+
+        assert data.key_alias == generated_alias
+        assert data_json["key_alias"] == generated_alias
 

@@ -2156,13 +2156,14 @@ async def _common_key_generation_helper(
             )
 
     try:
-        data_json["key_alias"] = await _prepare_key_alias_for_generation(
+        generated_key_alias = await _prepare_key_alias_for_generation(
             key_alias=data_json.get("key_alias", None),
             user_id=data_json.get("user_id"),
             team_id=data_json.get("team_id"),
             actor_user_id=user_api_key_dict.user_id,
             prisma_client=prisma_client,
         )
+        _apply_generated_key_alias(data=data, data_json=data_json, key_alias=generated_key_alias)
         response = await generate_key_helper_fn(
             request_type="key",
             **data_json,
@@ -9548,6 +9549,21 @@ async def _enforce_unique_key_alias(
                 param="key_alias",
                 code=status.HTTP_400_BAD_REQUEST,
             )
+
+
+def _apply_generated_key_alias(
+    data: GenerateKeyRequest,
+    data_json: dict[str, object],
+    key_alias: str | None,
+) -> None:
+    """Keep the request model and persisted key payload on the same effective alias.
+
+    The post-generation secret-manager hook reads ``data.key_alias`` while the
+    key writer reads ``data_json``. Both must receive the generated alias.
+    """
+    if key_alias is not None:
+        data.key_alias = key_alias
+        data_json["key_alias"] = key_alias
 
 
 def _key_alias_generation_enabled() -> bool:
