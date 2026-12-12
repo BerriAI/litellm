@@ -28,7 +28,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE, RealTimeStreaming
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
+from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream, OpenAILiveSessions
 from litellm.llms.openai.workload_identity import _workload_identity_auth
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.models.credentials import CredentialItem
@@ -64,6 +64,9 @@ def test_litellm_imports_without_the_websockets_package():
 
 
 class FakeLogging:
+    def __init__(self) -> None:
+        self.model_call_details: dict[str, object] = {}
+
     def update_from_kwargs(self, **kwargs):
         pass
 
@@ -1903,7 +1906,6 @@ async def test_vertex_health_check_keeps_tls_for_the_multi_region_host(monkeypat
     assert connect.kwargs["ssl"] is not None
 
 
-
 _VERTEX_LIVE_NOT_FOUND: Final = (
     "Publisher model `projects/proj-1/locations/us-central1/publishers/google/models/gemini-3.5-transcribe-live` "
     "not found."
@@ -2155,14 +2157,9 @@ class _ConnectThatStopsAfterCapturingTheAuthorization:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "live_session_start",
-    [None, {"type": "session.start", "session": {"model": "gpt-live-1"}}],
-    ids=["realtime", "live_session"],
-)
 @respx.mock
-async def test_openai_websocket_sessions_send_the_federated_bearer_for_a_keyless_deployment(
-    federated_deployment: dict[str, str], live_session_start: Mapping[str, object] | None
+async def test_openai_realtime_sessions_send_the_federated_bearer_for_a_keyless_deployment(
+    federated_deployment: dict[str, str],
 ) -> None:
     _mock_token_exchange()
     connect: Final = _ConnectThatStopsAfterCapturingTheAuthorization()
@@ -2172,10 +2169,35 @@ async def test_openai_websocket_sessions_send_the_federated_bearer_for_a_keyless
             custom_llm_provider="openai",
             websocket=MagicMock(close=AsyncMock()),
             litellm_logging_obj=FakeLogging(),
-            live_session_start=live_session_start,
             **federated_deployment,
         )
     assert connect.authorization == "Bearer federated-bearer"
+
+
+class _RelayThatRecordsTheHeaders:
+    headers: Mapping[str, str] = {}
+
+    async def __call__(self, *, headers: Mapping[str, str], **kwargs: object) -> None:
+        self.headers = headers
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_openai_live_sessions_send_the_federated_bearer_for_a_keyless_deployment(
+    federated_deployment: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_token_exchange()
+    relay: Final = _RelayThatRecordsTheHeaders()
+    monkeypatch.setattr(realtime_main, "openai_live_sessions", OpenAILiveSessions(relay=relay))
+    await realtime_main._arealtime.__wrapped__(
+        model="gpt-live-1",
+        custom_llm_provider="openai",
+        websocket=MagicMock(close=AsyncMock()),
+        litellm_logging_obj=FakeLogging(),
+        live_session_start={"type": "session.start", "session": {"model": "gpt-live-1"}},
+        **federated_deployment,
+    )
+    assert relay.headers.get("Authorization") == " ".join(("Bearer", "federated-bearer"))
 
 
 class _GatewayThatRecordsTheAuthorization:

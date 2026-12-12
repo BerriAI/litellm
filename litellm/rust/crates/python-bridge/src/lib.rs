@@ -160,6 +160,10 @@ mod _rust {
     #[pymodule_export]
     use crate::routes::embeddings::{aembedding, embedding};
     #[pymodule_export]
+    use crate::routes::live_session::{
+        LiveOutcome, openai_live_upstream, parse_live_session_start, relay_live_session,
+    };
+    #[pymodule_export]
     use crate::routes::messages::{amessages, messages, messages_optional_params};
     #[pymodule_export]
     use crate::routes::ocr::{aocr, ocr, ocr_health_check_document, ocr_passthrough_response};
@@ -246,6 +250,10 @@ mod tests {
                 "responses",
                 "aresponses",
                 "ResponsesWebSocketConnection",
+                "LiveOutcome",
+                "relay_live_session",
+                "parse_live_session_start",
+                "openai_live_upstream",
                 "DiagnosticProcessor",
                 "TokenRedactor",
                 "RustSpendLogRowBuilder",

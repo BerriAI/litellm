@@ -3,6 +3,7 @@ pub(crate) mod chat_completions;
 pub(crate) mod clickhouse_spend;
 pub(crate) mod embeddings;
 mod inference;
+pub(crate) mod live_session;
 pub(crate) mod messages;
 pub(crate) mod ocr;
 pub(crate) mod responses;
