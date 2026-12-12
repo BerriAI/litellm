@@ -488,12 +488,15 @@ class OpenTelemetryV2(CustomLogger):
                 ),
             )
         if is_mcp_list_tools(mapping):
+            controls: Final = caller_trace_controls(kwargs)
             return (
                 SpanRole.MCP_LIST_TOOLS,
                 MCPListToolsSpanData.from_standard_logging_payload(
                     payload,
                     capture_content=self._capture_span_content(),
-                    trace=caller_trace_controls(kwargs),
+                    trace=controls
+                    if controls.session_id
+                    else replace(controls, session_id=caller_session_id(kwargs, controls)),
                 ),
             )
         return None

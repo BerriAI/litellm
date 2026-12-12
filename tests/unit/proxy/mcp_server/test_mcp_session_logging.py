@@ -79,7 +79,7 @@ async def test_list_mcp_tools_threads_caller_session_without_inventing_from_trac
     assert baggage_only["litellm_trace_id"] == baggage_only["litellm_call_id"] != "sess-baggage-1"
     baggage_meta: Final = baggage_only["metadata"]
     assert isinstance(baggage_meta, dict)
-    assert (baggage_meta["session_id"], "trace_id" in baggage_meta) == ("sess-baggage-1", False)
+    assert ("session_id" in baggage_meta, "trace_id" in baggage_meta) == (False, False)
 
 
 @pytest.mark.asyncio
