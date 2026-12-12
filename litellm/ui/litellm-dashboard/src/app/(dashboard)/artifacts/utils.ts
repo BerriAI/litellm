@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { uiHref } from "@/utils/uiHref";
 
 import type { Artifact, ArtifactVisibility } from "./api";
@@ -79,3 +80,12 @@ export const artifactFrameDocument = (html: string): string =>
   `<meta http-equiv="Content-Security-Policy" content="${FRAME_POLICY}">` +
   `<style>html,body{height:100%;margin:0}iframe{display:block;width:100%;height:100%;border:0}</style></head>` +
   `<body><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${asAttribute(html)}"></iframe></body></html>`;
+
+export function sharedLabel(share: NonNullable<Artifact["shared_via"]>, t: TFunction): string {
+  switch (share.kind) {
+    case "direct":
+      return t("artifacts.browse.sharedDirect");
+    case "team":
+      return t("artifacts.browse.via", { team: share.team_alias ?? share.team_id });
+  }
+}

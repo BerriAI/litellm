@@ -121,3 +121,13 @@ async def write_budget(
         return BudgetUnreachable(unreachable_reason(result))
     status: Final = f" (HTTP {result.status})" if isinstance(result, DataplaneReply) else ""
     return Failure(f"Dataplane budget update failed{status}.")
+
+
+async def delete_team(client: DataplaneClient, dataplane: Dataplane, team_id: str) -> Failure | None:
+    result: Final = await client.post(dataplane, "/team/delete", _SERVICE, {"team_ids": [team_id]})
+    if isinstance(result, DataplaneReply) and (200 <= result.status < 300 or result.status == 404):
+        return None
+    if isinstance(result, DataplaneUnreachable):
+        return BudgetUnreachable(unreachable_reason(result))
+    status: Final = f" (HTTP {result.status})" if isinstance(result, DataplaneReply) else ""
+    return Failure(f"Dataplane team delete failed{status}.")

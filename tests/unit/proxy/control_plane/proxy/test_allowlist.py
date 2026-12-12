@@ -192,6 +192,34 @@ def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: s
 
 
 @pytest.mark.parametrize(
+    "path",
+    [
+        "/public/providers/fields",
+        "/public/litellm_model_cost_map",
+        "/public/autorouter_presets",
+        "/public/complexity_router/scorer_defaults",
+        "/public/agents/fields",
+    ],
+)
+def test_model_catalog_routes_the_dashboard_reads_are_read_only(path: str) -> None:
+    assert decide("GET", path) == Allowed(path)
+    assert isinstance(decide("POST", path), Denied)
+
+
+@pytest.mark.parametrize("path", ["/public/providers", "/public/providers/fields/extra", "/public/model_hub/info"])
+def test_other_public_routes_are_not_proxied(path: str) -> None:
+    assert isinstance(decide("GET", path), Denied)
+
+
+@pytest.mark.parametrize("path", ["/auto_router/availability", "/auto_router/validate_complexity_router_config"])
+def test_auto_router_preflight_allows_only_exact_posts(path: str) -> None:
+    assert decide("POST", path) == Allowed(path)
+    assert isinstance(decide("GET", path), Denied)
+    assert isinstance(decide("PATCH", path), Denied)
+    assert isinstance(decide("POST", f"{path}/extra"), Denied)
+
+
+@pytest.mark.parametrize(
     ("method", "path", "fragment"),
     [
         ("POST", "/v1/chat/completions", "inference"),

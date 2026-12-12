@@ -9018,6 +9018,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/key/fleet/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fleet Key Delete
+         * @description Delete the key with this stable ID, succeeding when it is already gone.
+         */
+        post: operations["fleet_key_delete_key_fleet_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key Info */
+        get: operations["fleet_key_info_key_fleet_info_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/key/generate": {
         parameters: {
             query?: never;
@@ -9508,6 +9545,8 @@ export interface paths {
          *     Parameters:
          *     - key: Optional[str] - The key to update. Either key or key_alias must be provided.
          *     - key_alias: Optional[str] - User-friendly key alias. If key is omitted, also identifies the key to update (must match exactly one key, same as /key/delete's key_aliases)
+         *     - fleet_key_id: str | None - Proxy-admin-only regional ID selector for fleet limit updates.
+         *       Do not combine it with key or key_alias.
          *     - user_id: Optional[str] - User ID associated with key
          *     - team_id: Optional[str] - Team ID associated with key
          *     - agent_id: Optional[str] - The agent id associated with the key.
@@ -11918,6 +11957,23 @@ export interface paths {
          * @description Edit existing model params
          */
         post: operations["update_model_model_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/model/{model_id}/fleet/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compare Fleet Model */
+        post: operations["compare_fleet_model_model__model_id__fleet_compare_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17305,7 +17361,7 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
         delete?: never;
@@ -37218,6 +37274,19 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** FleetModelConfig */
+        FleetModelConfig: {
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Model Name */
+            model_name: string;
+            /** Rpm */
+            rpm?: number | null;
+            /** Tpm */
+            tpm?: number | null;
+        };
         /** FunctionCall */
         FunctionCall: {
             /** Arguments */
@@ -38300,6 +38369,17 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -38320,7 +38400,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL
              */
             url: string;
             /**
@@ -43732,6 +43812,32 @@ export interface components {
             /** Timezone */
             timezone: string;
         };
+        /** ModelComparison */
+        ModelComparison: {
+            /**
+             * Differing Params
+             * @default []
+             */
+            differing_params: string[];
+            /** Exists */
+            exists: boolean;
+            /**
+             * Name Differs
+             * @default false
+             */
+            name_differs: boolean;
+            /**
+             * Ownership Matches
+             * @default false
+             */
+            ownership_matches: boolean;
+        };
+        /** ModelComparisonRequest */
+        ModelComparisonRequest: {
+            desired?: components["schemas"]["FleetModelConfig"] | null;
+            /** Ownership Marker */
+            ownership_marker?: string | null;
+        };
         /** ModelDeprecationInfo */
         ModelDeprecationInfo: {
             /**
@@ -48237,6 +48343,27 @@ export interface components {
             tpm_limit_type?: ("guaranteed_throughput" | "best_effort_throughput" | "dynamic") | null;
             /** User Id */
             user_id?: string | null;
+        };
+        /** RegionalFleetKey */
+        RegionalFleetKey: {
+            /** Key Id */
+            key_id: string;
+            /** Max Budget */
+            max_budget?: number | null;
+            /**
+             * Models
+             * @default []
+             */
+            models: string[];
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /** RegionalFleetKeySelector */
+        RegionalFleetKeySelector: {
+            /** Key Id */
+            key_id: string;
         };
         /**
          * RegisterGuardrailRequest
@@ -55610,6 +55737,8 @@ export interface components {
             end_user_budget_id?: string | null;
             /** Enforced Params */
             enforced_params?: string[] | null;
+            /** Fleet Key Id */
+            fleet_key_id?: string | null;
             /** Guardrails */
             guardrails?: string[] | null;
             /** Key */
@@ -72144,6 +72273,71 @@ export interface operations {
             };
         };
     };
+    fleet_key_delete_key_fleet_delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionalFleetKeySelector"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_info_key_fleet_info_get: {
+        parameters: {
+            query?: {
+                key_alias?: string | null;
+                key_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKey"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     generate_key_fn_key_generate_post: {
         parameters: {
             query?: never;
@@ -77115,6 +77309,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_fleet_model_model__model_id__fleet_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelComparisonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelComparison"];
                 };
             };
             /** @description Validation Error */

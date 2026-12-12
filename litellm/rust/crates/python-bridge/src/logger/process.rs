@@ -446,6 +446,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("LITELLM_LOGGER_TEST_PROCESS", "1")
+                .env("LITELLM_LOCAL_MODEL_COST_MAP", "True")
                 .output()
                 .unwrap();
             assert!(
