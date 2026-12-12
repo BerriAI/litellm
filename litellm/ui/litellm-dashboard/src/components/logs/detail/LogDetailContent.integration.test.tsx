@@ -748,6 +748,38 @@ describe("LogDetailContent", () => {
     expect(descriptions).toBeInTheDocument();
     expect(within(descriptions).getByText("-")).toBeInTheDocument();
   });
+  it("shows Total Duration in Metrics when decision-model routing ran", () => {
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          request_duration_ms: 5961,
+          metadata: {
+            status: "success",
+            routing_decision: {
+              router_model_name: "smart-router-laya",
+              router_type: "complexity",
+              routed_model: "openai/gpt-5.4-nano",
+              cause: "jev_classifier",
+              tier: "REASONING",
+              classifier_model: "laya-v0-small",
+              classifier_latency_ms: 283,
+            },
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("Total Duration")).toBeInTheDocument();
+    expect(screen.getByText("6.244 s")).toBeInTheDocument();
+    expect(screen.getByText("(283 ms routing + 5.96 s model)")).toBeInTheDocument();
+    expect(screen.getByText("Total request time")).toBeInTheDocument();
+  });
+
+  it("omits Total Duration in Metrics for non-decision-model requests", () => {
+    render(<LogDetailContent logEntry={createLogEntry({ request_duration_ms: 1000 })} />);
+
+    expect(screen.queryByText("Total Duration")).not.toBeInTheDocument();
+  });
 });
 
 describe("GuardrailJumpLink", () => {

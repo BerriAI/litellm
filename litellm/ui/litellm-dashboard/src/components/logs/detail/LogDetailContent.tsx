@@ -33,6 +33,7 @@ import { CustomerSection } from "./CustomerSection";
 import { TokenFlow } from "./TokenFlow";
 import { JsonViewer } from "./JsonViewer";
 import { RoutingDecisionCard, type RoutingDecision } from "./RoutingDecisionCard";
+import { formatRoutingDuration, isStreamingLogEntry, resolveRoutingTiming, type RoutingTiming } from "./routingTiming";
 import {
   formatData,
   checkHasMessages,
@@ -53,6 +54,7 @@ export interface LogDetailContentProps {
   isLoadingDetails?: boolean;
   accessToken?: string | null;
   userEmail?: string;
+  siblingClassifierDurationMs?: number | null;
 }
 
 /**
@@ -68,6 +70,7 @@ export function LogDetailContent({
   isLoadingDetails = false,
   accessToken,
   userEmail,
+  siblingClassifierDurationMs,
 }: LogDetailContentProps) {
   const { t } = useTranslation();
   const metadata = logEntry.metadata || {};
@@ -113,6 +116,16 @@ export function LogDetailContent({
     }
     return formatData(logEntry.response);
   };
+
+  const routingDecision = metadata?.routing_decision as RoutingDecision | undefined;
+  const durationIncludesClassifier = isStreamingLogEntry(logEntry);
+  const routingTimingInput = {
+    decision: routingDecision,
+    modelDurationMs: logEntry.request_duration_ms,
+    fallbackClassifierDurationMs: siblingClassifierDurationMs,
+    durationIncludesClassifier,
+  };
+  const routingTiming = resolveRoutingTiming(routingTimingInput);
 
   return (
     <div className="px-6 pt-6">
@@ -193,10 +206,15 @@ export function LogDetailContent({
       {isBatchCallType(logEntry.call_type) && <BatchResultsSection logEntry={logEntry} metadata={metadata} />}
 
       {/* Routing */}
-      <RoutingDecisionCard decision={metadata?.routing_decision as RoutingDecision | undefined} />
+      <RoutingDecisionCard
+        decision={routingDecision}
+        modelDurationMs={logEntry.request_duration_ms}
+        fallbackClassifierDurationMs={siblingClassifierDurationMs}
+        durationIncludesClassifier={durationIncludesClassifier}
+      />
 
       {/* Metrics */}
-      <MetricsSection logEntry={logEntry} metadata={metadata} />
+      <MetricsSection logEntry={logEntry} metadata={metadata} routingTiming={routingTiming} />
 
       <CustomerSection metadata={metadata} endUser={logEntry.end_user} />
 
@@ -486,7 +504,40 @@ function BatchResultsSection({ logEntry, metadata }: { logEntry: LogEntry; metad
   );
 }
 
-function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: Record<string, any> }) {
+function TotalDurationItem({ routingTiming }: { routingTiming: RoutingTiming }) {
+  const { t } = useTranslation();
+  const { totalDurationMs, classifierLatencyMs, modelDurationMs } = routingTiming;
+  if (totalDurationMs == null || classifierLatencyMs == null || modelDurationMs == null) {
+    return null;
+  }
+
+  return (
+    <DescriptionItem label={t("logs.detail.metrics.totalDuration")}>
+      <span className="font-medium tabular-nums">
+        {(totalDurationMs / 1000).toFixed(3)}
+        {t("logs.detail.metrics.secondsSuffix")}
+      </span>
+      <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
+        (
+        {t("logs.detail.metrics.durationBreakdown", {
+          routing: formatRoutingDuration(classifierLatencyMs),
+          model: formatRoutingDuration(modelDurationMs),
+        })}
+        )
+      </span>
+    </DescriptionItem>
+  );
+}
+
+function MetricsSection({
+  logEntry,
+  metadata,
+  routingTiming,
+}: {
+  logEntry: LogEntry;
+  metadata: Record<string, any>;
+  routingTiming: RoutingTiming;
+}) {
   const { t } = useTranslation();
   const zone = useRequestLogTimeZone();
   const formatTimestamp = (value: string) => moment(value).toISOString(zone === "local");
@@ -546,6 +597,7 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
               {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
               {t("logs.detail.metrics.secondsSuffix")}
             </DescriptionItem>
+            <TotalDurationItem routingTiming={routingTiming} />
             {ttftMs != null && ttftMs > 0 && (
               <DescriptionItem label={t("logs.detail.metrics.timeToFirstToken")}>
                 {(ttftMs / 1000).toFixed(3)}
