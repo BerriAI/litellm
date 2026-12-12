@@ -19550,3 +19550,46 @@ def test_a_request_rejected_before_setup_logs_the_route_call_type(
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "call_type"),
+    [
+        ("/v1/responses", {"model": "tts-1", "input": "hi", "stream": True, "total_timeout": 30}, "aresponses"),
+        (
+            "/v1/responses",
+            {"model": "tts-1", "input": [{"role": "user", "content": "hi"}], "stream": True, "total_timeout": 30},
+            "aresponses",
+        ),
+        ("/v1/embeddings", {"model": "tts-1", "input": "hi", "total_timeout": 5}, "aembedding"),
+    ],
+)
+def test_a_refused_total_timeout_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    body: dict[str, object],
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_responses_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "polling_via_cache_enabled", "all")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", MagicMock())
+
+    response: Final = admin_proxy_client.post(
+        "/v1/responses", json={"model": "tts-1", "input": "hi", "background": True, "total_timeout": 30}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "aresponses")
