@@ -6,6 +6,7 @@
 - `LiveDict` holds a reference to that same dict and reads it under the GIL on every query, so a Python write is seen on the next read
   - It needs the GIL, so Rust code running without the GIL cannot use it
   - Its stamp is the dict's address, length and last key. [model-catalog/src/store/AGENTS.md](../../../model-catalog/src/store/AGENTS.md) says what that misses
+  - A `register` pass drops the name index before its first write, so a registration heals what the stamp missed. `reapply`, and a `register` with `trust_index`, keep it, since a reload replays registrations onto a table nothing else has written
 - `host.rs` is the only code that calls Python, by name through `MODULE`. Calls happen with the GIL held and no `ModelCostMap` lock held
   - `resolve` reaches `find_key` on this same object, so holding a lock across a host call deadlocks
   - Test `a_host_lookup_that_reaches_find_key_on_the_same_map_finishes` guards this

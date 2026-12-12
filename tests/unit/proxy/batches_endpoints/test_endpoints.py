@@ -985,6 +985,54 @@ async def test_create__unified_executed_provider_runs_inside_litellm(harness, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("response_cache_enabled", [True, False], ids=["cache-on", "cache-enabled-after-create"])
+async def test_create__executed_batch_carries_the_callers_resolved_cache_partition(
+    harness, executed_runner, monkeypatch: pytest.MonkeyPatch, response_cache_enabled: bool
+):
+    from litellm.caching.caching import Cache
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+    from litellm.types.caching import ExactCacheScope
+
+    async def _real_request_setup(**kwargs: Any) -> tuple[dict, MagicMock]:
+        batches_request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/batches",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+                "client": ("127.0.0.1", 1234),
+            }
+        )
+        setup = await add_litellm_data_to_request(
+            data=dict(harness.body["body"]),
+            request=batches_request,
+            general_settings={},
+            **{name: kwargs[name] for name in ("user_api_key_dict", "proxy_config", "version")},
+        )
+        return setup, MagicMock()
+
+    monkeypatch.setattr(litellm, "cache", Cache() if response_cache_enabled else None)
+    harness.pre_call.side_effect = _real_request_setup
+    runner, _ = executed_runner
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-a", team_id="team-vllm")
+    set_body(
+        harness,
+        {
+            "input_file_id": _managed_input_file_id("my-vllm"),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "litellm_metadata": {"user_api_key_exact_cache_partition": "claimed-partition"},
+        },
+    )
+    await call_create(harness, user=caller)
+
+    expected: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(caller, ExactCacheScope.KEY)
+    assert expected not in ("", "claimed-partition")
+    assert runner.create.call_args.kwargs["cache_partition"] == expected
+
+
+@pytest.mark.asyncio
 async def test_create__unified_executed_provider_without_database_400(harness):
     set_body(
         harness,
@@ -2149,7 +2197,9 @@ def _hook_rewriting_the_batch_id_to(batch_id: str) -> Callable[..., LiteLLMBatch
 async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_for(
     retrieve_harness: RetrieveHarness, provider_endpoint: str
 ) -> None:
-    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": "/v1/embeddings"})
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
     provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
         update={"endpoint": provider_endpoint}
     )
@@ -2168,7 +2218,9 @@ async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_
 
 
 @pytest.mark.asyncio
-async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(retrieve_harness: RetrieveHarness) -> None:
+async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(
+    retrieve_harness: RetrieveHarness,
+) -> None:
     stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": ""})
     provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress")
     retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
@@ -2973,7 +3025,9 @@ async def test_cancel__db_write_receives_caller_auth(cancel_harness):
 
 @pytest.mark.asyncio
 async def test_cancel__keeps_the_endpoint_the_batch_was_created_for(cancel_harness: CancelHarness) -> None:
-    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(update={"endpoint": "/v1/embeddings"})
+    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
     stored_row: Final = MagicMock(status="in_progress", file_object=stored.model_dump(mode="json"))
     prisma_client: Final = AsyncMock()
     prisma_client.db.litellm_managedobjecttable.find_first.return_value = stored_row
@@ -3577,6 +3631,32 @@ async def test_retrieve__managed_batch_defers_cost_to_the_poller_when_it_is_runn
     assert retrieve_harness.router.aretrieve_batch.await_count == 1
     metadata = retrieve_harness.router.aretrieve_batch.await_args.kwargs.get("litellm_metadata") or {}
     assert metadata.get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
+async def test_cancel__managed_batch_defers_status_retirement_to_the_poller_when_active(cancel_harness):
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_cancel(cancel_harness, _unified_batch_id())
+
+    assert cancel_harness.update_batch_in_db.await_count == 1
+    assert cancel_harness.update_batch_in_db.await_args.kwargs["poller_owns_accounting"] is True
+    hook_data = cancel_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
+
+
+@pytest.mark.asyncio
+async def test_retrieve__stored_terminal_managed_batch_still_defers_status_retirement_to_the_poller(retrieve_harness):
+    retrieve_harness.get_batch_from_db.return_value = (
+        MagicMock(),
+        make_batch(id="batch-from-db", status="cancelled"),
+    )
+
+    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
+        await call_retrieve(retrieve_harness, _unified_batch_id())
+
+    retrieve_harness.router.aretrieve_batch.assert_not_called()
+    hook_data = retrieve_harness.logging.post_call_success_hook.await_args.kwargs["data"]
+    assert (hook_data.get("litellm_metadata") or {}).get("batch_ignore_default_logging") is True
 
 
 @pytest.mark.asyncio

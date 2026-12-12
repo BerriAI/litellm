@@ -61,6 +61,8 @@ class _AccessToken(BaseModel):
     user_id: str
     team_id: str | None
     user_role: str | None
+    user_email: str | None
+    user_alias: str | None
 
 
 def _owned_config(path: Path) -> Path:
@@ -358,6 +360,8 @@ def test_device_authorization_polls_complete_sso_and_mints_a_model_restricted_be
                 "user_id",
                 "team_id",
                 "user_role",
+                "user_email",
+                "user_alias",
             }, token_response.text
             assert access_token.token_type == "Bearer" and access_token.expires_in > 0, token_response.text
             assert access_token.user_id == user_id, token_response.text

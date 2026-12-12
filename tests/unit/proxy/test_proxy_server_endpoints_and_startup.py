@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import types
@@ -66,6 +67,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import Wind
 from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
 from litellm.proxy.proxy_server import app, aws_error_type_exception_handler, initialize, openai_exception_handler
 from litellm.proxy.spend_tracking import legacy_spend_counters
+from litellm.proxy.ui_static import restructure_ui_html_files
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
@@ -822,12 +824,6 @@ def test_sso_key_generate_without_sso_keeps_the_cookie_of_a_live_session_key_own
 
 
 def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
-    """
-    Test that _restructure_ui_html_files correctly restructures HTML files.
-    Note: This function is always called now, both in development and non-root Docker environments.
-    """
-    from litellm.proxy import proxy_server
-
     ui_root = tmp_path / "ui"
     ui_root.mkdir()
 
@@ -841,7 +837,7 @@ def test_restructure_ui_html_files_handles_nested_routes(tmp_path):
     write_file(ui_root / "_next" / "ignore.html", "asset")
     write_file(ui_root / "litellm-asset-prefix" / "ignore.html", "asset")
 
-    proxy_server._restructure_ui_html_files(str(ui_root))
+    restructure_ui_html_files(str(ui_root))
 
     assert not (ui_root / "home.html").exists()
     assert (ui_root / "home" / "index.html").read_text() == "home"
@@ -858,8 +854,6 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     Note: Restructuring always happens now, both in development and non-root Docker environments.
     """
 
-    from litellm.proxy import proxy_server
-
     ui_root = tmp_path / "ui"
     ui_root.mkdir()
     (ui_root / "index.html").write_text("index")
@@ -872,7 +866,7 @@ def test_ui_extensionless_route_requires_restructure(tmp_path):
     assert client.get("/ui/login.html").status_code == 200
     assert client.get("/ui/login").status_code == 404
 
-    proxy_server._restructure_ui_html_files(str(ui_root))
+    restructure_ui_html_files(str(ui_root))
 
     response = client.get("/ui/login")
     assert response.status_code == 200
@@ -886,7 +880,7 @@ def test_admin_ui_export_serves_nested_extensionless_routes(tmp_path: Path):
     callback_html = out_dir / "mcp" / "oauth" / "callback.html"
     callback_html.parent.mkdir(parents=True)
     callback_html.write_text("<html>MCP OAuth callback</html>")
-    proxy_server_module._restructure_ui_html_files(str(out_dir))
+    restructure_ui_html_files(str(out_dir))
 
     assert out_dir.is_dir(), f"missing UI export at {out_dir}"
 
@@ -998,7 +992,6 @@ def _mock_scheduled_proxy_config() -> MagicMock:
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
         reload_mcp_servers_from_db=create_autospec(config.reload_mcp_servers_from_db),
-        reload_guardrails_and_policies_from_db=create_autospec(config.reload_guardrails_and_policies_from_db),
     )
 
 
@@ -1057,43 +1050,6 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
         assert mock_proxy_config.add_deployment.call_count == 1
     finally:
         scheduler.shutdown(wait=False)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("store_model_in_db", "loads_and_schedules"), [(False, True), (True, False)])
-async def test_initialize_scheduled_jobs_loads_db_guardrails_and_policies_when_models_are_not_in_db(
-    monkeypatch: pytest.MonkeyPatch, store_model_in_db: bool, loads_and_schedules: bool
-) -> None:
-    """With store_model_in_db off, add_deployment never runs, so guardrails and policies need their own load."""
-    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
-    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
-    from apscheduler.schedulers.asyncio import AsyncIOScheduler
-
-    from litellm.proxy.proxy_server import ProxyStartupEvent
-    from litellm.proxy.utils import ProxyLogging
-
-    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
-    mock_proxy_logging.slack_alerting_instance = MagicMock()
-    mock_proxy_logging.db_spend_update_writer = MagicMock()
-    mock_proxy_config: Final = _mock_scheduled_proxy_config()
-    scheduler: Final = MagicMock(spec=AsyncIOScheduler)
-    with (
-        patch("litellm.proxy.proxy_server.proxy_config", mock_proxy_config),
-        patch("litellm.proxy.proxy_server.store_model_in_db", store_model_in_db),
-        patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
-    ):
-        await ProxyStartupEvent.initialize_scheduled_background_jobs(
-            general_settings={},
-            prisma_client=MagicMock(),
-            proxy_budget_rescheduler_min_time=1,
-            proxy_budget_rescheduler_max_time=2,
-            proxy_batch_write_at=5,
-            proxy_logging_obj=mock_proxy_logging,
-        )
-
-    scheduled_job_ids: Final = {job.kwargs.get("id") for job in scheduler.add_job.call_args_list}
-    assert mock_proxy_config.reload_guardrails_and_policies_from_db.await_count == int(loads_and_schedules)
-    assert ("reload_guardrails_and_policies_job" in scheduled_job_ids) is loads_and_schedules
 
 
 @pytest.mark.asyncio
@@ -1943,6 +1899,62 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
         from litellm.proxy.proxy_server import master_key
 
         assert master_key == test_resolved_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_config", [None, "s3"])
+async def test_proxy_startup_loads_models_from_config_bucket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_config: str | None
+) -> None:
+    shutil.copy(
+        Path(proxy_server_module.__file__).parent / "example_config_yaml" / "custom_guardrail.py",
+        tmp_path / "bucket_only_guardrail.py",
+    )
+    monkeypatch.chdir(tmp_path)
+    s3_client: Final = MagicMock()
+    s3_client.get_object.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=yaml.safe_dump(
+                    {
+                        "model_list": [
+                            {"model_name": "bucket-only-model", "litellm_params": {"model": "openai/bucket-model"}}
+                        ],
+                        "guardrails": [
+                            {
+                                "guardrail_name": "bucket-only-guardrail",
+                                "litellm_params": {
+                                    "guardrail": "bucket_only_guardrail.myCustomGuardrail",
+                                    "mode": "pre_call",
+                                },
+                            }
+                        ],
+                    }
+                ).encode()
+            )
+        )
+    }
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    if worker_config is None:
+        monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_CONFIG", worker_config)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret_key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+
+    with patch("boto3.client", return_value=s3_client):
+        async with proxy_server_module.proxy_startup_event(FastAPI()):
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            assert list(router.registry().names()) == ["bucket-only-model"]
+
+    s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="prod/config.yaml")
 
 
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
@@ -6549,8 +6561,8 @@ async def test_model_info_v1_oci_secrets_not_leaked():
 
 def test_model_info_v1_list_skips_fastapi_jsonable_encoder(monkeypatch):
     """
-    /model/info serializes its multi-megabyte listing itself with orjson. FastAPI must not
-    re-walk the payload through `jsonable_encoder`, while values orjson cannot encode natively
+    /model/info serializes its multi-megabyte listing itself with meteorjson. FastAPI must not
+    re-walk the payload through `jsonable_encoder`, while values meteorjson cannot encode natively
     still come out as JSON.
     """
     created_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -10884,8 +10896,8 @@ class TestLazyFeatureMiddleware:
         [
             # SERVER_ROOT_PATH set: incoming path includes prefix → strip and match.
             ("/api/v1", "/api/v1/dummy/x", True, "root_path strip + match"),
-            # Trailing-slash env var must be normalized.
-            ("/api/v1/", "/api/v1/dummy/x", True, "trailing-slash env normalization"),
+            # Starlette takes a trailing-slash root_path off only as written, so neither does the middleware.
+            ("/api/v1/", "/api/v1/dummy/x", False, "trailing-slash root_path is not normalized"),
             # Reverse proxy already stripped the prefix → original path still matches.
             ("/api/v1", "/dummy/x", True, "pre-stripped path still loads"),
             # No SERVER_ROOT_PATH set → unchanged behavior.

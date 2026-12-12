@@ -351,6 +351,16 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
 
 
+def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
+    match model_info:
+        case {"thinking_always_on": True, "supports_between_tools_thinking": True}:
+            return frozenset({"thinking_always_on", "supports_between_tools_thinking"})
+        case {"thinking_always_on": True}:
+            return frozenset({"thinking_always_on"})
+        case _:
+            return frozenset()
+
+
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
@@ -361,7 +371,10 @@ def _native_messages_config(
         OpenAILikeAnthropicMessagesConfig,
     )
 
-    return OpenAILikeAnthropicMessagesConfig(cache_control_ttl=_deployment_supports_cache_control_ttl(model_info))
+    return OpenAILikeAnthropicMessagesConfig(
+        cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
+        thinking_capabilities=_deployment_thinking_capabilities(model_info),
+    )
 
 
 async def _proxy_classifies(model: str, safeguards: object, native_config: BaseAnthropicMessagesConfig | None) -> bool:

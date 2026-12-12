@@ -62,6 +62,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/credential",
     "/provider/budgets",
     # Tools / agents (registry & policy admin)
+    "/artifact/",
     "/v1/tool/",
     "/v1/agents",
     "/agent/daily/activity/",

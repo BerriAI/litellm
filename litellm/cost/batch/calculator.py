@@ -3,18 +3,19 @@ from typing import Final, Literal
 
 import litellm
 from litellm import verbose_logger
-from litellm.cost.shared.utils import (
-    calculate_cache_writing_cost,
+from litellm.cost.shared.rate_keys import (
     get_batch_cost_rates,
-    get_billable_input_tokens,
     get_cost_per_unit,
-    get_fedramp_uplift_multiplier,
     get_modality_token_cost_key,
-    get_regional_uplift_multiplier,
     get_service_tier_cost_key,
-    get_vertex_regional_endpoint_uplift,
-    parse_prompt_tokens_details,
     uses_inclusive_token_thresholds,
+)
+from litellm.cost.shared.token_cost import calculate_cache_writing_cost
+from litellm.cost.shared.token_details import get_billable_input_tokens, parse_prompt_tokens_details
+from litellm.cost.shared.uplifts import (
+    get_fedramp_uplift_multiplier,
+    get_regional_uplift_multiplier,
+    get_vertex_regional_endpoint_uplift,
 )
 from litellm.types.utils import ModelInfo, Usage
 

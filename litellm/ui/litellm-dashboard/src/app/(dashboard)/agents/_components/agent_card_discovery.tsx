@@ -7,6 +7,7 @@ import i18n from "@/i18n/i18n";
 
 import { useDebouncedCallback } from "@tanstack/react-pacer/debouncer";
 import { DiscoveredAgentCard, discoverAgentCardCall } from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -59,7 +60,17 @@ interface AgentCardDiscoveryProps {
   savedAgentCard?: DiscoveredAgentCard | null;
 }
 
-const AgentCardDiscovery: React.FC<AgentCardDiscoveryProps> = ({
+function AgentCardDiscovery(props: AgentCardDiscoveryProps) {
+  const { t } = useTranslation();
+  const controlPlane = useControlPlane();
+  return controlPlane ? (
+    <p>{t("agents.cardDiscovery.controlPlaneUnavailable")}</p>
+  ) : (
+    <AgentCardDiscoveryForm {...props} />
+  );
+}
+
+const AgentCardDiscoveryForm: React.FC<AgentCardDiscoveryProps> = ({
   accessToken,
   onApply,
   discoveryRequest,
