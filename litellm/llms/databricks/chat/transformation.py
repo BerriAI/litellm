@@ -489,7 +489,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         return extra_body
 
     def get_supported_openai_params(self, model: str | None = None) -> list[str]:
-        return [
+        params: Final = [
             "stream",
             "stop",
             "temperature",
@@ -504,6 +504,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             "thinking",
             "service_tier",
         ]
+        # Claude has no token log probabilities, so only the other serving endpoints get them.
+        if model is None or "claude" not in model.lower():
+            params.extend(["logprobs", "top_logprobs"])
+        return params
 
     @staticmethod
     def _uses_anthropic_thinking_param(model: str) -> bool:
@@ -941,7 +945,7 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
                 finish_reason=finish_reason,
                 index=choice["index"],
                 message=translated_message,
-                logprobs=None,
+                logprobs=choice.get("logprobs"),
                 enhancements=None,
             )
 
