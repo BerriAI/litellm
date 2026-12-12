@@ -3499,3 +3499,9 @@ def supports_per_turn_effort(model: str, custom_llm_provider: str, litellm_param
             return declared
         case _:
             return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_effort", custom_llm_provider)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

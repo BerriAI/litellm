@@ -322,7 +322,11 @@ def default_cached_client_timeout() -> httpx.Timeout:
 _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER: Final = 2
 
 
-def _handler_may_close_client(client_refcount: int, owns_client: bool) -> bool:
+def _handler_may_close_client(
+    client_refcount: int,
+    owns_client: bool,
+    sole_referrer_refcount: int = _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER,
+) -> bool:
     """
     Whether a handler being finalized may close its client.
 
@@ -331,7 +335,7 @@ def _handler_may_close_client(client_refcount: int, owns_client: bool) -> bool:
     a cached handler may have handed to consumers that outlive it. Callers must read the
     refcount at the call site, since binding the client to a parameter would inflate it.
     """
-    return owns_client and client_refcount <= _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER
+    return owns_client and client_refcount <= sole_referrer_refcount
 
 
 def _drop_streaming_anchor(_handler: object) -> None:
@@ -2274,9 +2278,14 @@ class HTTPHandler:
         except Exception as e:
             raise e
 
-    def __del__(self) -> None:
+    def __del__(
+        self,
+        may_close_client: Callable[[int, bool], bool] = _handler_may_close_client,
+        refcount: Callable[[object], int] = sys.getrefcount,
+    ) -> None:
+        """Takes its helpers as defaults, since a handler finalized at interpreter exit finds the module globals gone."""
         try:
-            if _handler_may_close_client(sys.getrefcount(self._client), self._owns_client):
+            if may_close_client(refcount(self._client), self._owns_client):
                 self._client.close()
         except Exception:
             pass
@@ -2441,3 +2450,9 @@ _get_httpx_client = get_httpx_client
 
 def handler_for_httpx_client(client: httpx.Client | httpx.AsyncClient) -> HTTPHandler | AsyncHTTPHandler:
     return AsyncHTTPHandler(client=client) if isinstance(client, httpx.AsyncClient) else HTTPHandler(client=client)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)
