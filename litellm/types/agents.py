@@ -520,6 +520,9 @@ class LiteLLMSendMessageResponse(LiteLLMPydanticObjectBase):
     def hidden_params(self, hidden_params: dict[str, object]) -> None:  # mutable-ok: API requires mutation
         self._hidden_params = hidden_params
 
+    def get(self, key: str, default: object = None) -> object:
+        return getattr(self, key, default)
+
     @classmethod
     def from_a2a_response(
         cls,

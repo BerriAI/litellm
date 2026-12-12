@@ -38,7 +38,14 @@ from litellm.integrations.otel.model.semconv import LiteLLM, Metric
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
-from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, spread, subscript
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    iter_items,
+    json_contains,
+    require_attributes,
+    spread,
+    subscript,
+)
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
@@ -154,6 +161,8 @@ def _text_as_stored_on_span(span: Span, key: str, text: str) -> str:
 # Cap on credential-scoped providers held at once; each one owns an exporter thread.
 _MAX_DYNAMIC_TRACER_PROVIDERS: Final = 256
 
+_A2A_MESSAGE_CALL_TYPES: Final = frozenset({"send_message", "asend_message", "asend_message_streaming"})
+
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
@@ -171,6 +180,15 @@ def _response_field(response_obj: object, key: str) -> object:
     if not response_obj:
         return None
     return require_attributes(response_obj, _SupportsGet, "get").get(key)
+
+
+def _a2a_task_state(call_type: object, response_obj: object) -> str | None:
+    if call_type not in _A2A_MESSAGE_CALL_TYPES:
+        return None
+    result: Final = as_str_mapping(_response_field(response_obj, "result"))
+    status: Final = as_str_mapping(result.get("status")) if result is not None else None
+    state: Final = status.get("state") if status is not None else None
+    return state if isinstance(state, str) else None
 
 
 def _response_view(response_obj: object) -> _SupportsGet | None:
@@ -2785,6 +2803,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     key="gen_ai.response.id",
                     value=response_id,
                 )
+
+            a2a_task_state: Final = _a2a_task_state(
+                _OPAQUE_VALUE.validate_python(standard_logging_payload["call_type"]), response_obj
+            )
+            if a2a_task_state:
+                self.safe_set_attribute(span=span, key="a2a.task.state", value=a2a_task_state)
 
             litellm_call_id: Final = standard_logging_payload.get("litellm_call_id")
             if litellm_call_id:
