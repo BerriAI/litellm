@@ -1,6 +1,12 @@
+from collections.abc import Mapping
+from typing import Final
+
+import httpx
 import pytest
+import respx
 
-
+import litellm
+from litellm.litellm_core_utils.core_helpers import loads_json_object
 from litellm.llms.gradient_ai.chat.transformation import (
     GradientAIConfig,
     GRADIENT_AI_SERVERLESS_ENDPOINT,
@@ -115,3 +121,38 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(monkeypatch, conf
         stream=False,
     )
     assert url == expected_url
+
+
+@respx.mock
+def test_completion_with_max_retries_reaches_gradient_ai(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GRADIENT_AI_AGENT_ENDPOINT", raising=False)
+    sent_bodies: Final[list[Mapping[str, object] | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(loads_json_object(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-gradient",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "llama3.3-70b-instruct",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    respx.post(f"{GRADIENT_AI_SERVERLESS_ENDPOINT}/v1/chat/completions").mock(side_effect=respond)
+
+    response = litellm.completion(
+        model="gradient_ai/llama3.3-70b-instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="test-key",
+        max_retries=0,
+        user="user-1",
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "ok"
+    (sent_body,) = sent_bodies
+    assert sent_body is not None
+    assert "max_retries" not in sent_body

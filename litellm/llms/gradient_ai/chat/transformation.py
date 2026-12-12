@@ -143,15 +143,7 @@ class GradientAIConfig(OpenAILikeChatConfig):
         replace_max_completion_tokens_with_max_tokens: bool = False,
     ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
-        for param, value in non_default_params.items():
-            if param in supported_openai_params:
-                optional_params[param] = value
-            elif not drop_params:
-                from litellm.utils import UnsupportedParamsError
-
-                raise UnsupportedParamsError(
-                    status_code=400,
-                    message=f"GradientAI does not support parameter '{param}'. To drop unsupported params, set `drop_params=True`.",
-                )
-
+        optional_params.update(
+            {param: value for param, value in non_default_params.items() if param in supported_openai_params}
+        )
         return optional_params
