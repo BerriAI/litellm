@@ -697,7 +697,8 @@ class _CacheRecoveredErrorCallback(CustomLogger):
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
         assert self._received.wait(timeout=5.0), "timed out waiting for success callback"
         assert len(self.events) == 1
-        return self.events[0]
+        self._received.clear()
+        return self.events.pop()
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
@@ -723,13 +724,12 @@ async def test_rejected_cache_retry_reports_recovered_error_logs_warning_and_pre
         side_effect=[_generated(stream), _rejected(404, "CachedContent not found"), _generated(stream)]
     )
 
-    assert await _complete(sync_mode, stream) == "ok"
-    await asyncio.sleep(0)
-    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
-    litellm.utils.executor.submit(lambda: None).result(timeout=5.0)
-
     recorder: Final = _CacheRecoveredErrorCallback()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
+    assert await _complete(sync_mode, stream) == "ok"
+    first_event: Final = await recorder.wait_for_event()
+    assert "recovered_provider_errors" not in first_event["standard_logging_object"]
+
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
         assert await _complete(sync_mode, stream) == "ok"
 
