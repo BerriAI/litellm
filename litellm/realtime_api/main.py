@@ -18,6 +18,7 @@ from litellm.constants import (
     REALTIME_CREDENTIAL_RESOLUTION_TIMEOUT_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+    ZOOM_AI_VOICE_AGENT_URL,
     request_timeout,
 )
 from litellm.exceptions import BadRequestError
@@ -88,6 +89,8 @@ from ..llms.vertex_ai.realtime.transformation import (
 )
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
+from ..llms.zoom_ai.realtime.byol import zoom_ai_voice_agent_llm
+from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
 from ..utils import client as wrapper_client
 
 if TYPE_CHECKING:
@@ -1213,6 +1216,21 @@ async def _arealtime(
             query_params=query_params,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
+        )
+    elif _custom_llm_provider == "zoom_ai":
+        # The Voice Agent's websocket URL doesn't derive from ZOOM_AI_API_BASE, the HTTP base Scribe uses
+        await ZoomAIRealtime(voice_agent_llm=zoom_ai_voice_agent_llm(deployment_params)).async_realtime(
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            api_base=api_base or ZOOM_AI_VOICE_AGENT_URL,
+            api_key=dynamic_api_key or get_secret_str("ZOOM_AI_API_KEY"),
+            client=None,
+            timeout=timeout,
+            query_params=query_params,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),
+            litellm_metadata=session_litellm_metadata,
+            drop_params=drop_params,
         )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = _vertex_credentials_of(

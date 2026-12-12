@@ -6,8 +6,8 @@ This requires websockets, and is currently only supported on LiteLLM Proxy.
 
 import asyncio
 import ssl
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal, cast
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import TypeAdapter
 
@@ -25,6 +25,7 @@ from ....litellm_core_utils.realtime_streaming import (
     RealtimeUsageMeter,
     client_sent_openai_beta_realtime_header,
 )
+from ....llms.base_llm.realtime.transformation import RealtimeBackend
 from ....llms.custom_httpx.http_handler import get_shared_realtime_ssl_context
 from ..common_utils import is_openai_backed_api_base
 from ..openai import OpenAIChatCompletion
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from fastapi import WebSocket
     from openai.types.realtime import RealtimeError
     from websockets.asyncio.client import ClientConnection
+    from websockets.typing import Subprotocol
 
 _SERVER_EVENT_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _CREDENTIALS_ACCEPTED_FOR_A_NON_REALTIME_MODEL: Final = "invalid_model"
@@ -186,6 +188,14 @@ class OpenAIRealtime(OpenAIChatCompletion):
         """Return a per-session usage meter, or None when billing needs no metering."""
         return None
 
+    def _get_subprotocols(self) -> "Sequence[Subprotocol] | None":
+        """Websocket subprotocols to offer the provider, or None to offer none."""
+        return None
+
+    def _wrap_backend(self, backend: "ClientConnection", model: str) -> "RealtimeBackend | ClientConnection":
+        """Return the provider connection RealTimeStreaming should use, so a provider can adapt its events."""
+        return backend
+
     async def async_realtime(
         self,
         model: str,
@@ -203,7 +213,6 @@ class OpenAIRealtime(OpenAIChatCompletion):
         **kwargs: object,
     ):
         import websockets
-        from websockets.asyncio.client import ClientConnection
 
         if api_base is None:
             api_base = self._get_default_api_base()
@@ -245,10 +254,11 @@ class OpenAIRealtime(OpenAIChatCompletion):
                 additional_headers=headers,
                 max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
                 ssl=ssl_config,
+                subprotocols=self._get_subprotocols(),
             ) as backend_ws:
                 realtime_streaming: Final = RealTimeStreaming(
                     websocket,
-                    cast(ClientConnection, backend_ws),
+                    self._wrap_backend(backend_ws, model),
                     logging_obj,
                     model=model,
                     user_api_key_dict=user_api_key_dict,

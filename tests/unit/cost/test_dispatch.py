@@ -13262,6 +13262,38 @@ def test_xai_realtime_bills_text_messages(_xai_voice_test_model: None) -> None:
     assert cost == pytest.approx(30 * 0.0013333333333333333 + 0.004)
 
 
+def test_zoom_ai_voice_agent_bills_session_minutes_only(_local_model_cost_map: None) -> None:
+    start_time: Final = datetime.datetime(2025, 1, 1)
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results(
+            {"type": "session.created", "session": {"model": "voice-agent"}},
+            {"type": "conversation.item.input_audio_transcription.completed", "transcript": "Hi"},
+            {"type": "response.done", "response": {"usage": {"input_tokens": 49, "output_tokens": 8}}},
+        ),
+        combined_usage_object=Usage(prompt_tokens=49, completion_tokens=8, total_tokens=57),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent",
+        litellm_logging_obj=_live_logging_object(start_time, start_time + datetime.timedelta(seconds=90)),
+    )
+
+    assert cost == pytest.approx(90 * 0.025 / 60)
+
+
+def test_zoom_ai_voice_agent_byol_bills_session_minutes_at_its_own_rate(_local_model_cost_map: None) -> None:
+    start_time: Final = datetime.datetime(2025, 1, 1)
+
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=_live_session_results({"type": "session.created", "session": {"model": "voice-agent-byol"}}),
+        combined_usage_object=Usage(),
+        custom_llm_provider="zoom_ai",
+        litellm_model_name="voice-agent-byol",
+        litellm_logging_obj=_live_logging_object(start_time, start_time + datetime.timedelta(seconds=90)),
+    )
+
+    assert cost == pytest.approx(90 * 0.018 / 60)
+
+
 def test_xai_realtime_missing_rates_bills_nothing(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(
         litellm.model_cost,
