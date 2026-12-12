@@ -86,6 +86,7 @@ def _parse_path_segments(path: str) -> list[str]:
 
     Handles:
     - Dot notation: "a.b.c" → ["a", "b", "c"]
+    - Escaped dots in keys: "a\\.b.c" → ["a.b", "c"]
     - Array wildcards: "a[*].b" → ["a", "[*]", "b"]
     - Array indices: "a[0].b" → ["a", "[0]", "b"]
 
@@ -101,10 +102,8 @@ def _parse_path_segments(path: str) -> list[str]:
     """
     import re
 
-    # Match field names OR bracket expressions
-    # Pattern: field_name (anything except . or [) | [anything_in_brackets except [ or ]]
-    pattern: Final = r"[^\.\[]+|\[[^\]\[]*\]"
-    segments: Final = re.findall(pattern, path)
+    pattern: Final = r"(?:\\.|[^\.\[\\]|\\$)+|\[[^\]\[]*\]"
+    segments: Final = [segment.replace("\\.", ".") for segment in re.findall(pattern, path)]
     return segments
 
 
