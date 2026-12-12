@@ -22,10 +22,12 @@ class _ChaosSink:
         self.status_code = 200
         self.gate = threading.Event()
         self.gate.set()
+        self.entered = threading.Event()
         self.delivered_ids: list[str] = []  # mutable-ok: chaos sink capture
         self.failed_attempts = 0
 
     def handle(self, request: Request) -> Reply:
+        self.entered.set()
         self.gate.wait(timeout=15)
         with self._lock:
             code = self.status_code
@@ -191,20 +193,25 @@ def test_chaos_sink_outage_slow_sink_and_worker_kill_preserve_serving_and_spend_
                     lambda found: found == outage_ids,
                     seconds=40,
                 )
+                eventually(lambda: sink_state.failed_attempts, lambda count: count > 0, seconds=15)
 
                 sink_state.status_code = 200
                 sink_state.gate.clear()
+                sink_state.entered.clear()
                 slow_work: Final = tuple(
                     (endpoints[i % len(endpoints)], f"slow-{i}-{uuid.uuid4().hex}") for i in range(6)
                 )
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    futures = [
-                        pool.submit(_send_endpoint, base_url, key, anthropic_model, openai_model, kind, marker)
-                        for kind, marker in slow_work
-                    ]
+                try:
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        futures: Final = [
+                            pool.submit(_send_endpoint, base_url, key, anthropic_model, openai_model, kind, marker)
+                            for kind, marker in slow_work
+                        ]
+                        slow_results: Final = [fut.result(timeout=30) for fut in futures]
+                    assert all(status == 200 and rid is not None for status, rid in slow_results), slow_results
+                    eventually(sink_state.entered.is_set, bool, seconds=15)
+                finally:
                     sink_state.gate.set()
-                    slow_results = [fut.result(timeout=30) for fut in futures]
-                assert all(status == 200 and rid is not None for status, rid in slow_results), slow_results
                 slow_ids: Final = frozenset(rid for _, rid in slow_results if rid is not None)
                 eventually(
                     lambda: sink_state.counts_by_id(),

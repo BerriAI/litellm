@@ -43,8 +43,8 @@ _SCHEMA: Final = {
 class _LockedDict(dict[str, object]):
     """JSON-serializable dict subclass carrying an uncopyable threading.Lock."""
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+    def __init__(self, initial: Mapping[str, object]) -> None:
+        super().__init__(initial)
         self._lock = threading.Lock()
 
 

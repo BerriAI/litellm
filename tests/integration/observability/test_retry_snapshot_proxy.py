@@ -13,6 +13,7 @@ import httpx
 import openai
 import pytest
 import yaml
+from anthropic.types import MessageParam
 from integration._support.client import Gateway, eventually
 from integration._support.process import OwnedProxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -125,7 +126,7 @@ def _openai_responses_sse_reply(response_id: str, text: str) -> Reply:
     return Reply(content_type="text/event-stream", chunks=chunks)
 
 
-def _thinking_messages(marker: str) -> list[dict[str, object]]:
+def _thinking_messages(marker: str) -> list[MessageParam]:
     return [
         {"role": "user", "content": f"probe {marker}"},
         {
@@ -144,6 +145,7 @@ class _SinkControl:
         self._lock = threading.Lock()
         self.status_code = 200
         self.events_by_id: dict[str, list[dict[str, object]]] = {}  # mutable-ok: sink accumulator
+        self.error_ids_by_status: dict[int, set[str]] = {}  # mutable-ok: sink error accumulator
 
     def set_status(self, code: int) -> None:
         with self._lock:
@@ -160,12 +162,19 @@ class _SinkControl:
         with self._lock:
             for item in items:
                 if isinstance(item, dict) and isinstance(item.get("id"), str):
-                    self.events_by_id.setdefault(item["id"], []).append(item)
+                    if code >= 400:
+                        self.error_ids_by_status.setdefault(code, set()).add(item["id"])
+                    else:
+                        self.events_by_id.setdefault(item["id"], []).append(item)
         return Reply(status=code, body=b'{"ok":true}' if code < 400 else b'{"error":"sink_rejected"}')
 
     def events_for(self, response_id: str) -> list[dict[str, object]]:
         with self._lock:
             return list(self.events_by_id.get(response_id, []))
+
+    def error_ids_for(self, status_code: int) -> set[str]:
+        with self._lock:
+            return set(self.error_ids_by_status.get(status_code, set()))
 
 
 class _UpstreamTracker:
@@ -180,8 +189,8 @@ class _UpstreamTracker:
         target: Final = request.target
 
         if target.endswith("/v1/messages") or target.endswith("/messages"):
-            messages = body.get("messages", [])
-            raw_text = json.dumps(messages)
+            messages: Final = body.get("messages", [])
+            raw_text: Final = json.dumps(messages)
             if "trigger-non-recoverable-400" in raw_text:
                 return Reply(
                     status=400,
@@ -397,7 +406,7 @@ def test_proxy_messages_anthropic_sdk_sync_non_stream_and_stream_retry(retry_pro
     msg: Final = client.messages.create(
         model=retry_proxy_rig.anthropic_model,
         max_tokens=128,
-        messages=_thinking_messages(marker_sync),  # type: ignore[arg-type]
+        messages=_thinking_messages(marker_sync),
     )
     assert msg.id.startswith("msg_")
     assert len(retry_proxy_rig.upstream_tracker.requests_containing(marker_sync)) == 2
@@ -408,7 +417,7 @@ def test_proxy_messages_anthropic_sdk_sync_non_stream_and_stream_retry(retry_pro
     with client.messages.stream(
         model=retry_proxy_rig.anthropic_model,
         max_tokens=128,
-        messages=_thinking_messages(marker_stream),  # type: ignore[arg-type]
+        messages=_thinking_messages(marker_stream),
     ) as stream:
         final_message: Final = stream.get_final_message()
     assert final_message.id.startswith("msg_")
@@ -429,7 +438,7 @@ async def test_proxy_messages_anthropic_sdk_async_non_stream_and_stream_retry(re
     msg: Final = await client.messages.create(
         model=retry_proxy_rig.anthropic_model,
         max_tokens=128,
-        messages=_thinking_messages(marker_async),  # type: ignore[arg-type]
+        messages=_thinking_messages(marker_async),
     )
     assert msg.id.startswith("msg_")
     assert len(retry_proxy_rig.upstream_tracker.requests_containing(marker_async)) == 2
@@ -439,7 +448,7 @@ async def test_proxy_messages_anthropic_sdk_async_non_stream_and_stream_retry(re
     async with client.messages.stream(
         model=retry_proxy_rig.anthropic_model,
         max_tokens=128,
-        messages=_thinking_messages(marker_stream),  # type: ignore[arg-type]
+        messages=_thinking_messages(marker_stream),
     ) as stream:
         final_message: Final = await stream.get_final_message()
     assert final_message.id.startswith("msg_")
@@ -596,6 +605,11 @@ def test_proxy_sink_403_and_404_do_not_break_retry_or_spend_logging(retry_proxy_
             response_id = response.json()["id"]
             assert len(retry_proxy_rig.upstream_tracker.requests_containing(marker)) == 2
             _wait_spend_row(retry_proxy_rig, response_id)
+            eventually(
+                lambda code=sink_status: retry_proxy_rig.sink_control.error_ids_for(code),
+                lambda ids, rid=response_id: rid in ids,
+                seconds=15,
+            )
     finally:
         retry_proxy_rig.sink_control.set_status(200)
 
