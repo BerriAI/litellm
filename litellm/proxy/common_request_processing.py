@@ -2447,7 +2447,7 @@ async def open_sse_before_first_byte(
         # written early and this is byte-identical to not being wrapped at all.
         return produce_task.result()
 
-    async def keepalive_then_relay() -> AsyncGenerator[bytes, None]:
+    async def keepalive_then_relay() -> AsyncGenerator[str | bytes, None]:
         try:
             while not produce_task.done():
                 yield SSE_COMMENT_PING_BYTES
@@ -2489,10 +2489,22 @@ async def open_sse_before_first_byte(
     verbose_proxy_logger.info(
         "no upstream response after %ss, opening the SSE response early and sending keepalives", interval
     )
-    return StreamingResponse(
-        keepalive_then_relay(),
+    # Prime the relay so closing it during http.response.start runs its producer cleanup.
+    relay: Final = keepalive_then_relay()
+    first_ping: Final = await anext(relay)
+
+    async def body() -> AsyncGenerator[str | bytes, None]:
+        async with contextlib.aclosing(relay):
+            if not produce_task.done():
+                yield first_ping
+            async for chunk in relay:
+                yield chunk
+
+    return _UpstreamClosingStreamingResponse(
+        body(),
         media_type=media_type,
         headers=_TTFT_KEEPALIVE_HEADERS,
+        upstream_generator=relay,
     )
 
 
