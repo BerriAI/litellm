@@ -2,6 +2,8 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
     AmbiguousProfile,
@@ -45,6 +47,30 @@ def test_grants_preserve_server_specific_profile_spelling_and_explicit_default()
 
 def test_parsing_preserves_the_named_grant_before_catalog_resolution() -> None:
     assert parse_grants({"tickets": "bUiLd"}) == {"tickets": "bUiLd"}
+
+
+@given(
+    requested=st.dictionaries(
+        st.sampled_from(("tickets", "wiki", "docs")),
+        st.sampled_from(("reader", "ReAdEr", "READER", "Default", "DEFAULT")),
+        min_size=1,
+    )
+)
+def test_canonical_grants_are_idempotent_and_require_every_server_in_reach(requested: dict[str, str]) -> None:
+    names: Final = {"tickets": "Reader", "wiki": "READER", "docs": "reader"}
+    catalog: Final = {
+        server: [StaticAuthProfile.model_validate({"id": name, "auth_type": "basic"})] for server, name in names.items()
+    }
+    expected: Final = {
+        server: "default" if profile in {"Default", "DEFAULT"} else names[server]
+        for server, profile in requested.items()
+    }
+    assert canonicalize_grants(requested, catalog, reachable=requested.keys()) == expected
+    assert canonicalize_grants(expected, catalog, reachable=requested.keys()) == expected
+    for missing in requested:
+        assert canonicalize_grants(requested, catalog, reachable=requested.keys() - {missing}) == UnreachableServer(
+            missing
+        )
 
 
 def test_one_unknown_profile_refuses_the_entire_grant_edit() -> None:

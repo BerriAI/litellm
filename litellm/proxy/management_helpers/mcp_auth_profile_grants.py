@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
@@ -77,6 +77,10 @@ def _canonical_profile(
             return AmbiguousProfile(server_id, profile_id)
 
 
+def first_unreachable(servers: Iterable[str], reachable: Set[str]) -> UnreachableServer | None:
+    return next((UnreachableServer(server) for server in servers if server not in reachable), None)
+
+
 def canonicalize_grants(
     requested: Mapping[str, str],
     profiles_by_server: Mapping[str, Sequence[MCPAuthProfile]],
@@ -85,9 +89,8 @@ def canonicalize_grants(
 ) -> Mapping[str, str] | GrantError:
     if len(requested) > _MAX_GRANTS:
         return TooManyGrants(len(requested))
-    for server in requested:
-        if server not in reachable:
-            return UnreachableServer(server)
+    if (unreachable := first_unreachable(requested, reachable)) is not None:
+        return unreachable
     resolved: Final = {
         server: _canonical_profile(server, profile_id, profiles_by_server.get(server))
         for server, profile_id in requested.items()
