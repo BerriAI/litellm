@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import Explore from "./explore/page";
+import Manage from "./manage/page";
 import Artifacts from "./page";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 
@@ -111,6 +112,13 @@ describe("Artifacts page", () => {
     userSearchRefusal = null;
     sharingTurnedOff = false;
     vi.stubGlobal("fetch", vi.fn(respond));
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
   });
 
   it("lists artifacts as links to the viewer page, with model-written titles as text and never as markup", async () => {
@@ -125,7 +133,7 @@ describe("Artifacts page", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
-  it("shows the owner's email in the table and delete confirmation, falling back to user ID when no email is set", async () => {
+  it("shows the owner's email on the card and delete confirmation, falling back to user ID when no email is set", async () => {
     const user = userEvent.setup();
     renderPage();
 
@@ -152,11 +160,10 @@ describe("Artifacts page", () => {
 
   it("finds a title on an unloaded page without requiring Load more", async () => {
     pagedListing = true;
-    const user = userEvent.setup();
     renderPage();
     await screen.findByRole("link", { name: "Roadmap" });
 
-    await user.type(screen.getByPlaceholderText("Search titles…"), "OLDER");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "OLDER" } });
 
     expect(await screen.findByRole("link", { name: "Older plan" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Roadmap" })).not.toBeInTheDocument();
@@ -291,15 +298,37 @@ describe("Artifacts page", () => {
   it("lists only personal shares when Shared with me is selected", async () => {
     const user = userEvent.setup();
     renderPage();
-    await screen.findByRole("table");
-    await user.click(screen.getByRole("button", { name: "Shared with me" }));
+    await screen.findByRole("link", { name: "Roadmap" });
+    await user.click(screen.getByRole("tab", { name: "Shared with me" }));
     await waitFor(() => expect(requests("GET").at(-1)?.path).toBe("/artifact/list?scope=shared"));
-    expect(screen.getByRole("link", { name: "Explore" })).toHaveAttribute("href", "/ui/artifacts/explore");
-    expect(screen.queryByRole("link", { name: "Manage all artifacts" })).not.toBeInTheDocument();
+    const explore = screen.getByRole("link", { name: "Explore Open gallery" });
+    expect(explore).toHaveAccessibleDescription("Browse artifacts shared across your gateway.");
+    expect(explore).toHaveAttribute("href", "/ui/artifacts/explore");
+    await user.click(screen.getByRole("button", { name: "Library options" }));
+    expect(await screen.findByRole("menuitem", { name: "Refresh" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Manage all artifacts" })).not.toBeInTheDocument();
   });
 
-  it("reuses the downloaded preview when a card scrolls back into view", async () => {
-    const artifact = { ...SHARED, in_explore: true };
+  it("links admins from library options to the gateway-wide table", async () => {
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Admin" });
+    const user = userEvent.setup();
+    const page = renderPage();
+    await user.click(await screen.findByRole("button", { name: "Library options" }));
+    expect(await screen.findByRole("menuitem", { name: "Manage all artifacts" })).toHaveAttribute(
+      "href",
+      "/ui/artifacts/manage",
+    );
+
+    page.rerender(<Manage />);
+    expect(await screen.findByRole("table")).toBeInTheDocument();
+    await waitFor(() => expect(requests("GET").map((r) => r.path)).toContain("/artifact/list?scope=manage"));
+  });
+
+  it.each([
+    { Page: Artifacts, collection: "a private library", inExplore: false },
+    { Page: Explore, collection: "Explore", inExplore: true },
+  ])("shows and reuses a visible preview in $collection", async ({ Page, inExplore }) => {
+    const artifact = { ...SHARED, in_explore: inExplore };
     const download = vi.fn(() => json({ ...artifact, source: { format: "markdown", content: "Preview text" } }));
     vi.stubGlobal("fetch", (request: Request) =>
       new URL(request.url).pathname === "/artifact/art-2"
@@ -320,7 +349,7 @@ describe("Artifacts page", () => {
     const client = new QueryClient();
     const view = renderWithProviders(
       <QueryClientProvider client={client}>
-        <Explore />
+        <Page />
       </QueryClientProvider>,
     );
     try {
@@ -337,6 +366,35 @@ describe("Artifacts page", () => {
       client.clear();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("retries a failed card preview when the library is refreshed", async () => {
+    const user = userEvent.setup();
+    const artifact = { ...SHARED, in_explore: false };
+    let previewAvailable = false;
+    vi.stubGlobal("fetch", (request: Request) => {
+      if (new URL(request.url).pathname === "/artifact/list") return json({ artifacts: [artifact], has_more: false });
+      return previewAvailable
+        ? json({ ...artifact, source: { format: "markdown", content: "Recovered preview" } })
+        : json({ detail: "Preview unavailable" }, 503);
+    });
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(private notify: (entries: { isIntersecting: boolean }[]) => void) {}
+        observe() {
+          this.notify([{ isIntersecting: true }]);
+        }
+        disconnect() {}
+      },
+    );
+    renderPage();
+
+    await screen.findByText("Preview unavailable");
+    previewAvailable = true;
+    await user.click(screen.getByRole("button", { name: "Library options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Refresh" }));
+    expect(await screen.findByText("Recovered preview")).toBeInTheDocument();
   });
 
   it("loads the next page after the rows already shown", async () => {
