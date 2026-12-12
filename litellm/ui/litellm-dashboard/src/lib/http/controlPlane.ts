@@ -113,6 +113,9 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
       request<Schema["ManagedFleetModel"]>(`/fleet/models/${segment(id)}`, "PUT", data),
     adoptModel: (data: Schema["FleetModelAdoption"]) =>
       request<Schema["ManagedFleetModel"]>("/fleet/models/adopt", "POST", data),
+    deleteModel: (id: string) => request<Schema["FleetModelStatus"]>(`/fleet/models/${segment(id)}`, "DELETE"),
+    releaseModel: (id: string) =>
+      request<Schema["FleetReleased"]>(`/fleet/models/${segment(id)}/release`, "POST", { dataplanes: [] }),
     managedKeys: () => request<Schema["FleetKeySummary"][]>("/fleet/keys"),
     keyDesired: (id: string) => request<Schema["FleetKeyDetail"]>(`/fleet/keys/${segment(id)}/desired`),
     keyStatus: (id: string) => request<Schema["FleetKeyStatus"]>(`/fleet/keys/${segment(id)}/status`),
@@ -120,6 +123,9 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
       request<Schema["ManagedFleetKey"]>(`/fleet/keys/${segment(id)}`, "PUT", data),
     adoptKey: (data: Schema["FleetKeyAdoption"]) =>
       request<Schema["ManagedFleetKey"]>("/fleet/keys/adopt", "POST", data),
+    deleteKey: (id: string) => request<Schema["FleetKeyStatus"]>(`/fleet/keys/${segment(id)}`, "DELETE"),
+    releaseKey: (id: string) =>
+      request<Schema["FleetReleased"]>(`/fleet/keys/${segment(id)}/release`, "POST", { dataplanes: [] }),
     teams: () => request<Schema["FleetTeamsResponse"]>("/fleet/teams"),
     usageSummary: (query?: URLSearchParams) =>
       request<Schema["UsageSummaryResponse"]>("/usage/summary", "GET", undefined, query),

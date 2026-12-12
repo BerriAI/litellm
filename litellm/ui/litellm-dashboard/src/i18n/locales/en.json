@@ -240,6 +240,20 @@
       "appliedRevision": "Applied revision",
       "attemptedRevision": "Attempted revision",
       "lastError": "Last error",
+      "release": "Release",
+      "alreadyDeleted": "Already deleted. Release it to remove it from the fleet.",
+      "deleteTitle": "Delete {{name}}",
+      "releaseTitle": "Release {{name}}",
+      "deleteDescription": {
+        "model": "The control plane deletes this deployment on every target dataplane, and each target reports Deleted once it is gone.",
+        "key": "The control plane deletes this virtual key on every target dataplane, and each target reports Deleted once it is gone. Requests that use the key start failing."
+      },
+      "releaseDescription": {
+        "model": "The control plane stops managing this model. Deployments on the dataplanes stay as they are.",
+        "key": "The control plane stops managing this key. The key keeps working on each dataplane with its current limits."
+      },
+      "confirmDelete": "Delete everywhere",
+      "confirmRelease": "Release",
       "status": {
         "pending": "Pending",
         "unreachable": "Unreachable",
