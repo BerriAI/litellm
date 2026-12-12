@@ -48,7 +48,6 @@ from litellm.integrations.sqs import SQSLogger
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
-from litellm.llms.bedrock.chat.converse_handler import BedrockConverseLLM
 from litellm.llms.bedrock.embed.embedding import BedrockEmbedding
 from litellm.llms.bedrock.files.handler import BedrockFilesHandler
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
@@ -738,7 +737,7 @@ class TestEachCallerGetsItsOwnCeiling:
         other_services: Final = frozenset(
             _service(action) for action in every_route_action if _service(action) != "bedrock"
         )
-        (policy,) = _policies_sent_to_sts((BedrockConverseLLM(),), session_name="chat-reach")
+        (policy,) = _policies_sent_to_sts((BaseAWSLLM(),), session_name="chat-reach")
         reached: Final = sorted(action for action in _granted_actions(policy) if _service(action) in other_services)
         assert not reached, f"a Bedrock chat session can also call {reached}"
 
@@ -892,7 +891,7 @@ class TestOpenSearchSearchGetsItsOwnCeiling:
 
 class TestInvokeModelTransport:
     def test_chat_ceiling_grants_invoke_model_only_over_tls(self):
-        (policy,) = _policies_sent_to_sts((BedrockConverseLLM(),), session_name="chat-transport")
+        (policy,) = _policies_sent_to_sts((BaseAWSLLM(),), session_name="chat-transport")
         assert "bedrock:InvokeModel" in _granted_actions(policy)
         assert not _invoke_model_grants_over_any_transport(policy)
 
@@ -908,7 +907,7 @@ class TestInvokeModelTransport:
 
 _MODEL_INVOKING_CALLERS: Final[MappingProxyType[str, Callable[[], BaseAWSLLM]]] = MappingProxyType(
     {
-        "bedrock chat": BedrockConverseLLM,
+        "bedrock chat": BaseAWSLLM,
         **{
             route: make_caller
             for route, (make_caller, actions) in _CALLER_ROUTE_ACTIONS.items()

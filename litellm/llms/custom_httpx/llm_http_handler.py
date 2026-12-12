@@ -116,7 +116,7 @@ from litellm.litellm_core_utils.core_helpers import (
     str_param,
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
-from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
+from litellm.litellm_core_utils.get_litellm_params import with_aws_signing_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -930,18 +930,6 @@ def _mask_presigned_request_headers(transformed_request: bytes | str | dict) -> 
     }
 
 
-def _aws_signing_overrides(
-    optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
-) -> Mapping[str, object]:
-    return MappingProxyType(
-        {
-            key: litellm_params[key]
-            for key in (*AWS_CREDENTIAL_KWARGS_KEYS, "metadata", "litellm_metadata")
-            if optional_params.get(key) is None and litellm_params.get(key) is not None
-        }
-    )
-
-
 class _PreparedFileContentRequest(NamedTuple):
     url: str
     params: dict
@@ -1287,14 +1275,20 @@ class BaseLLMHTTPHandler:
         provider_config: BaseConfig | None = None,
         shared_session: Optional["ClientSession"] = None,
     ):
-        json_mode: Final[bool] = optional_params.pop("json_mode", False)
-        extra_body: Final[Mapping[str, object] | None] = optional_params.pop("extra_body", None)
-
         provider_config = provider_config or ProviderConfigManager.get_provider_chat_config(
             model=model, provider=litellm.LlmProviders(custom_llm_provider)
         )
         if provider_config is None:
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
+        read_by_transform: Final = provider_config.params_read_by_transform_request
+        json_mode: Final[bool] = (
+            optional_params.get("json_mode")
+            if "json_mode" in read_by_transform
+            else optional_params.pop("json_mode", False)
+        ) is True
+        extra_body: Final[Mapping[str, object] | None] = (
+            None if "extra_body" in read_by_transform else optional_params.pop("extra_body", None)
+        )
 
         fake_stream = (
             fake_stream
@@ -1342,10 +1336,7 @@ class BaseLLMHTTPHandler:
                 "tuple[dict[str, object], bytes | None]",
                 provider_config.sign_request(
                     headers=request_headers,
-                    optional_params={
-                        **optional_params,
-                        **_aws_signing_overrides(optional_params, litellm_params),
-                    },
+                    optional_params={**with_aws_signing_fallbacks(optional_params, litellm_params)},
                     request_data=data,
                     api_base=api_base,
                     api_key=api_key,

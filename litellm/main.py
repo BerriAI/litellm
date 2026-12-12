@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from litellm.router import Router
     from litellm.types.utils import TokenCountResponse
 
+from litellm.anthropic_beta_headers_manager import update_headers_with_filtered_beta
 from litellm.constants import (
     AZURE_OPENAI_AUDIO_PROVIDERS,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
@@ -322,7 +323,7 @@ from .llms.azure.completion.handler import AzureTextCompletion
 from .llms.azure_ai.anthropic.handler import AzureAnthropicChatCompletion
 from .llms.azure_ai.anthropic.transformation import azure_anthropic_messages_url
 from .llms.azure_ai.embed import AzureAIEmbedding
-from .llms.bedrock.chat import BedrockConverseLLM
+from .llms.bedrock.chat.converse_runtime import AmazonConverseRuntimeConfig
 from .llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from .llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import AmazonAnthropicClaudeConfig
 from .llms.bedrock.chat.native_output_fallback import NativeOutputAttemptResult, call_with_native_output_fallback
@@ -427,7 +428,6 @@ azure_audio_transcriptions: Final = AzureAudioTranscription()
 huggingface_embed: Final = HuggingFaceEmbedding()
 predibase_chat_completions: Final = PredibaseChatCompletion()
 codestral_text_completions: Final = CodestralTextCompletion()
-bedrock_converse_chat_completion: Final = BedrockConverseLLM()
 bedrock_embedding: Final = BedrockEmbedding()
 bedrock_image_generation = BedrockImageGeneration()
 bedrock_image_edit = BedrockImageEdit()
@@ -4945,10 +4945,8 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     api_base: Final = ctx.api_base
     api_key: Final = ctx.api_key
     client: Final = _dispatch_client_http(ctx)
-    custom_prompt_dict = ctx.custom_prompt_dict
     headers: Final = ctx.headers
     litellm_params: Final = ctx.litellm_params
-    logger_fn: Final = ctx.logger_fn
     logging: Final = ctx.logging
     messages: Final = ctx.messages
     model = ctx.model
@@ -4959,7 +4957,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
 
-    custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
     requested_drop_params: Final = _requested_additional_drop_params(ctx)
     additional_drop_params: Final = (
         _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(requested_drop_params)
@@ -5021,28 +5018,33 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     elif bedrock_route == "converse":
         model = without_bedrock_route_prefix(model)
         converse_model: Final = model
+        converse_headers: Final = update_headers_with_filtered_beta(
+            headers=dict(headers or {}), provider="bedrock_converse"
+        )
         extra_body_drops: Final = frozenset(additional_drop_params or ())
         converse_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
 
         def converse_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
-            return bedrock_converse_chat_completion.completion(
+            return base_llm_http_handler.completion(
                 model=converse_model,
+                stream=stream,
                 messages=messages,
-                custom_prompt_dict=custom_prompt_dict,
+                acompletion=acompletion,
+                api_base=api_base,
                 model_response=model_response,
                 optional_params=AmazonConverseConfig.without_extra_body_fields(
                     converse_params if fallback is None else fallback.optional_params, extra_body_drops
                 ),
                 litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
-                logger_fn=logger_fn,
-                encoding=_get_encoding(),
-                logging_obj=logging,
-                extra_headers=headers,  # Use merged headers instead of original extra_headers
+                shared_session=shared_session,
+                custom_llm_provider="bedrock",
                 timeout=_native_output_attempt_timeout(ctx, fallback),
-                acompletion=acompletion,
-                client=client,
-                api_base=api_base,
+                headers=dict(converse_headers),
+                encoding=_get_encoding(),
                 api_key=api_key,
+                logging_obj=logging,
+                client=client,
+                provider_config=AmazonConverseRuntimeConfig(),
             )
 
         converse_uses_native_output: Final = AmazonConverseConfig().uses_native_output(
