@@ -3474,3 +3474,50 @@ def test_text_completion_integer_logprobs_is_never_sent_to_databricks(
     monkeypatch.setattr(litellm, "drop_params", True)
     send(drop_params=False)
     assert ["logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False, False]
+
+
+def test_responses_api_keeps_rejecting_top_logprobs_the_chat_bridge_cannot_return(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://example.databricks.test/serving-endpoints/chat/completions").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-123",
+                "object": "chat.completion",
+                "created": 1677652288,
+                "model": "databricks-meta-llama-3-3-70b-instruct",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+        )
+    )
+
+    def send(drop_params: bool) -> None:
+        litellm.responses(
+            model="databricks/databricks-meta-llama-3-3-70b-instruct",
+            input="Say hi",
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="<DATABRICKS_API_KEY>",
+            num_retries=0,
+            top_logprobs=2,
+            drop_params=drop_params,
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="top_logprobs"):
+        send(drop_params=False)
+    assert upstream.call_count == 0
+
+    send(drop_params=True)
+    assert ["top_logprobs" in json.loads(call.request.read()) for call in upstream.calls] == [False]
+
+    litellm.completion(
+        model="databricks/databricks-meta-llama-3-3-70b-instruct",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_base="https://example.databricks.test/serving-endpoints",
+        api_key="<DATABRICKS_API_KEY>",
+        num_retries=0,
+        logprobs=True,
+        top_logprobs=2,
+    )
+    assert json.loads(upstream.calls[-1].request.read())["top_logprobs"] == 2
