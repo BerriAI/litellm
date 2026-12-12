@@ -121,6 +121,31 @@ describe("Artifacts page", () => {
     );
   });
 
+  it.each([
+    ["Admin", true, true],
+    ["Admin", false, false],
+    ["Admin", undefined, false],
+    ["Internal User", true, false],
+  ] as const)(
+    "shows storage setup for role %s and recommendation %s: %s",
+    async (userRole, recommendation, visible) => {
+      useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => json({ artifacts: [], has_more: false, recommend_object_storage: recommendation })),
+      );
+      renderPage();
+
+      await screen.findByText("No artifacts yet");
+      const link = screen.queryByRole("link", { name: "Set up S3 or Azure Blob Storage" });
+      if (visible) {
+        expect(link).toHaveAttribute("href", "https://docs.litellm.ai/docs/mcp_artifacts#storage");
+      } else {
+        expect(link).not.toBeInTheDocument();
+      }
+    },
+  );
+
   it("lists artifacts as links to the viewer page, with model-written titles as text and never as markup", async () => {
     renderPage();
 

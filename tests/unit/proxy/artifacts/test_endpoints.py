@@ -103,6 +103,31 @@ async def test_manage_requires_an_admin_and_private_artifacts_stay_out_of_the_ad
     assert ids("manage") == {private.artifact_id, public.artifact_id}
 
 
+@pytest.mark.parametrize(
+    ("caller", "storage_settings", "expected"),
+    [
+        ("root", {}, True),
+        ("owner", {}, False),
+        (
+            "root",
+            {"storage_backend": "s3", "s3_bucket_name": "example-artifacts", "s3_region_name": "us-east-1"},
+            False,
+        ),
+        ("root", {"storage_backend": "azure_storage"}, False),
+    ],
+)
+def test_empty_library_recommends_object_storage_only_to_postgres_gateway_admins(
+    gateway, monkeypatch, caller, storage_settings, expected
+):
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifacts_enabled": True, "artifact_settings": storage_settings}
+    )
+    gateway.sign_in(caller)
+    response = gateway.get("/artifact/list", params={"scope": "library"})
+    assert response.status_code == 200
+    assert response.json()["recommend_object_storage"] is expected
+
+
 @pytest.mark.asyncio
 async def test_the_list_holds_what_the_caller_can_open_and_says_which_sharing_the_gateway_allows(gateway):
     await _publish(gateway.prisma, title="private")

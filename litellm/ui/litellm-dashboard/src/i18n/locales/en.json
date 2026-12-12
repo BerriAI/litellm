@@ -2210,6 +2210,8 @@
       "manage": "Manage all artifacts",
       "options": "Library options",
       "exploreHint": "Browse artifacts shared across your gateway.",
+      "storageRecommendation": "This gateway stores artifact content in PostgreSQL. We recommend object storage.",
+      "storageSetup": "Set up S3 or Azure Blob Storage",
       "openGallery": "Open gallery",
       "allLibrary": "My library",
       "shared": "Shared with me",

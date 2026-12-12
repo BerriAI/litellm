@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
@@ -37,6 +38,7 @@ class ArtifactListResponse(BaseModel):
     next_offset: int | None = None
     allow_public_links: bool
     allow_sharing_with_everyone: bool
+    recommend_object_storage: bool = False
 
 
 def _enabled() -> "tuple[PrismaClient, ArtifactSettings]":
@@ -108,6 +110,7 @@ async def list_artifacts(
         next_offset=page.next_offset,
         allow_public_links=sharing.public_links,
         allow_sharing_with_everyone=sharing.everyone,
+        recommend_object_storage=viewer.is_admin and settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME,
     )
 
 
