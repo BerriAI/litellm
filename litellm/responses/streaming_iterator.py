@@ -642,8 +642,14 @@ class BaseResponsesAPIStreamingIterator:
             return logging_coroutine
         reported_usage: Final = _usage_as_model(response.usage) or self._filled_usage(response.usage)
         served_call_type: Final[object] = getattr(self.logging_obj, "call_type", None)
-        if served_call_type == CallTypes.aresponses.value and reported_usage is not None:
-            set_response_cost_in_hidden_params(response, reported_usage.cost)
+        reported_cost: Final = (
+            reported_usage.cost
+            if served_call_type == CallTypes.aresponses.value and reported_usage is not None
+            else None
+        )
+        if reported_cost is not None and not self._completed_response_cache_hit:
+            self._record_price_map_cost_breakdown(response)
+        set_response_cost_in_hidden_params(response, reported_cost)
         cost: Final = (
             0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
         )
@@ -653,6 +659,9 @@ class BaseResponsesAPIStreamingIterator:
             None if self._completed_response_cache_hit else self.logging_obj.cost_breakdown,
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
+
+    def _record_price_map_cost_breakdown(self, response: ResponsesAPIResponse) -> None:
+        _ = self.logging_obj.response_cost_calculator(result=response)
 
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
@@ -2009,8 +2018,8 @@ def _logging_copy(event: object) -> object:
     """Hand logging callbacks a copy, so their usage rewrite (Responses shape to chat shape) and message
     redaction never reach the event the caller and the MCP auto-execute loop are iterating. The round trip
     through ``model_dump`` sidesteps the deepcopy pickle errors of #17192. When a provider payload fails
-    validation, the nested response is rebuilt by value the same way the terminal response was, so its
-    output items are never shared with the caller's event."""
+    validation, the nested response keeps its typed fields and gets its own output items, so none is shared
+    with the caller's event."""
     if not isinstance(event, BaseModel):
         return event
     try:
@@ -2029,7 +2038,9 @@ def _detached_copy(event: BaseModel) -> BaseModel:
 
 
 def _response_by_value(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
-    return responses_api_response_keeping_valid_fields(response.model_dump(warnings=False))
+    output: Final[object] = getattr(response, "output", None)
+    copied_output: Final[object] = copy.deepcopy(output)
+    return response.model_copy(update={"output": copied_output} if isinstance(output, list) else {})
 
 
 def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:

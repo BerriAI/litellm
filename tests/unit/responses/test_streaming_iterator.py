@@ -28,7 +28,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, cost_headers
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses import streaming_iterator as streaming_module
 from litellm.responses.streaming_iterator import (
@@ -588,16 +588,11 @@ def _native_stream_ending_with_usage(
 
 
 async def _serve_behind_end_of_stream_guardrail(
-    usage: Mapping[str, object], rejection: HTTPException | None
+    usage: Mapping[str, object],
+    rejection: HTTPException | None,
+    served_logging_obj: LiteLLMLoggingObj | None = None,
 ) -> tuple[tuple[ResponsesAPIStreamingResponse, ...], Exception | None]:
-    logging_obj: Final = _real_logging_obj()
-    logging_obj.update_environment_variables(
-        model="gpt-4o-mini",
-        user="",
-        optional_params={},
-        litellm_params={"aresponses": True},
-        custom_llm_provider="openai",
-    )
+    logging_obj: Final = _responses_logging_obj() if served_logging_obj is None else served_logging_obj
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     user: Final = UserAPIKeyAuth(request_route="/v1/responses")
     data: Final = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
@@ -757,6 +752,24 @@ async def test_guardrail_rejected_native_stream_bills_the_reported_cost_its_succ
     assert isinstance(success_row, Mapping)
     assert success_row["response_cost"] == pytest.approx(0.12345)
     assert recorder.failures[0]["response_cost"] == pytest.approx(0.12345)
+
+
+@pytest.mark.asyncio
+async def test_guardrail_rejected_native_stream_reports_the_cost_breakdown_its_passed_stream_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _record_native_stream_spend(monkeypatch)
+    usage: Final = {"input_tokens": 12, "output_tokens": 6, "total_tokens": 18, "cost": 0.12345}
+    rejected_logging_obj: Final = _responses_logging_obj()
+    passed_logging_obj: Final = _responses_logging_obj()
+
+    rejected: Final = await _serve_behind_end_of_stream_guardrail(usage, _END_OF_STREAM_REJECTION, rejected_logging_obj)
+    passed: Final = await _serve_behind_end_of_stream_guardrail(usage, None, passed_logging_obj)
+
+    assert (rejected[1], passed[1]) == (_END_OF_STREAM_REJECTION, None)
+    rejected_headers: Final = cost_headers(None, rejected_logging_obj)
+    assert float(rejected_headers["x-litellm-response-cost-original"] or 0) > 0
+    assert rejected_headers == cost_headers(None, passed_logging_obj)
 
 
 @pytest.mark.asyncio
@@ -1743,6 +1756,45 @@ async def test_streaming_logging_copy_shares_no_output_item_with_the_caller_when
     logged[0].response.output[0].arguments = "rewritten by a callback"
 
     assert events[-1].response.output[0].arguments == arguments
+
+
+class _ResponseUsageRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.usages: tuple[object, ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.usages = (*self.usages, getattr(response_obj, "usage", None))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_reply_without_output_reaches_callbacks_with_chat_shaped_usage(monkeypatch):
+    recorder: Final = _ResponseUsageRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    reply_without_output: Final = {
+        "id": "resp_no_output",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "usage": {"input_tokens": 11, "output_tokens": 17, "total_tokens": 28},
+    }
+
+    _ = [
+        event
+        async for event in _make_iterator(
+            sse_events=[_sse_event({"type": "response.completed", "response": reply_without_output})],
+            logging_obj=_responses_logging_obj(),
+            config=OpenAIResponsesAPIConfig(),
+        )
+    ]
+    await _wait_until(lambda: len(recorder.usages) == 1)
+
+    usage: Final = recorder.usages[0]
+    assert isinstance(usage, Mapping)
+    assert (usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")) == (11, 17, 28)
 
 
 @pytest.mark.asyncio
