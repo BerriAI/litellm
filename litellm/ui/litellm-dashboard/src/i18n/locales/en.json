@@ -1985,6 +1985,7 @@
       "manage": "Manage all artifacts",
       "options": "Library options",
       "exploreHint": "Browse artifacts shared across your gateway.",
+      "openGallery": "Open gallery",
       "allLibrary": "My library",
       "shared": "Shared with me",
       "sharedDirect": "Shared with you",
