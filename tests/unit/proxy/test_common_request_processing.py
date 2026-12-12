@@ -19538,6 +19538,8 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
         ("/v1/vector_stores", "avector_store_create"),
         ("/v1/vector_stores/vs_1/search", "avector_store_search"),
         ("/v1/ocr", "aocr"),
+        ("/v1/videos", "avideo_generation"),
+        ("/v1/containers", "acreate_container"),
     ],
 )
 def test_a_request_rejected_before_setup_logs_the_route_call_type(
