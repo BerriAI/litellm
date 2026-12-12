@@ -26508,6 +26508,36 @@ class TestAutomaticKeyAliasGeneration:
         enforce_unique.assert_awaited_once_with(key_alias=alias, prisma_client=prisma_client)
 
     @pytest.mark.asyncio
+    async def test_team_owned_key_hash_is_stable_across_different_actors(self, monkeypatch):
+        import hashlib
+        import re
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        enforce_unique = AsyncMock()
+        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+
+        aliases = []
+        for actor_user_id in ("admin-one", "admin-two"):
+            alias = await key_module._prepare_key_alias_for_generation(
+                key_alias="minimax",
+                user_id=None,
+                team_id="team-shared",
+                actor_user_id=actor_user_id,
+                prisma_client=None,
+            )
+            assert alias is not None
+            aliases.append(alias)
+
+        expected_team_hash = hashlib.sha256(b"team-shared").hexdigest()[:8]
+        for alias in aliases:
+            assert re.fullmatch(rf"minimax-u{expected_team_hash}-[0-9a-f]{{6}}", alias)
+        assert aliases[0] != aliases[1]
+        assert enforce_unique.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_retries_when_generated_alias_collides(self, monkeypatch):
         from unittest.mock import AsyncMock
 

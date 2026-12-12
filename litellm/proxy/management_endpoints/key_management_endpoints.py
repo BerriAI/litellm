@@ -9579,7 +9579,7 @@ async def _prepare_key_alias_for_generation(
 
     # Prefer the key owner; fall back to the authenticated actor for keys
     # without an explicit owner. Avoid placing the raw user identifier in the alias.
-    owner_id = user_id or actor_user_id or team_id or "system"
+    owner_id = user_id or team_id or actor_user_id or "system"
     owner_hash = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()[:8]
 
     for _ in range(5):
