@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories.accounting_delivery_repository import DeliveryBacklog, DeliveryStorage
+from litellm.repositories.accounting_delivery_repository import BACKLOG_COUNT_CAP, DeliveryBacklog, DeliveryStorage
 
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
@@ -30,8 +30,16 @@ def _instruments() -> _Instruments | None:
     except ImportError:
         return None
     return _Instruments(
-        pending=Gauge("litellm_accounting_pending", "Pending SpendLogs deliveries", multiprocess_mode="livemax"),
-        parked=Gauge("litellm_accounting_parked", "Parked SpendLogs deliveries", multiprocess_mode="livemax"),
+        pending=Gauge(
+            "litellm_accounting_pending",
+            f"Pending SpendLogs deliveries, counted up to {BACKLOG_COUNT_CAP}",
+            multiprocess_mode="livemax",
+        ),
+        parked=Gauge(
+            "litellm_accounting_parked",
+            f"Parked SpendLogs deliveries, counted up to {BACKLOG_COUNT_CAP}",
+            multiprocess_mode="livemax",
+        ),
         oldest=Gauge(
             "litellm_accounting_oldest_pending_seconds",
             "Age of the oldest pending SpendLogs delivery",

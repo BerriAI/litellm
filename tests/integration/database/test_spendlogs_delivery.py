@@ -1265,7 +1265,9 @@ async def test_backlog_reads_only_unapplied_deliveries_however_many_receipts_are
         "WHERE request_id IN ('pending', 'parked')"
     )
     delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
-    explained = delivery_database.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_BACKLOG}").fetchone()
+    explained = delivery_database.execute(
+        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_BACKLOG.replace('$1', '100000').replace('$2', '10000')}"
+    ).fetchone()
     assert explained is not None
     plan = explained[0][0]["Plan"]
     table_pages = delivery_database.execute(
@@ -1276,6 +1278,53 @@ async def test_backlog_reads_only_unapplied_deliveries_however_many_receipts_are
 
     backlog = await AccountingDeliveryRepository(delivery_client).backlog()
     assert (backlog.pending_count, backlog.parked_count) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_backlog_reads_a_bounded_part_of_a_large_pending_backlog_and_caps_the_count(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    from litellm.repositories.accounting_delivery_repository import _BACKLOG
+
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch, next_attempt_at, created_at) '
+        "SELECT 'fresh-' || n, 'fresh-' || n, jsonb_build_object('payload', repeat(md5(n::text), 32)), false, moment, moment "
+        "FROM generate_series(1, 20000) AS n, "
+        "LATERAL (SELECT (NOW() AT TIME ZONE 'UTC') - make_interval(secs => 86400 - n) AS moment) AS created"
+    )
+    delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
+    explained = delivery_database.execute(
+        f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_BACKLOG.replace('$1', '100').replace('$2', '100')}"
+    ).fetchone()
+    assert explained is not None
+    plan = explained[0][0]["Plan"]
+    table_pages = delivery_database.execute(
+        "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
+    ).fetchone()
+    assert table_pages is not None and table_pages[0] > 1000
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
+
+    repository = AccountingDeliveryRepository(delivery_client)
+    capped = await repository.backlog(count_cap=100, backoff_sample=100)
+    assert capped.pending_count == 100
+    assert capped.oldest_pending_seconds == pytest.approx(86399, abs=60)
+    assert (await repository.backlog()).pending_count == 20000
+
+
+@pytest.mark.asyncio
+async def test_backlog_age_follows_an_old_delivery_waiting_in_backoff_behind_newer_due_ones(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch, attempts, next_attempt_at, created_at) '
+        "SELECT 'fresh-' || n, 'fresh-' || n, '{}'::jsonb, false, 0, (NOW() AT TIME ZONE 'UTC'), (NOW() AT TIME ZONE 'UTC') "
+        "FROM generate_series(1, 5) AS n "
+        "UNION ALL SELECT 'retried', 'retried', '{}'::jsonb, false, 3, "
+        "(NOW() AT TIME ZONE 'UTC') + INTERVAL '4 minutes', (NOW() AT TIME ZONE 'UTC') - INTERVAL '2 days'"
+    )
+    backlog = await AccountingDeliveryRepository(delivery_client).backlog(count_cap=3)
+    assert backlog.pending_count == 3
+    assert backlog.oldest_pending_seconds == pytest.approx(2 * 86400, abs=60)
 
 
 @pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)

@@ -131,12 +131,27 @@ SET attempts = attempts + 1, last_error = $2,
 FROM failed
 WHERE delivery.delivery_id = failed.delivery_id
 RETURNING delivery.delivery_id, delivery.attempts"""
-_BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending_count,
-    COUNT(*) FILTER (WHERE state = 'parked') AS parked_count,
-    COALESCE(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - MIN(created_at) FILTER (WHERE state = 'pending')), 0)
+BACKLOG_COUNT_CAP: Final = 100_000
+_BACKLOG_BACKOFF_SAMPLE: Final = 10_000
+_BACKLOG: Final = """SELECT due.pending_count, parked.parked_count,
+    COALESCE(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - LEAST(due.oldest, backing_off.oldest)), 0)
         AS oldest_pending_seconds
-FROM "LiteLLM_SpendLogDelivery"
-WHERE state IN ('pending', 'parked')"""
+FROM (
+    SELECT COUNT(*) AS pending_count, MIN(created_at) AS oldest
+    FROM (SELECT created_at FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending'
+        ORDER BY next_attempt_at LIMIT $1::integer) AS earliest
+) AS due,
+(
+    SELECT COUNT(*) AS parked_count
+    FROM (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE state = 'parked'
+        ORDER BY next_attempt_at LIMIT $1::integer) AS counted
+) AS parked,
+(
+    SELECT MIN(created_at) AS oldest
+    FROM (SELECT created_at FROM "LiteLLM_SpendLogDelivery"
+        WHERE state = 'pending' AND next_attempt_at > (NOW() AT TIME ZONE 'UTC')
+        ORDER BY next_attempt_at LIMIT $2::integer) AS waiting
+) AS backing_off"""
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
@@ -276,9 +291,11 @@ class AccountingDeliveryRepository:
         self._database = database
         self._clock = clock
 
-    async def backlog(self) -> DeliveryBacklog:
+    async def backlog(
+        self, *, count_cap: int = BACKLOG_COUNT_CAP, backoff_sample: int = _BACKLOG_BACKOFF_SAMPLE
+    ) -> DeliveryBacklog:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
-            return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
+            return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG, count_cap, backoff_sample))[0])
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=_TIMEOUT) as transaction:

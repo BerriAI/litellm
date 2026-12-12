@@ -18,6 +18,7 @@ from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
+    BACKLOG_COUNT_CAP,
     AccountingDeliveryRepository,
     DeliveryBatchResult,
     DeliveryProjection,
@@ -176,7 +177,7 @@ async def _report(
     if backlog.oldest_pending_seconds > 300 and writer.accounting_delay_alerts.due(interval):
         await _alert(
             proxy_logging_obj,
-            message=f"Accounting deliveries are delayed. Pending={backlog.pending_count}, oldest={backlog.oldest_pending_seconds:.0f}s.",
+            message=f"Accounting deliveries are delayed. Pending={'at least ' if backlog.pending_count >= BACKLOG_COUNT_CAP else ''}{backlog.pending_count}, oldest={backlog.oldest_pending_seconds:.0f}s.",
         )
 
 
