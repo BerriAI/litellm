@@ -3,14 +3,14 @@ import io
 import re
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import takewhile
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
-from pydantic import SecretStr
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 import litellm
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
@@ -26,7 +26,7 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     safe_skill_archive_entry,
     skill_archive_entries,
 )
-from litellm.types.proxy.skill_hub import SkillHostKind
+from litellm.types.proxy.skill_hub import SkillHostKind, SkillImportSource
 
 MAX_IMPORT_BYTES: Final = 10 * 1024 * 1024
 MAX_BROWSER_REF_SEGMENTS: Final = 8
@@ -278,6 +278,97 @@ def parse_skill_source(
     return sources if isinstance(sources, SkillImportError) else sources[0]
 
 
+_AGENT_SKILL_MAPPING: Final = TypeAdapter(Mapping[str, object])
+
+
+def read_import_source(manifest: Mapping[str, object]) -> SkillImportSource | None:
+    raw: Final = manifest.get("agent_skill")
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        agent_skill: Final = _AGENT_SKILL_MAPPING.validate_python(raw)
+    except ValidationError:
+        return None
+    stored: Final = agent_skill.get("import_source")
+    if isinstance(stored, Mapping):
+        try:
+            return SkillImportSource.model_validate(stored)
+        except ValidationError:
+            return None
+    origin: Final = agent_skill.get("origin")
+    if not isinstance(origin, str) or not origin:
+        return None
+    parsed: Final = parse_skill_source(origin, skill=None, ref="HEAD", path=None)
+    if isinstance(parsed, SkillImportError):
+        return None
+    declared_name: Final = agent_skill.get("name")
+    skill_name: Final = (
+        declared_name
+        if parsed.path is None and parsed.skill is None and isinstance(declared_name, str) and declared_name
+        else None
+    )
+    return SkillImportSource(url=origin, skill=skill_name)
+
+
+def canonical_import_source(source: GitHubSkillSource) -> SkillImportSource:
+    repo_path: Final = source.project_path or f"{source.owner}/{source.repository}"
+    canonical_host: Final[SkillHostKind | None] = None if source.host in ("github.com", "gitlab.com") else source.kind
+    return SkillImportSource(
+        url=f"https://{source.netloc}/{repo_path}",
+        ref=source.ref,
+        path=source.path,
+        skill=source.skill,
+        git_host=canonical_host,
+    )
+
+
+def resolve_refresh_sources(
+    stored: SkillImportSource,
+    ref_override: str | None = None,
+    git_host_override: SkillHostKind | None = None,
+) -> tuple[tuple[GitHubSkillSource, ...], SkillImportSource] | SkillImportError:
+    effective_git_host: Final = git_host_override if git_host_override is not None else stored.git_host
+    sources: Final = parse_skill_sources(
+        stored.url,
+        skill=stored.skill,
+        ref=stored.ref,
+        path=stored.path,
+        git_host=effective_git_host,
+    )
+    if isinstance(sources, SkillImportError):
+        return sources
+    updated_stored: Final = (
+        stored.model_copy(update={"git_host": effective_git_host}) if effective_git_host != stored.git_host else stored
+    )
+    if ref_override is None or (len(sources) == 1 and ref_override == sources[0].ref):
+        return sources, updated_stored
+    if not _valid_ref(ref_override):
+        return SkillImportError(400, "The git ref must be a branch, tag, or commit")
+    reparsed: Final = parse_skill_sources(
+        stored.url,
+        skill=stored.skill,
+        ref=ref_override,
+        path=stored.path,
+        git_host=effective_git_host,
+    )
+    if not isinstance(reparsed, SkillImportError):
+        return reparsed, updated_stored.model_copy(update={"ref": ref_override})
+    updated_sources: Final = tuple(replace(source, ref=ref_override) for source in sources)
+    return updated_sources, canonical_import_source(updated_sources[0])
+
+
+def resolve_refresh_source(
+    stored: SkillImportSource,
+    ref_override: str | None = None,
+    git_host_override: SkillHostKind | None = None,
+) -> tuple[GitHubSkillSource, SkillImportSource] | SkillImportError:
+    resolved: Final = resolve_refresh_sources(stored, ref_override, git_host_override)
+    if isinstance(resolved, SkillImportError):
+        return resolved
+    sources, updated_stored = resolved
+    return sources[0], updated_stored
+
+
 def _download_headers(token: str | None, *, gitlab: bool) -> Mapping[str, str]:
     accept: Final = "application/zip" if gitlab or token is None else "application/vnd.github+json"
     auth: Final[Mapping[str, str]] = (
@@ -439,11 +530,11 @@ async def fetch_skill_source(
     return result
 
 
-async def import_skill_archive(
+async def import_skill_archive_with_source(
     sources: tuple[GitHubSkillSource, ...],
     client: httpx.AsyncClient,
     access_token: SecretStr | str | None = None,
-) -> SkillArchive | SkillImportError:
+) -> tuple[SkillArchive, GitHubSkillSource] | SkillImportError:
     token: Final = normalize_access_token(access_token)
     if isinstance(token, SkillImportError):
         return token
@@ -463,10 +554,19 @@ async def import_skill_archive(
             continue
         archive = await asyncio.to_thread(select_imported_skill, content, source)
         if not isinstance(archive, SkillImportError):
-            return archive
+            return archive, source
         if archive_error is None:
             archive_error = archive
     return archive_error or first_error or SkillImportError(422, _DOWNLOAD_FAILED)
+
+
+async def import_skill_archive(
+    sources: tuple[GitHubSkillSource, ...],
+    client: httpx.AsyncClient,
+    access_token: SecretStr | str | None = None,
+) -> SkillArchive | SkillImportError:
+    result: Final = await import_skill_archive_with_source(sources, client, access_token)
+    return result if isinstance(result, SkillImportError) else result[0]
 
 
 def select_imported_skill(content: bytes, source: GitHubSkillSource) -> SkillArchive | SkillImportError:

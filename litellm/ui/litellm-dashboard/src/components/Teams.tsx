@@ -55,6 +55,8 @@ import BudgetDurationDropdown, {
 import { Organization, getDefaultTeamSettings, getGuardrailsList, getPoliciesList, teamDeleteCall } from "./networking";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import NumericalInput from "./shared/numerical_input";
+import { BudgetWindowEntry, BudgetWindowsEditor } from "./key_team_helpers/BudgetWindowsEditor";
+import { budgetLimitsCreate, hasIncompleteBudgetLimits } from "./key_team_helpers/budgetLimitsPayload";
 import { ModelMaxBudget, ModelMaxBudgetField } from "./key_team_helpers/ModelMaxBudgetEditor";
 import { modelMaxBudgetUpdate } from "./key_team_helpers/modelMaxBudgetPayload";
 import VectorStoreSelector from "./vector_store_management/VectorStoreSelector";
@@ -292,6 +294,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
   const [loggingSettings, setLoggingSettings] = useState<any[]>([]);
   const [lensPolicy, setLensPolicy] = useState<LensPolicy>(null);
   const [modelAliases, setModelAliases] = useState<{ [key: string]: string }>({});
+  const [budgetLimits, setBudgetLimits] = useState<BudgetWindowEntry[]>([]);
   const [modelMaxBudget, setModelMaxBudget] = useState<ModelMaxBudget>({});
   const [teamMemberModelMaxBudget, setTeamMemberModelMaxBudget] = useState<ModelMaxBudget>({});
   const [routerSettings, setRouterSettings] = useState<RouterSettingsAccordionValue | null>(null);
@@ -375,6 +378,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
     setLoggingSettings([]);
     setLensPolicy(null);
     setModelAliases({});
+    setBudgetLimits([]);
     setModelMaxBudget({});
     setTeamMemberModelMaxBudget({});
     setRouterSettings(null);
@@ -435,6 +439,10 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
   }, [accessToken, userID, userRole]);
 
   const handleCreate = async (formValues: Record<string, any>) => {
+    if (hasIncompleteBudgetLimits(budgetLimits)) {
+      toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+      return;
+    }
     try {
       if (accessToken != null) {
         let organizationId = formValues?.organization_id || currentOrg?.organization_id;
@@ -557,6 +565,11 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
         // Add model_aliases if any are defined
         if (Object.keys(modelAliases).length > 0) {
           formValues.model_aliases = modelAliases;
+        }
+
+        const validBudgetLimits = budgetLimitsCreate(budgetLimits);
+        if (validBudgetLimits !== undefined) {
+          formValues.budget_limits = validBudgetLimits;
         }
 
         if (Object.keys(modelMaxBudget).length > 0) {
@@ -867,6 +880,15 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                       />
                     )}
                   </FormField>
+                  <Field>
+                    <FieldLabel>
+                      {labelWithHint(
+                        t("keyDetail.keyEditView.fields.budgetWindows"),
+                        t("keyDetail.keyEditView.fields.budgetWindowsHint"),
+                      )}
+                    </FieldLabel>
+                    <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
+                  </Field>
                   <ModelMaxBudgetField
                     key={`model-max-budget-${routerSettingsKey}`}
                     premiumUser={premiumUser}
