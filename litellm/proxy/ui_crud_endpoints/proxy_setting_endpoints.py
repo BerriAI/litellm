@@ -888,6 +888,10 @@ async def delete_allowed_ip(
         "general_settings", _allowed_ip_removal(ip_address.ip)
     )
     proxy_config.settings.apply_db_row("general_settings", removal.row)
+    if removal.after:
+        general_settings["allowed_ips"] = list(removal.after)
+    elif "allowed_ips" in general_settings:
+        del general_settings["allowed_ips"]
     await invalidate_config_param("general_settings")
 
     asyncio.create_task(

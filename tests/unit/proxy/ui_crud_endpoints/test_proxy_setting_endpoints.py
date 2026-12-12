@@ -3280,11 +3280,16 @@ def test_delete_allowed_ip_writes_deleted_audit_log(monkeypatch):
             ["203.0.113.77", "192.0.2.5"],
         ),
         (["203.0.113.77"], ["203.0.113.77", "198.51.100.1"], "203.0.113.77", ["198.51.100.1"]),
+        (["203.0.113.77"], None, "203.0.113.77", None),
     ],
-    ids=["last-address", "one-of-two", "one-of-three", "address-added-on-another-worker"],
+    ids=["last-address", "one-of-two", "one-of-three", "address-added-on-another-worker", "address-never-saved"],
 )
 def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
-    known: list[str], stored: list[str], deleted: str, remaining: list[str] | None, monkeypatch: pytest.MonkeyPatch
+    known: list[str],
+    stored: list[str] | None,
+    deleted: str,
+    remaining: list[str] | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
@@ -3297,8 +3302,11 @@ def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
 
     store = SettingsStore("general_settings")
     store.load_yaml({"max_parallel_requests": 100})
-    store.apply_db_row("general_settings", {"allowed_ips": list(known), "proxy_batch_write_at": 30})
-    table = _StoredConfigRows({"general_settings": {"allowed_ips": list(stored), "proxy_batch_write_at": 30}})
+    stored_row = {"proxy_batch_write_at": 30, **({} if stored is None else {"allowed_ips": list(stored)})}
+    store.apply_db_row("general_settings", stored_row)
+    if known != stored:
+        store["allowed_ips"] = list(known)
+    table = _StoredConfigRows({"general_settings": dict(stored_row)})
 
     audit_create = AsyncMock()
     fake_prisma = MagicMock()
@@ -3340,7 +3348,7 @@ def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
         assert store.get("proxy_batch_write_at") == 30
 
         written = audit_create.await_args.kwargs["data"]
-        assert json.loads(written["before_value"]) == {"allowed_ips": stored}
+        assert json.loads(written["before_value"]) == {"allowed_ips": stored or []}
         assert json.loads(written["updated_values"]) == {"allowed_ips": remaining or []}
     finally:
         app.dependency_overrides.pop(user_api_key_auth, None)
