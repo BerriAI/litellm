@@ -26,6 +26,7 @@ import litellm.proxy.auth.user_api_key_auth
 import litellm.proxy.proxy_server
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.fips import enforce_fips_mode
+from litellm.rust_bridge import _native
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     _registered_pass_through_routes,
@@ -514,14 +515,20 @@ def fips_openssl(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("litellm.proxy.common_utils.encrypt_decrypt_utils._FIPS_PROPERTIES", None)
 
 
+def start_as_fips_build(monkeypatch: pytest.MonkeyPatch, fips_build: bool) -> None:
+    """Runs the startup fips_mode gate as a FIPS build when fips_build is true, and as a standard build otherwise."""
+    monkeypatch.setattr(_native, "fips_build", lambda: fips_build)
+    enforce_fips_mode()
+
+
 @pytest.fixture
 def fips_mode(fips_openssl: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
     with monkeypatch.context() as boot:
         boot.setenv("LITELLM_SALT_KEY", "sk-" + bytes(range(32)).hex())
-        enforce_fips_mode({"fips_mode": True})
+        start_as_fips_build(monkeypatch, True)
     yield
-    enforce_fips_mode({})
+    start_as_fips_build(monkeypatch, False)
 
 
 @pytest.fixture

@@ -29,7 +29,7 @@ use litellm_config::{
     db::{
         models::{DbCredential, DbModel, MissingCredential},
         settings::{Section, SettingsRows, UiSettings},
-        switches::{DbObject, FipsMode, store_model_in_db},
+        switches::{DbObject, store_model_in_db},
     },
 };
 use litellm_config_load::Document;
@@ -181,7 +181,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
         }
         return Ok(without_stored(file, on));
     };
-    let key = salt_key(&*environment, &file);
+    let key = salt_key(&*environment, &file, FIPS_BUILD);
     let switched_on = store_model_in_db(
         file.general_settings.store_model_in_db,
         &*environment,
@@ -508,37 +508,39 @@ async fn merged(
 /// start over each of these, so the gateway never falls back to another key.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unkeyed {
-    #[error("general_settings.fips_mode is not a boolean")]
-    FipsModeNotABoolean,
-    #[error("fips_mode is on and LITELLM_SALT_KEY is not set")]
+    #[error("this FIPS build needs LITELLM_SALT_KEY and it is not set")]
     NoSaltKeyInFipsMode,
     #[error("the salt key does not give a cipher key")]
     Key(#[from] KeyError),
 }
 
-/// The key the proxy decrypts stored values with, `None` when it decrypts nothing. With
-/// fips_mode on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
-/// `fips_mode_refusal` and `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key
-/// of `LITELLM_SALT_KEY`, else of the master key the proxy runs with, which is the file's
-/// `general_settings.master_key` with its `os.environ/` reference read, else
-/// `LITELLM_MASTER_KEY`.
-fn salt_key(environment: &dyn Lookup, file: &Config) -> Result<Option<AtRestKey>, Unkeyed> {
+/// Whether this build carries the AWS-LC FIPS module, as the FIPS image builds it. That build runs
+/// in fips_mode, as the proxy's does.
+const FIPS_BUILD: bool = cfg!(feature = "fips");
+
+/// The key the proxy decrypts stored values with, `None` when it decrypts nothing. In a FIPS
+/// build it is the KBKDF key of `LITELLM_SALT_KEY` alone, as `fips_mode_refusal` and
+/// `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key of `LITELLM_SALT_KEY`,
+/// else of the master key the proxy runs with, which is the file's `general_settings.master_key`
+/// with its `os.environ/` reference read, else `LITELLM_MASTER_KEY`.
+fn salt_key(
+    environment: &dyn Lookup,
+    file: &Config,
+    fips_build: bool,
+) -> Result<Option<AtRestKey>, Unkeyed> {
     let salt_key = environment.get(SALT_KEY).map(SecretValue::new);
-    match FipsMode::of(&file.general_settings, environment) {
-        FipsMode::NotABoolean => Err(Unkeyed::FipsModeNotABoolean),
-        FipsMode::On => {
-            let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
-            Ok(Some(AtRestKey::derive(
-                &salt_key,
-                KeyDerivation::FipsKbkdf,
-            )?))
-        }
-        FipsMode::Off => Ok(salt_key
-            .or_else(|| file.general_settings.master_key.clone())
-            .or_else(|| environment.get(MASTER_KEY).map(SecretValue::new))
-            .map(|salt_key| AtRestKey::derive(&salt_key, KeyDerivation::Sha256))
-            .transpose()?),
+    if fips_build {
+        let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
+        return Ok(Some(AtRestKey::derive(
+            &salt_key,
+            KeyDerivation::FipsKbkdf,
+        )?));
     }
+    Ok(salt_key
+        .or_else(|| file.general_settings.master_key.clone())
+        .or_else(|| environment.get(MASTER_KEY).map(SecretValue::new))
+        .map(|salt_key| AtRestKey::derive(&salt_key, KeyDerivation::Sha256))
+        .transpose()?)
 }
 
 /// `value` decrypted when it is a string that decrypts under `key`, and as stored otherwise.
@@ -662,6 +664,16 @@ mod tests {
 
     /// The config file `yaml` with `rows` layered in, with `variables` as the process environment.
     async fn layered_over(yaml: &str, rows: &Rows, variables: Variables) -> Loaded {
+        layered_over_in(FIPS_BUILD, yaml, rows, variables).await
+    }
+
+    /// `layered_over` in a FIPS build when `fips_build` is true, and in a standard build otherwise.
+    async fn layered_over_in(
+        fips_build: bool,
+        yaml: &str,
+        rows: &Rows,
+        variables: Variables,
+    ) -> Loaded {
         let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
         file.write_all(yaml.as_bytes()).unwrap();
         let document = Document::read(file.path()).unwrap();
@@ -670,7 +682,7 @@ mod tests {
             .resolve(secrets(variables)())
             .await
             .unwrap();
-        let key = salt_key(&environment(variables), &config);
+        let key = salt_key(&environment(variables), &config, fips_build);
         layered(
             document,
             config,
@@ -1030,45 +1042,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fips_mode_decrypts_a_value_written_in_fips_mode(
-        "true",
+    #[case::a_fips_build_decrypts_a_value_written_in_fips_mode(
+        true,
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
         StoredConfig::Loaded(StoredObjects::default()),
         Some("fips-key")
     )]
-    #[case::the_fips_mode_variable_decrypts_a_value_written_in_fips_mode(
-        "false",
-        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY), ("LITELLM_FIPS_MODE", "true")],
-        StoredConfig::Loaded(StoredObjects::default()),
-        Some("fips-key")
-    )]
-    #[case::fips_mode_without_a_salt_key_is_unread(
-        "true",
-        &[],
-        StoredConfig::Unread,
-        None
-    )]
-    #[case::fips_mode_with_a_short_salt_key_is_unread(
-        "true",
+    #[case::a_fips_build_without_a_salt_key_is_unread(true, &[], StoredConfig::Unread, None)]
+    #[case::a_fips_build_with_a_short_salt_key_is_unread(
+        true,
         &[("LITELLM_SALT_KEY", "short")],
         StoredConfig::Unread,
         None
     )]
-    #[case::fips_mode_that_is_not_a_boolean_is_unread(
-        "'yes'",
-        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
-        StoredConfig::Unread,
-        None
-    )]
-    #[case::fips_mode_off_keeps_the_value_it_cannot_decrypt(
-        "false",
+    #[case::a_standard_build_keeps_the_value_it_cannot_decrypt(
+        false,
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
         StoredConfig::Loaded(StoredObjects::default()),
         None
     )]
+    #[case::a_standard_build_ignores_a_fips_mode_setting_left_in_the_file(
+        false,
+        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY), ("LITELLM_FIPS_MODE", "true")],
+        StoredConfig::Loaded(StoredObjects::default()),
+        None
+    )]
     #[tokio::test]
-    async fn fips_mode_decrypts_with_the_kbkdf_key_of_the_salt_key_or_reads_nothing(
-        #[case] fips_mode: &str,
+    async fn a_fips_build_decrypts_with_the_kbkdf_key_of_the_salt_key_or_reads_nothing(
+        #[case] fips_build: bool,
         #[case] variables: Variables,
         #[case] stored: StoredConfig,
         #[case] decrypted: Option<&str>,
@@ -1078,9 +1079,9 @@ mod tests {
             models: Some(vec![model("stored", &params_with_api_key(&ciphertext))]),
             ..rows_with(None, true, true)
         };
-        let file = format!("{FILE}{ON}  master_key: {MASTER_KEY}\n  fips_mode: {fips_mode}\n");
+        let file = format!("{FILE}{ON}  master_key: {MASTER_KEY}\n  fips_mode: true\n");
 
-        let loaded = layered_over(&file, &rows, variables).await;
+        let loaded = layered_over_in(fips_build, &file, &rows, variables).await;
 
         let api_key = loaded
             .config
