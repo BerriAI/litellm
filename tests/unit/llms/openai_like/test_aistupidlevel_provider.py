@@ -184,14 +184,15 @@ async def test_aistupidlevel_missing_key_never_sends_openai_credentials(
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     with respx.mock(assert_all_called=False) as upstream:
         route: Final = upstream.post(f"{_BASE}/chat/completions").respond(200, json=_CHAT_COMPLETION)
-        with pytest.raises(litellm.AuthenticationError, match="AISTUPIDLEVEL_API_KEY"):
-            kwargs: Final = {
-                "model": "aistupidlevel/auto-coding",
-                "messages": [{"role": "user", "content": "Say hello"}],
-            }
-            if use_async:
+        kwargs: Final = {
+            "model": "aistupidlevel/auto-coding",
+            "messages": [{"role": "user", "content": "Say hello"}],
+        }
+        if use_async:
+            with pytest.raises(litellm.AuthenticationError, match="AISTUPIDLEVEL_API_KEY"):
                 await litellm.acompletion(**kwargs)
-            else:
+        else:
+            with pytest.raises(litellm.AuthenticationError, match="AISTUPIDLEVEL_API_KEY"):
                 litellm.completion(**kwargs)
 
     assert route.call_count == 0
