@@ -635,6 +635,7 @@ jobs:
               tests/unit/proxy/memory
               tests/unit/proxy/artifacts
               tests/unit/proxy/agent_endpoints
+              tests/unit/proxy/change_requests
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints
               tests/unit/proxy/batches_endpoints
