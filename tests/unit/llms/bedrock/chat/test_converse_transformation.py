@@ -10390,9 +10390,26 @@ def test_transform_request_without_tools_preserves_search_results_alongside_plai
     }
 
 
-def test_transform_request_without_tools_falls_back_to_text_when_search_results_empty():
+@pytest.mark.parametrize(
+    ("empty_search_results", "expected_text"),
+    [
+        ([], "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.]"),
+        (
+            [{"source": "https://www.xx.com/empty", "title": "Empty", "content": []}],
+            "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.https://www.xx.com/emptyEmpty]",
+        ),
+        (
+            [{"source": "https://www.xx.com/blank", "title": "Blank", "content": [{"text": ""}]}],
+            "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.https://www.xx.com/blankBlank]",
+        ),
+    ],
+)
+def test_transform_request_without_tools_falls_back_to_text_when_search_results_empty(
+    empty_search_results: list[dict[str, object]],
+    expected_text: str,
+):
     config = AmazonConverseConfig()
-    messages = _search_result_tool_history_messages(search_results=[])
+    messages = _search_result_tool_history_messages(search_results=empty_search_results)
 
     result = config._transform_request(
         model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -10405,9 +10422,7 @@ def test_transform_request_without_tools_falls_back_to_text_when_search_results_
     assert "toolConfig" not in result
     assert result["messages"][2] == {
         "role": "user",
-        "content": [
-            {"text": "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.]"}
-        ],
+        "content": [{"text": expected_text}],
     }
 
 

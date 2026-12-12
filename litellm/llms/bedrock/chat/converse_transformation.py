@@ -571,6 +571,58 @@ def _cache_mark_kept(block: Mapping[str, object], keeps_cache_marks: bool) -> Ma
     return {"cache_control": cache_control} if keeps_cache_marks and cache_control is not None else {}
 
 
+def _normalize_search_result_content(raw_content: object) -> object:
+    items: Final = as_object_list(raw_content)
+    if items is None:
+        return raw_content
+    return [
+        {"type": "text", **parsed}
+        if (parsed := as_str_mapping(block)) is not None and "text" in parsed and "type" not in parsed
+        else block
+        for block in items
+    ]
+
+
+def _has_search_result_text(raw_content: object) -> bool:
+    items: Final = as_object_list(raw_content)
+    if items is None:
+        return False
+    return any((parsed := as_str_mapping(block)) is not None and bool(parsed.get("text")) for block in items)
+
+
+def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object], ...]:
+    search_results: Final = as_object_list(message_field(message, "search_results"))
+    if search_results is None:
+        return ()
+    raw_parts: Final[tuple[Mapping[str, object], ...]] = tuple(
+        {
+            "type": "search_result",
+            **parsed,
+            **({"content": _normalize_search_result_content(parsed["content"])} if "content" in parsed else {}),
+        }
+        for result in search_results
+        if (parsed := as_str_mapping(result)) is not None and _has_search_result_text(parsed.get("content"))
+    )
+    cache_control: Final[object] = message_field(message, "cache_control")
+    if raw_parts and cache_control is not None and "cache_control" not in raw_parts[-1]:
+        last_with_cache: Final[Mapping[str, object]] = {**raw_parts[-1], "cache_control": cache_control}
+        return (*raw_parts[:-1], last_with_cache)
+    return raw_parts
+
+
+def _search_result_part_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+    title_part: Final = (str(part["title"]),) if part.get("title") else ()
+    blocks: Final = as_object_list(part.get("content")) or ()
+    content_parts: Final = tuple(
+        str(parsed["text"]) for block in blocks if (parsed := as_str_mapping(block)) is not None and parsed.get("text")
+    )
+    return (*title_part, *content_parts)
+
+
+def _search_result_guard_text(parts: Sequence[Mapping[str, object]]) -> str:
+    return "\n".join(chain.from_iterable(map(_search_result_part_texts, parts)))
+
+
 class AmazonConverseConfig(BaseConfig):
     """
     Reference - https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
@@ -718,49 +770,6 @@ class AmazonConverseConfig(BaseConfig):
         def _result_text(message: AllMessageValues) -> str:
             rendered = convert_content_list_to_str(message).strip()
             return rendered or "<non-text tool result omitted>"
-
-        def _normalize_search_result_content(raw_content: object) -> object:
-            items: Final = as_object_list(raw_content)
-            if items is None:
-                return raw_content
-            return [
-                {"type": "text", **parsed}
-                if (parsed := as_str_mapping(block)) is not None and "text" in parsed and "type" not in parsed
-                else block
-                for block in items
-            ]
-
-        def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object], ...]:
-            search_results: Final = as_object_list(message_field(message, "search_results"))
-            if search_results is None:
-                return ()
-            raw_parts: Final[tuple[Mapping[str, object], ...]] = tuple(
-                {
-                    "type": "search_result",
-                    **parsed,
-                    **({"content": _normalize_search_result_content(parsed["content"])} if "content" in parsed else {}),
-                }
-                for result in search_results
-                if (parsed := as_str_mapping(result)) is not None
-            )
-            cache_control: Final[object] = message_field(message, "cache_control")
-            if raw_parts and cache_control is not None and "cache_control" not in raw_parts[-1]:
-                last_with_cache: Final[Mapping[str, object]] = {**raw_parts[-1], "cache_control": cache_control}
-                return (*raw_parts[:-1], last_with_cache)
-            return raw_parts
-
-        def _search_result_part_texts(part: Mapping[str, object]) -> tuple[str, ...]:
-            title_part: Final = (str(part["title"]),) if part.get("title") else ()
-            blocks: Final = as_object_list(part.get("content")) or ()
-            content_parts: Final = tuple(
-                str(parsed["text"])
-                for block in blocks
-                if (parsed := as_str_mapping(block)) is not None and parsed.get("text")
-            )
-            return (*title_part, *content_parts)
-
-        def _search_result_guard_text(parts: Sequence[Mapping[str, object]]) -> str:
-            return "\n".join(chain.from_iterable(map(_search_result_part_texts, parts)))
 
         def _rewrite(message: AllMessageValues) -> AllMessageValues:
             role = message.get("role")
