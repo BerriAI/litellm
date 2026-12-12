@@ -307,15 +307,17 @@ def _requested_output_format(data: Mapping[str, JsonValue]) -> JsonValue:
 
 _COUNTED_LITELLM_PARAMS: Final = (
     "additional_drop_params",
+    "allowed_openai_params",
     "drop_params",
     "store",
     "extra_body",
+    "chat_template_kwargs",
+    "reasoning_effort",
     "previous_response_id",
     "conversation",
     "truncation",
     "instructions",
     "stop_sequences",
-    "reasoning_effort",
     "reasoning_summary",
     "reasoningSummary",
 )

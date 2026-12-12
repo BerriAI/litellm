@@ -54644,12 +54644,15 @@ export interface components {
         /** TokenCountRequest */
         TokenCountRequest: {
             additional_drop_params?: components["schemas"]["JsonValue"];
+            allowed_openai_params?: components["schemas"]["JsonValue"];
+            chat_template_kwargs?: components["schemas"]["JsonValue"];
             /** Contents */
             contents?: {
                 [key: string]: unknown;
             }[] | null;
             /** Drop Params */
             drop_params?: boolean | null;
+            extra_body?: components["schemas"]["JsonValue"];
             instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
@@ -54660,6 +54663,7 @@ export interface components {
             parallel_tool_calls?: components["schemas"]["JsonValue"];
             /** Prompt */
             prompt?: string | null;
+            reasoning?: components["schemas"]["JsonValue"];
             reasoning_effort?: components["schemas"]["JsonValue"];
             response_format?: components["schemas"]["JsonValue"];
             /** System */

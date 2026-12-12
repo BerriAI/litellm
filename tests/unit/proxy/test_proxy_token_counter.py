@@ -13,6 +13,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -73,6 +74,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.mistral.count_tokens import handler as mistral_count_tokens_http
+from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens import handler as openai_count_tokens_http
 from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import VertexAIPartnerModelsTokenCounter
 from litellm.proxy._types import LitellmUserRoles, ProxyException, TokenCountRequest, UserAPIKeyAuth
@@ -81,16 +83,22 @@ from litellm.proxy.anthropic_endpoints.endpoints import (
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.common_utils.token_count_settings import (
+    ALL_THINKING_SWITCHES,
+    DEFAULT_RESPONSES_THINKING_SWITCHES,
     ProviderCountFailure,
+    ThinkingFraming,
     TokenCountModel,
     TokenCountSettings,
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.common_utils.token_count_thinking import ChatCount, CountedDeployment
 from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request
 from litellm.proxy.proxy_server import (
+    _counter_with_sent_effort,
     _estimate_or_provider_error,
     _provider_token_count,
+    _thinks_when_counted,
     _try_provider_token_count,
     count_request_tokens,
     token_counter,
@@ -2238,6 +2246,26 @@ async def test_xai_deployment_counts_the_rendered_prompt_with_xai_plus_its_cost_
     assert response == {"input_tokens": 7 + REPLY_PRIMER_TOKENS + _cost_map_framing("xai/grok-4.7"), "litellm_count_source": "provider"}
     assert json.loads(route.calls.last.request.content) == {"text": "Human: hi<|separator|>\n\n", "model": "grok-4.7"}
     assert route.calls.last.request.headers["Authorization"] == "Bearer xai-deployment-key"
+
+
+@pytest.mark.parametrize(("thinks_by_default", "framing"), [(True, 30), (False, 10)], ids=["thinking", "not_thinking"])
+@pytest.mark.asyncio
+async def test_an_xai_count_adds_the_framing_for_the_thinking_state_the_request_leaves_the_host_in(
+    monkeypatch: pytest.MonkeyPatch, thinks_by_default: bool, framing: int
+) -> None:
+    deployment: Final = {
+        "model_name": "grok",
+        "litellm_params": {"model": "xai/grok-4.7", "api_key": "k"},
+        "model_info": {
+            "token_count_non_thinking_framing": 10,
+            "token_count_thinking_framing": 30,
+            "token_count_thinking_on_by_default": thinks_by_default,
+        },
+    }
+
+    response, _ = await _count_with_xai_mocked(monkeypatch, deployment, token_ids=7)
+
+    assert response == {"input_tokens": 7 + REPLY_PRIMER_TOKENS + framing, "litellm_count_source": "provider"}
 
 
 @pytest.mark.parametrize(
@@ -4473,6 +4501,8 @@ _DEPLOYMENT_TOOLS: Final = (
 _WEATHER_SYSTEM: Final = "You are a helpful assistant that answers weather questions briefly."
 _AZURE_GROK_4_1: Final = "azure_ai/grok-4-1-fast-reasoning"
 _FIREWORKS_DEEPSEEK_V4_1: Final = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"
+_BASETEN_DEEPSEEK_V4_1: Final = "baseten/deepseek-ai/DeepSeek-V4.1-Flash"
+_TOGETHER_DEEPSEEK_V4_1: Final = "together_ai/deepseek-ai/DeepSeek-V4.1-Flash"
 _XAI_GROK_4_3: Final = "xai/grok-4.3"
 _AZURE_GROK_4_1_NON_REASONING: Final = "azure_ai/grok-4-1-fast-non-reasoning"
 _AZURE_GROK_4_3: Final = "azure_ai/grok-4.3"
@@ -4518,7 +4548,8 @@ def checked_in_cost_map() -> None:
 # xAI grok-4.3 on 2026-10-29, usage.prompt_tokens that POST /v1/chat/completions billed through DeepSeek's API on
 # 2026-10-30, and usage.input_tokens that POST /v1/messages billed through xAI grok-4.3-latest, Kyma grok-4.3, Azure AI
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
-# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21
+# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, and usage.prompt_tokens that
+# POST /v1/chat/completions billed through Baseten and Together for each DeepSeek-V4.1-Flash name on 2026-12-04
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4534,6 +4565,21 @@ def checked_in_cost_map() -> None:
         (_FIREWORKS_DEEPSEEK_V4_1, None, _THREE_TOOLS, 430),
         (_FIREWORKS_DEEPSEEK_V4_1, None, (_FILL_FORM,), 550),
         (_FIREWORKS_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
+        (_BASETEN_DEEPSEEK_V4_1, None, (), 38),
+        (_BASETEN_DEEPSEEK_V4_1, None, (_GET_WEATHER,), 305),
+        (_BASETEN_DEEPSEEK_V4_1, None, _THREE_TOOLS, 431),
+        (_BASETEN_DEEPSEEK_V4_1, None, (_FILL_FORM,), 551),
+        (_BASETEN_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 317),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast", None, (_GET_WEATHER,), 305),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (), 37),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (_GET_WEATHER,), 304),
+        (_TOGETHER_DEEPSEEK_V4_1, None, _THREE_TOOLS, 430),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (_FILL_FORM,), 550),
+        (_TOGETHER_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast", None, (_GET_WEATHER,), 304),
         (_XAI_GROK_4_3, None, (), 199),
         (_XAI_GROK_4_3, None, (_GET_WEATHER,), 283),
         (_XAI_GROK_4_3, None, _THREE_TOOLS, 402),
@@ -4662,6 +4708,824 @@ async def test_responses_estimate_matches_the_billed_responses_prompt_with_the_s
 
     assert counted.count_source == "local_estimate"
     assert 0 <= counted.total_tokens - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+_PARIS_QUESTION: Final = "What is the weather in Paris?"
+_TEMPLATE_THINKING_OFF: Final = {"chat_template_kwargs": {"thinking": False}}
+_THINKING_DISABLED: Final = {"thinking": {"type": "disabled"}}
+_THINKING_ENABLED: Final = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+_REASONING_EFFORT_NONE_IN_EXTRA_BODY: Final = {"extra_body": {"reasoning": {"effort": "none"}}}
+_REASONING_DISABLED_IN_EXTRA_BODY: Final = {"extra_body": {"reasoning": {"enabled": False}}}
+_FIREWORKS_DEEPSEEK_V4_1_1017: Final = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017"
+_TOGETHER_DEEPSEEK_V4_1_1017: Final = "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+_THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
+    "baseten": {"model": _BASETEN_DEEPSEEK_V4_1},
+    "baseten-effort-none": {"model": _BASETEN_DEEPSEEK_V4_1, "reasoning_effort": "none"},
+    "together": {"model": _TOGETHER_DEEPSEEK_V4_1},
+    "together-template-off": {"model": _TOGETHER_DEEPSEEK_V4_1, "extra_body": _TEMPLATE_THINKING_OFF},
+    "together-1017": {"model": _TOGETHER_DEEPSEEK_V4_1_1017},
+    "fireworks": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017},
+    "fireworks-effort-none": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017, "reasoning_effort": "none"},
+    "fireworks-template-off": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017, **_TEMPLATE_THINKING_OFF},
+    "fireworks-flat": {"model": _FIREWORKS_DEEPSEEK_V4_1},
+    "fireworks-serverless": {"model": "fireworks_ai/deepseek-v4p1-flash"},
+    "deepinfra": {"model": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "nebius-1017": {"model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017"},
+    "nebius-1017-allows-effort": {
+        "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "allowed_openai_params": ["reasoning_effort"],
+    },
+    "together-allows-thinking": {"model": _TOGETHER_DEEPSEEK_V4_1, "allowed_openai_params": ["thinking"]},
+    "empiriolabs": {"model": "empiriolabs/deepseek-v4-1-flash-1017"},
+    "sail": {"model": "sail/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "aiand": {"model": "aiand/deepseek-ai/deepseek-v4.1-flash-1017"},
+    "inferenceapis": {"model": "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash"},
+}
+
+
+def _thinking_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"api_key": "unused", "api_base": "https://unused.invalid", **params},
+            }
+            for name, params in _THINKING_DEPLOYMENTS.items()
+        ]
+    )
+
+
+async def _chat_route_thinking_count(
+    model: str, switches: Mapping[str, JsonValue], tools: tuple[dict[str, object], ...]
+) -> int:
+    response: Final = await token_counter(
+        request=TokenCountRequest.model_validate(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": _PARIS_QUESTION}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": tool["name"],
+                            "description": tool["description"],
+                            "parameters": tool["input_schema"],
+                        },
+                    }
+                    for tool in tools
+                ]
+                or None,
+                **switches,
+            }
+        ),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return response.total_tokens
+
+
+async def _messages_route_thinking_count(
+    model: str, switches: Mapping[str, JsonValue], tools: tuple[dict[str, object], ...]
+) -> int:
+    body: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": _PARIS_QUESTION}],
+        **({"tools": list(tools)} if tools else {}),
+        **switches,
+    }
+    response: Final = await anthropic_count_tokens(
+        _json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth()
+    )
+    assert isinstance(response, dict)
+    return response["input_tokens"]
+
+
+async def _responses_route_thinking_count(
+    model: str, switches: Mapping[str, JsonValue], tools: tuple[dict[str, object], ...]
+) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    body: Final = {
+        "model": model,
+        "input": _PARIS_QUESTION,
+        **({"tools": [_responses_function(tool) for tool in tools]} if tools else {}),
+        **switches,
+    }
+    response: Final = await responses_input_tokens(
+        request=_json_request(body, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(response, dict)
+    return response["input_tokens"]
+
+
+# usage.prompt_tokens each host billed on 2026-12-04 for the user turn "What is the weather in Paris?", with no tools or
+# with get_weather, for the request LiteLLM sent it from POST /v1/chat/completions, /v1/messages and /v1/responses
+# through a proxy carrying these deployments (Baseten, Together and Fireworks), or sent straight to the host
+# (Fireworks deepseek-v4p1-flash-1017 and DeepInfra). On /v1/messages it is usage.input_tokens plus
+# cache_read_input_tokens. A host that thinks by default bills its hidden prompt unless the request it is sent turns
+# thinking off, and DeepInfra bills it only when the request turns thinking on. Fireworks ignores the reasoning object
+# and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05). InferenceAPIs serves /v1/messages
+# natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07). Sail and aiand serve
+# /v1/responses natively and turned thinking off there for chat_template_kwargs in extra_body (2026-12-07). They serve
+# /v1/messages natively too, where reasoning_effort none and chat_template_kwargs left them thinking (2026-12-07)
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "model", "switches", "tools", "billed_prompt_tokens"),
+    [
+        (_chat_route_thinking_count, "baseten", {}, (), 38),
+        (_chat_route_thinking_count, "baseten", {"reasoning_effort": "none"}, (), 12),
+        (_chat_route_thinking_count, "baseten", {"reasoning_effort": "none"}, (_GET_WEATHER,), 281),
+        (_chat_route_thinking_count, "baseten", {"reasoning_effort": "high"}, (), 38),
+        (_chat_route_thinking_count, "baseten", _THINKING_DISABLED, (), 38),
+        (_chat_route_thinking_count, "baseten", _TEMPLATE_THINKING_OFF, (), 12),
+        (_chat_route_thinking_count, "baseten", {"extra_body": _TEMPLATE_THINKING_OFF}, (_GET_WEATHER,), 281),
+        (_chat_route_thinking_count, "baseten-effort-none", {}, (), 12),
+        (_chat_route_thinking_count, "baseten-effort-none", {"reasoning_effort": "high"}, (_GET_WEATHER,), 305),
+        (_chat_route_thinking_count, "together", {"reasoning_effort": "none"}, (), 37),
+        (_chat_route_thinking_count, "together", _TEMPLATE_THINKING_OFF, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "together-template-off", {"reasoning_effort": "high"}, (), 11),
+        (_chat_route_thinking_count, "together-1017", {"reasoning_effort": "none"}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks", _THINKING_DISABLED, (), 11),
+        (_chat_route_thinking_count, "fireworks", {"extra_body": _TEMPLATE_THINKING_OFF}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks-template-off", {}, (), 11),
+        (_chat_route_thinking_count, "fireworks-template-off", {"reasoning_effort": "high"}, (_GET_WEATHER,), 304),
+        (_chat_route_thinking_count, "fireworks", {}, (_GET_WEATHER,), 304),
+        (_chat_route_thinking_count, "fireworks", {"reasoning_effort": "none"}, (), 11),
+        (_chat_route_thinking_count, "fireworks", _REASONING_EFFORT_NONE_IN_EXTRA_BODY, (), 37),
+        (_chat_route_thinking_count, "fireworks", _REASONING_DISABLED_IN_EXTRA_BODY, (), 37),
+        (
+            _chat_route_thinking_count,
+            "fireworks-effort-none",
+            {"extra_body": {"reasoning": {"effort": "high"}}},
+            (),
+            11,
+        ),
+        (_chat_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
+        (_chat_route_thinking_count, "together", {"reasoning": {"effort": "none"}}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks", {"reasoning": {"effort": "none"}}, (), 37),
+        (_chat_route_thinking_count, "baseten", _REASONING_EFFORT_NONE_IN_EXTRA_BODY, (), 12),
+        (_chat_route_thinking_count, "baseten", _REASONING_DISABLED_IN_EXTRA_BODY, (), 12),
+        (
+            _chat_route_thinking_count,
+            "baseten",
+            {"reasoning_effort": "none", "extra_body": {"reasoning_effort": "high"}},
+            (),
+            38,
+        ),
+        (
+            _chat_route_thinking_count,
+            "baseten",
+            {"reasoning_effort": "high", "extra_body": {"reasoning_effort": "none"}},
+            (),
+            12,
+        ),
+        (_chat_route_thinking_count, "deepinfra", {}, (), 11),
+        (_chat_route_thinking_count, "deepinfra", {"reasoning_effort": "high"}, (_GET_WEATHER,), 304),
+        (_chat_route_thinking_count, "deepinfra", {"extra_body": {"chat_template_kwargs": {"thinking": True}}}, (), 11),
+        (
+            _chat_route_thinking_count,
+            "deepinfra",
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}},
+            (),
+            37,
+        ),
+        (_chat_route_thinking_count, "deepinfra", {"extra_body": {"thinking": {"type": "enabled"}}}, (), 11),
+        (_messages_route_thinking_count, "baseten", _THINKING_DISABLED, (), 12),
+        (_messages_route_thinking_count, "baseten", _THINKING_DISABLED, (_GET_WEATHER,), 281),
+        (_messages_route_thinking_count, "baseten", _THINKING_ENABLED, (), 38),
+        (_messages_route_thinking_count, "baseten", {"output_config": {"effort": "low"}}, (), 38),
+        (_messages_route_thinking_count, "baseten", _TEMPLATE_THINKING_OFF, (), 12),
+        (_messages_route_thinking_count, "baseten-effort-none", {}, (_GET_WEATHER,), 281),
+        (_messages_route_thinking_count, "baseten-effort-none", _THINKING_ENABLED, (), 38),
+        (_messages_route_thinking_count, "together", _THINKING_DISABLED, (), 37),
+        (_messages_route_thinking_count, "together-1017", _THINKING_DISABLED, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "fireworks", _THINKING_DISABLED, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "fireworks-template-off", _THINKING_ENABLED, (), 37),
+        (_messages_route_thinking_count, "inferenceapis", {}, (), 11),
+        (_messages_route_thinking_count, "inferenceapis", {}, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "sail", {"reasoning_effort": "none"}, (_GET_WEATHER,), 304),
+        (_messages_route_thinking_count, "sail", _THINKING_DISABLED, (), 11),
+        (_messages_route_thinking_count, "aiand", _TEMPLATE_THINKING_OFF, (), 37),
+        (_messages_route_thinking_count, "aiand", {"reasoning_effort": "none"}, (), 37),
+        (_responses_route_thinking_count, "baseten", {}, (), 38),
+        (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
+        (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "high"}}, (), 38),
+        (_responses_route_thinking_count, "together", {"reasoning": {"effort": "none"}}, (), 37),
+        (_responses_route_thinking_count, "together-1017", {"reasoning": {"effort": "none"}}, (), 11),
+        (_responses_route_thinking_count, "fireworks", {"reasoning": {"effort": "none"}}, (_GET_WEATHER,), 280),
+        (_responses_route_thinking_count, "fireworks", _TEMPLATE_THINKING_OFF, (_GET_WEATHER,), 304),
+        (_responses_route_thinking_count, "fireworks", _REASONING_DISABLED_IN_EXTRA_BODY, (), 37),
+        (_responses_route_thinking_count, "fireworks", {"extra_body": _TEMPLATE_THINKING_OFF}, (), 37),
+        (_responses_route_thinking_count, "baseten", _REASONING_DISABLED_IN_EXTRA_BODY, (), 12),
+        (_responses_route_thinking_count, "fireworks-effort-none", {}, (), 11),
+        (_responses_route_thinking_count, "fireworks-effort-none", {"reasoning": {"effort": "high"}}, (_GET_WEATHER,), 304),
+        (_responses_route_thinking_count, "sail", {"extra_body": _TEMPLATE_THINKING_OFF}, (), 11),
+        (
+            _responses_route_thinking_count,
+            "aiand",
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
+            (_GET_WEATHER,),
+            280,
+        ),
+        (_responses_route_thinking_count, "aiand", {}, (), 37),
+    ],
+)
+async def test_estimate_adds_the_thinking_prompt_only_when_the_request_the_host_gets_leaves_thinking_on(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+    tools: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+_COUNT_KEYS_RELEASED_PROXIES_IGNORE: Final = frozenset(
+    {
+        "token_count_thinking_framing",
+        "token_count_non_thinking_framing",
+        "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
+    }
+)
+_COST_MAP_ROWS: Final = TypeAdapter(dict[str, dict[str, JsonValue]])
+
+
+@pytest.fixture
+def cost_map_as_a_released_proxy_reads_it() -> None:
+    rows: Final = _COST_MAP_ROWS.validate_json(GetModelCostMap.read_local_model_cost_map_bytes())
+    released_view: Final = {
+        name: {key: value for key, value in row.items() if key not in _COUNT_KEYS_RELEASED_PROXIES_IGNORE}
+        for name, row in rows.items()
+    }
+    assert isinstance(install_model_cost_map(json.dumps(released_view).encode()), ModelCostMapReloaded)
+
+
+# usage.prompt_tokens each host billed on 2026-12-04 for the user turn "What is the weather in Paris?" with thinking
+# left at its default, which is on
+@pytest.mark.usefixtures("cost_map_as_a_released_proxy_reads_it")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_count", [_chat_route_thinking_count, _messages_route_thinking_count])
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_prompt_tokens"),
+    [
+        ("fireworks-flat", (), 37),
+        ("fireworks-flat", (_GET_WEATHER,), 304),
+        ("fireworks-serverless", (), 37),
+        ("fireworks-serverless", (_GET_WEATHER,), 304),
+    ],
+)
+async def test_a_proxy_that_reads_only_the_released_count_keys_still_counts_a_default_request_at_the_bill(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, {}, tools)
+
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+# usage.prompt_tokens Baseten and Together billed on 2026-12-04 for the user turn "What is the weather in Paris?" with
+# thinking turned off. A released proxy cannot tell thinking on from off on these rows, so it counts every request there
+# at the thinking-off bill rather than a thinking-off request over its bill
+@pytest.mark.usefixtures("cost_map_as_a_released_proxy_reads_it")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_count", [_chat_route_thinking_count, _messages_route_thinking_count])
+@pytest.mark.parametrize("switches", [{}, _TEMPLATE_THINKING_OFF])
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_while_not_thinking"),
+    [
+        ("baseten", (), 12),
+        ("baseten", (_GET_WEATHER,), 281),
+        ("together", (), 11),
+        ("together", (_GET_WEATHER,), 280),
+    ],
+)
+async def test_a_proxy_that_reads_only_the_released_count_keys_counts_a_thinking_row_at_the_bill_without_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_while_not_thinking: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    assert 0 <= counted - billed_while_not_thinking <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "allowing", "plain", "switches"),
+    [
+        (_chat_route_thinking_count, "nebius-1017-allows-effort", "nebius-1017", {"reasoning_effort": "none"}),
+        (_chat_route_thinking_count, "together-allows-thinking", "together", _THINKING_DISABLED),
+        (_messages_route_thinking_count, "nebius-1017-allows-effort", "nebius-1017", _THINKING_DISABLED),
+    ],
+)
+async def test_a_thinking_switch_the_deployment_allows_through_is_counted_as_the_host_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    allowing: str,
+    plain: str,
+    switches: Mapping[str, JsonValue],
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count(plain, {}, ())
+    thinking_off: Final = await route_count(plain, _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count(allowing, switches, ()) == thinking_off
+    assert await route_count(plain, switches, ()) == thinking_on
+
+
+_ALLOWS_EFFORT: Final = {"allowed_openai_params": ["reasoning_effort"]}
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "model", "switches", "thinking"),
+    [
+        (_chat_route_thinking_count, "nebius-1017", {"reasoning_effort": "none", **_ALLOWS_EFFORT}, False),
+        (_messages_route_thinking_count, "nebius-1017", {**_THINKING_DISABLED, **_ALLOWS_EFFORT}, False),
+        (_responses_route_thinking_count, "nebius-1017", {"reasoning": {"effort": "none"}, **_ALLOWS_EFFORT}, False),
+        (
+            _chat_route_thinking_count,
+            "nebius-1017-allows-effort",
+            {"reasoning_effort": "none", "allowed_openai_params": ["thinking"]},
+            True,
+        ),
+    ],
+)
+async def test_a_thinking_switch_the_request_allows_through_is_counted_as_the_host_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+    thinking: bool,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count("nebius-1017", {}, ())
+    thinking_off: Final = await route_count("nebius-1017", _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count(model, switches, ()) == (thinking_on if thinking else thinking_off)
+
+
+_KEEPS_PARAMS: Final = {"drop_params": False}
+_DROPS_PARAMS: Final = {"drop_params": True}
+_DECLARES_NONE: Final = {"reasoning_effort_levels": ["none", "low", "high"]}
+_DECLARES_LOW_AND_HIGH: Final = {"reasoning_effort_levels": ["low", "high"]}
+_DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT: Final = {
+    **_DECLARES_LOW_AND_HIGH,
+    "token_count_thinking_on_by_default": False,
+}
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "deployment_params", "model_info", "switches", "thinking"),
+    [
+        (_chat_route_thinking_count, _KEEPS_PARAMS, _DECLARES_NONE, {"reasoning_effort": "none"}, False),
+        (_messages_route_thinking_count, _KEEPS_PARAMS, _DECLARES_NONE, _THINKING_DISABLED, False),
+        (_chat_route_thinking_count, _KEEPS_PARAMS, _DECLARES_LOW_AND_HIGH, {"reasoning_effort": "none"}, False),
+        (_chat_route_thinking_count, _DROPS_PARAMS, _DECLARES_LOW_AND_HIGH, {"reasoning_effort": "none"}, True),
+        (
+            _chat_route_thinking_count,
+            {**_DROPS_PARAMS, "allowed_openai_params": ["reasoning_effort"]},
+            _DECLARES_LOW_AND_HIGH,
+            {"reasoning_effort": "none"},
+            True,
+        ),
+        (_chat_route_thinking_count, _DROPS_PARAMS, _DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT, {}, False),
+        (
+            _chat_route_thinking_count,
+            _DROPS_PARAMS,
+            _DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT,
+            {"reasoning_effort": "minimal"},
+            True,
+        ),
+        (_chat_route_thinking_count, _DROPS_PARAMS, {"mode": "responses"}, {"reasoning_effort": "none"}, False),
+    ],
+)
+async def test_a_reasoning_effort_the_deployment_declares_is_counted_as_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    deployment_params: Mapping[str, JsonValue],
+    model_info: Mapping[str, JsonValue],
+    switches: Mapping[str, JsonValue],
+    thinking: bool,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            *_thinking_router().model_list,
+            {
+                "model_name": "nebius-1017-declared",
+                "litellm_params": {
+                    "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                    **deployment_params,
+                },
+                "model_info": dict(model_info),
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count("nebius-1017", {}, ())
+    thinking_off: Final = await route_count("nebius-1017", _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count("nebius-1017-declared", switches, ()) == (thinking_on if thinking else thinking_off)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches"),
+    [
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}),
+        (_chat_route_thinking_count, {"reasoning_effort": "medium"}),
+        (_messages_route_thinking_count, _THINKING_DISABLED),
+    ],
+)
+async def test_a_count_leaves_logging_a_remapped_reasoning_level_to_the_inference_call(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "nebius-1017-declared",
+                "litellm_params": {
+                    "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                    **_DROPS_PARAMS,
+                },
+                "model_info": dict(_DECLARES_LOW_AND_HIGH),
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    caplog.set_level(logging.INFO, logger=verbose_logger.name)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        await route_count("nebius-1017-declared", switches, ())
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert [record.getMessage() for record in caplog.records if "reasoning" in record.getMessage()] == []
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "reads_enabled"), [("empiriolabs", True), ("sail", False)])
+async def test_a_native_responses_count_reads_reasoning_enabled_only_on_a_host_that_reads_it_on_responses(
+    monkeypatch: pytest.MonkeyPatch, model: str, reads_enabled: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await _responses_route_thinking_count(model, {}, ())
+    thinking_off: Final = await _responses_route_thinking_count(model, {"reasoning": {"effort": "none"}}, ())
+    enabled_false: Final = await _responses_route_thinking_count(model, {"reasoning": {"enabled": False}}, ())
+
+    assert thinking_off < thinking_on
+    assert enabled_false == (thinking_off if reads_enabled else thinking_on)
+
+
+# usage.prompt_tokens Baseten and Fireworks billed on 2026-12-04 for the user turn "What is the weather in Paris?", with
+# no tools and with get_weather, while the host thinks and when the request turns thinking off
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches", "thinks"),
+    [
+        (_chat_route_thinking_count, {}, True),
+        (_chat_route_thinking_count, {"reasoning_effort": "high"}, True),
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}, False),
+        (_messages_route_thinking_count, {}, True),
+        (_messages_route_thinking_count, _THINKING_ENABLED, True),
+        (_messages_route_thinking_count, _THINKING_DISABLED, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_while_thinking", "billed_while_not"),
+    [
+        ("baseten", (), 38, 12),
+        ("baseten", (_GET_WEATHER,), 305, 281),
+        ("fireworks", (), 37, 11),
+        ("fireworks", (_GET_WEATHER,), 304, 280),
+    ],
+)
+async def test_a_thinking_row_counts_the_thinking_prompt_once_while_the_host_thinks_and_not_at_all_otherwise(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    thinks: bool,
+    tools: tuple[dict[str, object], ...],
+    billed_while_thinking: int,
+    billed_while_not: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    billed_prompt_tokens: Final = billed_while_thinking if thinks else billed_while_not
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+def _baseten_router_with_deployment_framing(model_info: Mapping[str, JsonValue]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "baseten",
+                "litellm_params": {
+                    "model": _BASETEN_DEEPSEEK_V4_1,
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                },
+                "model_info": dict(model_info),
+            }
+        ]
+    )
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches"),
+    [
+        (_chat_route_thinking_count, {}),
+        (_chat_route_thinking_count, {"reasoning_effort": "high"}),
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}),
+        (_messages_route_thinking_count, {}),
+        (_messages_route_thinking_count, _THINKING_ENABLED),
+        (_messages_route_thinking_count, _THINKING_DISABLED),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model_info", "tools", "added"),
+    [
+        ({"token_count_framing": 24}, (), 24),
+        ({"token_count_framing": 24}, (_GET_WEATHER,), 24),
+        ({"token_count_tool_framing": 50}, (), 0),
+        ({"token_count_tool_framing": 50}, (_GET_WEATHER,), 50),
+    ],
+)
+async def test_a_deployment_framing_is_counted_once_with_no_cost_map_thinking_prompt_on_top(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    model_info: Mapping[str, JsonValue],
+    tools: tuple[dict[str, object], ...],
+    added: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", _baseten_router_with_deployment_framing({"token_count_framing": 0})
+    )
+    unframed: Final = await route_count("baseten", switches, tools)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _baseten_router_with_deployment_framing(model_info))
+    framed: Final = await route_count("baseten", switches, tools)
+
+    assert framed - unframed == added
+
+
+_VERTEX_DEEPSEEK_V4_1: Final = "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas"
+
+
+async def _route_status(route: str, model: str) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    try:
+        match route:
+            case "messages":
+                response: Final = await anthropic_count_tokens(
+                    _json_request(
+                        {"model": model, "messages": [{"role": "user", "content": _PARIS_QUESTION}]},
+                        "python-httpx/0.28.1",
+                    ),
+                    Response(),
+                    UserAPIKeyAuth(),
+                )
+                return response.status_code if isinstance(response, JSONResponse) else 200
+            case "responses":
+                responses_reply: Final = await responses_input_tokens(
+                    request=_json_request({"model": model, "input": _PARIS_QUESTION}, "python-httpx/0.28.1"),
+                    fastapi_response=Response(),
+                    general_settings=MappingProxyType({}),
+                    token_counter=count_request_tokens,
+                    llm_router=litellm.proxy.proxy_server.llm_router,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response_id_security=None,
+                    managed_files=None,
+                )
+                return responses_reply.status_code if isinstance(responses_reply, JSONResponse) else 200
+            case _:
+                _ = await token_counter(
+                    request=TokenCountRequest(model=model, messages=[{"role": "user", "content": _PARIS_QUESTION}]),
+                    http_request=_json_request({}, "python-httpx/0.28.1"),
+                    fastapi_response=Response(),
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    call_endpoint=True,
+                )
+                return 200
+    except ProxyException as error:
+        return int(error.code)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["messages", "responses", "token_counter_with_call_endpoint"])
+async def test_a_row_framed_only_by_the_thinking_keys_answers_the_provider_400_in_place_of_a_local_estimate(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "vertex-deepseek",
+                    "litellm_params": {
+                        "model": _VERTEX_DEEPSEEK_V4_1,
+                        "vertex_project": "unused",
+                        "vertex_location": "global",
+                    },
+                }
+            ]
+        ),
+    )
+
+    assert await _route_status(route, "vertex-deepseek") == 400
+
+
+_OPERATOR_THINKING_DEPLOYMENTS: Final = MappingProxyType(
+    {
+        "anthropic-operator-thinking": "anthropic/claude-haiku-5-5",
+        "openai-operator-thinking": "openai/gpt-5.4-mini",
+        "ollama-operator-thinking": "ollama/qwen3",
+        "databricks-claude-operator-thinking": "databricks/databricks-claude-sonnet-4-5",
+    }
+)
+
+
+def _hostile_switch_router() -> Router:
+    return Router(
+        model_list=[
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {"api_key": "unused", "api_base": "https://unused.invalid", **params},
+                }
+                for name, params in _THINKING_DEPLOYMENTS.items()
+            ),
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {"model": model, "api_key": "unused", "api_base": "https://unused.invalid"},
+                    "model_info": {"token_count_thinking_framing": 10},
+                }
+                for name, model in _OPERATOR_THINKING_DEPLOYMENTS.items()
+            ),
+        ]
+    )
+
+
+_BIG_SWITCH: Final = "x" * 5000
+_NON_OBJECT_EXTRA_BODIES: Final = (5, [1, "a"], "", _BIG_SWITCH, "xhigh", True)
+_UNMAPPABLE_EFFORTS: Final = ("", _BIG_SWITCH, {"effort": "bogus"}, [1, "a"], ["high"], 5, True)
+
+
+def _hostile_switch_cells() -> Iterator[
+    tuple[
+        Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+        str,
+        Mapping[str, JsonValue],
+    ]
+]:
+    for extra_body in _NON_OBJECT_EXTRA_BODIES:
+        for model in ("baseten", "baseten-effort-none", "fireworks"):
+            for route_count in (_chat_route_thinking_count, _messages_route_thinking_count):
+                yield route_count, model, {"extra_body": extra_body}
+        yield _responses_route_thinking_count, "baseten", {"extra_body": extra_body}
+        yield _chat_route_thinking_count, "openai-operator-thinking", {"extra_body": extra_body}
+    for effort in _UNMAPPABLE_EFFORTS:
+        for model in (
+            "anthropic-operator-thinking",
+            "ollama-operator-thinking",
+            "databricks-claude-operator-thinking",
+            "baseten",
+        ):
+            yield _chat_route_thinking_count, model, {"reasoning_effort": effort}
+        yield _responses_route_thinking_count, "baseten", {"reasoning": {"effort": effort}}
+    for model in ("ollama-operator-thinking", "databricks-claude-operator-thinking"):
+        yield _chat_route_thinking_count, model, {"reasoning_effort": {"effort": "high"}}
+    for thinking in ({"type": "bogus"}, {"type": "enabled", "budget_tokens": "lots"}):
+        yield _chat_route_thinking_count, "baseten", {"thinking": thinking}
+    for option in ({"thinking": 5}, {"thinking": "xhigh"}, {"output_config": {"effort": 5}}, {"output_config": "high"}):
+        yield _messages_route_thinking_count, "baseten", option
+
+
+# The request shapes the hostile cells of a live /live-pr-risk run sent on 2026-12-05, which answered 500 on a row with a
+# thinking framing while the merge base answered 200
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_count", "model", "switches"), list(_hostile_switch_cells()))
+async def test_a_malformed_thinking_switch_is_counted_as_if_it_was_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _hostile_switch_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    unsent: Final = await route_count(model, {}, (_GET_WEATHER,))
+    malformed: Final = await route_count(model, switches, (_GET_WEATHER,))
+
+    assert malformed == unsent
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [{"output_config": {"effort": 5}}, {"output_config": "high"}])
+async def test_a_malformed_messages_option_leaves_a_well_formed_thinking_off_deciding_the_count(
+    monkeypatch: pytest.MonkeyPatch, malformed: Mapping[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _hostile_switch_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    thinking_off: Final = {"thinking": {"type": "disabled"}}
+
+    alone: Final = await _messages_route_thinking_count("baseten", thinking_off, (_GET_WEATHER,))
+    beside_malformed: Final = await _messages_route_thinking_count(
+        "baseten", {**thinking_off, **malformed}, (_GET_WEATHER,)
+    )
+
+    assert beside_malformed == alone
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+async def test_counting_an_anthropic_deployment_with_a_thinking_framing_never_fetches_the_beta_header_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm import anthropic_beta_headers_manager, anthropic_beta_headers_url
+
+    monkeypatch.delenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", raising=False)
+    monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", None)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _hostile_switch_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with respx.mock(assert_all_called=False) as upstream:
+        table: Final = upstream.get(anthropic_beta_headers_url).respond(
+            json=anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+        )
+        _ = await _chat_route_thinking_count("anthropic-operator-thinking", {"reasoning_effort": "high"}, ())
+
+    assert table.call_count == 0
 
 
 def _single_deployment_router(litellm_params: dict[str, object], model_info: dict[str, object]) -> Router:
@@ -6251,6 +7115,75 @@ async def test_mistral_count_system_matches_the_generation_http_payload(
         )
         + [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}],
     }
+
+
+_MISTRAL_THINKING_ROW: Final = "mistral/deepseek-v4-1-flash-1017"
+_MISTRAL_CHAT_REPLY: Final = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "deepseek-v4-1-flash-1017",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Sunny"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 57, "completion_tokens": 1, "total_tokens": 58},
+}
+
+
+async def _mistral_messages_generation(switches: Mapping[str, JsonValue]) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=_MISTRAL_THINKING_ROW,
+        api_key="test-key",
+        messages=[{"role": "user", "content": _PARIS_QUESTION}],
+        max_tokens=4096,
+        **switches,
+    )
+
+
+async def _mistral_responses_generation(switches: Mapping[str, JsonValue]) -> None:
+    await litellm.aresponses(model=_MISTRAL_THINKING_ROW, api_key="test-key", input=_PARIS_QUESTION, **switches)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "generate", "switches", "sent_effort"),
+    [
+        (_messages_route_thinking_count, _mistral_messages_generation, {}, None),
+        (_messages_route_thinking_count, _mistral_messages_generation, _THINKING_ENABLED, "low"),
+        (_messages_route_thinking_count, _mistral_messages_generation, _THINKING_DISABLED, "none"),
+        (_messages_route_thinking_count, _mistral_messages_generation, {"output_config": {"effort": "low"}}, "low"),
+        (_responses_route_thinking_count, _mistral_responses_generation, {}, None),
+        (_responses_route_thinking_count, _mistral_responses_generation, {"reasoning": {"effort": "high"}}, "high"),
+        (_responses_route_thinking_count, _mistral_responses_generation, {"reasoning": {"effort": "none"}}, "none"),
+    ],
+)
+async def test_a_mistral_count_asks_with_the_reasoning_effort_the_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    generate: Callable[[Mapping[str, JsonValue]], Coroutine[None, None, None]],
+    switches: Mapping[str, JsonValue],
+    sent_effort: str | None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "mistral-thinking", "litellm_params": {"model": _MISTRAL_THINKING_ROW, "api_key": "test-key"}}
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        counted: Final = respx.post("https://api.mistral.ai/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 57})
+        )
+        generated: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_MISTRAL_CHAT_REPLY)
+        )
+        assert await route_count("mistral-thinking", switches, ()) == 57
+        await generate(switches)
+
+    assert json.loads(generated.calls.last.request.content).get("reasoning_effort") == sent_effort
+    assert json.loads(counted.calls.last.request.content).get("reasoning") == (
+        None if sent_effort is None else {"effort": sent_effort}
+    )
 
 
 @pytest.mark.asyncio
@@ -9631,6 +10564,66 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     )
 
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
+
+
+def _v41_deployment() -> CountedDeployment:
+    return CountedDeployment(
+        model="deepseek-v4-1-flash-1017",
+        custom_llm_provider="mistral",
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=(),
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+
+
+async def _thinking_state(settings: TokenCountSettings, deployment: Callable[[], CountedDeployment]) -> object:
+    return await _thinks_when_counted(settings, lambda: ChatCount(params={}), deployment)
+
+
+async def _sent_effort_counter(settings: TokenCountSettings, deployment: Callable[[], CountedDeployment]) -> object:
+    counter: Final = MistralTokenCounter()
+    sent: Final = await _counter_with_sent_effort(
+        counter, settings, lambda: ChatCount(params={"reasoning_effort": "high"}), deployment
+    )
+    return sent is not counter
+
+
+@pytest.mark.parametrize("resolve", [_thinking_state, _sent_effort_counter])
+def test_a_count_resolves_what_the_host_gets_without_holding_the_event_loop_or_the_default_executor(
+    resolve: Callable[[TokenCountSettings, Callable[[], CountedDeployment]], Coroutine[object, object, object]],
+) -> None:
+    settings: Final = TokenCountSettings(
+        framing=None,
+        count_model=None,
+        thinking=ThinkingFraming(thinking=24, not_thinking=0, thinks_by_default=True),
+    )
+    count_started: Final = threading.Event()
+    release_count: Final = threading.Event()
+
+    def held_v41_deployment() -> CountedDeployment:
+        count_started.set()
+        release_count.wait(timeout=30)
+        return _v41_deployment()
+
+    async def count_beside_a_chat_job_on_a_one_thread_default_pool() -> tuple[object, bool, bool]:
+        loop: Final = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        count: Final = asyncio.ensure_future(resolve(settings, held_v41_deployment))
+        chat_job_ran_while_the_count_was_held: Final = await loop.run_in_executor(
+            None, lambda: count_started.wait(timeout=30) and not release_count.is_set()
+        )
+        loop_ran_while_the_count_was_held: Final = not count.done()
+        release_count.set()
+        return await count, chat_job_ran_while_the_count_was_held, loop_ran_while_the_count_was_held
+
+    assert asyncio.run(count_beside_a_chat_job_on_a_one_thread_default_pool()) == (True, True, True)
 
 
 _AZURE_BASE: Final = "https://unused.openai.azure.com"

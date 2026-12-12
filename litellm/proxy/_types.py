@@ -3869,9 +3869,13 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     drop_params: bool | None = None
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: JsonValue = None
     system: Any | None = None
     thinking: JsonValue = None
+    reasoning: JsonValue = None
     reasoning_effort: JsonValue = None
+    chat_template_kwargs: JsonValue = None
+    extra_body: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None

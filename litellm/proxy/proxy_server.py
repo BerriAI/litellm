@@ -204,6 +204,17 @@ from litellm.proxy.common_utils.token_count_settings import (
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.common_utils.token_count_thinking import (
+    THINKING_SWITCHES,
+    ChatCount,
+    CountedDeployment,
+    CountedRequest,
+    MessagesCount,
+    NativeMessages,
+    ResponsesCount,
+    host_reasoning_effort,
+    thinks,
+)
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
@@ -351,7 +362,9 @@ def generate_feedback_box():
 
 import contextlib
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import copy_context
 from functools import lru_cache, partial
 
 import litellm
@@ -425,6 +438,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
 )
 from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
@@ -468,6 +482,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     non_string_user_text_error,
     without_non_string_system_texts,
 )
+from litellm.llms.anthropic.messages.native.handler import native_messages_config
 from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
@@ -16569,6 +16584,7 @@ async def token_counter(
                             for name, value in (
                                 ("drop_params", counted_request.drop_params),
                                 ("additional_drop_params", counted_request.additional_drop_params),
+                                ("allowed_openai_params", counted_request.allowed_openai_params),
                                 ("instructions", counted_request.instructions),
                             )
                             if value is not None
@@ -16748,6 +16764,92 @@ async def route_count(
             None if deployment is not None else await _first_caller_allowed_deployment(served, select_request, routable)
         ),
     )
+
+
+def _counted_thinking_request(
+    request: TokenCountRequest,
+    messages_format: TokenCountMessagesFormat,
+    count_options: Mapping[str, JsonValue],
+    request_litellm_params: Mapping[str, JsonValue],
+    responses_request: Mapping[str, object] | None,
+    native_responses: bool,
+    deployment: _TokenCountDeployment,
+) -> CountedRequest:
+    if responses_request is not None:
+        return ResponsesCount(request=responses_request, native=native_responses)
+    if messages_format == "anthropic":
+        return MessagesCount(
+            options=count_options, params=request_litellm_params, native=_native_messages(deployment, request.model)
+        )
+    return ChatCount(params=request.model_dump(include=set(THINKING_SWITCHES), exclude_none=True))
+
+
+def _native_messages(deployment: _TokenCountDeployment, request_model: str) -> NativeMessages | None:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, None)
+    if resolved is None:
+        return None
+    model, provider = resolved
+    config: Final = native_messages_config(
+        model, provider, deployment.get("model_info"), _deployment_api_base(deployment)
+    )
+    return None if config is None else NativeMessages(config=config, custom_llm_provider=provider)
+
+
+def _counted_thinking_deployment(
+    deployment: _TokenCountDeployment,
+    params: Mapping[str, object],
+    sent_params: Mapping[str, object],
+    request_model: str,
+    model_group: str,
+    responses_request: Mapping[str, object] | None,
+    policy: DropPolicy,
+    settings: TokenCountSettings,
+) -> CountedDeployment:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    return CountedDeployment(
+        model=request_model if resolved is None else resolved[0],
+        custom_llm_provider=None if resolved is None else resolved[1],
+        params=params,
+        model_info=deployment.get("model_info"),
+        base_model=_inference_base_model(deployment, responses_request or {}),
+        model_group=model_group,
+        drop_params=policy.drop_params,
+        additional_drop_params=tuple(sorted(policy.additional_drop_params)),
+        allowed_openai_params=allowed_openai_param_names({**params, **sent_params}.get("allowed_openai_params")),
+        thinks_by_default=settings.thinks_by_default,
+        host_switches=settings.host_switches,
+        responses_host_switches=settings.responses_host_switches,
+    )
+
+
+_TokenCountJobT = TypeVar("_TokenCountJobT")
+_TOKEN_COUNT_EXECUTOR: Final = ThreadPoolExecutor(thread_name_prefix="litellm-token-count")
+
+
+async def _off_the_event_loop(job: Callable[[], _TokenCountJobT]) -> _TokenCountJobT:
+    return await asyncio.get_running_loop().run_in_executor(_TOKEN_COUNT_EXECUTOR, copy_context().run, job)
+
+
+async def _thinks_when_counted(
+    settings: TokenCountSettings,
+    request: Callable[[], CountedRequest],
+    deployment: Callable[[], CountedDeployment],
+) -> bool:
+    return settings.counts_thinking and await _off_the_event_loop(lambda: thinks(request(), deployment()))
+
+
+async def _counter_with_sent_effort(
+    counter: BaseTokenCounter,
+    settings: TokenCountSettings,
+    request: Callable[[], CountedRequest],
+    deployment: Callable[[], CountedDeployment],
+) -> BaseTokenCounter:
+    effort: Final = (
+        await _off_the_event_loop(lambda: host_reasoning_effort(request(), deployment()))
+        if settings.counts_thinking
+        else None
+    )
+    return counter if effort is None else counter.with_reasoning_effort(effort)
 
 
 def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -16958,6 +17060,30 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+
+    counted_request: Final = partial(
+        _counted_thinking_request,
+        request,
+        messages_format,
+        forwarded_count_options,
+        request_litellm_params,
+        responses_request,
+        native_responses,
+        deployment_view,
+    )
+    counted_deployment: Final = partial(
+        _counted_thinking_deployment,
+        deployment_view,
+        deployment_defaults,
+        {**request_litellm_params, **(responses_request or {})},
+        request.model,
+        count_route.served,
+        responses_request,
+        count_policy,
+        settings,
+    )
+    counted_thinking: Final = partial(_thinks_when_counted, settings, counted_request, counted_deployment)
+
     ladder: Final = (
         None
         if provider_counter is None
@@ -16971,7 +17097,7 @@ async def _count_request_tokens(
             )
             or partial(
                 _try_provider_token_count,
-                provider_counter,
+                await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
                 messages=(
                     [dict(message) for message in chat_count.messages]
@@ -17010,7 +17136,11 @@ async def _count_request_tokens(
             added_framing=(
                 0
                 if provider_counter.includes_framing
-                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                else settings.hidden_prompt_tokens(
+                    carries_tools=counted_carries_tools,
+                    responses_api=native_responses,
+                    thinking=await counted_thinking(),
+                )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
@@ -17112,7 +17242,9 @@ async def _count_request_tokens(
         0
         if counted_messages is None
         else settings.hidden_prompt_tokens(
-            carries_tools=sends_function_tools(counted_tools), responses_api=native_responses
+            carries_tools=sends_function_tools(counted_tools),
+            responses_api=native_responses,
+            thinking=await counted_thinking(),
         )
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
