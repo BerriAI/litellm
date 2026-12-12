@@ -1,5 +1,3 @@
-
-
 from litellm.constants import CLI_JWT_EXPIRATION_HOURS
 from litellm.proxy.common_utils.html_forms.native_client_consent import render_native_client_consent_page
 
@@ -40,6 +38,16 @@ def test_consent_page_offers_a_chooser_for_several_teams():
     assert '<option value="team-a">Team A</option>' in page
     assert '<option value="team-b">team-b</option>' in page
     assert 'type="hidden" name="team_id"' not in page
+
+
+def test_an_admin_approved_client_only_asks_which_team_to_use():
+    page = _render(teams=(("team-a", "Team A"), ("team-b", "team-b")), team_choice_only=True, user_id="<u1>")
+    assert "<title>Choose a team for Moyai - LiteLLM</title>" in page
+    assert "<strong>&lt;u1&gt;</strong>" in page
+    assert '<select id="team_id" name="team_id" required>' in page
+    assert '<button type="submit" class="approve">Continue</button>' in page
+    assert 'name="decision"' not in page
+    assert "Authorize CLI access" not in page
 
 
 def test_consent_page_escapes_every_untrusted_value():

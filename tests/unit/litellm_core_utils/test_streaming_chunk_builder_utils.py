@@ -1377,6 +1377,31 @@ def test_pricing_fields_take_last_reported_value_across_stream_chunks():
     assert usage.completion_tokens == 5
 
 
+def test_served_service_tier_survives_stream_assembly():
+    def _chunk(usage: Usage | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-haiku-4-5",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hi"))],
+            usage=usage,
+        )
+
+    served_usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, service_tier="standard")
+    served_chunks: Final = [_chunk(served_usage), _chunk(None)]
+    untiered_chunks: Final = [_chunk(Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))]
+
+    served: Final = ChunkProcessor(chunks=served_chunks).calculate_usage(
+        chunks=served_chunks, model="claude-haiku-4-5", completion_output="HiHi"
+    )
+    untiered: Final = ChunkProcessor(chunks=untiered_chunks).calculate_usage(
+        chunks=untiered_chunks, model="claude-haiku-4-5", completion_output="Hi"
+    )
+
+    assert served.service_tier == "standard"
+    assert getattr(untiered, "service_tier", None) is None
+
+
 def test_prompt_tokens_details_survive_later_usage_chunk_without_details():
     """Regression for #34801: a trailing usage chunk that omits
     `prompt_tokens_details` must not wipe the OpenAI cache-read/cache-write split,

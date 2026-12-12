@@ -30,8 +30,10 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
+from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.shared.utils import generic_cost_per_token, parse_prompt_tokens_details
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
@@ -2456,7 +2458,13 @@ def test_gemini_tts_chat_audio_is_raw_pcm16_whatever_container_gemini_answers(
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
     "audio_format",
-    [{"mimeType": "AUDIO_WAV"}, {"mimeType": "AUDIO_L16"}, {"mime_type": "AUDIO_WAV"}, {"mimeType": 4}, {"mimeType": 4.0}],
+    [
+        {"mimeType": "AUDIO_WAV"},
+        {"mimeType": "AUDIO_L16"},
+        {"mime_type": "AUDIO_WAV"},
+        {"mimeType": 4},
+        {"mimeType": 4.0},
+    ],
     ids=["wav", "l16", "snake-case-key", "enum-number", "enum-number-as-float"],
 )
 @pytest.mark.parametrize(
@@ -2503,7 +2511,13 @@ def test_gemini_tts_chat_audio_keeps_the_container_the_caller_asked_gemini_for(
 @pytest.mark.parametrize(
     "audio_format",
     [{}, {"mimeType": None}, {"mime_type": None}, {"mimeType": 0}, {"mimeType": 0.0}],
-    ids=["no-mime-type", "null-mime-type", "null-snake-case-mime-type", "unspecified-enum-number", "unspecified-as-float"],
+    ids=[
+        "no-mime-type",
+        "null-mime-type",
+        "null-snake-case-mime-type",
+        "unspecified-enum-number",
+        "unspecified-as-float",
+    ],
 )
 def test_gemini_tts_chat_audio_is_raw_pcm16_when_the_caller_names_no_audio_mime_type(
     respx_mock: respx.MockRouter, audio_format: Mapping[str, int | float | None]
@@ -2667,10 +2681,19 @@ def _wav_shape_and_frames(audio_base64: str) -> tuple[int, int, int, bytes]:
 @pytest.mark.parametrize(
     ("part", "expected_shape"),
     [
-        ({"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
-        ({"inlineData": {"mimeType": "audio/l16; rate=16000; channels=2", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (2, 2, 16000)),
+        (
+            {"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (1, 2, 24000),
+        ),
+        (
+            {"inlineData": {"mimeType": "audio/l16; rate=16000; channels=2", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (2, 2, 16000),
+        ),
         ({"inlineData": {"mimeType": "audio/pcm", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
-        ({"inlineData": {"mimeType": "audio/L16; rate=fast; channels=0", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
+        (
+            {"inlineData": {"mimeType": "audio/L16; rate=fast; channels=0", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (1, 2, 24000),
+        ),
         ({"text": f"data:audio/L16;rate=24000;base64,{_b64(GEMINI_TTS_PCM16_FRAMES)}"}, (1, 2, 24000)),
     ],
     ids=["l16", "l16-with-its-own-rate-and-channels", "pcm", "l16-with-unusable-rate-and-channels", "data-uri"],
@@ -2725,7 +2748,9 @@ def test_gemini_tts_chat_audio_keeps_the_provider_bytes_that_are_not_raw_pcm_whe
 def test_gemini_tts_chat_audio_rejects_wav_for_a_stream_and_drops_it_under_drop_params() -> None:
     params: Final = {"modalities": ["audio"], "audio": {"voice": "Kore", "format": "wav"}, "stream": True}
 
-    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape("audio format 'wav' when streaming. Set format to 'pcm16' or")):
+    with pytest.raises(
+        litellm.UnsupportedParamsError, match=re.escape("audio format 'wav' when streaming. Set format to 'pcm16' or")
+    ):
         VertexGeminiConfig().map_openai_params(
             non_default_params=params, optional_params={}, model="gemini-3.8-flash-tts", drop_params=False
         )
@@ -2740,7 +2765,9 @@ def test_gemini_tts_chat_audio_rejects_wav_for_a_stream_and_drops_it_under_drop_
 
 
 def test_gemini_tts_chat_audio_names_both_formats_when_it_rejects_another_one() -> None:
-    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape("audio format 'mp3'. Set format to 'pcm16' or 'wav' or")):
+    with pytest.raises(
+        litellm.UnsupportedParamsError, match=re.escape("audio format 'mp3'. Set format to 'pcm16' or 'wav' or")
+    ):
         VertexGeminiConfig().map_openai_params(
             non_default_params={"modalities": ["audio"], "audio": {"voice": "Kore", "format": "mp3"}},
             optional_params={},
@@ -7824,7 +7851,9 @@ def _mapped_request_body(
     )
 
 
-def _completion_request_body(route: Literal["vertex", "studio"], model: str, params: Mapping[str, object]) -> RequestBody:
+def _completion_request_body(
+    route: Literal["vertex", "studio"], model: str, params: Mapping[str, object]
+) -> RequestBody:
     from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
     from litellm.utils import get_optional_params
 
@@ -7895,9 +7924,7 @@ def test_gemini_3_drops_search_next_to_functions_when_tool_choice_pins_the_funct
     params: Mapping[str, object],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    function_only: Final = build(
-        route, "gemini-3-flash-preview", {"tools": [_EXEC_TOOL], "tool_choice": tool_choice}
-    )
+    function_only: Final = build(route, "gemini-3-flash-preview", {"tools": [_EXEC_TOOL], "tool_choice": tool_choice})
     with caplog.at_level(logging.WARNING):
         mixed: Final = build(route, "gemini-3-flash-preview", {**params, "tool_choice": tool_choice})
 
@@ -13437,7 +13464,10 @@ def test_litellm_api_base(monkeypatch, provider, route):
             "candidates": [
                 {
                     "content": {
-                        "parts": [{"text": "test response"}, {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}}],
+                        "parts": [
+                            {"text": "test response"},
+                            {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}},
+                        ],
                         "role": "model",
                     },
                     "finishReason": "STOP",
@@ -14698,6 +14728,40 @@ async def test_gemini_malformed_finish_with_no_output_raises_a_retriable_500(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE"])
+async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_googles_ids_on_the_error(
+    finish_reason: str,
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        headers={"x-goog-request-id": "request-1", "retry-after": "7"},
+        json={
+            "responseId": "response-1",
+            "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": finish_reason}],
+            "usageMetadata": _MALFORMED_USAGE,
+        },
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await litellm.acompletion(
+            model="gemini/gemini-4-carbon",
+            messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
+            api_key="test-api-key",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: reply)),
+        )
+
+    assert raised.value.status_code == 500
+    assert raised.value.code is None
+    assert getattr(raised.value, PROVIDER_ERROR_BODY_ATTRIBUTE) == {
+        "message": f"Gemini finished with {finish_reason} and returned no output",
+        "native_finish_reason": finish_reason,
+        "response_id": "response-1",
+        "request_id": "request-1",
+    }
+    assert dict(raised.value.response.headers) == {"content-length": str(len(raised.value.response.content))}
+
+
+@pytest.mark.asyncio
 async def test_gemini_malformed_finish_stays_a_retriable_500_whatever_token_count_google_bills() -> None:
     with pytest.raises(litellm.InternalServerError) as raised:
         await _ask_gemini_4_carbon(
@@ -14840,3 +14904,45 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
     assert declarations[0]["parameters"]["properties"]["source"] == (
         {"type": "string", "enum": [const]} if pinned else {"type": "string"}
     )
+
+
+GEMINI_RATE_LIMIT_INSIDE_503: Final = (
+    '{"error": {"code": 429, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}'
+)
+
+
+def _gemini_503_transport(body: str = GEMINI_RATE_LIMIT_INSIDE_503) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+def _gemini_call(stream: bool) -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": "unused",
+        "stream": stream,
+        "num_retries": 0,
+    }
+
+
+def test_sync_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
+    client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_transport()))
+    with pytest.raises(litellm.RateLimitError) as unstreamed:
+        litellm.completion(client=client, **_gemini_call(stream=False))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        list(litellm.completion(client=client, **_gemini_call(stream=True)))
+    assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
+    assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
+    assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+@pytest.mark.asyncio
+async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
+    client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_transport()))
+    with pytest.raises(litellm.RateLimitError) as unstreamed:
+        await litellm.acompletion(client=client, **_gemini_call(stream=False))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        _ = [chunk async for chunk in await litellm.acompletion(client=client, **_gemini_call(stream=True))]
+    assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
+    assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
+    assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)

@@ -4654,10 +4654,16 @@ class TestCreatorTurnedOffMessageLogging:
         return CheckBatchCost(proxy_logging_obj=MagicMock(), prisma_client=prisma, llm_router=MagicMock())
 
     @staticmethod
-    def _job(api_key=sha256(b"sk-alice").hexdigest(), team_id=None, created_by="alice"):
+    def _job(api_key=sha256(b"sk-alice").hexdigest(), team_id=None, created_by="alice", creator_billing_context=None):
         from types import SimpleNamespace
 
-        return SimpleNamespace(id="job-1", api_key=api_key, team_id=team_id, created_by=created_by)
+        return SimpleNamespace(
+            id="job-1",
+            api_key=api_key,
+            team_id=team_id,
+            created_by=created_by,
+            creator_billing_context=creator_billing_context,
+        )
 
     @staticmethod
     def _logging(value: str) -> dict:
@@ -4734,13 +4740,136 @@ class TestCreatorTurnedOffMessageLogging:
         assert await instance._creator_turned_off_message_logging(self._job(**job_fields)) is True
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("api_key", [None, "opaque-oauth2-access-token"], ids=["jwt", "oauth2"])
+    @pytest.mark.parametrize(
+        ("job_days", "team_days", "expected"),
+        [(0, 1, True), (0, 0, False), (0, -1, False), (None, 1, False), (0, None, False)],
+        ids=["replacement-team", "same-time", "original-team", "missing-job-time", "missing-team-time"],
+    )
+    async def test_only_a_team_that_existed_when_the_batch_was_created_sets_logging(
+        self, monkeypatch: pytest.MonkeyPatch, job_days: int | None, team_days: int | None, expected: bool
+    ) -> None:
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        job: Final = self._job(api_key=None, team_id="team-alpha")
+        job.created_at = start + timedelta(days=job_days) if job_days is not None else None
+        team_row: Final = SimpleNamespace(
+            metadata=self._logging("false"),
+            created_at=start + timedelta(days=team_days) if team_days is not None else None,
+        )
+        instance: Final = self._instance(team_row=team_row)
+
+        assert await instance._creator_turned_off_message_logging(job) is expected
+
+    @pytest.mark.asyncio
+    async def test_a_team_replaced_during_batch_creation_cannot_reenable_body_logging(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
+
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        started_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        auth: Final = UserAPIKeyAuth(team_id="team-alpha")
+        auth.customer_hierarchy_started_at = started_at
+        job: Final = self._job(
+            api_key=None, team_id=auth.team_id, creator_billing_context=creator_billing_context(auth)
+        )
+        job.created_at = started_at + timedelta(seconds=2)
+        replacement: Final = SimpleNamespace(
+            metadata=self._logging("false"), created_at=started_at + timedelta(seconds=1)
+        )
+        instance: Final = self._instance(team_row=replacement)
+
+        assert await instance._creator_turned_off_message_logging(job) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("row_seconds", "expected"),
+        [(1, False), (2, True)],
+        ids=["the-team-the-request-created", "its-replacement"],
+    )
+    async def test_a_team_created_by_the_request_that_made_the_batch_sets_logging_until_it_is_replaced(
+        self, monkeypatch: pytest.MonkeyPatch, row_seconds: int, expected: bool
+    ) -> None:
+        from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
+
+        from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
+        from litellm.proxy.spend_tracking.carried_budget_state import carry_team_and_user_budget_state
+
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        started_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        auth: Final = UserAPIKeyAuth(team_id="team-alpha")
+        auth.customer_hierarchy_started_at = started_at
+        carry_team_and_user_budget_state(
+            auth, LiteLLM_TeamTable(team_id="team-alpha", created_at=started_at + timedelta(seconds=1)), None
+        )
+        job: Final = self._job(
+            api_key=None, team_id=auth.team_id, creator_billing_context=creator_billing_context(auth)
+        )
+        job.created_at = started_at + timedelta(seconds=3)
+        row: Final = SimpleNamespace(
+            metadata=self._logging("false"), created_at=started_at + timedelta(seconds=row_seconds)
+        )
+        instance: Final = self._instance(team_row=row)
+
+        assert await instance._creator_turned_off_message_logging(job) is expected
+
+    @pytest.mark.parametrize(
+        ("row_seconds", "expected"),
+        [(1, False), (2, True)],
+        ids=["the-team-auth-resolved", "its-replacement"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_team_whose_cached_creation_time_has_no_timezone_still_sets_logging_until_it_is_replaced(
+        self, monkeypatch: pytest.MonkeyPatch, row_seconds: int, expected: bool
+    ) -> None:
+        from litellm_enterprise.proxy.common_utils.managed_object_attribution import creator_billing_context
+
+        from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
+        from litellm.proxy.spend_tracking.carried_budget_state import carry_team_and_user_budget_state
+
+        monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+        started_at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        auth: Final = UserAPIKeyAuth(team_id="team-alpha")
+        auth.customer_hierarchy_started_at = started_at
+        carry_team_and_user_budget_state(
+            auth,
+            LiteLLM_TeamTable(
+                team_id="team-alpha", created_at=(started_at + timedelta(seconds=1)).replace(tzinfo=None)
+            ),
+            None,
+        )
+        job: Final = self._job(
+            api_key=None, team_id=auth.team_id, creator_billing_context=creator_billing_context(auth)
+        )
+        job.created_at = started_at + timedelta(seconds=3)
+        row: Final = SimpleNamespace(
+            metadata=self._logging("false"), created_at=started_at + timedelta(seconds=row_seconds)
+        )
+        instance: Final = self._instance(team_row=row)
+
+        assert await instance._creator_turned_off_message_logging(job) is expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("api_key", "creator_billing_context"),
+        [
+            pytest.param(None, None, id="jwt"),
+            pytest.param("opaque-oauth2-access-token", None, id="legacy oauth2"),
+            pytest.param(
+                sha256(b"<OAUTH2_TOKEN>").hexdigest(),
+                {"via_oauth2_introspection": True},
+                id="oauth2 hash",
+            ),
+        ],
+    )
     @pytest.mark.parametrize(
         ("team_value", "proxy_wide", "expected"),
         [(None, False, False), (None, True, True), ("true", False, True), ("false", True, False)],
     )
     async def test_a_batch_created_without_a_virtual_key_follows_its_team_and_the_proxy_setting(
-        self, monkeypatch, api_key, team_value, proxy_wide, expected
+        self, monkeypatch, api_key, creator_billing_context, team_value, proxy_wide, expected
     ):
         from types import SimpleNamespace
 
@@ -4749,7 +4878,12 @@ class TestCreatorTurnedOffMessageLogging:
         monkeypatch.setattr(litellm, "turn_off_message_logging", proxy_wide)
         team_row = SimpleNamespace(metadata=self._logging(team_value)) if team_value is not None else None
         instance = self._instance(team_row=team_row)
-        job = self._job(api_key=api_key, team_id="team-alpha" if team_row is not None else None, created_by="alice")
+        job = self._job(
+            api_key=api_key,
+            team_id="team-alpha" if team_row is not None else None,
+            created_by="alice",
+            creator_billing_context=creator_billing_context,
+        )
 
         assert await instance._creator_turned_off_message_logging(job) is expected
         instance.prisma_client.db.litellm_verificationtoken.find_unique.assert_not_called()

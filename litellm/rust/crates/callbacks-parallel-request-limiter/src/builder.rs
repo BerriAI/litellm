@@ -544,7 +544,7 @@ impl Request<'_> {
             .collect()
     }
 
-    fn cached_counting_scopes(&self) -> BTreeSet<(String, String)> {
+    pub(crate) fn cached_counting_scopes(&self) -> BTreeSet<(String, String)> {
         let counts = &self.metadata.team_model_tpm_limit_counts_cached_tokens;
         self.lookups
             .candidates

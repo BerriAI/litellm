@@ -62,7 +62,6 @@ AZURE_MODELS = [
 ]
 
 
-@pytest.mark.skip(reason="stage red: Azure Foundry tool_search_server not supported in workspace for probed models")
 @pytest.mark.covers("llm.messages.azure_foundry.tool_search.nonstream.works")
 @meta(
     Subject(
