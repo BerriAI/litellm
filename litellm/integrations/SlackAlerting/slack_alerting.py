@@ -1772,7 +1772,11 @@ Model Info:
             return self.alert_to_webhook_url[alert_type]
         if self.default_webhook_url is not None:
             return self.default_webhook_url
-        return os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
+        env_url: Final = os.getenv("SLACK_WEBHOOK_URL") or os.getenv("ALERTING_WEBHOOK_URL")
+        if env_url is None and alert_type == AlertType.spend_storage_warnings and self.alert_to_webhook_url is not None:
+            # Storage warnings were failed_tracking_spend alerts, so a deployment that routes only that type keeps them.
+            return self.alert_to_webhook_url.get(AlertType.failed_tracking_spend)
+        return env_url
 
     def _enqueue_ms_teams_alert(self, formatted_message: str, alert_type: AlertType) -> None:
         ms_teams_webhook_url: Final = get_ms_teams_webhook_url()

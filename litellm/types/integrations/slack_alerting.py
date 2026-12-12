@@ -175,6 +175,7 @@ class AlertType(str, Enum):
     budget_alerts = "budget_alerts"
     spend_reports = "spend_reports"
     failed_tracking_spend = "failed_tracking_spend"
+    spend_storage_warnings = "spend_storage_warnings"
     user_spend_thresholds = "user_spend_thresholds"
     user_spend_anomalies = "user_spend_anomalies"
 
@@ -226,6 +227,7 @@ DEFAULT_ALERT_TYPES: Final[list[AlertType]] = [
     AlertType.budget_alerts,
     AlertType.spend_reports,
     AlertType.failed_tracking_spend,
+    AlertType.spend_storage_warnings,
     AlertType.user_spend_thresholds,
     # Database alerts
     AlertType.db_exceptions,

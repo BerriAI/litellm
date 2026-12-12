@@ -911,6 +911,40 @@ async def test_send_alert_raises_when_no_webhook_url_configured(monkeypatch):
         )
 
 
+@pytest.mark.asyncio
+async def test_storage_warning_uses_failed_tracking_spend_route_when_no_other_webhook(monkeypatch):
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.alert_to_webhook_url = {AlertType.failed_tracking_spend: "https://chat.example.com/hooks/spend"}
+
+    await slack_alerting.send_alert(
+        message="storage requires review",
+        level="Low",
+        alert_type=AlertType.spend_storage_warnings,
+        alerting_metadata={},
+    )
+
+    assert [item["url"] for item in slack_alerting.log_queue] == ["https://chat.example.com/hooks/spend"]
+
+
+@pytest.mark.asyncio
+async def test_storage_warning_prefers_default_webhook_over_failed_tracking_spend_route(monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T0/B0/X0")
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.alert_to_webhook_url = {AlertType.failed_tracking_spend: "https://chat.example.com/hooks/spend"}
+
+    await slack_alerting.send_alert(
+        message="storage requires review",
+        level="Low",
+        alert_type=AlertType.spend_storage_warnings,
+        alerting_metadata={},
+    )
+
+    assert [item["url"] for item in slack_alerting.log_queue] == ["https://hooks.slack.com/services/T0/B0/X0"]
+
+
 SLACK_WEBHOOK_URL: Final = "https://hooks.slack.com/services/test"
 THRESHOLD_ALERT: Final = "User Budget: 15% or less of budget remaining\n\n*user_id:* `user-a`"
 CROSSED_ALERT: Final = "User Budget: Budget Crossed\n\n*user_id:* `user-b`"

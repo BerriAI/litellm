@@ -136,12 +136,16 @@ async def test_worker_checks_storage_and_repeats_delay_alerts_once_per_interval(
 ):
     from litellm.accounting.worker import flush_accounting_deliveries
 
+    from litellm.types.integrations.slack_alerting import AlertType
+
     class _Alerts:
         def __init__(self) -> None:
             self.messages: list[str] = []  # mutable-ok: alert sink the worker appends to
+            self.kinds: set[tuple[str, object, str]] = set()  # mutable-ok: alert sink the worker appends to
 
         async def alerting_handler(self, message: str, level: str, alert_type: object) -> None:
             self.messages.append(message)
+            self.kinds.add((message.split(".")[0], alert_type, level))
 
     class _Clock:
         def __init__(self) -> None:
@@ -188,6 +192,10 @@ async def test_worker_checks_storage_and_repeats_delay_alerts_once_per_interval(
     assert first == ("Accounting delivery storage requires review. Retained batches=0", delayed)
     assert within == ((), ())
     assert after == ("Accounting delivery storage requires review. Retained batches=1", delayed)
+    assert alerts.kinds == {
+        ("Accounting delivery storage requires review", AlertType.spend_storage_warnings, "Low"),
+        ("Accounting deliveries are delayed", AlertType.failed_tracking_spend, "High"),
+    }
 
 
 @pytest.mark.parametrize("ledger", [False, True])
@@ -1511,7 +1519,7 @@ async def test_retained_batch_storage_threshold_alerts_without_deleting_receipts
             ).fetchone()[0]
         alerts.alerting_handler.assert_awaited_once_with(
             message=f"Accounting delivery storage requires review. Retained batches=1, table bytes={table_bytes}.",
-            level="High", alert_type=AlertType.failed_tracking_spend,
+            level="Low", alert_type=AlertType.spend_storage_warnings,
         )
     finally:
         await client.db.disconnect()
