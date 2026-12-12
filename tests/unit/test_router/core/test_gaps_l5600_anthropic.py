@@ -23,11 +23,11 @@ from tests.unit.test_router.core.streaming_helpers import (
     collect_bytes,
     drain_into,
     error_frame,
-    install_orjson_stub_if_missing,
+    install_meteorjson_stub_if_missing,
     text_delta,
 )
 
-install_orjson_stub_if_missing()
+install_meteorjson_stub_if_missing()
 
 MakeCore = Callable[..., RouterCore]
 GROUPS_AB: Final = [deployment("a", "a"), deployment("b", "b")]

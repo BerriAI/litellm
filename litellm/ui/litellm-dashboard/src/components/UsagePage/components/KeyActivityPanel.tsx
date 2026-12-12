@@ -31,8 +31,18 @@ const BRAND = "#2b3fd6";
 const KEY_ROW_GRID = "grid w-full grid-cols-[minmax(0,1fr)_5.5rem_5.5rem] items-center gap-4";
 
 type FetchKeyPage = (offset: number, limit: number) => Promise<DailyActivityKeyPageResponse>;
-type FetchKeyDetail = (apiKey: string) => Promise<ModelActivityData | undefined>;
+type FetchKeyDetail = (apiKey: string, signal: AbortSignal) => Promise<ModelActivityData | undefined>;
 type SearchKeys = (search: string) => Promise<DailyActivityKeySearchResponse>;
+
+function useKeyDetailSignal(scope: FetchKeyPage) {
+  const controllerRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    return () => controller.abort();
+  }, [scope]);
+  return useCallback(() => controllerRef.current?.signal, []);
+}
 
 interface KeyActivityPanelProps {
   summary: ModelActivityData;
@@ -229,6 +239,7 @@ const KeyActivityPanel: React.FC<KeyActivityPanelProps> = ({
   const pageRequestIdRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const activeFetcherRef = useRef(fetchKeyPage);
+  const getDetailSignal = useKeyDetailSignal(fetchKeyPage);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -473,6 +484,8 @@ const KeyActivityPanel: React.FC<KeyActivityPanelProps> = ({
 
   const loadKeyDetail = useCallback(
     (apiKey: string) => {
+      const signal = getDetailSignal();
+      if (signal === undefined || signal.aborted) return;
       const existingDetails = detailState?.scope === fetchKeyPage ? detailState.details : {};
       const existing = existingDetails[apiKey];
       if (existing !== undefined && existing.status !== "failed") return;
@@ -480,14 +493,16 @@ const KeyActivityPanel: React.FC<KeyActivityPanelProps> = ({
         const currentDetails = current?.scope === fetchKeyPage ? current.details : {};
         return { scope: fetchKeyPage, details: { ...currentDetails, [apiKey]: { status: "loading" } } };
       });
-      void fetchKeyDetail(apiKey)
+      void fetchKeyDetail(apiKey, signal)
         .then((metrics) => {
+          if (signal.aborted) return;
           setDetailState((current) => {
             if (current?.scope !== fetchKeyPage) return current;
             return { scope: fetchKeyPage, details: { ...current.details, [apiKey]: { status: "loaded", metrics } } };
           });
         })
         .catch((error: unknown) => {
+          if (signal.aborted) return;
           console.error("Key activity detail request failed:", error);
           setDetailState((current) => {
             if (current?.scope !== fetchKeyPage) return current;
@@ -498,7 +513,7 @@ const KeyActivityPanel: React.FC<KeyActivityPanelProps> = ({
           });
         });
     },
-    [detailState, fetchKeyDetail, fetchKeyPage],
+    [detailState, fetchKeyDetail, fetchKeyPage, getDetailSignal],
   );
 
   const showColumnHeaders = !noMatches && listBody === keyList && keyList.length > 0;

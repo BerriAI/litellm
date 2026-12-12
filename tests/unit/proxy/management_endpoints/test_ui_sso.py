@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import email_validator
 import httpx
+import jwt
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
@@ -3162,6 +3163,36 @@ class TestHTMLIntegration:
 
 class TestCustomUISSO:
     """Test the custom UI SSO sign-in handler functionality"""
+
+    @pytest.mark.asyncio
+    async def test_custom_handler_decides_dashboard_login_with_iap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_endpoints.ui_sso import google_login
+
+        class CustomHandler:
+            async def handle_custom_ui_sso_sign_in(self, request: Request) -> None:
+                raise HTTPException(status_code=403, detail="Denied by custom sign-in handler")
+
+        assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
+        request: Final = Request({
+            "type": "http",
+            "scheme": "https",
+            "path": "/sso/key/generate",
+            "headers": [(b"host", b"example.test"), (b"x-iap-assertion", assertion.encode())],
+            "client": ("127.0.0.1", 4000),
+        })
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(UserTable()))
+        monkeypatch.setattr(proxy_server, "user_custom_ui_sso_sign_in_handler", CustomHandler())
+        monkeypatch.setattr(proxy_server, "general_settings", {
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "trusted_proxy_ranges": ["127.0.0.1/32"],
+        })
+
+        with pytest.raises(HTTPException, match="Denied by custom sign-in handler"):
+            await google_login(request)
 
     def test_enterprise_import_error_handling(self):
         """Test that proper error is raised when enterprise module is not available"""
@@ -11407,6 +11438,24 @@ async def test_cli_login_on_a_password_login_proxy_completes_from_the_dashboard_
 
 
 @pytest.mark.asyncio
+async def test_cli_login_does_not_exchange_an_iap_dashboard_session():
+    user_id: Final = "iap-user"
+    cookie: Final = jwt.encode(
+        {"user_id": user_id, "login_method": "iap", "exp": 4102444800}, MASTER_KEY, algorithm="HS256"
+    )
+    cli_cache: Final = _cli_flow_cache()
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": cookie},
+        users=UserTable(user_row(user_id, "iap@example.com")),
+    )
+
+    assert response.status_code == 303
+    assert _login_form_return_path(response) == f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+@pytest.mark.asyncio
 async def test_cli_login_link_reopened_by_another_signed_in_account_waits_for_that_accounts_code_check():
     from litellm.proxy.management_endpoints.ui_sso import _hash_cli_sso_secret, _set_cli_sso_flow, cli_poll_key
 
@@ -11995,4 +12044,3 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
     )
 
     assert getattr(user, "user_id", None) == "idp-new"
-

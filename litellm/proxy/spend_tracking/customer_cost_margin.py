@@ -6,7 +6,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, StrictFloat, StrictInt, TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
+from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
 from litellm.proxy.common_utils.customer_usage import (
     CUSTOMER_USAGE_METADATA_KEY,
     CustomerUsageAttribution,

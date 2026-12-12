@@ -1263,7 +1263,7 @@ class TestDashScopeVideoPricing:
         ],
     )
     def test_delivered_tier_and_duration_bill_at_that_tier_rate(self, usage, expected_cost):
-        from litellm.llms.openai.cost_calculation import video_generation_cost
+        from litellm.cost.video.pricing import video_generation_cost
 
         model_info = {
             "output_cost_per_second": 0.3,

@@ -69,6 +69,16 @@ def asyncify(
     return wrapper
 
 
+async def finish_even_if_cancelled(work: Awaitable[None]) -> None:
+    task: Final = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            _ = await asyncio.wait((task,))
+        raise
+
+
 def is_event_loop_running() -> bool:
     try:
         asyncio.get_running_loop()

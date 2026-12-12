@@ -1,4 +1,5 @@
 import i18n from "@/i18n/i18n";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { toast } from "@/lib/toast";
 import { Model, modelCreateCall } from "../networking";
 import { resolveLitellmProviderSlug } from "../provider_info_helpers";
@@ -213,15 +214,22 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
 };
 
 export const handleAddModelSubmit = async (values: any, accessToken: string, form: any, callback?: () => void) => {
+  const isSameSession = captureProxySession();
+  const ensureSameSession = () => {
+    if (!isSameSession()) {
+      throw new Error(i18n.t("addModel.handleAddModelSubmit.dataplaneChanged"));
+    }
+  };
   try {
     const deployments = await prepareModelAddRequest(values, accessToken, form);
 
     if (!deployments || deployments.length === 0) {
-      return; // Exit if preparation failed or no deployments
+      return false;
     }
 
     // Create each deployment
     for (const deployment of deployments) {
+      ensureSameSession();
       const { litellmParamsObj, modelInfoObj, modelName } = deployment;
 
       const new_model: Model = {
@@ -233,9 +241,12 @@ export const handleAddModelSubmit = async (values: any, accessToken: string, for
       await modelCreateCall(accessToken, new_model);
     }
 
+    ensureSameSession();
     callback && callback();
     form.resetFields();
+    return true;
   } catch (error) {
     toast.fromError(i18n.t("addModel.handleAddModelSubmit.failedToAddModel", { error: String(error) }));
+    return false;
   }
 };

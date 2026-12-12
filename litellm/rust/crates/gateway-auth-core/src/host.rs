@@ -68,6 +68,14 @@ pub trait OperatorHooks: Send + Sync {
     fn custom_validate(&self, claims: &Value) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonFetch {
+    Document(Value),
+    TransportFailed,
+    /// The HTTP status the endpoint answered, never its reply body.
+    Unavailable(u16),
+}
+
 /// Everything the core reads, writes or hands off, grouped by the stage that calls it: the
 /// credential, identity reads, provisioning, admission, grants and the rows the host finishes.
 /// Route policy never calls the host.
@@ -132,10 +140,11 @@ pub trait AuthHost: Send + Sync {
     /// Drops the cached key, after the core found it stale or unusable.
     fn evict_key(&self, hash: &KeyHash) -> impl Future<Output = Result<(), Error>> + Send;
 
-    /// GET with the transient-failure retries. `None` once transport failures outlast them; a
-    /// non-200 or non-JSON reply is a host error carrying the proxy's message. Callers that fetch
-    /// one URL at the same time share one request, so an expired JWKS costs the IdP one fetch.
-    fn fetch_json(&self, url: &str) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
+    /// GET with the transient-failure retries. `TransportFailed` once transport failures outlast
+    /// them, `Unavailable` for a 5xx or 429 reply; any other non-200 or a non-JSON reply is a host
+    /// error carrying the proxy's message. Callers that fetch one URL at the same time share one
+    /// request, so an expired JWKS costs the IdP one fetch.
+    fn fetch_json(&self, url: &str) -> impl Future<Output = Result<JsonFetch, Error>> + Send;
 
     /// GET the OIDC UserInfo endpoint with `Authorization: Bearer {token}`. `None` is a JSON
     /// `null` body; any failure is a host error carrying `Failed to fetch OIDC UserInfo: ...`.

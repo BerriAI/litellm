@@ -7297,3 +7297,57 @@ async def test_apply_to_output_ends_a_responses_stream_cut_short_mid_tool_call_b
 
     with pytest.raises(UndeliverableStreamRewrite):
         await anext(released)
+
+
+def _speech_style_request() -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-3.8-flash-tts",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Call {_PHONE} about the order",
+                        "speech_metadata": {"style": f"Read {_PHONE} slowly", "speaker": f"Agent {_PHONE}"},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+_SPEECH_STYLE_MASKED_MESSAGES: Final = [
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "Call <PHONE_NUMBER> about the order",
+                "speech_metadata": {"style": "Read <PHONE_NUMBER> slowly", "speaker": f"Agent {_PHONE}"},
+            }
+        ],
+    }
+]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_masks_pii_in_speech_metadata_style_but_keeps_the_speaker(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key, cache=mock_cache, data=_speech_style_request(), call_type="completion"
+        )
+
+    assert result["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+@pytest.mark.asyncio
+async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_speaker() -> None:
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        logged, _ = await guardrail.async_logging_hook(
+            kwargs=_speech_style_request(), result=None, call_type="completion"
+        )
+
+    assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES

@@ -158,7 +158,15 @@ const noLiteralStringOptions = {
 
 const eslintConfig = [
   {
-    ignores: [".next/**", "out/**", "build/**", "coverage/**", "next-env.d.ts", "src/lib/http/schema.d.ts"],
+    ignores: [
+      ".next/**",
+      "out/**",
+      "build/**",
+      "coverage/**",
+      "next-env.d.ts",
+      "src/lib/http/schema.d.ts",
+      "src/lib/http/controlPlaneSchema.d.ts",
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -211,7 +219,7 @@ const eslintConfig = [
   },
   {
     files: ["src/**/*.tsx"],
-    ignores: ["src/components/ui/**"],
+    ignores: ["src/components/ui/**", "src/components/ai-elements/**"],
     rules: {
       "local/filename-pascal-case": "error",
     },

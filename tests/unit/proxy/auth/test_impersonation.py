@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException
+from litellm.proxy.auth.auth_utils import enforce_key_ip_allowlist
 from litellm.proxy.auth.impersonation import (
     IMPERSONATE_EMAIL_HEADER,
     IMPERSONATE_ENCODING_HEADER,
@@ -247,6 +248,18 @@ async def test_subject_does_not_inherit_the_service_keys_route_allowlist() -> No
     result: Final = await impersonate(key, ImpersonationRequest("alice", None), _directory)
     assert isinstance(result, UserAPIKeyAuth)
     assert result.allowed_routes is None
+
+
+@pytest.mark.asyncio
+async def test_impersonated_key_rejects_a_client_outside_the_actors_ip_allowlist() -> None:
+    actor: Final = _service_key({"impersonate": True}).model_copy(update={"allowed_ips": ["192.0.2.0/24"]})
+    result: Final = await impersonate(actor, ImpersonationRequest("alice", None), _directory)
+
+    assert isinstance(result, UserAPIKeyAuth)
+    request: Final = Request({"type": "http", "client": ("198.51.100.7", 8000), "headers": []})
+    with pytest.raises(HTTPException) as denial:
+        enforce_key_ip_allowlist(result.allowed_ips, request)
+    assert denial.value.status_code == 403
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,7 @@ from litellm.integrations.lens.proxy.buffering import (
 from litellm.integrations.lens.remote import LensConnection, bounded_response
 from litellm.litellm_core_utils.url_utils import is_local_host
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
 from litellm.proxy.auth.authorization import OwnedRows, resolve_trace_read_scope
 from litellm.proxy.auth.authorization_dependencies import LogTeamLookupDependency
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -192,7 +193,10 @@ async def browser_session(request: Request) -> UserAPIKeyAuth | None:
         )
     except Exception:  # noqa: BLE001  # any rejected dashboard session means the browser signs in again
         return None
-    return auth if auth.user_id == user_id else None
+    if auth.user_id != user_id:
+        return None
+    enforce_request_key_ip_allowlist(auth.allowed_ips, request)
+    return auth
 
 
 def login_user_name(auth: UserAPIKeyAuth, admin_user_name: str) -> str | None:

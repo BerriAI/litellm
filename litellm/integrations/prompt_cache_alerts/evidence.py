@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from typing import Final, TypeAlias
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.constants import REDACTED_BY_LITELLM
+from litellm.proxy.common_utils.encrypt_decrypt_utils import derive_key_from_salt_key
+from litellm.proxy.common_utils.fips import fips_mode_active
 
 _BODY: Final = TypeAdapter(dict[str, JsonValue])
 _CONTENT_KEYS: Final = frozenset(("tools", "system", "messages"))
@@ -134,7 +137,7 @@ def _fingerprint(key: bytes, segments: Sequence[_Segment]) -> str | None:
     )
     if REDACTED_BY_LITELLM in canonical:
         return None
-    return hashlib.blake2b(canonical.encode(), key=key, digest_size=32).hexdigest()
+    return _keyed_digest(key, canonical.encode())
 
 
 def cacheable_prefix(body: object, key: bytes) -> PrefixEvidence:
@@ -160,9 +163,23 @@ def cacheable_prefix(body: object, key: bytes) -> PrefixEvidence:
     return Unsupported() if fingerprint is None else CacheablePrefix(fingerprint)
 
 
+def _keyed_digest(key: bytes, data: bytes) -> str:
+    """Keyed BLAKE2b, or the FIPS provider's HMAC-SHA256 of the data's SHA-256 when general_settings.fips_mode is on."""
+    return (
+        hmac.digest(key, hashlib.sha256(data).digest(), "sha256").hex()
+        if fips_mode_active()
+        else hashlib.blake2b(data, key=key, digest_size=32).hexdigest()
+    )
+
+
 def keyed_digest(key: bytes, *parts: str | None) -> str:
-    return hashlib.blake2b(json.dumps(parts).encode(), key=key, digest_size=32).hexdigest()
+    return _keyed_digest(key, json.dumps(parts).encode())
 
 
 def fingerprint_key(salt: str) -> bytes:
-    return hashlib.blake2b(salt.encode(), digest_size=32, person=b"prompt-cache").digest()
+    """BLAKE2b of the salt, or a KBKDF key from LITELLM_SALT_KEY when general_settings.fips_mode is on."""
+    return (
+        bytes.fromhex(derive_key_from_salt_key(b"litellm-prompt-cache:fingerprint:", b""))
+        if fips_mode_active()
+        else hashlib.blake2b(salt.encode(), digest_size=32, person=b"prompt-cache").digest()
+    )

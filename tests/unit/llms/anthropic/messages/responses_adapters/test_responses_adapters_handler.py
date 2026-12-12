@@ -32,6 +32,7 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
 )
 from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
@@ -123,6 +124,62 @@ def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
         ),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     ]
+
+
+OK_RESPONSE: Final = {
+    "id": "resp_ok",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_ok",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "moved"),
+    [("r" * RESPONSES_INSTRUCTIONS_MAX_LENGTH, True), ("Caller rule: answer in plain words.", False)],
+    ids=["joined_over_the_length_cap", "joined_under_the_length_cap"],
+)
+async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap_left_in_instructions(
+    caller: str, moved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=OK_RESPONSE)
+        )
+        await litellm.anthropic.messages.acreate(
+            model="openai/responses/gpt-6.2-sol",
+            max_tokens=16,
+            system="Reply exactly OK.",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="<API_KEY>",
+            cache={"no-cache": True},
+            instructions=caller,
+            truncation="auto",
+            additional_drop_params=["instructions"],
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    joined: Final = {
+        "type": "message",
+        "role": "system",
+        "content": [{"type": "input_text", "text": f"Reply exactly OK.\n{caller}"}],
+    }
+    user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+
+    assert "instructions" not in sent
+    assert sent["input"] == ([joined, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:

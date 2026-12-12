@@ -15,6 +15,8 @@ pub enum Suspension {
     /// and the execution stays suspended until the stream asks for a chunk.
     StreamOpen(Py<PyAny>),
     StreamChunk(Py<PyAny>),
+    /// The rest of the stream arrives on this socket, and the execution resumes once it closes.
+    StreamPipe(Py<PyAny>),
 }
 
 enum Resume {
@@ -93,6 +95,9 @@ impl Execution {
                 }
                 ExecutionStep::Suspended(Suspension::StreamChunk(chunk)) => {
                     ("StreamChunk", chunk, true)
+                }
+                ExecutionStep::Suspended(Suspension::StreamPipe(socket)) => {
+                    ("StreamPipe", socket, true)
                 }
                 ExecutionStep::Return(value) => ("Complete", value, false),
             };

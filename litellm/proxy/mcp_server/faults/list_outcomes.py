@@ -21,6 +21,7 @@ from urllib.request import parse_http_list, parse_keqv_list
 import anyio
 import httpx
 import httpx2
+from fastapi import HTTPException
 from mcp import MCPError
 from mcp.types import CONNECTION_CLOSED
 from mcp.types import Tool as MCPTool
@@ -207,6 +208,8 @@ def classify_list_exception(exc: BaseException) -> ServerListFault:
         return ServerListFault(tag=tag, status_code=exc.status_code)
     if isinstance(exc, ProxyRateLimitError):
         return ServerListFault(tag="rate_limited", status_code=429)
+    if isinstance(exc, HTTPException) and exc.status_code == 503:
+        return ServerListFault(tag="internal", status_code=503)
     if isinstance(exc, TimeoutError):
         return ServerListFault(tag="timeout")
     if isinstance(exc, ConnectionError):
@@ -380,6 +383,6 @@ def list_fault_http_status(fault: ServerListFault) -> int:
         case "unreachable" | "upstream_error":
             return 502
         case "internal":
-            return 500
+            return 503 if fault.status_code == 503 else 500
         case _:
             assert_never(fault.tag)

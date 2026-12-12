@@ -41,7 +41,7 @@ class AzureFoundryFluxImageEditConfig(OpenAIImageEditConfig):
         """
         headers.update(
             get_azure_ai_auth_headers(
-                api_key=AzureFoundryModelInfo.get_api_key(api_key),
+                api_key=AzureFoundryModelInfo.get_api_key(api_key, litellm_params=litellm_params),
                 litellm_params=litellm_params,
                 api_key_header="Api-Key",
             )

@@ -194,6 +194,21 @@ def test_user_rate_limit_lowered_on_gateway_is_enforced_by_peer(gateway: Gateway
         _assert_user_rate_limit_error(peer_limited, user, limit_type)
 
 
+def test_user_parallel_request_cap_can_be_preserved_cleared_and_replaced(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        user: Final = scenario.user(max_parallel_requests=3, rpm_limit=10)
+        query: Final = 'SELECT max_parallel_requests, rpm_limit FROM "LiteLLM_UserTable" WHERE user_id = %s'
+
+        gateway.post("/user/update", {"user_id": user, "rpm_limit": 20})
+        assert read_rows(query, (user,)) == [{"max_parallel_requests": 3, "rpm_limit": 20}]
+
+        gateway.post("/user/update", {"user_id": user, "max_parallel_requests": None})
+        assert read_rows(query, (user,)) == [{"max_parallel_requests": None, "rpm_limit": 20}]
+
+        gateway.post("/user/update", {"user_id": user, "max_parallel_requests": 7})
+        assert read_rows(query, (user,)) == [{"max_parallel_requests": 7, "rpm_limit": 20}]
+
+
 def test_user_rate_limit_explicit_null_clears_and_omitted_limit_is_untouched(gateway: Gateway, peer: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()

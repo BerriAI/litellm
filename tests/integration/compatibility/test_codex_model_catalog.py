@@ -352,6 +352,25 @@ def test_stock_model_keeps_codex_entry(gateway: Gateway) -> None:
         assert catalog[name] == expected, catalog[name]
 
 
+def test_stock_gpt_models_disable_responses_lite(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        stock: Final = _bundled_stock()["gpt-6.1-sol"]
+        assert stock["use_responses_lite"] is True, stock
+        openai_alias: Final = _model_name("codex-openai-gpt")
+        azure_alias: Final = _model_name("codex-azure-gpt")
+        exact_slug: Final = "gpt-6.1-sol"
+        _new_model(scenario, openai_alias, model="openai/gpt-6.1-sol")
+        _new_model(scenario, azure_alias, model="azure/gpt-6.1-sol")
+        _new_model(scenario, exact_slug, model="openai/gpt-6.1-sol")
+        names: Final = (openai_alias, azure_alias, exact_slug)
+        catalog: Final = _converged_catalog(gateway, lambda value: all(name in value for name in names))
+        for name in names:
+            entry = catalog[name]
+            assert entry["use_responses_lite"] is False, (name, entry)
+            assert entry["web_search_tool_type"] == stock["web_search_tool_type"], (name, entry)
+            assert entry["tool_mode"] == stock["tool_mode"], (name, entry)
+
+
 def test_stock_model_alias_takes_configured_max_input_tokens(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         stock: Final = _bundled_stock()["gpt-6-sol"]

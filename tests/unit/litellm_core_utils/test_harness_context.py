@@ -2,7 +2,12 @@ import pytest
 
 from litellm.litellm_core_utils.harness_context import (
     CODEX_MARKERS,
+    OPENCODE_MARKERS,
     SYSTEM_REMINDER_MARKERS,
+    human_text,
+    iter_human_asks_newest_first,
+    message_text,
+    reminder_markers_for_request,
     strip_marked_blocks,
     without_harness_context,
     without_marked_blocks,
@@ -87,3 +92,31 @@ def test_a_codex_instruction_message_is_dropped_while_its_markers_are_only_used_
 )
 def test_messages_that_are_not_a_list_of_objects_pass_through(messages: object, expected: object) -> None:
     assert without_harness_context(messages, SYSTEM_REMINDER_MARKERS) == expected
+
+
+def test_iter_human_asks_newest_first_walks_past_tool_results_and_reminders() -> None:
+    messages = [
+        {"role": "user", "content": "first ask"},
+        {"role": "user", "content": [{"type": "text", "text": _REMINDER}, {"type": "text", "text": "second ask"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "output"}]},
+        {"role": "user", "content": _REMINDER},
+    ]
+
+    assert list(iter_human_asks_newest_first(messages)) == ["second ask", "first ask"]
+    assert message_text([{"type": "input_text", "text": "hi"}, {"type": "image_url", "image_url": {}}]) == "hi"
+    assert human_text(f"{_REMINDER} live ask") == "live ask"
+
+
+@pytest.mark.parametrize(
+    ("request_kwargs", "expected"),
+    [
+        ({"litellm_metadata": {"user_agent": "codex_cli_rs/0.50.0"}}, CODEX_MARKERS),
+        ({"metadata": {"user_agent": "opencode/1.2.3"}}, OPENCODE_MARKERS),
+        ({"litellm_metadata": {"user_agent": "claude-cli/2.1.0"}}, SYSTEM_REMINDER_MARKERS),
+        ({}, SYSTEM_REMINDER_MARKERS),
+    ],
+)
+def test_reminder_markers_for_request_selects_agent_markers(
+    request_kwargs: dict[str, object], expected: tuple[tuple[str, str], ...]
+) -> None:
+    assert reminder_markers_for_request(request_kwargs) == expected

@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final, TypeAlias
+from typing import Any, ClassVar, Final, TypeAlias
 
 import httpx
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # SDK parser internals
@@ -62,6 +62,9 @@ def optional_str(value: object) -> str | None:
 
 
 class BaseTokenCounter(ABC):
+    includes_framing: ClassVar[bool] = True
+    estimates_on_any_failure: ClassVar[bool] = False
+
     @abstractmethod
     async def count_tokens(
         self,

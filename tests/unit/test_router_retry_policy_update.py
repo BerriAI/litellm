@@ -36,11 +36,22 @@ from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import
 from litellm.types.router import RetryPolicy, UpdateRouterConfig
 
 
+_CALLBACK_LISTS: Final = (
+    "callbacks",
+    "input_callback",
+    "success_callback",
+    "failure_callback",
+    "_async_success_callback",
+    "_async_failure_callback",
+)
+
+
 @pytest.fixture(autouse=True)
 def isolate_litellm_callbacks():
-    callbacks_before: Final = litellm.callbacks.copy()
+    lists_before: Final = {name: getattr(litellm, name).copy() for name in _CALLBACK_LISTS}
     yield
-    litellm.callbacks = callbacks_before  # test-quality-ok: required callback-state restoration fixture
+    for name, callbacks in lists_before.items():
+        setattr(litellm, name, callbacks)  # test-quality-ok: required callback-state restoration fixture
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +213,23 @@ def test_update_settings_clears_omitted_encrypted_content_affinity_check():
         isinstance(callback, EncryptedContentAffinityCheck) for callback in (router.optional_callbacks or [])
     )
     assert not any(isinstance(callback, EncryptedContentAffinityCheck) for callback in litellm.callbacks)
+
+
+@pytest.mark.asyncio
+async def test_update_settings_drops_an_omitted_check_from_every_callback_list_a_request_copied_it_into():
+    router = _build_router()
+    router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+    await router.acompletion(
+        model="test-model", messages=[{"role": "user", "content": "hello"}], mock_response="hello"
+    )
+
+    router.update_settings(optional_pre_call_checks=[])
+
+    still_listed: Final = {
+        name: [callback for callback in getattr(litellm, name) if isinstance(callback, EncryptedContentAffinityCheck)]
+        for name in _CALLBACK_LISTS
+    }
+    assert still_listed == {name: [] for name in _CALLBACK_LISTS}
 
 
 @pytest.mark.asyncio

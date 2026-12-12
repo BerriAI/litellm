@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -259,13 +260,14 @@ def _is_shown_row(shown: AllMessageValues, returned: AllMessageValues) -> bool:
 def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
     """A server that parses rows with its own message types and echoes them back drops the
     keys those types do not declare. That is still an echo as long as nothing changed and
-    every key the chat completion types declare is kept."""
+    every key the chat completion types declare is kept, apart from LiteLLM's own
+    ``speech_metadata``, which no vendor's message types know."""
     if returned == original:
         return True
     try:
         sent: Final[JsonValue] = _JSON.validate_json(_SENT_ROW.dump_json(original))
         declared: Final[JsonValue] = _JSON.validate_json(
-            _CHAT_ROW.dump_json(_CHAT_ROW.validate_python(original), warnings="error")
+            _CHAT_ROW.dump_json(_CHAT_ROW.validate_python(message_without_speech_metadata(original)), warnings="error")
         )
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except (ValidationError, PydanticSerializationError):

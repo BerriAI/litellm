@@ -11,3 +11,7 @@
 /litellm/deploy/docker/fips_elf_inventory.txt @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
 /litellm/deploy/docker/scan_bundled_crypto.sh @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
 /.github/workflows/fips-scan.yml @yuneng-berri @yucheng-berri @yassin-berriai @ojensen-berri
+/litellm/schema.prisma @kerry-berri @narmstrong-berri @yujonglee-berri
+/litellm/proxy/schema.prisma @kerry-berri @narmstrong-berri @yujonglee-berri
+/litellm/proxy-extras/litellm_proxy_extras/schema.prisma @kerry-berri @narmstrong-berri @yujonglee-berri
+/litellm/proxy-extras/litellm_proxy_extras/migrations/ @kerry-berri @narmstrong-berri @yujonglee-berri

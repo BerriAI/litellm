@@ -23,15 +23,18 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm._logging import verbose_router_logger
 from litellm.constants import PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
 from litellm.litellm_core_utils.token_counter import (
     MessageCountFraming,
-    deployment_openai_model,
+    deployment_openai_models,
     inline_pdf_token_deltas,
+    input_audio_durations,
+    input_audio_rate_delta,
     message_count_framing,
+    messages_contain_input_audio_content_blocks,
     offload_token_count,
     openai_tokenizer_encoding_name,
     split_embedding_input_tokens,
@@ -40,7 +43,7 @@ from litellm.litellm_core_utils.token_counter import (
 from litellm.router_attempt import for_requested_model
 from litellm.router_python_host import python_host
 from litellm.router_strategy.complexity_router.context_compaction import compaction_pending
-from litellm.rust_bridge.tokenizer import get_encoding
+from litellm.rust_bridge.tokenizer import get_encoding, native_encoding
 from litellm.types.decisions import (
     DecisionsIRMessages,
     DecisionsIRState,
@@ -96,12 +99,22 @@ def _token_count_key(openai_model: str | None) -> _TokenCountKey:
     )
 
 
+def _token_count_keys(models: Mapping[str, str | None]) -> Mapping[str, _TokenCountKey]:
+    keys: Final = {model: _token_count_key(model) for model in frozenset(models.values())}
+    return {id: keys[model] for id, model in models.items()}
+
+
 def _counter(host: "PythonHost", tokenizer: _Tokenizer) -> Callable[..., int]:
     return partial(
         host.invoke("token_counter"),  # pyright: ignore[reportUnknownMemberType]  # the host's overloads name litellm's untyped returns
         model=tokenizer.model,
         custom_tokenizer=tokenizer.custom,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingText:
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +247,26 @@ def _longest_text_tokens(counter: Callable[..., int], texts: Sequence[str], fits
     return max(_text_tokens(counter, text, fits_within) for text in texts)
 
 
+def _embedding_text_counter(
+    host: "PythonHost", openai_model: str | None, counter: Callable[..., int]
+) -> Callable[..., int]:
+    import litellm
+
+    if openai_model is None or litellm.disable_token_counter is True or not _counts_with_litellm(host):
+        return counter
+    name: Final = openai_tokenizer_encoding_name(openai_model)
+    if name not in ("cl100k_base", "o200k_base"):
+        return counter
+    encoding: Final = native_encoding(name)
+    if encoding is None:
+        return counter
+
+    def count(*, text: str) -> int:
+        return encoding.count(text, fast=True)
+
+    return count
+
+
 def _offload_slices(texts: Sequence[str]) -> tuple[tuple[str, ...], ...]:
     ends: Final = accumulate(len(text) for text in texts)
     slices: Final = groupby(
@@ -276,18 +309,30 @@ def _max_input_tokens(model_info: Mapping[str, object]) -> int | None:
     return max_input_tokens if isinstance(max_input_tokens, int) else None
 
 
-def _caps_below_catalog(
-    registry: PreCallRegistry, model: str, deployment: Mapping[str, object], window: int | None
-) -> bool:
+@dataclass(frozen=True, slots=True)
+class _ModelInfoRead:
+    window: int | None
+    catalog_window: int | None
+    is_embedding: bool
+
+    def caps_below_catalog(self) -> bool:
+        return self.window is not None and self.catalog_window is not None and self.window < self.catalog_window
+
+
+def _read_model_info(registry: PreCallRegistry, model: str, deployment: Mapping[str, object]) -> _ModelInfoRead:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
-    if window is None or "max_input_tokens" not in model_info:
-        return False
-    uncapped: Final = {
-        **deployment,
-        "model_info": {key: value for key, value in model_info.items() if key != "max_input_tokens"},
-    }
-    catalog_window: Final = _max_input_tokens(_router_model_info(registry, model, uncapped))
-    return catalog_window is not None and window < catalog_window
+    cap: Final = model_info.get("max_input_tokens")
+    uncapped: Final = {key: value for key, value in model_info.items() if key != "max_input_tokens"}
+    catalog: Final = _router_model_info(
+        registry, model, deployment if cap is None else {**deployment, "model_info": uncapped}
+    )
+    catalog_window: Final = _max_input_tokens(catalog)
+    own_window: Final = cap if isinstance(cap, int) else None
+    return _ModelInfoRead(
+        window=own_window if cap is not None and catalog else catalog_window,
+        catalog_window=catalog_window,
+        is_embedding=catalog.get("mode") == "embedding",
+    )
 
 
 _SILENTLY_TRUNCATING_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
@@ -412,13 +457,12 @@ class PreCallFacts:
         self._records: Final = records
         self._request: Final = request
         self._messages: Final = messages
-        self._input: Final = input
+        self._embedding_text: Final = input if isinstance(input, EmbeddingText) else None
+        self._input: Final = input.text if isinstance(input, EmbeddingText) else input
         self._has_input: Final = messages is not None or input is not None
         self._registry: Final = registry
-        self._model_infos: Final = {
-            id: _router_model_info(registry, self._model, records(id)) for id in self._candidates
-        }
-        self._windows: Final = {id: _max_input_tokens(info) for id, info in self._model_infos.items()}
+        self._model_infos: Final = {id: _read_model_info(registry, self._model, records(id)) for id in self._candidates}
+        self._windows: Final = {id: read.window for id, read in self._model_infos.items()}
 
     def _record(self, id: str) -> Mapping[str, object]:  # a deployment id
         return self._records(id)
@@ -433,19 +477,17 @@ class PreCallFacts:
 
     def _openai_models(self) -> Mapping[str, str | None]:
         # A wildcard deployment serves the requested model (`PatternMatchRouter.route`).
-        return {
-            id: deployment_openai_model(for_requested_model(self._record(id), self._name))
-            for id, limit in self._windows.items()
-            if limit is not None
-        }
+        return deployment_openai_models(
+            {
+                id: for_requested_model(self._record(id), self._name)
+                for id, limit in self._windows.items()
+                if limit is not None
+            }
+        )
 
     def _window_is_exact(self, id: str) -> bool:  # a deployment id
-        record: Final = self._record(id)
-        return (
-            self._model_infos[id].get("mode") == "embedding"
-            or _truncates_silently(record)
-            or _caps_below_catalog(self._registry, self._model, record, self._windows[id])
-        )
+        read: Final = self._model_infos[id]
+        return read.caps_below_catalog() or read.is_embedding or _truncates_silently(self._record(id))
 
     def _estimated(self, models: Mapping[str, str | None]) -> frozenset[str]:
         stand_ins: Final = (id for id, model in models.items() if model is None)
@@ -460,9 +502,17 @@ class PreCallFacts:
     def _input_is_a_list(self) -> bool:
         return self._messages is None and _is_list(self._input)
 
+    def _count_embedding_text(self, text: str, openai_model: str | None, counter: Callable[..., int]) -> int:
+        text_input: Final = _text_input(text, self._candidate_records())
+        if not isinstance(text_input, str):
+            return 0
+        return _text_tokens(_embedding_text_counter(self._host, openai_model, counter), text_input, self._fits_within())
+
     def _count(self, openai_model: str | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
+            if self._embedding_text is not None:
+                return self._count_embedding_text(self._embedding_text.text, openai_model, counter)
             if not self._input_is_a_list():
                 return _count_tokens(
                     self._host,
@@ -475,8 +525,14 @@ class PreCallFacts:
                 )
             text_input: Final = _text_input(self._input, self._candidate_records())
             match _embedding_batch(text_input):
-                case _TextBatch() if openai_model is None:
-                    return 0
+                case _TextBatch(texts):
+                    return (
+                        0
+                        if openai_model is None
+                        else _longest_text_tokens(
+                            _embedding_text_counter(self._host, openai_model, counter), texts, self._fits_within()
+                        )
+                    )
                 case _:
                     return _input_tokens(self._host, counter, text_input, self._request, self._fits_within())
         except Exception as e:  # noqa: BLE001  # best-effort: an uncountable prompt must not fail the request
@@ -488,6 +544,10 @@ class PreCallFacts:
     async def _count_async(self, openai_model: str | None) -> int | None:
         try:
             counter: Final = _counter(self._host, _tokenizer(openai_model))
+            if self._embedding_text is not None:
+                return await offload_token_count(self._count_embedding_text)(
+                    self._embedding_text.text, openai_model, counter
+                )
             if not self._input_is_a_list():
                 return await offload_token_count(_count_tokens)(
                     self._host,
@@ -504,14 +564,15 @@ class PreCallFacts:
                 else await offload_token_count(_text_input)(self._input, self._candidate_records())
             )
             match _embedding_batch(text_input):
-                case _TextBatch() if openai_model is None:
-                    return 0
                 case _TextBatch(texts):
+                    if openai_model is None:
+                        return 0
                     fits_within: Final = self._fits_within()
                     count_slice: Final = offload_token_count(_longest_text_tokens)
+                    exact_counter: Final = _embedding_text_counter(self._host, openai_model, counter)
                     return max(
                         [
-                            await count_slice(counter, texts_in_slice, fits_within)
+                            await count_slice(exact_counter, texts_in_slice, fits_within)
                             for texts_in_slice in _offload_slices(texts)
                         ]
                     )
@@ -528,6 +589,8 @@ class PreCallFacts:
     def _pdf_repriced(self, models: Mapping[str, str | None], counts: Mapping[str, _DeploymentCount]) -> frozenset[str]:
         """The stand-in counts over their window for a deployment that bills an inline PDF like one image. Only
         litellm's own counter prices a PDF the way the repricing assumes, so a custom one keeps its count."""
+        if self._embedding_text is not None:
+            return frozenset()
         if not counts or compaction_pending(self._request) or not _counts_with_litellm(self._host):
             return frozenset()
         if not _may_carry_an_inline_pdf(self._messages, self._input):
@@ -560,22 +623,49 @@ class PreCallFacts:
             verbose_router_logger.debug("litellm.router.py::_pre_call_checks: PDF repricing failed. Got - %s", e)
             return None
 
+    def _audio_repriced(
+        self, models: Mapping[str, str | None], counts: Mapping[str, _DeploymentCount]
+    ) -> Mapping[str, _DeploymentCount]:
+        """The stand-in counts priced `input_audio` at OpenAI's rate, so each takes its own deployment's rate."""
+        served: Final = {
+            id: deployment_pricing_models(for_requested_model(self._record(id), self._name))
+            for id in counts
+            if models[id] is None
+        }
+        if not served or not _counts_with_litellm(self._host):
+            return counts
+        clips: Final = input_audio_durations(self._counted_messages())
+        if not clips:
+            return counts
+        return {
+            id: _DeploymentCount(count.tokens + input_audio_rate_delta(clips, served[id]), count.estimated)
+            if id in served
+            else count
+            for id, count in counts.items()
+        }
+
     def _counts(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = {id: _token_count_key(model) for id, model in models.items()}
+        keys: Final = _token_count_keys(models)
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
-        return _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
+        return self._audio_repriced(
+            models, _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
+        )
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
-        keys: Final = {id: _token_count_key(model) for id, model in models.items()}
+        keys: Final = _token_count_keys(models)
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
         counts: Final = _deployment_counts(keys, counted, self._estimated(models))
         repriced: Final = self._pdf_repriced(models, counts)
         delta: Final = await offload_token_count(self._stand_in_single_image_pdf_delta)() if repriced else None
-        return _repriced(counts, repriced, delta)
+        priced: Final = _repriced(counts, repriced, delta)
+        sent: Final = self._messages if self._messages is not None else self._input
+        if not messages_contain_input_audio_content_blocks(sent):
+            return priced
+        return await offload_token_count(self._audio_repriced)(models, priced)
 
     def _answer(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, object]:
         if not self._has_input:

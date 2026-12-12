@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -362,7 +363,7 @@ class AmazonAgentCoreConfig(BaseConfig, BaseAWSLLM):
 
         return "".join(block["text"] for block in content_list if isinstance(block, dict) and "text" in block)
 
-    def _calculate_usage(self, model: str, messages: list[AllMessageValues], content: str) -> Usage | None:
+    def _calculate_usage(self, model: str, messages: Sequence[Mapping[str, object]], content: str) -> Usage | None:
         """
         Calculate token usage using LiteLLM's token counter.
 
@@ -1083,7 +1084,12 @@ class AmazonAgentCoreConfig(BaseConfig, BaseAWSLLM):
             else:
                 # Calculate token usage using LiteLLM's token counter
                 verbose_logger.debug("No usage data from AgentCore - calculating tokens")
-                calculated_usage: Final = self._calculate_usage(model, messages, content)
+                sent_messages: Final = (
+                    messages
+                    if self._should_forward_multimodal_content(optional_params, litellm_params)
+                    else without_input_audio(messages)
+                )
+                calculated_usage: Final = self._calculate_usage(model, sent_messages, content)
                 if calculated_usage:
                     setattr(model_response, "usage", calculated_usage)
 

@@ -1730,6 +1730,7 @@ def _served_by_a_recording_mcp_server(monkeypatch: pytest.MonkeyPatch, call_tool
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=call_tool,
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(side_effect=_demo_server_named),
             get_allowed_mcp_servers=AsyncMock(return_value=[_DEMO_MCP_SERVER.server_id]),
@@ -2326,6 +2327,7 @@ async def test_non_stream_auto_execute_failing_every_retry_bills_each_paid_first
             model="gpt-5.6",
             request_input=logging_obj.model_call_details.get("messages"),
             system_input=None,
+            tools=logging_obj.model_call_details.get("optional_params", {}).get("tools"),
         )
         if not retried_first_rounds
         else None
@@ -2376,7 +2378,8 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
         by_name=False,
     )
     demo_server: Final = SimpleNamespace(
-        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None
+        server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
+        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
@@ -2387,6 +2390,7 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
             catalog=SimpleNamespace(operation=nullcontext),
             get_registry=MagicMock(return_value={}),
             call_tool=AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")])),
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(return_value=None),
             get_allowed_mcp_servers=AsyncMock(return_value=["demo"]),

@@ -1,5 +1,6 @@
-import pytest
+from typing import Final
 
+import pytest
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.types.guardrails import GuardrailEventHooks, Mode
@@ -330,3 +331,41 @@ async def test_baggage_never_changes_the_guardrail_mode_key_team_and_deployment_
 
     assert await runs_post_call_guardrail(()) is runs_post_call
     assert await runs_post_call_guardrail(("usecase:dev",)) is runs_post_call
+
+
+@pytest.mark.parametrize(("tag", "runs"), [("prod", True), ("dev", False)])
+def test_server_listed_tag_mode_guardrail_follows_the_request_tags(
+    monkeypatch: pytest.MonkeyPatch, tag: str, runs: bool
+) -> None:
+    from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    cg: Final = CustomGuardrail(
+        guardrail_name="test_guardrail",
+        supported_event_hooks=[GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.post_mcp_call],
+        event_hook=Mode(tags={"prod": "pre_mcp_call"}, default="post_mcp_call"),
+    )
+    data: Final = {MCP_SERVER_GUARDRAILS_KEY: ["test_guardrail"], "metadata": {"tags": [tag]}}
+
+    assert cg.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_mcp_call) is runs
+    assert cg.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_mcp_call) is not runs
+
+
+@pytest.mark.parametrize(("tag", "runs"), [("prod", True), ("dev", False)])
+def test_server_listed_panw_tag_mode_follows_the_request_tags_on_mapped_mcp_events(
+    monkeypatch: pytest.MonkeyPatch, tag: str, runs: bool
+) -> None:
+    from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+    from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import PanwPrismaAirsHandler
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    handler: Final = PanwPrismaAirsHandler(
+        guardrail_name="panw",
+        api_key="test_api_key",
+        api_base="https://test.panw.com/api",
+        profile_name="test_profile",
+        event_hook=Mode(tags={"prod": "pre_call"}, default="post_call"),
+    )
+    data: Final = {MCP_SERVER_GUARDRAILS_KEY: ["panw"], "metadata": {"tags": [tag]}}
+
+    assert handler.should_run_guardrail(data, GuardrailEventHooks.pre_mcp_call) is runs

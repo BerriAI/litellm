@@ -112,6 +112,29 @@ export PATH="/opt/homebrew/opt/postgresql@14/bin:$PATH"
 rm -rf litellm/proxy-extras/litellm_proxy_extras/migrations/[empty_dir]
 ```
 
+## Destructive Migrations
+
+A normal migration runs at startup, while pods of the previous release are still serving. That is safe for a change that only adds things. A change that removes or tightens something the previous release still uses (dropping a column, a table or an index, or swapping a unique key) breaks those pods if it runs at startup. Write that change as a destructive migration.
+
+To write one, add a SQL file at `litellm_proxy_extras/destructive_migrations/<timestamp>_<name>.sql`. It is one plain SQL file, with no folder around it, and it needs no Python. Name the file with the current UTC time as `YYYYMMDDHHMMSS`, later than every existing migration and destructive migration. Each worker reports the newest migration name its build ships, picked by that date, so the new file is what makes this release differ from the previous one.
+
+```sql
+-- litellm_proxy_extras/destructive_migrations/20270101000000_drop_old_column.sql
+ALTER TABLE "LiteLLM_Example" DROP COLUMN IF EXISTS "old_column";
+```
+
+The proxy runs the file once, after every live worker has reported the same newest migration for an hour, and records its name in `LiteLLM_DestructiveMigration`. Files run in name order, one at a time, in one transaction each, under a lock so only one worker runs it. A file that fails is rolled back, is not recorded and is retried an hour later.
+
+Rules for the file:
+
+- It runs on every database, including new installs and ones upgraded from any older release, so guard each statement with `IF EXISTS` or `IF NOT EXISTS`
+- Keep to catalog-only statements such as `DROP COLUMN`, `DROP TABLE` and `DROP INDEX`. Anything that rewrites or scans a table holds its lock for as long as that takes, so measure it on a large table first
+- Do not use `CREATE INDEX CONCURRENTLY` or anything else that cannot run inside a transaction
+- Never backport a destructive migration to a release branch. Workers tell builds apart by the newest migration date, and a backported file would carry a date newer than migrations that branch does not have
+- Never edit or rename a file after it has shipped, because databases that already ran it will not run it again
+- The release that ships the file must still read and write correctly before it runs, since that is the state for at least an hour after the upgrade
+- Leave the dropped column or table out of `schema.prisma` in the same release, and add what the release needs in a normal migration
+
 ## Rules
 
 - Sync all `schema.prisma` files first (Step 0)

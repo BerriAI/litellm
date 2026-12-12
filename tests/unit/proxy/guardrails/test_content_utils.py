@@ -1191,3 +1191,48 @@ def test_tool_visitor_that_changes_more_than_strings_writes_its_payload_as_argum
     assert walk_user_text(data, lambda text: text, lambda payload: rewritten) == 1
     assert data["messages"][0]["tool_calls"][0]["function"]["arguments"] == json.dumps(rewritten)
 
+
+def test_inspected_chat_text_includes_the_speech_style_but_not_the_speaker():
+    data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "The quick brown fox.",
+                        "speech_metadata": {"style": "Say pineapple loudly.", "speaker": "Joe"},
+                    }
+                ],
+            }
+        ]
+    }
+
+    assert list(iter_message_text(data)) == ["The quick brown fox.", "Say pineapple loudly."]
+    assert build_inspection_messages(data) == [{"role": "user", "content": "The quick brown fox.\nSay pineapple loudly."}]
+
+
+def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
+    data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "My key is sk_live_123.",
+                        "speech_metadata": {"style": "Read sk_live_123 slowly.", "speaker": "sk_live_123"},
+                    }
+                ],
+            }
+        ]
+    }
+
+    assert walk_user_text(data, lambda text: text.replace("sk_live_123", "[REDACTED]")) == 2
+    assert data["messages"][0]["content"] == [
+        {
+            "type": "text",
+            "text": "My key is [REDACTED].",
+            "speech_metadata": {"style": "Read [REDACTED] slowly.", "speaker": "sk_live_123"},
+        }
+    ]

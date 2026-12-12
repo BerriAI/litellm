@@ -9,12 +9,21 @@ use std::collections::BTreeMap;
 use litellm_config::{OptionalPreCallCheck, RouterSettings};
 use litellm_router_core::pre_call_checks;
 
-/// Whether `optional_pre_call_checks` names a check router-core asks the host to run.
+/// Whether `optional_pre_call_checks` names a check router-core asks the host to run and that
+/// has something to decide for a group the Rust route serves.
 pub(super) fn checked_by_the_host(checks: &Option<Vec<OptionalPreCallCheck>>) -> bool {
     checks
         .iter()
         .flatten()
-        .any(|check| !pre_call_checks::core_runs(check))
+        .any(|check| !pre_call_checks::core_runs(check) && !decides_nothing_here(check))
+}
+
+/// `encrypted_content_affinity` pins a turn to the deployment that wrapped its encrypted
+/// reasoning. Only the proxy's Responses adapter wraps it, for a model the Rust route does not
+/// serve, so `model` sends every group holding that deployment to Python, and the route strips
+/// the wrapped blocks it is replayed.
+fn decides_nothing_here(check: &OptionalPreCallCheck) -> bool {
+    matches!(check, OptionalPreCallCheck::EncryptedContentAffinity)
 }
 
 fn pins(affinity: &Option<BTreeMap<String, Vec<OptionalPreCallCheck>>>, group: &str) -> bool {

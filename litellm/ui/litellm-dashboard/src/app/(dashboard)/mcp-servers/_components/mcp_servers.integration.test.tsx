@@ -19,6 +19,7 @@ vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   getGatewayBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   fetchMCPClientIp: vi.fn().mockResolvedValue(null),
+  getProxyUISettings: vi.fn().mockResolvedValue({}),
   getGeneralSettingsCall: vi.fn().mockResolvedValue([]),
   updateConfigFieldSetting: vi.fn().mockResolvedValue(undefined),
   deleteConfigFieldSetting: vi.fn().mockResolvedValue(undefined),

@@ -80,6 +80,7 @@ import MCPServerSelector from "../mcp_server_management/MCPServerSelector";
 import MCPToolPermissions from "../mcp_server_management/MCPToolPermissions";
 import { toast } from "@/lib/toast";
 import { getPromptsList, modelAvailableCall, tagListCall } from "../networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { fetchTeamModels } from "../organisms/create_key_button";
 import NumericalInput from "../shared/numerical_input";
 import { MultiSelect } from "../shared/MultiSelect";
@@ -120,8 +121,9 @@ function KeyEditSession({
 }: KeyEditViewProps) {
   const { t } = useTranslation();
   const canEditGuardrails = premiumUser || (userRole != null && rolesWithWriteAccess.includes(userRole));
-  const canViewPolicies = hasCapability(userRole, "viewPolicies");
-  const canViewPrompts = hasCapability(userRole, "viewPrompts");
+  const controlPlane = useControlPlane();
+  const canViewPolicies = !controlPlane && hasCapability(userRole, "viewPolicies");
+  const canViewPrompts = !controlPlane && hasCapability(userRole, "viewPrompts");
   const canEditEstimates = userRole != null && isProxyAdminRole(userRole);
   const estimateTooltip = estimateTooltips(canEditEstimates);
   const form = useZodForm<KeyEditFormValues, KeyEditFormValues>(keyEditFormSchema, {
@@ -399,9 +401,15 @@ function KeyEditSession({
   const submitForm = (event: React.FormEvent<HTMLFormElement>) => {
     moveMetadataTagsToTagsField(form, t);
     if (!editingMemberKeyAsTeamAdmin) moveMetadataBudgetAlertsToKeyRows(form, t);
-    return form.handleSubmit((values) => handleSubmit(toSubmittedValues(values, { canViewPolicies, canViewPrompts })))(
-      event,
-    );
+    return form.handleSubmit((values) =>
+      handleSubmit(
+        toSubmittedValues(values, {
+          canViewPolicies,
+          canViewPrompts,
+          allowedIpsChanged: isProxyAdminRole(userRole ?? "") && form.getFieldState("allowed_ips").isDirty,
+        }),
+      ),
+    )(event);
   };
 
   return (
@@ -476,6 +484,18 @@ function KeyEditSession({
               />
             )}
           </FormField>
+
+          {isProxyAdminRole(userRole ?? "") && (
+            <FormField control={form.control} name="allowed_ips" label={t("keyDetail.keyEditView.fields.allowedIps")}>
+              {(field) => (
+                <Input
+                  {...field}
+                  value={field.value ?? ""}
+                  placeholder={t("keyDetail.keyEditView.fields.allowedIpsPlaceholder")}
+                />
+              )}
+            </FormField>
+          )}
 
           <KeyBudgetNumberField
             control={form.control}

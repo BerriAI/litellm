@@ -30,7 +30,7 @@ fn with_key_headers(
 ) -> Response {
     let max_budget = match &identity.credential {
         Credential::Key { key, .. } => key.budget().max,
-        Credential::MasterKey | Credential::Jwt { .. } => None,
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => None,
     };
     let named = [
         (KEY_RPM_LIMIT, caller.limits.rpm.map(HeaderValue::from)),

@@ -1,12 +1,20 @@
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 from typing import Final, Literal
 
 import pytest
 from pydantic import JsonValue
 
-from tests.integration._support.client import Gateway, Scenario, delete_key_if_present, object_value, string_value
+from tests.integration._support.client import (
+    Gateway,
+    Scenario,
+    delete_key_if_present,
+    list_value,
+    object_value,
+    string_value,
+)
 from tests.integration._support.database import read_rows
 
 KEY_ALIAS: Final = "mistral-7b"
@@ -77,6 +85,58 @@ def test_key_info_serves_admin_and_self_and_hides_unknown_keys(gateway: Gateway)
         assert object_value(implicit.json())["key"] == digest
         unknown: Final = gateway.request("GET", "/key/info", params={"key": f"sk-{uuid.uuid4()}"}, key=key)
         assert unknown.status_code == 404, unknown.text
+
+
+def test_fleet_key_info_returns_only_limits_and_stable_id_for_an_exact_alias(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        alias: Final = f"fleet-{uuid.uuid4().hex}"
+        scenario.key(key_alias=alias, tpm_limit=47, rpm_limit=13, max_budget=17)
+        [row] = read_rows('SELECT key_id FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,))
+        identity: Final = string_value(row["key_id"])
+        expected: Final = {"key_id": identity, "models": [], "tpm_limit": 47, "rpm_limit": 13, "max_budget": 17}
+        assert gateway.get("/key/fleet/info", {"key_alias": alias}) == expected
+        assert gateway.get("/key/fleet/info", {"key_id": identity}) == expected
+        partial: Final = gateway.request("GET", "/key/fleet/info", params={"key_alias": alias[:-1]})
+        assert partial.status_code == 404, partial.text
+
+
+def test_fleet_key_delete_removes_the_key_by_stable_id_and_accepts_one_already_gone(gateway: Gateway) -> None:
+    alias: Final = f"fleet-{uuid.uuid4().hex}"
+    created: Final = gateway.request("POST", "/key/generate", {"key_alias": alias})
+    assert created.status_code == 200, created.text
+    key: Final = string_value(object_value(created.json())["key"])
+    with ExitStack() as cleanup:
+        cleanup.callback(delete_key_if_present, gateway, key)
+        [row] = read_rows('SELECT key_id FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,))
+        selector: Final = {"key_id": string_value(row["key_id"])}
+        refused: Final = gateway.request("POST", "/key/fleet/delete", selector, key=key)
+        assert refused.status_code == 401, refused.text
+        assert _verification_row(key) != []
+        deleted: Final = gateway.request("POST", "/key/fleet/delete", selector)
+        assert deleted.status_code == 204, deleted.text
+        assert _verification_row(key) == []
+        repeated: Final = gateway.request("POST", "/key/fleet/delete", selector)
+        assert repeated.status_code == 204, repeated.text
+
+
+def test_fleet_key_list_pages_every_stable_id_with_its_alias_and_nothing_else(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        alias: Final = f"fleet-{uuid.uuid4().hex}"
+        scenario.key(key_alias=alias, max_budget=17)
+        [row] = read_rows('SELECT key_id FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,))
+        identity: Final = string_value(row["key_id"])
+        listed: Final[list[JsonValue]] = []
+        after: str | None = None
+        while True:
+            page = object_value(gateway.get("/key/fleet/list", {} if after is None else {"after": after}))
+            keys = list_value(page["keys"])
+            assert all(object_value(key).keys() == {"key_id", "key_alias"} for key in keys), page
+            listed.extend(keys)
+            if page["next_after"] is None:
+                break
+            after = string_value(page["next_after"])
+        assert {"key_id": identity, "key_alias": alias} in listed
+        assert len({string_value(object_value(key)["key_id"]) for key in listed}) == len(listed)
 
 
 def test_model_info_is_filtered_to_the_models_a_key_can_use(gateway: Gateway) -> None:

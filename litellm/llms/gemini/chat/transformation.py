@@ -9,7 +9,12 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     convert_url_to_base64,
 )
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionFileObject, ChatCompletionImageObject
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionFileObject,
+    ChatCompletionImageObject,
+    ChatCompletionImageUrlObject,
+)
 from litellm.types.llms.vertex_ai import ContentType, PartType
 from litellm.utils import supports_reasoning
 
@@ -18,11 +23,19 @@ from ...vertex_ai.gemini.transformation import gemini_convert_messages_with_hist
 from ...vertex_ai.gemini.vertex_and_google_ai_studio_gemini import GEMINI_SERVICE_TIER_ALIASES, VertexGeminiConfig
 
 
-def _image_url_fields(img_element: ChatCompletionImageObject) -> tuple[str | None, str | None, str | None]:
+def _image_url_fields(img_element: ChatCompletionImageObject) -> tuple[str | None, str | None]:
     image_value: Final = img_element.get("image_url")
     if isinstance(image_value, dict):
-        return image_value.get("url"), image_value.get("format"), image_value.get("detail")
-    return image_value, None, None
+        return image_value.get("url"), image_value.get("format")
+    return image_value, None
+
+
+def _image_url_with_url(
+    image_value: str | ChatCompletionImageUrlObject, url: str
+) -> str | ChatCompletionImageUrlObject:
+    if isinstance(image_value, dict):
+        return {**image_value, "url": url}
+    return url
 
 
 class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
@@ -133,17 +146,13 @@ class GoogleAIStudioGeminiConfig(VertexGeminiConfig):
                 for element in _message_content:
                     if element.get("type") == "image_url":
                         img_element = cast(ChatCompletionImageObject, element)  # cast-ok: runtime type tag checked
-                        _image_url, format, detail = _image_url_fields(img_element)
+                        _image_url, format = _image_url_fields(img_element)
                         if _image_url and "https://" in _image_url and not gemini_fetches_url_itself(_image_url):
                             image_obj = convert_to_anthropic_image_obj(_image_url, format=format)
                             converted_image_url = convert_generic_image_chunk_to_openai_image_obj(image_obj)
-                            if detail is not None:
-                                img_element["image_url"] = {
-                                    "url": converted_image_url,
-                                    "detail": detail,
-                                }
-                            else:
-                                img_element["image_url"] = converted_image_url
+                            img_element["image_url"] = _image_url_with_url(
+                                img_element["image_url"], converted_image_url
+                            )
                     elif element.get("type") == "file":
                         file_element = cast(ChatCompletionFileObject, element)
                         _file_field = file_element.get("file")

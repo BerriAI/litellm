@@ -203,6 +203,7 @@ STABILITY_GENERATION_MODELS: Final = {
     "sd3.5-large": "/v2beta/stable-image/generate/sd3",
     "sd3.5-large-turbo": "/v2beta/stable-image/generate/sd3",
     "sd3.5-medium": "/v2beta/stable-image/generate/sd3",
+    "sd3.5-flash": "/v2beta/stable-image/generate/sd3",
     "sd3-large": "/v2beta/stable-image/generate/sd3",
     "sd3-large-turbo": "/v2beta/stable-image/generate/sd3",
     "sd3-medium": "/v2beta/stable-image/generate/sd3",

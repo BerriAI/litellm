@@ -1132,7 +1132,7 @@ class TestMinimaxVideoPricing:
         """A tier with no rate of its own falls back to the base rate, so a 2K
         video would silently bill at the 768P price."""
         from litellm import get_model_info
-        from litellm.llms.openai.cost_calculation import video_generation_cost
+        from litellm.cost.video.pricing import video_generation_cost
 
         info = get_model_info(model=model, custom_llm_provider="minimax")
 

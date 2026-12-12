@@ -485,6 +485,10 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if isinstance(round_billing, StreamedRoundBilling):
             round_billing.release_abandoned()
 
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
+            self.base_iterator.record_relayed_reasoning(reasoning)
+
     def _bill_rounds_on_one_row(self) -> StreamedRoundBilling | None:
         if not self.should_auto_execute:
             return None

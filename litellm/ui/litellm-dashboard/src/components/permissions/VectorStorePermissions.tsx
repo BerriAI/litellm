@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { DatabaseIcon } from "@heroicons/react/outline";
 import { Badge } from "@/components/ui/badge";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { vectorStoreListCall } from "../networking";
 import { InheritedGrant, inheritedGrantTooltip } from "./inheritedGrants";
 
@@ -25,6 +26,7 @@ export function VectorStorePermissions({
   accessToken,
 }: VectorStorePermissionsProps) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const [vectorStoreDetails, setVectorStoreDetails] = useState<VectorStoreDetails[]>([]);
   const inheritedOnlyStores = inheritedVectorStores.filter((grant) => !vectorStores.includes(grant.id));
   const storeCount = vectorStores.length + inheritedOnlyStores.length;
@@ -32,7 +34,7 @@ export function VectorStorePermissions({
   // Fetch vector store details when component mounts
   useEffect(() => {
     const fetchVectorStores = async () => {
-      if (!accessToken || storeCount === 0) return;
+      if (controlPlane || !accessToken || storeCount === 0) return;
 
       try {
         const response = await vectorStoreListCall(accessToken);
@@ -50,7 +52,7 @@ export function VectorStorePermissions({
     };
 
     fetchVectorStores();
-  }, [accessToken, storeCount]);
+  }, [accessToken, controlPlane, storeCount]);
 
   // Function to get display name for vector store
   const getVectorStoreDisplayName = (storeId: string) => {

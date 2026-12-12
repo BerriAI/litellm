@@ -14,7 +14,8 @@ import { formatBudgetResetTime } from "@/utils/budgetUtils";
 import { localTimestampParts } from "@/i18n/formats";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { mapEmptyStringToNull } from "@/utils/keyUpdateUtils";
-import { canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
+import { canEditKeySettings, canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ArrowLeft, SearchX } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -120,6 +121,8 @@ export default function KeyInfoView({
 }: KeyInfoViewProps) {
   const { t, i18n: locale } = useTranslation();
   const { accessToken, userId: userID, userRole, premiumUser, isViewOnly } = useAuthorized();
+  const controlPlane = useControlPlane();
+  const enterpriseRegenTooltip = premiumUser ? undefined : t("keyDetail.keyInfoView.header.enterpriseOnly");
   const accessGroupNames = useModelAccessGroupNames();
   const activityDateRange = useActivityDateRange();
   const [activeTab, setActiveTab] = useUrlTab(
@@ -172,7 +175,7 @@ export default function KeyInfoView({
   useEffect(() => {
     const fetchPolicyGuardrails = async () => {
       const policies = currentKeyData?.metadata?.policies;
-      if (!accessToken || !policies || !Array.isArray(policies) || policies.length === 0) {
+      if (controlPlane || !accessToken || !policies || !Array.isArray(policies) || policies.length === 0) {
         return;
       }
 
@@ -200,7 +203,7 @@ export default function KeyInfoView({
     };
 
     fetchPolicyGuardrails();
-  }, [accessToken, currentKeyData?.metadata?.policies]);
+  }, [accessToken, controlPlane, currentKeyData?.metadata?.policies]);
 
   // Reset recent regeneration indicator after 5 seconds
   useEffect(() => {
@@ -526,6 +529,7 @@ export default function KeyInfoView({
     t("keyDetail.keyInfoView.timestamp", localTimestampParts(timestamp, locale.language));
 
   const canModifyKey = canModifyVirtualKey(currentKeyData, teamsData, userID, userRole);
+  const canEditSettings = canEditKeySettings(currentKeyData, teamsData, userID, userRole);
   const canEditLens = canModifyKey && !isViewOnly && !editingMemberKeyAsTeamAdmin;
   const lensTeamStatus = currentKeyData.team_id && lensTeam.isPending ? "loading" : "ready";
   const inheritedLensStatus = lensTeam.isError ? "error" : lensTeamStatus;
@@ -680,8 +684,8 @@ export default function KeyInfoView({
             isBlocked={isBlocked}
             canModifyKey={canModifyKey}
             backButtonText={backButtonText}
-            regenerateDisabled={!premiumUser}
-            regenerateTooltip={!premiumUser ? t("keyDetail.keyInfoView.header.enterpriseOnly") : undefined}
+            regenerateDisabled={Boolean(controlPlane) || !premiumUser}
+            regenerateTooltip={controlPlane ? t("controlPlane.actionUnavailable") : enterpriseRegenTooltip}
             tabs={<KeyTabsList showAutoRouter={hasProxyWideSpendView(userRole)} />}
           />
 
@@ -837,6 +841,7 @@ export default function KeyInfoView({
             <TabsContent value="lens">
               <LensControls
                 kind="key"
+                entityId={currentKeyData.token_id || currentKeyData.token}
                 policy={readLensPolicy(currentKeyData.metadata)}
                 teamPolicy={readLensPolicy(lensTeam.data?.metadata)}
                 teamPolicyStatus={inheritedLensStatus}
@@ -877,7 +882,7 @@ export default function KeyInfoView({
               <Card className="block p-6">
                 <div className="flex justify-between items-center mb-4">
                   <h3 className="text-lg font-medium">{t("keyDetail.keyInfoView.settings.title")}</h3>
-                  {!isEditing && canModifyKey && (
+                  {!isEditing && canEditSettings && (
                     <Button variant="outline" onClick={() => setIsEditing(true)}>
                       {t("keyDetail.keyInfoView.settings.edit")}
                     </Button>
@@ -1081,6 +1086,21 @@ export default function KeyInfoView({
                           ))
                         ) : (
                           <Badge variant="secondary">{t("keyDetail.keyInfoView.settings.allRoutesAllowed")}</Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-sm font-medium">{t("keyDetail.keyInfoView.settings.allowedIps")}</p>
+                      <div className="flex flex-wrap gap-2 mt-1">
+                        {currentKeyData.allowed_ips?.length ? (
+                          Array.from(new Set(currentKeyData.allowed_ips), (entry) => (
+                            <Badge key={entry} variant="secondary">
+                              {entry}
+                            </Badge>
+                          ))
+                        ) : (
+                          <Badge variant="secondary">{t("keyDetail.keyInfoView.settings.allIpsAllowed")}</Badge>
                         )}
                       </div>
                     </div>

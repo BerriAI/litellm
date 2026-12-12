@@ -70,7 +70,7 @@ SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
 
                     Your LiteLLM API key has crossed its <b>soft budget limit of {soft_budget}</b>. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    {key_identity}<b>Current Spend:</b> {spend} <br />
                     <b>Soft Budget:</b> {soft_budget} <br />
                     {max_budget_info}
 
@@ -116,7 +116,7 @@ MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
 
                     Your LiteLLM API key has reached <b>{percentage}% of its maximum budget</b>. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    {key_identity}<b>Current Spend:</b> {spend} <br />
                     <b>Maximum Budget:</b> {max_budget} <br />
                     <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
 

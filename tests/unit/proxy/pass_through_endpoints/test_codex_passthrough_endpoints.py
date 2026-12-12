@@ -51,15 +51,19 @@ def client(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[T
     yield TestClient(proxy_server.app)
 
 
+@pytest.mark.parametrize("gateway_header", ["x-litellm-api-key", "x-codex-turn-state"])
 def test_native_catalog_preserves_account_and_filters_gateway_credentials(
-    client: TestClient, respx_mock: respx.MockRouter
+    client: TestClient, respx_mock: respx.MockRouter, gateway_header: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if gateway_header != "x-litellm-api-key":
+        monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": gateway_header})
     catalog: Final = {"models": [{"slug": "subscription-model", "supported_reasoning_levels": ["high"]}]}
     upstream: Final = respx_mock.get(f"{_BASE}/models", params={"client_version": "1.0.0"}).respond(json=catalog)
     response: Final = client.get(
         "/backend-api/codex/models?client_version=1.0.0",
         headers={
-            **_HEADERS,
+            "authorization": _HEADERS["authorization"],
+            gateway_header: f"Bearer {MASTER_KEY}",
             "chatgpt-account-id": "account-a",
             "cookie": "session=test-cookie",
             "x-pass-authorization": "Bearer test-injected-token",
@@ -71,6 +75,7 @@ def test_native_catalog_preserves_account_and_filters_gateway_credentials(
     assert upstream.calls.last.request.headers["authorization"] == f"Bearer {_TOKEN}"
     assert upstream.calls.last.request.headers["chatgpt-account-id"] == "account-a"
     assert "x-litellm-api-key" not in upstream.calls.last.request.headers
+    assert gateway_header not in upstream.calls.last.request.headers
     assert "cookie" not in upstream.calls.last.request.headers
 
 
@@ -122,6 +127,18 @@ def test_subscription_credential_required(client: TestClient, respx_mock: respx.
     response: Final = client.get("/backend-api/codex/models", headers={**_HEADERS, "authorization": authorization})
     assert response.status_code == 401
     assert not respx_mock.calls
+
+
+def test_codex_never_sends_a_separate_litellm_credential_to_chatgpt(
+    client: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    credential: Final = jwt.encode({"user_id": "dashboard-user"}, MASTER_KEY, algorithm="HS256")
+    upstream: Final = respx_mock.get(f"{_BASE}/models").respond(json={"models": []})
+    response: Final = client.get(
+        "/backend-api/codex/models", headers={**_HEADERS, "authorization": f"Bearer {credential}"}
+    )
+    assert response.status_code == 401, response.text
+    assert not upstream.called
 
 
 @pytest.mark.parametrize("status", [401, 403, 429])
@@ -1095,6 +1112,25 @@ def _team_jwt(monkeypatch: pytest.MonkeyPatch, team_allowed_routes: list[str]) -
         algorithm="RS256",
         headers={"kid": _JWT_KID},
     )
+
+
+def test_native_codex_filters_iap_caller_credentials(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assertion: Final = _team_jwt(monkeypatch, ["/backend-api/codex/*"])
+    monkeypatch.setitem(proxy_server.general_settings, "litellm_key_header_name", "x-iap-assertion")
+    upstream: Final = respx_mock.get(f"{_BASE}/models").respond(json={"models": []})
+    headers: Final = {"x-iap-assertion": assertion, "originator": MASTER_KEY}
+
+    blocked: Final = client.get(
+        "/backend-api/codex/models", headers={**headers, "authorization": f"Bearer {MASTER_KEY}"}
+    )
+    assert blocked.status_code == 401
+    assert not upstream.called
+    allowed: Final = client.get("/backend-api/codex/models", headers={**headers, "authorization": f"Bearer {_TOKEN}"})
+    assert allowed.status_code == 200, allowed.text
+    assert upstream.calls.last.request.headers["authorization"] == f"Bearer {_TOKEN}"
+    assert upstream.calls.last.request.headers.get("originator") != MASTER_KEY
 
 
 @pytest.mark.parametrize(

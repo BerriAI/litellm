@@ -14,7 +14,7 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
     SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS,
 )
-from litellm.llms.openai.organization_costs import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
+from litellm.cost.billing.openai import OPENAI_ADMIN_API_BASE_ENV_VAR, OPENAI_ADMIN_KEY_ENV_VAR
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     AZURE_BILLED_LITELLM_PROVIDERS,
     BEDROCK_BILLED_LITELLM_PROVIDERS,

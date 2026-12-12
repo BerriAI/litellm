@@ -5,9 +5,10 @@
 use axum::http::request::Parts;
 use litellm_config::{
     CacheSettings, Config, Environment, GeneralSettings, IsTrueFlag, LiteLlmSettings,
-    PriorityReservationSettings, RouterSettings, Unread,
+    PriorityReservationSettings, RouterSettings, Unread, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
+use litellm_python_compat::lenient::Lenient;
 
 use super::{
     Admit, Reason, Refused,
@@ -20,6 +21,7 @@ use crate::{
         registration::{self, HostFact},
         s3_log,
     },
+    services,
     stored::holds,
 };
 
@@ -61,7 +63,7 @@ const LAYERED: [&str; 11] = [
 
 pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
     match admit.stored {
-        StoredConfig::Unread => {
+        StoredConfig::Unavailable | StoredConfig::Unread => {
             return Some(Reason::new(Refused::DbConfigNotLoaded, STORE_MODEL_IN_DB));
         }
         StoredConfig::UiSettingsUnread => {
@@ -70,6 +72,7 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
     unhonored_settings(&admit.config, &admit.environment, admit.companion)
+        .chain(admit.unserved_exclusion.map(Box::from))
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
@@ -82,7 +85,10 @@ fn stored_objects(admit: &Admit) -> impl Iterator<Item = Box<str>> + '_ {
     let supported = SupportedDbObjects::of(&admit.config.general_settings);
     let held = match admit.stored {
         StoredConfig::Loaded(objects) => Some(objects),
-        StoredConfig::Unused | StoredConfig::Unread | StoredConfig::UiSettingsUnread => None,
+        StoredConfig::Unused
+        | StoredConfig::Unavailable
+        | StoredConfig::Unread
+        | StoredConfig::UiSettingsUnread => None,
     };
     <DbObject as strum::VariantArray>::VARIANTS
         .iter()
@@ -130,13 +136,13 @@ fn unhonored_settings<'a>(
 ) -> impl Iterator<Item = Box<str>> + 'a {
     unread(config)
         .chain(variables(environment))
-        .chain(general(config))
+        .chain(general(config, companion))
         .chain(unenforced(config, companion))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
         .chain(registration::unserved_callbacks(config))
         .chain(s3_log::python_hosted(config, environment))
-        .chain(sections(config))
+        .chain(sections(config, companion))
 }
 
 /// A variable holding a word the key is not read from leaves the key unset here, where the proxy
@@ -249,7 +255,7 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
-fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
         litellm_license: _,
@@ -302,6 +308,7 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
         cancel_on_disconnect,
+        return_raw_model_name,
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
@@ -321,6 +328,10 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         additional_fields,
         database_url: _,
     } = &config.general_settings;
+    let supervised_search_tools = companion == Companion::Python
+        && additional_fields
+            .get("search_tools")
+            .is_some_and(|value| value.is_sequence());
     set!(
         "general_settings.",
         [
@@ -334,10 +345,8 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             disable_error_logs,
             plugins,
             coordination_redis,
-            pass_through_endpoints,
             enable_oauth2_auth,
             enable_oauth2_proxy_auth,
-            allow_requests_on_db_unavailable,
             allow_client_side_credentials,
             custom_auth,
             litellm_key_header_name,
@@ -350,17 +359,25 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         on: [
             background_health_checks,
             cancel_on_disconnect,
+            return_raw_model_name,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
         ],
         by: [
+            allow_requests_on_db_unavailable => |on: &bool| *on && companion == Companion::Alone,
             proxy_batch_write_at => unschedulable,
             store_prompts_in_spend_logs => stores_prompts,
         ]
     )
+    .chain(
+        set!("general_settings.", [pass_through_endpoints])
+            .filter(move |_| companion == Companion::Alone),
+    )
     .chain(other(
         "general_settings.",
-        additional_fields.keys(),
+        additional_fields
+            .keys()
+            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools"),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
@@ -487,6 +504,9 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
         prometheus_emit_stream_label,
+        prometheus_initialize_budget_metrics,
+        prometheus_exclude_metrics: _,
+        prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
         use_chat_completions_url_for_anthropic_messages: _,
@@ -507,6 +527,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         callbacks: _,
         success_callback: _,
         failure_callback: _,
+        service_callback,
         anthropic_prompt_caching_ttl,
         model_cost_map_url,
         anthropic_beta_headers_url,
@@ -524,8 +545,14 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
+            prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
+                flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
+            },
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
+            service_callback => |callbacks: &Option<Value>| {
+                callbacks.is_some() && !services::is_prometheus_system_alone(callbacks.as_ref())
             }
         ]
     )
@@ -554,7 +581,7 @@ fn response_cache(cache: Option<bool>, params: Option<&CacheSettings>) -> Option
     }
 }
 
-fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
+fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
     let Config {
         model_list: _,
         general_settings: _,
@@ -593,7 +620,6 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             guardrails,
             prompts,
             sandbox_tools,
-            search_tools,
             files_settings,
             finetune_settings,
             mcp_tools,
@@ -605,6 +631,7 @@ fn sections(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             policy_attachments,
         ]
     )
+    .chain(set!("", [search_tools]).filter(move |_| companion == Companion::Alone))
     .chain(unknown("", additional_fields))
 }
 
@@ -753,6 +780,10 @@ mod tests {
         "litellm_settings:\n  model_group_settings:\n    forward_client_headers_to_llm_api: [claude]\n",
         "litellm_settings.model_group_settings"
     )]
+    #[case::the_raw_model_name_opt_out(
+        "general_settings:\n  return_raw_model_name: true\n",
+        "general_settings.return_raw_model_name"
+    )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
         "litellm_settings.modify_params"
@@ -879,7 +910,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (
@@ -939,6 +970,25 @@ mod tests {
                 "general_settings:\n  encryption_algorithm: {algorithm}\n"
             )),
             Vec::<String>::new()
+        );
+    }
+
+    #[rstest]
+    #[case::search("search_tools: [{search_tool_name: docs}]", "search_tools")]
+    #[case::pass_through(
+        "general_settings: {pass_through_endpoints: [{path: /external, target: https://upstream.invalid}]}",
+        "general_settings.pass_through_endpoints"
+    )]
+    fn standalone_refuses_registrations_served_by_python(#[case] yaml: &str, #[case] name: &str) {
+        let config = Config::from_yaml(yaml).unwrap();
+        let admit = Admit::over(&config, vec![]);
+        let (request, _) = axum::http::Request::post("/v1/messages")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            settings(&admit, &request),
+            Some(Reason::new(Refused::Settings, name))
         );
     }
 

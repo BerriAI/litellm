@@ -16,7 +16,12 @@ from litellm._logging import (
     redact_internal_details_from_client_fields,
     redact_internal_details_from_client_message,
 )
-from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE, STRINGIFIED_NONE
+from litellm.constants import (
+    CREDENTIAL_HEADER_NAMES,
+    PROVIDER_ERROR_BODY_ATTRIBUTE,
+    STRINGIFIED_NONE,
+    UNSAFE_PROXY_RESPONSE_HEADERS,
+)
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
@@ -42,6 +47,12 @@ _ERROR_BODY: Final = TypeAdapter(dict[str, object])
 _NO_PROVIDER_SPECIFIC_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 _OPENAI_ERROR_TYPE_SHAPE: Final = re.compile(r"[a-z][a-z0-9_]*")
+
+_HTTP_FIELD_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+_HTTP_FIELD_VALUE: Final = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
+
+_UNRELAYABLE_HEADER_NAMES: Final = UNSAFE_PROXY_RESPONSE_HEADERS | CREDENTIAL_HEADER_NAMES
 
 _OPENAI_ERROR_OBJECT_FIELDS: Final = frozenset(
     {"object", "message", "type", "param", "code", "provider_specific_fields"}
@@ -245,7 +256,7 @@ def route_failure_proxy_exception(
         message=message,
         type=_route_failure_error_type(exc, raised_status, answered_status),
         param=openai_error_param(exc),
-        headers=headers,
+        headers=under_caller_headers(relayable_raised_headers(exc), headers or {}),
         openai_code=openai_code,
         code=answered_status,
         provider_specific_fields=relayed_provider_specific_fields(exc),
@@ -258,19 +269,65 @@ def _route_failure_error_type(exc: Exception, raised_status: int, answered_statu
     return openai_error_type(exc, answered_status)
 
 
-def openai_shaped_proxy_exception(exc: Exception, message: str, status_code: int) -> ProxyException:
+def openai_shaped_proxy_exception(
+    exc: Exception, message: str, status_code: int, caller_headers: Mapping[str, str] | None = None
+) -> ProxyException:
     answered_status: Final = answered_status_code(message, status_code)
-    return _proxy_exception(exc, message, answered_status, _catch_all_error_type(exc, answered_status))
+    return _proxy_exception(
+        exc, message, answered_status, _catch_all_error_type(exc, answered_status), caller_headers or {}
+    )
 
 
 def status_typed_proxy_exception(exc: HTTPException) -> ProxyException:
     message: Final = str(exc.detail)
     answered_status: Final = answered_status_code(message, exc.status_code)
-    return _proxy_exception(exc, message, answered_status, openai_error_type(exc, answered_status))
+    return _proxy_exception(exc, message, answered_status, openai_error_type(exc, answered_status), {})
 
 
-def _proxy_exception(exc: Exception, message: str, answered_status: int, error_type: str) -> ProxyException:
-    return ProxyException(message=message, type=error_type, param=openai_error_param(exc), code=answered_status)
+def _proxy_exception(
+    exc: Exception, message: str, answered_status: int, error_type: str, caller_headers: Mapping[str, str]
+) -> ProxyException:
+    return ProxyException(
+        message=message,
+        type=error_type,
+        param=openai_error_param(exc),
+        code=answered_status,
+        headers=under_caller_headers(relayable_raised_headers(exc), caller_headers),
+    )
+
+
+class ProxyHeadersHTTPException(HTTPException):
+    pass
+
+
+def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    if not isinstance(exc, HTTPException) or not exc.headers:
+        return {}
+    return relayable_headers(exc.headers)
+
+
+def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    return {
+        name: value
+        for name, value in sendable_headers(headers).items()
+        if name.lower() not in _UNRELAYABLE_HEADER_NAMES
+    }
+
+
+def under_caller_headers(
+    raised: Mapping[str, str], caller: Mapping[str, str]
+) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    caller_names: Final = frozenset(name.lower() for name in caller)
+    return {**{name: value for name, value in raised.items() if name.lower() not in caller_names}, **caller}
+
+
+def sendable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers
+    stringified: Final = ((name, str(value).strip(" \t")) for name, value in headers.items())
+    return {name: value for name, value in stringified if _is_sendable_header(name, value)}
+
+
+def _is_sendable_header(name: str, value: str) -> bool:
+    return _HTTP_FIELD_NAME.fullmatch(name) is not None and _HTTP_FIELD_VALUE.fullmatch(value) is not None
 
 
 def _catch_all_error_type(exc: Exception, status_code: int) -> str:

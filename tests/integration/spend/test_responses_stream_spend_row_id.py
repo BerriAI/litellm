@@ -172,6 +172,25 @@ def _request_ids_for_key(gateway: Gateway, key: str, count: int) -> list[str]:
     return [string_value(row["request_id"]) for row in rows]
 
 
+def _daily_requests_for_key(gateway: Gateway, key: str, count: int) -> int:
+    rows: Final = eventually(
+        lambda: gateway.rows(
+            'SELECT COALESCE(SUM(api_requests), 0)::int AS requests FROM "LiteLLM_DailyUserSpend" WHERE api_key=%s',
+            (sha256(key.encode()).hexdigest(),),
+        ),
+        lambda found: int(str(found[0]["requests"])) >= count,
+        seconds=70,
+    )
+    return int(str(rows[0]["requests"]))
+
+
+def _charges_filed_under(gateway: Gateway, request_id: str) -> int:
+    (row,) = gateway.rows(
+        'SELECT COUNT(*)::int AS charges FROM "LiteLLM_SpendLogDelivery" WHERE request_id=%s', (request_id,)
+    )
+    return int(str(row["charges"]))
+
+
 def _logs_page_search(gateway: Gateway, client_id: str) -> list[str]:
     now: Final = datetime.now(timezone.utc)
     page: Final = gateway.get(
@@ -421,7 +440,7 @@ def test_each_read_and_cancel_reaches_callbacks_and_spend_logs_under_an_id_of_it
 
 
 @pytest.mark.timeout(240)
-def test_with_id_security_off_reads_and_cancels_add_no_rows_and_no_replayed_turns(
+def test_with_id_security_off_reads_and_cancels_count_but_add_no_rows_or_replayed_turns(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     first_prompt: Final = f"first turn {uuid4().hex}"
@@ -448,6 +467,8 @@ def test_with_id_security_off_reads_and_cancels_add_no_rows_and_no_replayed_turn
         assert [string_value(JSON_OBJECT.validate_json(read.content)["id"]) for read in reads] == [first_id] * 3
         later_id: Final = _created_response_id(insecure, key, {"model": native, "input": "a later request"})
         assert _request_ids_for_key(insecure, key, 2) == [first_id, later_id]
+        assert _daily_requests_for_key(insecure, key, 5) == 5
+        assert _charges_filed_under(insecure, first_id) == 1
         (first_turn,) = insecure.rows(
             'SELECT request_id, proxy_server_request, messages, call_type FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
             (first_id,),

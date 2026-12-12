@@ -114,20 +114,40 @@ describe("fetchAvailableModels", () => {
 });
 
 describe("fetchAutoRouterModels", () => {
-  it("intersects destination team access with caller access while retaining model capabilities", async () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("lists the destination team's model groups, including team BYOK models, with their capabilities", async () => {
     modelHubCallMock.mockResolvedValue({
-      data: [
-        { model_group: "shared", supports_reasoning: true, supported_reasoning_efforts: ["low"] },
-        { model_group: "other-team-model" },
-      ],
+      data: [{ model_group: "team-byok", supports_reasoning: true, supported_reasoning_efforts: ["low"] }],
     });
-    modelAvailableCallMock.mockResolvedValue({ data: [{ id: "shared" }, { id: "team-only-for-other-user" }] });
 
     expect(await fetchAutoRouterModels("token", "destination")).toEqual([
-      { model_group: "shared", supports_reasoning: true, supported_reasoning_efforts: ["low"] },
+      { model_group: "team-byok", supports_reasoning: true, supported_reasoning_efforts: ["low"] },
     ]);
-    expect(modelAvailableCallMock).toHaveBeenLastCalledWith("token", "", "", false, "destination");
-    modelAvailableCallMock.mockRejectedValueOnce(new Error("team catalog unavailable"));
+    expect(modelHubCallMock).toHaveBeenCalledWith("token", "destination");
+    expect(modelAvailableCallMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves out A2A agents and the proxy-wide sentinel, which cannot be saved as tier models", async () => {
+    modelHubCallMock.mockResolvedValue({
+      data: [
+        { model_group: "all-proxy-models" },
+        { model_group: "team-byok", providers: ["anthropic"] },
+        { model_group: "a2a/support-agent", mode: "chat", providers: ["a2a"] },
+      ],
+    });
+
+    expect(await fetchAutoRouterModels("token", "destination")).toEqual([
+      { model_group: "team-byok", providers: ["anthropic"] },
+    ]);
+  });
+
+  it("lists nothing without a team and propagates a failed team listing", async () => {
+    expect(await fetchAutoRouterModels("token", null)).toEqual([]);
+    expect(modelHubCallMock).not.toHaveBeenCalled();
+    modelHubCallMock.mockRejectedValueOnce(new Error("team catalog unavailable"));
     await expect(fetchAutoRouterModels("token", "destination")).rejects.toThrow("team catalog unavailable");
   });
 });

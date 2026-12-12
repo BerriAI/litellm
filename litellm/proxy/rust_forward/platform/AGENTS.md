@@ -6,7 +6,7 @@ A `Platform` answers these questions and nothing else. What the gateway binary i
 
 ## POSIX
 
-`PosixPlatform` binds the private socket itself and hands Python the open descriptor (`server_listener.InheritedFd`). Nobody else can take the port between the supervisor picking it and Python serving it. The socket does not listen until Python does, so the readiness probe only succeeds against Python. Children run in their own session (`start_new_session`) only so that a terminal Ctrl-C reaches Python once, through the supervisor
+`PosixPlatform` binds the private socket itself and hands Python the open descriptor (`server_listener.InheritedFd`). Nobody else can take the port between the supervisor picking it and Python serving it. The socket does not listen until Python does, so the readiness probe only succeeds against Python. The socket carries `TCP_NODELAY`, which each connection Python accepts inherits. uvicorn reads an inherited descriptor as a Unix socket and gunicorn's `fd://` bind sets no socket options, so neither turns Nagle off itself, and without it every response after the first on a kept-alive connection from Rust waited about 40 ms for a delayed ACK. Children run in their own session (`start_new_session`) only so that a terminal Ctrl-C reaches Python once, through the supervisor
 
 ## Windows
 

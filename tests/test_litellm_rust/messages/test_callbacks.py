@@ -35,6 +35,8 @@ pytestmark = pytest.mark.requires_rust_extension
 
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _HEADERS: Final = TypeAdapter(dict[str, str])
+_MESSAGE_LIST: Final = TypeAdapter(list[dict[str, object]])
+_CARD_PROMPT: Final = ({"role": "user", "content": "my card is 4111 1111 1111 1111"},)
 
 
 @pytest.fixture
@@ -334,6 +336,35 @@ async def test_pre_call_deployment_hook_can_delete_keywords(server: RecordingSer
     assert "system" not in sent.body
     assert "x-deleted" not in sent.headers
     assert sent.headers["x-kept"] == "keep this header"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args,kwargs",
+    (
+        pytest.param((), {"max_tokens": 64, "messages": list(_CARD_PROMPT), "model": MESSAGES_MODEL}, id="keywords"),
+        pytest.param((64, list(_CARD_PROMPT), MESSAGES_MODEL), {}, id="positional"),
+    ),
+)
+async def test_pre_call_deployment_hook_masks_a_positional_prompt_like_its_keyword_twin(
+    server: RecordingServer, args: tuple[object, ...], kwargs: dict[str, object]
+) -> None:
+    class MaskPrompt(CustomLogger):
+        async def async_pre_call_deployment_hook(
+            self, kwargs: dict[str, object], call_type: object
+        ) -> dict[str, object]:
+            messages: Final = _MESSAGE_LIST.validate_python(kwargs["messages"])
+            return {**kwargs, "messages": [{**message, "content": "[masked]"} for message in messages]}
+
+    with rebound(litellm, "callbacks", [MaskPrompt()]):
+        response: Final = await litellm.anthropic_messages(
+            *args, **kwargs, api_key="test-key", api_base=server.base_url
+        )
+
+    assert_served_natively(server, response)
+    sent: Final = server.requests[0].body
+    assert isinstance(sent, dict)
+    assert sent["messages"] == [{"role": "user", "content": "[masked]"}]
 
 
 @pytest.mark.asyncio

@@ -32,7 +32,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
+import meteorjson
 import pytest
 
 
@@ -99,7 +99,7 @@ def _assert_id_resolves_to_deployment(response: object, *, deployment_id: str | 
 
 class FakeRequest:
     """Minimal stand-in. headers/query_params are read by the provider readers
-    (mocked) and on the edit path the raw body is parsed for real via orjson."""
+    (mocked) and on the edit path the raw body is parsed for real via meteorjson."""
 
     def __init__(
         self,
@@ -517,7 +517,7 @@ async def call_edit(
 ):
     harness.read_body.return_value = dict(body)
     return await endpoints.video_edit(
-        request=FakeRequest(headers=headers, query=query, raw_body=orjson.dumps(body)),
+        request=FakeRequest(headers=headers, query=query, raw_body=meteorjson.dumps(body)),
         fastapi_response=Response(),
         user_api_key_dict=_user(),
     )
@@ -596,7 +596,7 @@ async def test_edit__bare_string_video_id_from_form_field(harness):
 async def test_edit__json_string_video_reference_from_form_field(harness):
     await call_edit(
         harness,
-        body={"prompt": "brighter", "video": orjson.dumps({"id": "video_plain"}).decode()},
+        body={"prompt": "brighter", "video": meteorjson.dumps({"id": "video_plain"}).decode()},
     )
 
     assert harness.processor_data()["video_id"] == "video_plain"
@@ -690,7 +690,7 @@ async def call_remix(
     harness.read_body.return_value = dict(body)
     return await endpoints.video_remix(
         video_id=video_id,
-        request=FakeRequest(headers=headers, query=query, raw_body=orjson.dumps(body)),
+        request=FakeRequest(headers=headers, query=query, raw_body=meteorjson.dumps(body)),
         fastapi_response=Response(),
         user_api_key_dict=_user(),
     )
@@ -871,7 +871,7 @@ async def test_get_character__model_served_only_by_a_provider_wildcard_routes_th
 async def call_extension(harness: Harness, *, body, headers=None, query=None):
     harness.read_body.return_value = dict(body)
     return await endpoints.video_extension(
-        request=FakeRequest(headers=headers, query=query, raw_body=orjson.dumps(body)),
+        request=FakeRequest(headers=headers, query=query, raw_body=meteorjson.dumps(body)),
         fastapi_response=Response(),
         user_api_key_dict=_user(),
     )

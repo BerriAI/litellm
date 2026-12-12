@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import {
   Combobox,
   ComboboxChip,
@@ -13,6 +14,7 @@ import {
   ComboboxValue,
   useComboboxAnchor,
 } from "@/components/ui/combobox";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { cn } from "@/lib/cva.config";
 import i18n from "@/i18n/i18n";
 import { fetchSearchTools } from "../networking";
@@ -35,13 +37,16 @@ const SearchToolSelector: React.FC<SearchToolSelectorProps> = ({
   disabled = false,
 }) => {
   const { t } = useTranslation();
+  const unavailable = Boolean(useControlPlane());
+  const reason = unavailable ? t("controlPlane.actionUnavailable") : undefined;
+  const selectionDisabled = disabled || unavailable;
   const anchor = useComboboxAnchor();
   const [options, setOptions] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     const load = async () => {
-      if (!accessToken) return;
+      if (!accessToken || unavailable) return;
       setLoading(true);
       try {
         const data = await fetchSearchTools(accessToken);
@@ -62,42 +67,49 @@ const SearchToolSelector: React.FC<SearchToolSelectorProps> = ({
       }
     };
     load();
-  }, [accessToken]);
+  }, [accessToken, unavailable]);
 
   return (
-    <Combobox
-      multiple
-      items={options}
-      value={value ?? []}
-      onValueChange={(selected: string[]) => onChange(selected)}
-      disabled={disabled}
-    >
-      <ComboboxChips render={<div ref={anchor} />} className={cn("w-full", className)} aria-busy={loading}>
-        <ComboboxValue>
-          {(selected: string[]) =>
-            selected.map((tool) => (
-              <ComboboxChip key={tool} aria-label={tool}>
-                {tool}
-              </ComboboxChip>
-            ))
-          }
-        </ComboboxValue>
-        <ComboboxChipsInput placeholder={placeholder} aria-label={placeholder} disabled={disabled} />
-        {value && value.length > 0 && (
-          <ComboboxClear aria-label={t("searchToolSelector.clearAll")} disabled={disabled} />
-        )}
-      </ComboboxChips>
-      <ComboboxContent anchor={anchor}>
-        <ComboboxEmpty>{loading ? t("searchToolSelector.loading") : t("searchToolSelector.empty")}</ComboboxEmpty>
-        <ComboboxList>
-          {(tool: string) => (
-            <ComboboxItem key={tool} value={tool}>
-              {tool}
-            </ComboboxItem>
+    <ControlPlaneActionTooltip reason={reason}>
+      <Combobox
+        multiple
+        items={options}
+        value={value ?? []}
+        onValueChange={(selected: string[]) => onChange(selected)}
+        disabled={selectionDisabled}
+      >
+        <ComboboxChips render={<div ref={anchor} />} className={cn("w-full", className)} aria-busy={loading}>
+          <ComboboxValue>
+            {(selected: string[]) =>
+              selected.map((tool) => (
+                <ComboboxChip key={tool} aria-label={tool}>
+                  {tool}
+                </ComboboxChip>
+              ))
+            }
+          </ComboboxValue>
+          <ComboboxChipsInput
+            placeholder={placeholder}
+            aria-label={placeholder}
+            aria-description={reason}
+            disabled={selectionDisabled}
+          />
+          {value && value.length > 0 && (
+            <ComboboxClear aria-label={t("searchToolSelector.clearAll")} disabled={selectionDisabled} />
           )}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
+        </ComboboxChips>
+        <ComboboxContent anchor={anchor}>
+          <ComboboxEmpty>{loading ? t("searchToolSelector.loading") : t("searchToolSelector.empty")}</ComboboxEmpty>
+          <ComboboxList>
+            {(tool: string) => (
+              <ComboboxItem key={tool} value={tool}>
+                {tool}
+              </ComboboxItem>
+            )}
+          </ComboboxList>
+        </ComboboxContent>
+      </Combobox>
+    </ControlPlaneActionTooltip>
   );
 };
 

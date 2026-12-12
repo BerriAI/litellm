@@ -7,7 +7,7 @@
 //! The estimate is a stand-in for the provider's tokenizer, so router-core keeps a deployment it
 //! overflows by up to twice its window for the provider to judge, as it keeps Python's stand-in
 //! count. A window the deployment's own `model_info.max_input_tokens` caps below the cost map's is
-//! the operator's limit and holds exactly, as Python's `_caps_below_catalog` reads it.
+//! the operator's limit and holds exactly, as Python's `_ModelInfoRead.caps_below_catalog` reads it.
 //!
 //! A deployment's window depends on the deployment and the cost map alone, so [`ContextWindows`] reads
 //! each one once at boot. A call and `admit` read that one table, and so hold to the same window.

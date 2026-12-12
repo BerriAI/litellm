@@ -47,7 +47,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_chunks_as_scanned,
     anthropic_sse_chunks_from_response,
-    anthropic_sse_error_events,
+    anthropic_sse_chunks_with_calls_replaced,
     assemble_anthropic_sse_stream,
     is_raw_sse_stream,
     is_sse_error_stream,
@@ -1748,9 +1748,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
     ) -> Sequence[object]:
         if is_raw_sse_stream(source_chunks) and _is_generate_content_stream_route(route):
             return self._generate_content_stream_to_deliver(source_chunks, self._returned_call_names(request_data))
-        upstream_errors: Final = anthropic_sse_error_events(source_chunks)
         anthropic_response: Final = assemble_anthropic_sse_stream(
-            source_chunks, restore_identity=bool(upstream_errors), through_upstream_error=True
+            source_chunks, restore_identity=True, through_upstream_error=True
         )
         if anthropic_response is None:
             if is_raw_sse_stream(source_chunks) and not is_sse_error_stream(source_chunks):
@@ -1807,6 +1806,17 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denials: Final = self._check_assembled_stream(anthropic_response, judged_names)
         if not denials:
             return anthropic_sse_chunks_as_scanned(anthropic_response, source_chunks)
+        denied_in_place: Final = anthropic_sse_chunks_with_calls_replaced(
+            source_chunks,
+            MappingProxyType(
+                {
+                    tool_call.id: self._create_permission_error_result(tool_call, error).content
+                    for tool_call, error in denials
+                }
+            ),
+        )
+        if denied_in_place is not None:
+            return denied_in_place
         self._modify_response_with_permission_errors(anthropic_response, denials)
         return anthropic_sse_chunks_from_response(anthropic_response, source_chunks, keep_explanations=True)
 

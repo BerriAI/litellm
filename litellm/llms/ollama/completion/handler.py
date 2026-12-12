@@ -13,7 +13,9 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import iter_items, require_get, subscript
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.embedding.transformation import split_extra_body
 from litellm.types.mcp import has_header
@@ -74,6 +76,7 @@ def _process_ollama_embedding_response(
     model_response.object = "list"
     model_response.data = output_data
     model_response.model = "ollama/" + model
+    set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama/")
     model_response.usage = litellm.Usage(
         prompt_tokens=input_tokens,
         completion_tokens=0,

@@ -104,7 +104,7 @@ from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.team_grants import TeamModelAliasTable
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import has_iap_jwt, user_api_key_auth, user_api_key_auth_builder
 from litellm.proxy.common_utils.admin_ui_utils import (
     admin_ui_disabled,
     is_admin_ui_disabled,
@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.html_forms.native_client_consent import team_sel
 from litellm.proxy.common_utils.state_cache import StateCache
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.discovery_endpoints.ui_discovery_endpoints import SSO_FALLBACK_COOKIE
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
     add_new_user_to_default_team,
     check_if_default_team_set,
@@ -126,7 +127,7 @@ from litellm.proxy.management_endpoints.sso import CustomMicrosoftSSO, LiteLLMGo
 from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
     id_jag_assertion_capture_gap,
 )
-from litellm.proxy.management_endpoints.sso.saml_sso import SAMLAuthHandler
+from litellm.proxy.management_endpoints.sso.saml_sso import SAML_DEBUG_RELAY_STATE, SAMLAuthHandler, SAMLDebugIdentity
 from litellm.proxy.management_endpoints.sso_helper_utils import (
     CLI_SSO_SESSIONS_TARGET,
     SSO_SESSIONS_TARGET,
@@ -176,7 +177,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     SSONewUserRequest,
     TeamMappings,
 )
-from litellm.types.proxy.ui_sso import ParsedOpenIDResult
+from litellm.types.proxy.ui_sso import ParsedOpenIDResult, ReturnedUITokenObject
 
 if TYPE_CHECKING:
     from fastapi_sso.sso.base import OpenID
@@ -368,7 +369,7 @@ def _cli_sso_verification_uri_complete_enabled() -> bool:
 
 
 def _dashboard_saml_relay_state(return_to: str | None) -> str | None:
-    if return_to is None or return_to.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"):
+    if return_to in (None, SAML_DEBUG_RELAY_STATE) or return_to.startswith(f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"):
         return None
     return return_to
 
@@ -938,6 +939,22 @@ def normalize_email(email: str | None) -> str | None:
     return email.lower() if isinstance(email, str) else email
 
 
+def _check_dashboard_email_domain(user_email: str | None, *, require_email: bool = False) -> None:
+    configured: Final = os.getenv("ALLOWED_EMAIL_DOMAINS")
+    if configured is None or (user_email is None and not require_email):
+        return
+
+    email_domain: Final = (user_email or "").partition("@")[2]
+    allowed_domains: Final = configured.split(",")
+    if not email_domain or email_domain not in allowed_domains:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "message": f"The email domain={email_domain}, is not an allowed email domain={allowed_domains}. Contact your admin to change this."
+            },
+        )
+
+
 def determine_role_from_groups(
     user_groups: list[str],
     role_mappings: "RoleMappings",
@@ -1181,6 +1198,67 @@ class _SSOUserAdmissionError(ProxyException):
     pass
 
 
+async def _iap_dashboard_login(request: Request, return_to: str | None) -> RedirectResponse:
+    from litellm.proxy.auth.login_utils import encode_ui_session_jwt
+    from litellm.proxy.proxy_server import (
+        general_settings_view,
+        master_key,
+        premium_user,
+        redis_usage_cache,
+        sso_flow_cache,
+    )
+
+    identity: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key="",
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+        custom_litellm_key_header=None,
+    )
+    if not identity.jwt_claims or not identity.user_id or identity.user_role is None:
+        raise HTTPException(status_code=403, detail="IAP sign-in requires a mapped LiteLLM user")
+    _check_dashboard_email_domain(normalize_email(identity.user_email), require_email=True)
+    settings: Final = general_settings_view()
+    auth_header: Final = settings.get("litellm_key_header_name")
+    if not isinstance(auth_header, str) or master_key is None:
+        raise HTTPException(status_code=403, detail="IAP sign-in requires a configured assertion header")
+    ui_mode: Final = settings.get("ui_access_mode")
+    role: Final = identity.user_role.value
+    admin_only: Final = isinstance(ui_mode, str) and check_is_admin_only_access(ui_mode)
+    restricted_group: Final = (as_str_mapping(ui_mode) or {}).get("type") == "restricted_sso_group"
+    if restricted_group or (admin_only and not has_admin_ui_access(role)):
+        raise HTTPException(status_code=403, detail="IAP sign-in is not permitted by the dashboard access mode")
+    RouteChecks.should_call_route("/sso/key/generate", identity, request)
+    session: Final = ReturnedUITokenObject(
+        user_id=identity.user_id,
+        key=uuid.uuid4().hex,
+        user_email=identity.user_email,
+        user_role=role,
+        login_method="iap",
+        premium_user=premium_user,
+        auth_header_name=auth_header,
+        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(),
+        server_root_path=get_server_root_path(),
+        password_reset_required=False,
+    )
+    jwt_token: Final = encode_ui_session_jwt(session, master_key)
+    resumed: Final = await sso_return_to_redirect(
+        return_to=return_to if return_to is not None else read_return_to_cookie(request),
+        jwt_token=jwt_token,
+        redis_usage_cache=redis_usage_cache,
+        sso_flow_cache=sso_flow_cache,
+        request=request,
+    )
+    response: Final = resumed or _dashboard_redirect_response(
+        request, jwt_token, f"{get_custom_url(str(request.base_url)).rstrip('/')}/ui?login=success"
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @router.get("/sso/key/generate", tags=["experimental"], include_in_schema=False)
 async def google_login(
     request: Request,
@@ -1197,6 +1275,7 @@ async def google_login(
     """
     from litellm.proxy.proxy_server import (
         cli_sso_session_cache,
+        general_settings_view,
         prisma_client,
         saml_sso_cache,
         user_custom_ui_sso_sign_in_handler,
@@ -1216,6 +1295,14 @@ async def google_login(
     missing_env_vars: Final = show_missing_vars_in_env()
     if missing_env_vars is not None:
         return missing_env_vars
+
+    allow_iap_login: Final = not is_cli_sso_login and user_custom_ui_sso_sign_in_handler is None
+    if (
+        allow_iap_login
+        and request.cookies.get(SSO_FALLBACK_COOKIE) != "1"
+        and has_iap_jwt(request, general_settings_view())
+    ):
+        return await _iap_dashboard_login(request, return_to)
 
     # get url from request - always use regular callback, but set state for CLI
     redirect_url: Final = SSOAuthenticationHandler.get_redirect_url_for_sso(
@@ -2565,15 +2652,18 @@ async def saml_callback(request: Request):
 
     post_data: Final = await SAMLAuthHandler.read_acs_post_data(request)
     cli_relay_state: Final = post_data.get("RelayState")
+    is_debug: Final = cli_relay_state == SAML_DEBUG_RELAY_STATE
+    if is_debug:
+        _raise_if_sso_debug_disabled()
     is_cli_login: Final = isinstance(cli_relay_state, str) and cli_relay_state.startswith(
         f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:"
     )
     if is_admin_ui_disabled() and not is_cli_login:
         return admin_ui_disabled()
 
-    if prisma_client is None:
+    if not is_debug and prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
-    if master_key is None:
+    if not is_debug and master_key is None:
         raise ProxyException(
             message="Master Key not set for Proxy. Set `LITELLM_MASTER_KEY` in .env or general_settings:master_key in config.yaml.",
             type=ProxyErrorTypes.auth_error,
@@ -2584,10 +2674,14 @@ async def saml_callback(request: Request):
     if "SAMLResponse" not in post_data:
         raise HTTPException(status_code=400, detail="Missing SAMLResponse in callback request.")
 
-    user, retained = await SAMLAuthHandler.handle_acs(
+    identity: Final = await SAMLAuthHandler.handle_acs(
         request=request, cache=saml_sso_cache, post_data=post_data, require_sp_initiated=is_cli_login
     )
 
+    if isinstance(identity, SAMLDebugIdentity):
+        return _render_sso_debug(identity.parsed, identity.attributes, None, saml=True)
+
+    user, retained = identity
     if is_cli_login and isinstance(cli_relay_state, str):
         cli_state_parts: Final = cli_relay_state.split(":", 2)
         return await cli_sso_callback(
@@ -4115,16 +4209,7 @@ class SSOAuthenticationHandler:
         user_id: str | None = getattr(result, "id", None) if result is not None else None
         user_role: str | None = None
 
-        if user_email is not None and os.getenv("ALLOWED_EMAIL_DOMAINS") is not None:
-            email_domain: Final = user_email.split("@")[1]
-            allowed_domains: Final = os.getenv("ALLOWED_EMAIL_DOMAINS").split(",")
-            if email_domain not in allowed_domains:
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "message": f"The email domain={email_domain}, is not an allowed email domain={allowed_domains}. Contact your admin to change this."
-                    },
-                )
+        _check_dashboard_email_domain(user_email)
 
         # Extract user_role from result (works for all SSO providers)
         if result is not None:
@@ -5363,7 +5448,7 @@ async def debug_sso_login(request: Request):
     """
     _raise_if_sso_debug_disabled()
 
-    from litellm.proxy.proxy_server import premium_user
+    from litellm.proxy.proxy_server import premium_user, saml_sso_cache
 
     microsoft_client_id: Final = os.getenv("MICROSOFT_CLIENT_ID", None)
     google_client_id: Final = os.getenv("GOOGLE_CLIENT_ID", None)
@@ -5402,6 +5487,11 @@ async def debug_sso_login(request: Request):
             request=request,
         )
 
+    if SAMLAuthHandler.is_saml_configured():
+        if is_admin_ui_disabled():
+            return admin_ui_disabled()
+        return await SAMLAuthHandler.build_login_redirect(request, saml_sso_cache, relay_state=SAML_DEBUG_RELAY_STATE)
+
 
 @router.get("/sso/debug/callback", tags=["experimental"], include_in_schema=False)
 async def debug_sso_callback(request: Request):
@@ -5409,10 +5499,6 @@ async def debug_sso_callback(request: Request):
     Returns the OpenID object returned by the SSO provider
     """
     _raise_if_sso_debug_disabled()
-
-    import json
-
-    from fastapi.responses import HTMLResponse
 
     from litellm.proxy._types import LiteLLM_JWTAuth
     from litellm.proxy.proxy_server import (
@@ -5459,11 +5545,7 @@ async def debug_sso_callback(request: Request):
             status_code=400,
         )
 
-    # Convert the OpenID object to a dictionary
-    if hasattr(result, "__dict__"):
-        result_dict = result.__dict__
-    else:
-        result_dict = dict(result)
+    result_dict: Final = as_str_mapping(vars(result) if hasattr(result, "__dict__") else result) or {}
 
     # Filter out any None values and convert to JSON serializable format
     filtered_result: Final = {}
@@ -5478,16 +5560,26 @@ async def debug_sso_callback(request: Request):
                 except Exception as e:
                     filtered_result[key] = f"Complex value (not displayable): {e}"
 
+    await warn_if_id_jag_capture_gap()
+    return _render_sso_debug(filtered_result, received_response, access_token_payload)
+
+
+def _render_sso_debug(
+    filtered_result: Mapping[str, object],
+    received_response: Mapping[str, object] | None,
+    access_token_payload: Mapping[str, object] | None,
+    *,
+    saml: bool = False,
+) -> HTMLResponse:
     # Defense-in-depth: ensure no bearer tokens leak into the rendered HTML even if
     # a non-conforming IdP places them in its userinfo response.
     safe_raw_claims: Final = {k: v for k, v in (received_response or {}).items() if k not in _OAUTH_TOKEN_FIELDS}
     safe_access_token_claims = {k: v for k, v in (access_token_payload or {}).items() if k not in _OAUTH_TOKEN_FIELDS}
 
-    await warn_if_id_jag_capture_gap()
     sso_payload: Final = {
         "parsed_by_proxy": filtered_result,
         "raw_claims": safe_raw_claims,
-        "access_token_claims": safe_access_token_claims,
+        **({} if saml else {"access_token_claims": safe_access_token_claims}),
     }
 
     # Replace the placeholder in the template with the actual data

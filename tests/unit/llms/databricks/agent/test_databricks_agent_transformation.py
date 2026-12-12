@@ -387,6 +387,39 @@ def test_transform_response_reads_usage_and_custom_outputs() -> None:
     assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (7, 3, 10)
 
 
+def _estimated_prompt_tokens(messages: list[object]) -> int:
+    raw: Final = httpx.Response(
+        200, json={"object": "response", "output": [MESSAGE_ITEM]}, request=httpx.Request("POST", INVOCATIONS_URL)
+    )
+    return (
+        DatabricksAgentConfig()
+        .transform_response(
+            model="my-agent",
+            raw_response=raw,
+            model_response=ModelResponse(),
+            logging_obj=MagicMock(),
+            request_data={},
+            messages=messages,
+            optional_params={},
+            litellm_params={"drop_params": True},
+            encoding=None,
+        )
+        .usage.prompt_tokens
+    )
+
+
+def test_estimated_usage_leaves_out_the_audio_drop_params_dropped() -> None:
+    ping: Final = {"type": "text", "text": "ping"}
+    audio: Final = {
+        "type": "input_audio",
+        "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+    }
+
+    assert _estimated_prompt_tokens([{"role": "user", "content": [ping, audio]}]) == _estimated_prompt_tokens(
+        [{"role": "user", "content": [ping]}]
+    )
+
+
 def test_transform_response_estimates_usage_when_the_agent_reports_none() -> None:
     raw = httpx.Response(
         200, json={"object": "response", "output": [MESSAGE_ITEM]}, request=httpx.Request("POST", INVOCATIONS_URL)

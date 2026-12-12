@@ -38,7 +38,7 @@ DEEPSEEK_TOKENIZER_TYPE: Final = "deepseek_api"
 _CHAT_REASONING_PARAMS: Final = ("thinking", "reasoning_effort")
 DEEPSEEK_COUNT_TIMEOUT_SECONDS: Final = 10.0
 DEEPSEEK_API_HOST: Final = "api.deepseek.com"
-_ESTIMATED_COUNT_STATUSES: Final = frozenset({404, 405, 408, 422, 429})
+_ESTIMATED_COUNT_STATUSES: Final = frozenset({400, 404, 405, 408, 422, 429})
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _OPTIONS: Final = TypeAdapter(dict[str, JsonValue])
 

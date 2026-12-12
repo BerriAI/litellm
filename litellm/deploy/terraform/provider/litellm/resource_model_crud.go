@@ -184,6 +184,23 @@ func coerceAdditionalParamValue(strValue string) interface{} {
 	return strValue
 }
 
+func removedLiteLLMParams(d *schema.ResourceData) []string {
+	removed := []string{}
+	if !d.Get("thinking_enabled").(bool) {
+		removed = append(removed, "thinking")
+	}
+	if d.Get("reasoning_effort").(string) == "" {
+		removed = append(removed, "reasoning_effort")
+	}
+	previous, current := d.GetChange("additional_litellm_params")
+	for key := range previous.(map[string]interface{}) {
+		if _, kept := current.(map[string]interface{})[key]; !kept {
+			removed = append(removed, key)
+		}
+	}
+	return removed
+}
+
 func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) error {
 	client, ok := m.(*Client)
 	if !ok {
@@ -299,6 +316,13 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 				return err
 			}
 			litellmParams[key] = dropParams
+		}
+	}
+	if isUpdate {
+		for _, key := range removedLiteLLMParams(d) {
+			if _, sent := litellmParams[key]; !sent {
+				litellmParams[key] = nil
+			}
 		}
 	}
 	if model, supplied := litellmParams["model"]; supplied {

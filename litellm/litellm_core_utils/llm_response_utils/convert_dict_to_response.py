@@ -16,13 +16,14 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import (
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
@@ -1059,6 +1060,9 @@ def convert_to_model_response_object(
                 elif "/" in model_response_object.model and response_object["model"] is not None:
                     openai_compatible_provider: Final = model_response_object.model.split("/")[0]
                     model_response_object.model = openai_compatible_provider + "/" + response_object["model"]
+                    set_hidden_param(
+                        model_response_object, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, openai_compatible_provider + "/"
+                    )
 
             if start_time is not None and end_time is not None:
                 if isinstance(start_time, type(end_time)):

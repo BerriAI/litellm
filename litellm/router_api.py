@@ -321,6 +321,13 @@ def fallback_chain(
     return get_fallback_model_group(fallbacks=fallbacks, model_group=model_group)
 
 
+def fallback_target_name(target: object) -> str | None:
+    """The model group a fallback target names, whether it is a bare string or a ``{"model": ...}`` entry."""
+    from litellm.router_utils.fallback_event_handlers import fallback_target_name as target_name
+
+    return target_name(target)
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],

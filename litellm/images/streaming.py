@@ -5,6 +5,7 @@ import datetime
 import json
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import suppress
 from typing import Final, Protocol, TypeAlias
 
 import anyio
@@ -20,8 +21,10 @@ from openai.types import (
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import process_response_headers
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -193,6 +196,7 @@ class ImageStream:
         logging_obj: ImageStreamLogging,
         map_exception: ImageStreamExceptionMapper,
     ) -> None:
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self._events: Final = events
         self._close: Final = close
         self._hidden_params: dict[str, object] = {  # mutable-ok: ResponseMetadata fills in the call's metadata
@@ -210,6 +214,10 @@ class ImageStream:
         return self
 
     def __next__(self) -> BaseModel:
+        with self.sync_stream_cleanup.close_on_iteration_end(self._close_upstream):
+            return self._next_event()
+
+    def _next_event(self) -> BaseModel:
         try:
             event: Final = next(self._events)
         except StopIteration:
@@ -243,11 +251,20 @@ class ImageStream:
     def close(self) -> None:
         try:
             while not self._settled:
-                next(self)
+                self._next_event()
         except Exception:  # noqa: BLE001, S110  # __next__ already logged why the rest could not be read
             pass
         finally:
+            self._close_upstream()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def _close_upstream(self) -> None:
+        try:
             self._close()
+        finally:
+            self.sync_stream_cleanup.close()
 
 
 class AsyncImageStream:
@@ -261,6 +278,7 @@ class AsyncImageStream:
         logging_obj: ImageStreamLogging,
         map_exception: ImageStreamExceptionMapper,
     ) -> None:
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._events: Final = events
         self._close: Final = close
         self._hidden_params: dict[str, object] = {  # mutable-ok: ResponseMetadata fills in the call's metadata
@@ -270,6 +288,8 @@ class AsyncImageStream:
         self._map_exception: Final = map_exception
         self._settled = False
         self._pending: asyncio.Future[BaseModel] | None = None
+        self._closed = False
+        self._cancelled_drain: asyncio.Task[None] | None = None
 
     @property
     def logging_obj(self) -> ImageStreamLogging:
@@ -279,6 +299,14 @@ class AsyncImageStream:
         return self
 
     async def __anext__(self) -> BaseModel:
+        if self._closed or self._cancelled_drain is not None:
+            raise StopAsyncIteration
+        async with self.async_stream_cleanup.close_on_iteration_end(
+            self._close_upstream, on_cancel=self._start_cancelled_drain
+        ):
+            return await self._next_event()
+
+    async def _next_event(self) -> BaseModel:
         try:
             event: Final = await self._read()
         except StopAsyncIteration:
@@ -296,14 +324,18 @@ class AsyncImageStream:
         return event
 
     async def _read(self) -> BaseModel:
-        """A caller cancelled mid-read leaves the read running, so `aclose` can still collect the billed image."""
+        """Keep the pending read available to `aclose` when the caller's cancellation does not close the stream."""
         pending: Final = self._pending or asyncio.ensure_future(self._events.__anext__())
         self._pending = pending
         try:
-            return await asyncio.shield(pending)
-        finally:
-            if pending.done():
-                self._pending = None
+            event: Final = await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            self._pending = None
+            raise
+        self._pending = None
+        return event
 
     async def _succeed(self, event: BaseModel) -> None:
         if self._settled:
@@ -332,15 +364,47 @@ class AsyncImageStream:
                 exception, traceback.format_exc(), self._logging_obj.start_time, end_time
             )
 
+    def close(self) -> None:
+        close_async_stream(self.aclose)
+
     async def aclose(self) -> None:
+        drain: Final = self._cancelled_drain
+        if drain is None:
+            await self._drain_and_close()
+        else:
+            with anyio.CancelScope(shield=True):
+                await asyncio.shield(drain)
+
+    def _start_cancelled_drain(self) -> None:
+        if self._cancelled_drain is None:
+            self._cancelled_drain = release_in_background(self._drain_and_close())
+
+    async def _drain_and_close(self) -> None:
         with anyio.CancelScope(shield=True):
             try:
-                while not self._settled:
-                    await self.__anext__()
+                while not self._settled and not self._closed:
+                    await self._next_event()
             except Exception:  # noqa: BLE001, S110  # __anext__ already logged why the rest could not be read
                 pass
             finally:
+                await self._close_upstream()
+
+    async def _close_upstream(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            pending: Final = self._pending
+            self._pending = None
+            if pending is not None:
+                _ = pending.cancel()
+                with suppress(BaseException):
+                    _ = await pending
+        finally:
+            try:
                 await self._close()
+            finally:
+                await self.async_stream_cleanup.aclose()
 
 
 def image_generation_stream_requested(stream: object, extra_body: object) -> bool:

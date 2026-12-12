@@ -1,3 +1,4 @@
+import shlex
 import signal
 import subprocess
 import sys
@@ -41,7 +42,8 @@ markers = pathlib.Path(os.environ["MARKERS"])
 def _fake_gateway(scripts: Path) -> Platform:
     if sys.platform != "win32":
         gateway: Final = scripts / "litellm-gateway"
-        gateway.write_text(f"#!{sys.executable} -I\n{RUST_CHILD}")
+        quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+        gateway.write_text(f"#!/bin/sh\n'''exec' {quoted_python} -I \"$0\" \"$@\"\n' '''\n{RUST_CHILD}")
         gateway.chmod(0o755)
         return current_platform()
     script: Final = scripts / "rust_child.py"

@@ -56,8 +56,11 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affin
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
-    _resolve_mantle_region_for_cost,  # pyright: ignore[reportPrivateUsage]  # the region Logging prices a Mantle call under
+    priced_router_model_id,
+    resolve_mantle_region_for_cost,
     resolve_vertex_location_for_cost,
+    router_pricing_provider,
+    use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -68,6 +71,7 @@ from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
+    drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
@@ -118,6 +122,8 @@ from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropi
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
     normalize_custom_field_on_tools,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
     normalize_tool_input_schema_types_for_bedrock_invoke,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -223,15 +229,32 @@ def _anthropic_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
     return {**params, "metadata": only(metadata, "user_id")}
 
 
+def _without_unthought_edits(
+    params: Mapping[str, object], request: Mapping[str, object], dropped: Sequence[str]
+) -> Mapping[str, object]:
+    if "thinking" not in dropped or request.get("thinking") is None:
+        return params
+    kept: Final = {**params}
+    drop_clear_thinking_edits_for_dropped_thinking(
+        kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
+    )
+    return kept
+
+
 def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
+    dropped: Final = handler.additional_drop_paths(request)
     params: Final = _anthropic_metadata(
-        known_params(
-            _BODY_FIELDS.difference(
-                handler.additional_drop_paths(request),
-                _dropped_thread(request),
-                () if _diagnostics_provider(request) is None else ("diagnostics",),
+        _without_unthought_edits(
+            known_params(
+                _BODY_FIELDS.difference(
+                    dropped,
+                    _dropped_thread(request),
+                    () if _diagnostics_provider(request) is None else ("diagnostics",),
+                ),
+                request,
             ),
             request,
+            dropped,
         )
     )
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
@@ -1677,6 +1700,8 @@ def _with_call_settings(
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
         return replace(configured, model=model, mock_response=mock)
+    if isinstance(logger, LiteLLMLoggingObj):
+        logger.set_price_region(_bedrock_price_region(request))
     return replace(
         configured,
         model=model,
@@ -1687,26 +1712,35 @@ def _with_call_settings(
     )
 
 
+def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
+    if _resolved_provider(request) != "bedrock":
+        return None
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(
+        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    )
+
+
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id."""
+    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
+    routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
+    fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
         return None
-    if logger.custom_pricing_for(None) or logger.get_router_pricing_provider() is not None:
+    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None
     provider: Final = _resolved_provider(request)
-    litellm_params: Final = as_str_mapping(logger.model_call_details.get("litellm_params")) or {}
-    data_residency: Final = litellm_params.get("data_residency")
+    data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)
     return PricingIdentity(
-        deployment_id=logger.get_router_model_id(),
-        base_model=get_base_model_from_metadata(model_call_details=logger.model_call_details),
-        region=_resolve_mantle_region_for_cost(
-            custom_llm_provider=provider, litellm_params=litellm_params, model=model
-        ),
+        deployment_id=priced_router_model_id(request),
+        base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
+        region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
+        or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(
             custom_llm_provider=provider,
-            litellm_params=litellm_params,
+            litellm_params=request,
             optional_params=request,
             model=model,
         ),

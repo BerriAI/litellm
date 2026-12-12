@@ -14,6 +14,7 @@
 //! 5. [`exposition`] writes the store as a scrape of `/metrics` reads it, and [`multiproc`]
 //!    writes every series to `PROMETHEUS_MULTIPROC_DIR` as well, for Python's
 //!    `MultiProcessCollector` to merge with its workers' files.
+//! 6. [`services`] records the calls to Redis and Postgres that `prometheus_system` reports.
 
 #![warn(missing_docs)]
 
@@ -26,6 +27,7 @@ pub mod families;
 pub mod labels;
 pub mod multiproc;
 pub mod ops;
+pub mod services;
 pub mod store;
 mod success;
 mod tracker;

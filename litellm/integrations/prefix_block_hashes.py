@@ -308,31 +308,45 @@ def _should_skip_for_redaction(kwargs: Mapping[str, object], litellm_params: Map
 
 def _metadata_with_hash_result(value: object, outcome: Mapping[str, object]) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(value) or {}
-    spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
-    retained: Final = {key: item for key, item in spend_metadata.items() if key not in _HASH_METADATA_KEYS}
+    spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata"))
+    if spend_metadata is None and not outcome:
+        return metadata
+    retained: Final = {key: item for key, item in (spend_metadata or {}).items() if key not in _HASH_METADATA_KEYS}
     return {**metadata, "spend_logs_metadata": {**retained, **outcome}}
 
 
-def _with_prefix_hash_result(
-    litellm_params: Mapping[str, object], result: _HashResult | _HashStatus, *, report_source: bool
-) -> Mapping[str, object]:
-    outcome: Final = (
-        {"prefix_block_hashes_status": result.value}
-        if isinstance(result, _HashStatus)
-        else {
-            "prefix_block_hashes": {
-                "block_size": PREFIX_BLOCK_HASHES_BLOCK_SIZE,
-                "hash_ids": result.ids,
-                **({"tokenizer_source": ("model" if result.model_tokenized else "proxy")} if report_source else {}),
-            }
+def _hash_outcome(result: _HashResult | _HashStatus, *, report_source: bool) -> Mapping[str, object]:
+    if isinstance(result, _HashStatus):
+        return {"prefix_block_hashes_status": result.value}
+    return {
+        "prefix_block_hashes": {
+            "block_size": PREFIX_BLOCK_HASHES_BLOCK_SIZE,
+            "hash_ids": result.ids,
+            **({"tokenizer_source": ("model" if result.model_tokenized else "proxy")} if report_source else {}),
         }
-    )
+    }
+
+
+def _with_prefix_hash_result(
+    litellm_params: Mapping[str, object], outcome: Mapping[str, object]
+) -> Mapping[str, object]:
     return {
         **litellm_params,
         **{
             bucket: _metadata_with_hash_result(litellm_params.get(bucket), outcome)
             for bucket in _metadata_buckets(litellm_params)
         },
+    }
+
+
+def _logging_payload_with_hash_result(
+    kwargs: Mapping[str, object], outcome: Mapping[str, object]
+) -> Mapping[str, object]:
+    payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+    if payload is None:
+        return {}
+    return {
+        "standard_logging_object": {**payload, "metadata": _metadata_with_hash_result(payload.get("metadata"), outcome)}
     }
 
 
@@ -398,7 +412,12 @@ class PrefixBlockHashes(CustomLogger):
         except Exception as error:  # noqa: BLE001  # optional observability must never fail a request
             verbose_logger.debug("Prefix block hashing skipped: %s", type(error).__name__)
             return kwargs, result
-        updated_params: Final = _with_prefix_hash_result(
-            litellm_params, hash_result, report_source=self._chat_tokenizer is not None
-        )
-        return {**kwargs, "litellm_params": updated_params}, result
+        outcome: Final = _hash_outcome(hash_result, report_source=self._chat_tokenizer is not None)
+        return {
+            **kwargs,
+            "litellm_params": _with_prefix_hash_result(litellm_params, outcome),
+            **_logging_payload_with_hash_result(kwargs, outcome if isinstance(hash_result, _HashResult) else {}),
+        }, result
+
+    def reads_messages_before_masking(self, call_type: str) -> bool:
+        return call_type in _CHAT_CALL_TYPES and bool(self._secret())

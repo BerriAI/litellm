@@ -1,14 +1,32 @@
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from typing import Final, Protocol
 
-from litellm.constants import VLLM_CHOICE_FIELDS
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, json_contains, require_attributes, subscript
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, VLLM_CHOICE_FIELDS
+from litellm.litellm_core_utils.core_helpers import (
+    decoded_json_object,
+    json_contains,
+    require_attributes,
+    subscript,
+)
+from litellm.litellm_core_utils.hidden_params import recorded_model_prefix, set_hidden_param
 from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamCloser,
+    SupportsAclose,
+    close_async_stream,
+    close_if_supported,
+)
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream, TextChoices, TextCompletionResponse
 
 
 class _SupportsGet(Protocol):
     def get(self, key: str, /) -> object: ...
+
+
+class _StreamHolder(Protocol):
+    @property
+    def completion_stream(self) -> object: ...
 
 
 def _text_choice(chat_choice: object) -> TextChoices:
@@ -46,6 +64,43 @@ class TextCompletionStreamWrapper:
             and stream_options is not None
             and stream_options.get("include_usage", False) is True
         )
+        self.on_close: Callable[[], None] | None = None
+        self.on_aclose: Callable[[], Awaitable[None]] | None = None
+        self._closer: Final = AsyncStreamCloser()
+
+    def set_close_callback(self, callback: Callable[[], None]) -> None:
+        self.on_close = callback
+
+    def set_async_close_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
+        self.on_aclose = callback
+
+    def close(self) -> None:
+        if self.on_aclose is not None and self.on_close is None:
+            close_async_stream(self.aclose)
+            return
+        try:
+            stream: Final = require_attributes(self, _StreamHolder, "completion_stream").completion_stream
+            close_if_supported(stream)
+        finally:
+            if self.on_close is not None:
+                self.on_close()
+
+    async def aclose(self) -> None:
+        if self.on_aclose is not None and self.on_close is None:
+            await self._closer.aclose(self._close_stream)
+        else:
+            await self._close_stream()
+
+    async def _close_stream(self) -> None:
+        try:
+            stream: Final = require_attributes(self, _StreamHolder, "completion_stream").completion_stream
+            if isinstance(stream, SupportsAclose):
+                await stream.aclose()
+            elif self.on_close is not None:
+                close_if_supported(stream)
+        finally:
+            if self.on_aclose is not None:
+                await self.on_aclose()
 
     def __iter__(self):
         return self
@@ -70,12 +125,25 @@ class TextCompletionStreamWrapper:
             else:
                 response.usage = None
 
+            model_prefix: Final = recorded_model_prefix(chunk)
+            if model_prefix is not None:
+                set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, model_prefix)
             return response
         except Exception as e:
             raise Exception(f"Error occurred converting to text completion object - chunk: {chunk}; Error: {e}")
 
     def _is_injected_usage_artifact(self, chunk: ModelResponseStream) -> bool:
         return self.usage_injected_by_proxy and is_injected_stream_usage_artifact(chunk)
+
+    def _close_after_iteration(self) -> None:
+        if self.on_close is not None:
+            with suppress(BaseException):
+                self.close()
+
+    async def _aclose_after_iteration(self) -> None:
+        if self.on_aclose is not None:
+            with suppress(BaseException):
+                await self.aclose()
 
     def __next__(self):
         # model_response = ModelResponse(stream=True, model=self.model)
@@ -89,8 +157,10 @@ class TextCompletionStreamWrapper:
                 return self.convert_to_text_completion_object(chunk=chunk)
             raise StopIteration
         except StopIteration:
-            raise StopIteration
+            self._close_after_iteration()
+            raise
         except Exception as e:
+            self._close_after_iteration()
             from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 
             raise exception_type(
@@ -100,6 +170,9 @@ class TextCompletionStreamWrapper:
                 completion_kwargs={},
                 extra_kwargs={},
             )
+        except BaseException:
+            self._close_after_iteration()
+            raise
 
     async def __anext__(self):
         try:
@@ -110,5 +183,9 @@ class TextCompletionStreamWrapper:
                     continue
                 return self.convert_to_text_completion_object(chunk=chunk)
             raise StopIteration
-        except StopIteration:
+        except (StopIteration, StopAsyncIteration):
+            await self._aclose_after_iteration()
             raise StopAsyncIteration
+        except BaseException:
+            await self._aclose_after_iteration()
+            raise

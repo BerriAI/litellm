@@ -78,6 +78,7 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/proxy/mcp_server/outbound_credentials/token_endpoint.py",
         "litellm/proxy/agent_endpoints/databricks_oauth.py",
         "litellm/proxy/common_utils/registry_read_through.py",
+        "litellm/proxy/common_utils/ui_theme_asset_store.py",
         "litellm/proxy/container_endpoints/ownership.py",
         "litellm/proxy/credential_endpoints/nim_model_discovery.py",
         "litellm/proxy/discovery_endpoints/agent_skills_endpoints.py",

@@ -227,12 +227,14 @@ export const useUserMcpOAuthFlow = ({
 
       // Persist the token for this user via the backend.
       // accessToken comes from props — it is never stored in sessionStorage.
-      await storeMCPOAuthUserCredential(accessToken, flowState.serverId, {
-        access_token: token.access_token,
-        refresh_token: token.refresh_token,
-        expires_in: token.expires_in,
-        scopes: grantedScopes(token.scope, flowState.scopes),
-      });
+      if (token.litellm_credential_stored !== true) {
+        await storeMCPOAuthUserCredential(accessToken, flowState.serverId, {
+          access_token: token.access_token,
+          refresh_token: token.refresh_token,
+          expires_in: token.expires_in,
+          scopes: grantedScopes(token.scope, flowState.scopes),
+        });
+      }
 
       setStatus("success");
       setError(null);

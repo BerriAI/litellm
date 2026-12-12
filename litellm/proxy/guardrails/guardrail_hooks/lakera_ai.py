@@ -21,6 +21,7 @@ from typing_extensions import TypedDict, Unpack
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -43,6 +44,13 @@ from litellm.types.guardrails import (
 
 GUARDRAIL_NAME: Final = "lakera_prompt_injection"
 _DECODED_JSON: Final = TypeAdapter(object)
+THRESHOLD_CATEGORIES: Final[tuple[Literal["jailbreak", "prompt_injection"], ...]] = ("jailbreak", "prompt_injection")
+
+
+def _category_score(scores: Mapping[str, object], category: str) -> float | None:
+    score: Final = scores.get(category)
+    return float(score) if isinstance(score, (int, float)) else None
+
 
 INPUT_POSITIONING_MAP: Final = {
     Role.SYSTEM.value: 0,
@@ -83,44 +91,48 @@ class lakeraAI_Moderation(CustomGuardrail):
         super().__init__(**options)
 
     #### CALL HOOKS - proxy only ####
+    @staticmethod
+    def _flagged_error(response: Mapping[str, object]) -> HTTPException:
+        return HTTPException(
+            status_code=400,
+            detail={
+                "error": "Violated content safety policy",
+                "lakera_ai_response": response,
+            },
+        )
+
     def _check_response_flagged(self, response: Mapping) -> None:
-        _results: Final = response.get("results", [])
-        if len(_results) <= 0:
+        result: Final = object_mapping(next(iter(object_items(response.get("results"))), None))
+        if result is None:
             return
 
-        flagged: Final = _results[0].get("flagged", False)
-        category_scores: Final[dict | None] = _results[0].get("category_scores", None)
+        flagged: Final = result.get("flagged", False)
 
         if self.category_thresholds is not None:
-            if category_scores is not None:
-                typed_cat_scores: Final = LakeraCategoryThresholds(**category_scores)
-                if "jailbreak" in typed_cat_scores and "jailbreak" in self.category_thresholds:
-                    # check if above jailbreak threshold
-                    if typed_cat_scores["jailbreak"] >= self.category_thresholds["jailbreak"]:
-                        raise HTTPException(
-                            status_code=400,
-                            detail={
-                                "error": "Violated jailbreak threshold",
-                                "lakera_ai_response": response,
-                            },
-                        )
-                if "prompt_injection" in typed_cat_scores and "prompt_injection" in self.category_thresholds:
-                    if typed_cat_scores["prompt_injection"] >= self.category_thresholds["prompt_injection"]:
-                        raise HTTPException(
-                            status_code=400,
-                            detail={
-                                "error": "Violated prompt_injection threshold",
-                                "lakera_ai_response": response,
-                            },
-                        )
-        elif flagged is True:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "Violated content safety policy",
-                    "lakera_ai_response": response,
-                },
+            scores: Final = object_mapping(result.get("category_scores")) or {}
+            compared: Final = tuple(
+                (category, threshold, score)
+                for category in THRESHOLD_CATEGORIES
+                if (threshold := self.category_thresholds.get(category)) is not None
+                and (score := _category_score(scores, category)) is not None
             )
+            for category, threshold, score in compared:
+                if score >= threshold:
+                    raise HTTPException(
+                        status_code=400,
+                        detail={
+                            "error": f"Violated {category} threshold",
+                            "lakera_ai_response": response,
+                        },
+                    )
+            compared_categories: Final = frozenset(category for category, _, _ in compared)
+            flagged_categories: Final = frozenset(
+                name for name, value in (object_mapping(result.get("categories")) or {}).items() if value is True
+            )
+            if flagged is True and not (flagged_categories and flagged_categories.issubset(compared_categories)):
+                raise self._flagged_error(response)
+        elif flagged is True:
+            raise self._flagged_error(response)
 
         return
 

@@ -986,6 +986,35 @@ def test_authorize_post_accepts_cookie_with_live_session_key(unauthenticated_cli
     assert resp.status_code == 302
 
 
+@pytest.mark.parametrize(("peer", "status_code"), [("192.0.2.7", 302), ("198.51.100.7", 403)])
+def test_authorize_post_enforces_the_cookie_keys_ip_allowlist(
+    monkeypatch: pytest.MonkeyPatch, peer: str, status_code: int
+) -> None:
+    import jwt
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import hash_token
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    signing_key: Final = "dashboard-session-signing-test-key"
+    session_key: Final = "sk-" + "dashboard-session"
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(AuthObject.virtual_key(hash_token(session_key)), UserAPIKeyAuth(allowed_ips=["192.0.2.0/24"]))
+    monkeypatch.setattr(proxy_server, "master_key", signing_key)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    cookie: Final = jwt.encode(
+        {"user_id": "browser-user", "key": session_key, "login_method": "sso", "exp": 4070908800},
+        signing_key,
+        algorithm="HS256",
+    )
+    with TestClient(_test_app, client=(peer, 8000)) as browser:
+        response: Final = _authorize_post_with_cookie(browser, cookie)
+    assert response.status_code == status_code, response.text
+
+
 def test_authorize_post_rejects_cookie_signed_with_wrong_key(unauthenticated_client):
     """A cookie JWT signed with a different key than the proxy's master_key
     must not grant access — otherwise an attacker who can forge a JWT

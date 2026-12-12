@@ -33,7 +33,7 @@ def _model_specific_config(model: str) -> BaseEmbeddingConfig | None:
         return SagemakerOpenAIEmbeddingConfig()
     model_lower: Final = model.lower()
     if "voyage" in model_lower:
-        return VoyageEmbeddingConfig()
+        return VoyageEmbeddingConfig(forwards_float_encoding_format=True)
     if "cohere" in model_lower:
         return SagemakerCohereEmbeddingConfig()
     return None

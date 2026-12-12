@@ -15,12 +15,23 @@ import decimal
 import os
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import urlencode
 
 import pytest
 from e2e_config import CHEAP_OPENAI_MODEL, POLL_INTERVAL, POLL_TIMEOUT, unique_marker
-from e2e_http import Headers, Success, get_external
+from e2e_http import (
+    Headers,
+    NetworkError,
+    RateLimitedError,
+    Success,
+    UnauthorizedError,
+    UnknownApiError,
+    ValidationError,
+    get_external,
+)
 from e2e_metadata import Domain, Mode, Provider, Subject, meta
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -36,14 +47,32 @@ class LangsmithHeaders(Headers):
 
 
 class LangsmithRunExtra(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
     requester_metadata: dict[str, JsonValue] | None = None
 
 
 class LangsmithRun(BaseModel):
+    model_config = ConfigDict(frozen=True)
     id: str
-    session_name: str | None = None
     extra: LangsmithRunExtra
+
+
+class LangsmithProject(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    id: str
+
+
+class LangsmithProjectPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    items: tuple[LangsmithProject, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NotYet:
+    reason: str
+
+
+type LookupFailure = NetworkError | UnauthorizedError | RateLimitedError | ValidationError | UnknownApiError
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,27 +97,64 @@ def load_langsmith_creds() -> LangsmithCreds:
     )
 
 
-def _fetch_run(creds: LangsmithCreds, run_id: uuid.UUID) -> LangsmithRun | None:
-    result = get_external(
-        f"{creds.base_url}/runs/{run_id}",
+def _langsmith_headers(creds: LangsmithCreds) -> LangsmithHeaders:
+    return LangsmithHeaders(x_api_key=creds.api_key, x_tenant_id=creds.tenant_id)
+
+
+def _retry_later_or_fail(failure: LookupFailure, lookup: str) -> NotYet:
+    match failure:
+        case NetworkError() | RateLimitedError() | UnknownApiError(status_code=404):
+            return NotYet(f"{lookup} last answered {failure!r}")
+        case UnknownApiError(status_code=status) if status >= 500:
+            return NotYet(f"{lookup} last answered {failure!r}")
+        case _:
+            pytest.fail(f"{lookup} failed with {failure!r}")
+
+
+def _fetch_project_id(creds: LangsmithCreds) -> str | NotYet:
+    query: Final = urlencode({"name": creds.project, "page_size": 1})
+    result: Final = get_external(
+        f"{creds.base_url}/api/v2/sessions?{query}",
+        response_type=LangsmithProjectPage,
+        headers=_langsmith_headers(creds),
+    )
+    match result:
+        case Success(data=LangsmithProjectPage(items=[project, *_])):
+            return project.id
+        case Success():
+            return NotYet("the batch flush dropped it")
+        case failure:
+            return _retry_later_or_fail(failure, f"the lookup of project {creds.project!r}")
+
+
+def _fetch_run(creds: LangsmithCreds, project_id: str, run_id: uuid.UUID) -> LangsmithRun | NotYet:
+    query: Final = urlencode({"project_id": project_id, "selects": ["ID", "EXTRA"]}, doseq=True)
+    result: Final = get_external(
+        f"{creds.base_url}/api/v2/runs/{run_id}?{query}",
         response_type=LangsmithRun,
-        headers=LangsmithHeaders(x_api_key=creds.api_key, x_tenant_id=creds.tenant_id),
+        headers=_langsmith_headers(creds),
     )
     match result:
         case Success(data=run):
             return run
-        case _:
-            return None
+        case failure:
+            return _retry_later_or_fail(failure, f"the lookup of run {run_id}")
+
+
+def _poll[T](fetch: Callable[[], T | NotYet], what: str) -> T:
+    deadline: Final = time.monotonic() + POLL_TIMEOUT
+    while isinstance(outcome := fetch(), NotYet) and time.monotonic() < deadline:
+        time.sleep(POLL_INTERVAL)
+    match outcome:
+        case NotYet(reason=reason):
+            pytest.fail(f"{what} never appeared within {POLL_TIMEOUT}s, {reason}")
+        case found:
+            return found
 
 
 def _poll_run(creds: LangsmithCreds, run_id: uuid.UUID) -> LangsmithRun:
-    deadline: Final = time.monotonic() + POLL_TIMEOUT
-    while time.monotonic() < deadline:
-        run = _fetch_run(creds, run_id)
-        if run is not None:
-            return run
-        time.sleep(POLL_INTERVAL)
-    pytest.fail(f"LangSmith run {run_id} never appeared within {POLL_TIMEOUT}s; the batch flush dropped it")
+    project_id: Final = _poll(lambda: _fetch_project_id(creds), f"LangSmith project {creds.project!r}")
+    return _poll(lambda: _fetch_run(creds, project_id, run_id), f"LangSmith run {run_id}")
 
 
 class TestLangsmithBatchSerialization:
@@ -120,7 +186,11 @@ class TestLangsmithBatchSerialization:
             messages=[{"role": "user", "content": f"Reply with the single word ok ({marker})"}],
             max_completion_tokens=5,
             callbacks=[logger],
-            metadata={"run_id": str(run_id), "metadata": {"marker": marker, "created_at": created_at, "spend": spend}},
+            metadata={
+                "run_id": str(run_id),
+                "project_name": creds.project,
+                "metadata": {"marker": marker, "created_at": created_at, "spend": spend},
+            },
         )
         assert isinstance(response, litellm.ModelResponse) and response.id, (
             "a non-streaming completion must return a ModelResponse before the batch flush is meaningful"

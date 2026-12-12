@@ -12,6 +12,9 @@ import WorkerDropdown from "@/components/Navbar/WorkerDropdown/WorkerDropdown";
 import { useWorker } from "@/hooks/useWorker";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { clearStoredReturnUrl, getLoginUrl } from "@/utils/returnUrlUtils";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { useTranslation } from "react-i18next";
+import { ChevronDownIcon } from "lucide-react";
 
 export function DashboardHeader({
   accessToken,
@@ -29,9 +32,13 @@ export function DashboardHeader({
   deploymentHealthLink?: ReactNode;
 }) {
   const term = useTerminology();
+  const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const { title } = getBreadcrumb(usePathname());
   const { isControlPlane, selectedWorker } = useWorker();
-  const showWorkerSelector = workspace === "gateway" && isControlPlane && selectedWorker !== null;
+  const isGatewayWorkspace = workspace === "gateway";
+  const hasSelectedWorker = isControlPlane && selectedWorker !== null;
+  const showWorkerSelector = !controlPlane && isGatewayWorkspace && hasSelectedWorker;
   const handleWorkerSwitch = (workerId: string) => {
     clearTokenCookies();
     clearStoredReturnUrl();
@@ -46,11 +53,10 @@ export function DashboardHeader({
           {navigationTrigger}
           <h1 className="truncate text-sm font-medium">{pageTitle ?? term(title)}</h1>
         </div>
-        {workspace === "gateway" && (
-          <CommandPaletteTrigger className="hidden w-56 @min-[640px]:flex @min-[1000px]:w-80" />
-        )}
+        {isGatewayWorkspace && <CommandPaletteTrigger className="hidden w-56 @min-[640px]:flex @min-[1000px]:w-80" />}
         <div className="flex shrink-0 items-center justify-end gap-1">
-          {workspace === "gateway" && <CommandPaletteTrigger mobile className="size-9 @min-[640px]:hidden" />}
+          {controlPlane && <ControlPlaneModeSelector />}
+          {isGatewayWorkspace && <CommandPaletteTrigger mobile className="size-9 @min-[640px]:hidden" />}
           {showWorkerSelector && (
             <>
               <div className="@min-[840px]:hidden">
@@ -66,9 +72,44 @@ export function DashboardHeader({
           />
           <ThemeToggle />
           {deploymentHealth}
-          <NotificationsBell accessToken={accessToken} deploymentHealthLink={deploymentHealthLink} />
+          <NotificationsBell
+            accessToken={controlPlane ? null : accessToken}
+            deploymentHealthLink={deploymentHealthLink}
+          />
         </div>
       </div>
     </header>
+  );
+}
+
+export function ControlPlaneModeSelector() {
+  const { t } = useTranslation();
+  const controlPlane = useControlPlane();
+  if (!controlPlane) return null;
+  const { fleetPages, options, select, selected } = controlPlane;
+  const emptyLabel = fleetPages.length ? t("controlPlane.fleetMode") : t("controlPlane.noDataplanesAvailable");
+  const selectedLabel = options.find(({ id }) => id === selected)?.label ?? emptyLabel;
+  return (
+    <div className="relative min-w-0">
+      <select
+        aria-label={t("controlPlane.dashboardMode")}
+        className="h-9 max-w-40 field-sizing-content appearance-none truncate rounded-md border border-input bg-background bg-none ps-2 pe-8 text-sm sm:max-w-64"
+        title={selectedLabel}
+        value={selected ?? ""}
+        disabled={!options.length && !fleetPages.length}
+        onChange={(event) => select(event.target.value || null)}
+      >
+        {(fleetPages.length > 0 || options.length === 0) && <option value="">{emptyLabel}</option>}
+        {options.map(({ id, label }) => (
+          <option key={id} value={id}>
+            {label}
+          </option>
+        ))}
+      </select>
+      <ChevronDownIcon
+        aria-hidden="true"
+        className="pointer-events-none absolute end-2 top-1/2 size-4 -translate-y-1/2"
+      />
+    </div>
   );
 }

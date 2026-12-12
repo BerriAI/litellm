@@ -6,9 +6,11 @@ import contextlib
 import json
 import logging
 import time
+import uuid
 import warnings
 from typing import Dict, Final, List, Mapping, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import jwt
@@ -443,6 +445,73 @@ def _serve_jwks(monkeypatch: pytest.MonkeyPatch, litellm_jwtauth: LiteLLM_JWTAut
     monkeypatch.setattr(server, "general_settings", {"enable_jwt_auth": True})
     monkeypatch.setattr(server, "premium_user", True)
     monkeypatch.setattr(server, "prisma_client", None)
+
+
+@pytest.mark.asyncio
+async def test_configured_authorization_jwt_reaches_copilot_token_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.microsoft_365_copilot.chat.handler import completion
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.types.utils import ModelResponse
+
+    server: Final = litellm.proxy.proxy_server
+    _serve_jwks(monkeypatch, LiteLLM_JWTAuth(admin_jwt_scope="proxy-admin", admin_allowed_routes=["openai_routes"]))
+    settings: Final = {"enable_jwt_auth": True, "litellm_key_header_name": "Authorization"}
+    monkeypatch.setattr(server, "general_settings", settings)
+    token: Final = _signed_jwt({"sub": "copilot-caller", "scope": "proxy-admin"})
+    request: Final = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+        }
+    )
+    auth: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key=None,
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+    )
+    assert auth_module.is_iap_authenticated(request)
+    data: Final = await add_litellm_data_to_request(
+        data={"model": "copilot", "messages": []},
+        request=request,
+        user_api_key_dict=auth,
+        proxy_config=server.proxy_config,
+        general_settings=settings,
+    )
+    graph_token: Final = uuid.uuid4().hex
+
+    def upstream(call: httpx.Request) -> httpx.Response:
+        if call.url.host == "idp.example":
+            assert parse_qs(call.content.decode())["assertion"] == [token]
+            return httpx.Response(200, json={"access_token": graph_token, "expires_in": 3600})
+        assert call.headers["authorization"] == f"Bearer {graph_token}"
+        if call.url.path == "/beta/copilot/conversations":
+            return httpx.Response(201, json={"id": "test-conversation"})
+        return httpx.Response(200, json={"messages": [{"text": "Copilot reply"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(upstream)) as client:
+        response: Final = completion(
+            model="microsoft_365_copilot/chat",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key=None,
+            litellm_params={
+                "token_exchange_endpoint": "https://idp.example/token",
+                "token_exchange_profile": "jwt_bearer_obo",
+                "client_id": "integration-client",
+                "client_secret": uuid.uuid4().hex,
+            },
+            optional_params={},
+            secret_fields=data["secret_fields"],
+            client=HTTPHandler(client=client),
+        )
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Copilot reply"
 
 
 @pytest.mark.asyncio
@@ -1294,6 +1363,20 @@ def test_get_api_key_from_custom_header_different_casing():
 
 
 @pytest.mark.parametrize(
+    ("enable_jwt_auth", "is_jwt", "accepted"), [(True, True, True), (False, True, False), (True, False, False)]
+)
+def test_custom_auth_header_accepts_only_raw_jwts_and_only_with_jwt_auth(
+    enable_jwt_auth: bool, is_jwt: bool, accepted: bool
+) -> None:
+    value: Final = jwt.encode({"sub": "caller"}, JWT_SIGNING_KEY, algorithm="RS256") if is_jwt else "raw-key"
+    request: Final = StarletteRequest({"type": "http", "headers": [(b"x-iap-assertion", value.encode())]})
+
+    assert get_api_key_from_custom_header(request, "X-Iap-Assertion", jwt_auth_enabled=enable_jwt_auth) == (
+        value if accepted else ""
+    )
+
+
+@pytest.mark.parametrize(
     "user_role, auth_user_id, requested_user_id, expected_result",
     [
         (LitellmUserRoles.PROXY_ADMIN, "1234", None, True),
@@ -1715,7 +1798,9 @@ async def test_user_api_key_auth_websocket():
         assert mock_user_api_key_auth.call_args.kwargs["api_key"] == "Bearer some_api_key"
 
 
-def _websocket_with_authorization(sent: list[Message], authorization: str) -> WebSocket:
+def _websocket_with_authorization(
+    sent: list[Message], authorization: str, client: tuple[str, int] | None = None
+) -> WebSocket:
     async def receive() -> Message:
         return {"type": "websocket.connect"}
 
@@ -1728,10 +1813,147 @@ def _websocket_with_authorization(sent: list[Message], authorization: str) -> We
             "path": "/v1/responses",
             "query_string": b"model=gpt-5.4",
             "headers": [(b"authorization", authorization.encode())],
+            "client": client,
         },
         receive,
         send,
     )
+
+
+@pytest.mark.asyncio
+async def test_websocket_uses_the_configured_proxy_auth_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"litellm_key_header_name": "X-Iap-Assertion"}
+    )
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, "Basic provider-credential")
+    websocket.scope["headers"].append((b"x-iap-assertion", f"Bearer {MASTER_KEY}".encode()))
+
+    identity: Final = await user_api_key_auth_websocket(websocket)
+
+    assert identity.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+    assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "allowed"),
+    [
+        (None, True),
+        ("https://proxy.example.test", True),
+        ("https://allowed.example.test", True),
+        ("https://other.example.test", False),
+        ("http://proxy.example.test", False),
+        ("null", False),
+    ],
+)
+async def test_iap_websocket_only_accepts_same_or_explicitly_allowed_origins(
+    origin: str | None, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {"enable_jwt_auth": True, "litellm_key_header_name": "x-iap-assertion"},
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "origins", ["*", "https://allowed.example.test"])
+    assertion: Final = jwt.encode({"sub": "iap-user"}, "websocket-test-signing-secret", algorithm="HS256")
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, "Basic provider-credential")
+    websocket.scope["scheme"] = "wss"
+    websocket.scope["headers"].extend([(b"host", b"proxy.example.test"), (b"x-iap-assertion", assertion.encode())])
+    if origin is not None:
+        websocket.scope["headers"].append((b"origin", origin.encode()))
+    admission: Final = AsyncMock(return_value=UserAPIKeyAuth(user_id="iap-user"))
+    with patch("litellm.proxy.auth.user_api_key_auth.user_api_key_auth", admission):
+        if allowed:
+            assert (await user_api_key_auth_websocket(websocket)).user_id == "iap-user"
+            admission.assert_awaited_once()
+            assert sent == []
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await user_api_key_auth_websocket(websocket)
+            assert refused.value.status_code == 403
+            assert sent[0]["type"] == "websocket.close"
+            admission.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coalesced", [False, True])
+async def test_iap_rejects_multiple_assertion_values(coalesced: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_disallowed_iap_origin, has_iap_jwt
+
+    settings: Final = {"enable_jwt_auth": True, "litellm_key_header_name": "X-Iap-Assertion"}
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
+    assertion: Final = jwt.encode({"sub": "caller"}, JWT_SIGNING_KEY, algorithm="RS256").encode()
+    values: Final = [b"not-a-jwt, " + assertion] if coalesced else [b"not-a-jwt", assertion]
+    request: Final = FastAPIRequest({
+        "type": "http",
+        "method": "GET",
+        "path": "/user/info",
+        "headers": [(b"x-iap-assertion", value) for value in values],
+    })
+
+    with pytest.raises(HTTPException) as detection:
+        has_iap_jwt(request, settings)
+    assert detection.value.status_code == 401
+    with pytest.raises(HTTPException) as origin:
+        _reject_disallowed_iap_origin(request, settings)
+    assert origin.value.status_code == 401
+    with pytest.raises(ProxyException) as authentication:
+        await user_api_key_auth(request=request, api_key="")
+    assert (authentication.value.code, authentication.value.message) == (
+        "401", "Multiple values for the configured proxy auth header"
+    )
+
+
+@pytest.mark.parametrize(
+    ("configured_url", "trusted_peer", "allowed"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["public-url", "trusted-forwarding", "untrusted-forwarding"],
+)
+def test_iap_origin_matches_the_external_tls_endpoint(
+    configured_url: bool, trusted_peer: bool, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from secrets import token_bytes
+
+    from litellm.proxy.auth.user_api_key_auth import _reject_disallowed_iap_origin
+
+    if configured_url:
+        monkeypatch.setenv("PROXY_BASE_URL", "https://proxy.example.test/root")
+    else:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    settings: Final = {
+        "enable_jwt_auth": True,
+        "litellm_key_header_name": "x-iap-assertion",
+        "use_x_forwarded_for": True,
+        "mcp_trusted_proxy_ranges": ["127.0.0.1/32"],
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "origins", ["*"])
+    assertion: Final = jwt.encode({"sub": "iap-user"}, token_bytes(32), algorithm="HS256")
+    request: Final = FastAPIRequest({
+        "type": "http",
+        "scheme": "http",
+        "path": "/user/info",
+        "client": ("127.0.0.1" if trusted_peer else "192.0.2.10", 4000),
+        "headers": [
+            (b"host", b"internal.example.test"),
+            (b"x-forwarded-proto", b"https"),
+            (b"x-forwarded-host", b"proxy.example.test"),
+            (b"origin", b"https://proxy.example.test"),
+            (b"x-iap-assertion", assertion.encode()),
+        ],
+    })
+    if allowed:
+        _reject_disallowed_iap_origin(request, settings)
+    else:
+        with pytest.raises(HTTPException, match="Invalid Origin header"):
+            _reject_disallowed_iap_origin(request, settings)
 
 
 @pytest.mark.asyncio
@@ -1752,6 +1974,35 @@ async def test_user_api_key_auth_websocket_accepts_a_non_canonical_case_of_the_b
     assert authorized.user_role == LitellmUserRoles.PROXY_ADMIN
     assert authorized.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "allowed"), [("192.0.2.9", True), ("198.51.100.9", False)])
+async def test_websocket_checks_the_virtual_keys_ip_allowlist_against_the_peer(
+    monkeypatch: pytest.MonkeyPatch, peer: str, allowed: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    server: Final = litellm.proxy.proxy_server
+    key: Final = "sk-" + "websocket-allowlist-test"
+    token: Final = hash_token(key)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(AuthObject.virtual_key(token), UserAPIKeyAuth(token=token, allowed_ips=["192.0.2.0/24"]))
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", _NoMembershipRowPrisma())
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket_with_authorization(sent, f"Bearer {key}", client=(peer, 8000))
+
+    if allowed:
+        auth: Final = await user_api_key_auth_websocket(websocket)
+        assert auth.token == token and sent == []
+        return
+    with pytest.raises(HTTPException) as rejected:
+        await user_api_key_auth_websocket(websocket)
+    assert rejected.value.status_code == 403
+    assert "Client IP is not allowed" in rejected.value.detail
 
 
 @pytest.mark.asyncio
@@ -1934,6 +2185,33 @@ async def test_a_pass_through_route_registered_after_startup_joins_openai_routes
         LiteLLMRoutes.openai_routes.value.remove(route)
 
     assert result["is_proxy_admin"] is True
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.asyncio
+async def test_a_jwt_route_list_gets_nothing_from_a_route_group_scoped_by_http_method(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JWT route list matches by path alone, so a group that grants a path for one HTTP method is
+    not one it can name: naming the Skills Hub reading group opens no route, the delete on a
+    skill's path included."""
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    _serve_jwks(
+        monkeypatch,
+        LiteLLM_JWTAuth(
+            admin_jwt_scope="litellm_proxy_endpoints_access", admin_allowed_routes=["skill_hub_catalog_routes"]
+        ),
+    )
+    token: Final = _signed_jwt(
+        {"sub": "44a87a63-ab55-4785-b2af-3369eec8e139", "scope": "litellm_proxy_endpoints_access"}
+    )
+
+    with pytest.raises(Exception, match="Admin not allowed to access this route"):
+        await proxy_jwt.authorize(
+            core.proxy_settings(), token, "/skill-hub/skills/release-notes", method, provisioning=True
+        )
 
 
 def test_user_api_key_auth_end_user_str():

@@ -132,19 +132,29 @@ describe("ViewSwitcher", () => {
     expect(pushMock).toHaveBeenCalledWith("/ui/api-keys");
   });
 
-  it("should navigate from the gateway to enabled Chat without changing plugin mode", async () => {
+  it("should open the existing Chat page until the new Chat is opted into", async () => {
     getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true } });
+    const user = userEvent.setup();
+    renderSwitcher();
+
+    await user.click(screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Chat Chat UI for using LLMs, MCPs, Agents" }));
+    expect(assignSpy).toHaveBeenCalledWith("/ui/chat");
+  });
+
+  it("should navigate from the gateway to the new Chat without changing plugin mode", async () => {
+    getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true, enable_new_chat_ui: true } });
     const user = userEvent.setup();
     renderSwitcher();
 
     await user.click(screen.getByRole("button", { name: "Switch workspace, current: AI Gateway" }));
     const chat = await screen.findByRole("menuitem", { name: "Chat Chat UI for using LLMs, MCPs, Agents" });
     await user.click(chat);
-    expect(assignSpy).toHaveBeenCalledWith("/ui/chat");
+    expect(assignSpy).toHaveBeenCalledWith("/ui/conversations");
     expect(localStorage.getItem("litellm_plugin_mode")).toBeNull();
   });
 
-  it.each(["/ui/chat", "/ui/chat/", "/ui/chat/models"])(
+  it.each(["/ui/chat", "/ui/chat/", "/ui/chat/models", "/ui/conversations", "/ui/conversations/"])(
     "should identify Chat at %s and navigate back while settings are loading",
     async (pathname) => {
       state.pathname = pathname;
@@ -176,7 +186,7 @@ describe("ViewSwitcher", () => {
     expect(localStorage.getItem("litellm_plugin_mode")).toBe("metrics");
   });
 
-  it.each(["/chat", "/ui/chat", "/ui/chat/models"])(
+  it.each(["/chat", "/ui/chat", "/ui/chat/models", "/conversations"])(
     "should keep Chat identity and gateway navigation at the development route %s",
     async (pathname) => {
       vi.stubEnv("NODE_ENV", "development");
@@ -194,7 +204,7 @@ describe("ViewSwitcher", () => {
     "should identify Moyai at %s and let users switch to Chat",
     async (pathname) => {
       state.pathname = pathname;
-      getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true } });
+      getUiSettingsMock.mockResolvedValue({ values: { enable_chat_ui: true, enable_new_chat_ui: true } });
       const user = userEvent.setup();
       renderSwitcher();
 
@@ -202,7 +212,7 @@ describe("ViewSwitcher", () => {
       expect(trigger).toHaveTextContent("Moyai");
       await user.click(trigger);
       await user.click(await screen.findByRole("menuitem", { name: "Chat Chat UI for using LLMs, MCPs, Agents" }));
-      expect(assignSpy).toHaveBeenCalledWith("/ui/chat");
+      expect(assignSpy).toHaveBeenCalledWith("/ui/conversations");
     },
   );
 

@@ -4,6 +4,7 @@
 //! `litellm-router-core` (pick, retries, fallbacks, cooldowns), runs the core route on each
 //! attempt, and tells the host's callback hooks what happened to the call (`hooks.rs`).
 
+mod base_model_billing;
 mod caching;
 mod checked;
 pub mod client_headers;
@@ -51,6 +52,7 @@ pub use headers::ExposedHeader;
 pub use hooks::{CallHooks, Charge, Ending, HookError, Refusal, ServedCall};
 pub use litellm_redis_store::RouterTiers;
 pub use litellm_standard_logging::CallType;
+pub use pricing::base_model;
 pub use rate_limited::{RateLimited, refused_before_body};
 pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
 pub use route_call_type::call_type;
@@ -139,6 +141,17 @@ impl<H: Host> Gateway<H> {
         Self {
             messages: self.messages.with_pricing(pricing.clone()),
             pricing,
+            ..self
+        }
+    }
+
+    /// Tells `exchanges` how long each HTTP exchange a route makes with a provider took.
+    pub fn with_exchange_observer(
+        self,
+        exchanges: Arc<dyn litellm_inference::outbound::ExchangeObserver>,
+    ) -> Self {
+        Self {
+            messages: self.messages.with_exchange_observer(exchanges),
             ..self
         }
     }

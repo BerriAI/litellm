@@ -20,7 +20,9 @@ from litellm import completion, acompletion
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.snowflake.chat.transformation import SnowflakeConfig, SnowflakeStreamingHandler
-from litellm.types.utils import ModelResponse
+from litellm.litellm_core_utils.core_helpers import loads_json_object
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
 
 
 class TestSnowflakeToolTransformation:
@@ -980,6 +982,63 @@ class TestSnowflakeChatCompletion:
 
         content = "".join(c.choices[0].delta.content for c in chunks_received if c.choices[0].delta.content)
         assert content == "The sky is blue"
+
+    @pytest.mark.parametrize("sync_mode", [True, False])
+    def test_stream_reports_the_usage_snowflake_streams_back(self, sync_mode: bool):
+        content_events: Final = (
+            '{"id": "c1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Blue"}}]}',
+            '{"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}',
+        )
+        usage_event: Final = (
+            '{"id": "c1", "choices": [], "usage": {"prompt_tokens": 111, "completion_tokens": 222, "total_tokens": 333, '
+            '"prompt_tokens_details": {"cached_tokens": 100}, "completion_tokens_details": {"reasoning_tokens": 50}}}'
+        )
+
+        def snowflake_sends_usage_only_when_asked(request: httpx.Request) -> httpx.Response:
+            sent_body: Final = loads_json_object(request.content.decode())
+            asked_for_usage: Final = sent_body is not None and sent_body.get("stream_options") == {"include_usage": True}
+            events: Final = (*content_events, usage_event) if asked_for_usage else content_events
+            sse_body: Final = "".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body.encode())
+
+        transport: Final = httpx.MockTransport(snowflake_sends_usage_only_when_asked)
+
+        async def collect_async() -> list[ModelResponseStream]:
+            response: Final = await acompletion(
+                model="snowflake/mistral-7b",
+                messages=self.messages,
+                stream=True,
+                stream_options={"include_usage": True},
+                api_key="fake-jwt",
+                account_id="FAKE-ACCOUNT",
+                api_base=FAKE_API_BASE,
+                client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport)),
+            )
+            assert isinstance(response, CustomStreamWrapper)
+            return [chunk async for chunk in response]
+
+        def collect_sync() -> list[ModelResponseStream]:
+            response: Final = completion(
+                model="snowflake/mistral-7b",
+                messages=self.messages,
+                stream=True,
+                stream_options={"include_usage": True},
+                api_key="fake-jwt",
+                account_id="FAKE-ACCOUNT",
+                api_base=FAKE_API_BASE,
+                client=HTTPHandler(client=httpx.Client(transport=transport)),
+            )
+            assert isinstance(response, CustomStreamWrapper)
+            return list(response)
+
+        chunks: Final = collect_sync() if sync_mode else asyncio.run(collect_async())
+
+        reported: Final = [usage for chunk in chunks if isinstance(usage := getattr(chunk, "usage", None), Usage)]
+        assert (reported[-1].prompt_tokens, reported[-1].completion_tokens) == (111, 222)
+        assert reported[-1].prompt_tokens_details is not None
+        assert reported[-1].prompt_tokens_details.cached_tokens == 100
+        assert reported[-1].completion_tokens_details is not None
+        assert reported[-1].completion_tokens_details.reasoning_tokens == 50
 
     @pytest.mark.parametrize(
         "undecodable_payload",

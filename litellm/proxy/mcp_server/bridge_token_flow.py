@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
+from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     _V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage]  # reuse the encrypted credential's format discriminator
@@ -232,7 +233,10 @@ async def _resolve_active_litellm_key(request: Request) -> "_ResolvedKey | _KeyR
         return "no_active_key"
     from litellm.proxy._types import hash_token  # noqa: PLC0415  # inline import avoids a module-load circular import
 
-    return await _reload_active_key_by_hash(hash_token(token))
+    resolved: Final = await _reload_active_key_by_hash(hash_token(token))
+    if isinstance(resolved, _ResolvedKey):
+        enforce_request_key_ip_allowlist(resolved.key.allowed_ips, request)
+    return resolved
 
 
 def master_key_admin_auth(key_hash: str) -> "UserAPIKeyAuth | None":
@@ -413,7 +417,7 @@ async def _key_owner_scim_deactivated(key: "UserAPIKeyAuth") -> bool:
     return owner is not None and isinstance(owner.metadata, dict) and owner.metadata.get("scim_active") is False
 
 
-async def _revalidate_active_subject(identity: "EnvelopeIdentity") -> "_KeyResolutionFailure | None":
+async def _revalidate_active_subject(identity: "EnvelopeIdentity", request: Request) -> "_KeyResolutionFailure | None":
     """Re-validate that the subject sealed in a refresh envelope is still live, dispatching on its type:
     a key_hash reloads the virtual key, a user_id reloads the user. Returns ``None`` when the subject is
     active or a precise failure otherwise, so revocation gates renewal for either identity source the same
@@ -427,6 +431,7 @@ async def _revalidate_active_subject(identity: "EnvelopeIdentity") -> "_KeyResol
                 return reloaded
             if await _key_owner_scim_deactivated(reloaded.key):
                 return "no_active_key"
+            enforce_request_key_ip_allowlist(reloaded.key.allowed_ips, request)
             return None
         case "user_id":
             return await reload_active_user_by_id(identity.subject)
@@ -461,11 +466,15 @@ async def authorize_oauth_credential_request(request: Request, server_id: str) -
 async def resolve_mcp_request_auth(
     request: Request, write_route: str | None = None, *, report_outages: bool = False
 ) -> "UserAPIKeyAuth | JwtIdentity | None":
+    from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
 
     token: Final = _litellm_key_from_request(request)
     if token is not None and proxy_jwt.is_jwt(token):
-        return await _resolve_jwt_auth(request, token, write_route, report_outages=report_outages)
+        mapped: Final = await _resolve_jwt_auth(request, token, write_route, report_outages=report_outages)
+        if isinstance(mapped, UserAPIKeyAuth):
+            enforce_request_key_ip_allowlist(mapped.allowed_ips, request)
+        return mapped
     resolved: Final = await _resolve_active_litellm_key(request)
     if isinstance(resolved, _ResolvedKey):
         return resolved.key
@@ -832,6 +841,7 @@ async def prepare_bridge_mint(
             return "jwt_client_policy_unsupported"
         resolved_jwt: Final = await _resolve_jwt_auth(request, presented_token, None)
         if isinstance(resolved_jwt, UserAPIKeyAuth) and resolved_jwt.token:
+            enforce_request_key_ip_allowlist(resolved_jwt.allowed_ips, request)
             identity = key_hash_identity(server_id=mcp_server.server_id, key_hash=resolved_jwt.token)
             return _BridgeMintReady(identity=identity, keys=keys)
         return "no_identity"
@@ -880,12 +890,12 @@ def _refresh_key_failure_to_mint_error(failure: _KeyResolutionFailure) -> _Bridg
 
 
 async def prepare_bridge_refresh(
-    mcp_server: MCPServer, refresh_value: str | None
+    request: Request, mcp_server: MCPServer, refresh_value: str | None
 ) -> "_BridgeRefreshReady | _BridgeMintError":
     """Phase 1 for the refresh_token grant, BEFORE the upstream exchange: open the client's refresh
     envelope, re-validate the sealed litellm identity so a revoked key cannot keep refreshing, and
-    recover the upstream refresh token to exchange. Identity comes entirely from the sealed envelope, not
-    the HTTP request, so the request object is not needed here. The client presents a refresh envelope,
+    recover the upstream refresh token to exchange. Identity comes entirely from the sealed envelope.
+    The client presents a refresh envelope,
     never a raw upstream refresh token, so a missing value, a non-envelope, an unopenable envelope, or one
     minted for another server is ``invalid_grant``. Running before the exchange means a rejected refresh
     never consumes or rotates the upstream refresh token."""
@@ -906,7 +916,7 @@ async def prepare_bridge_refresh(
     opened: Final = open_bridge_refresh_envelope(refresh_value, keys, datetime.now(timezone.utc), mcp_server.server_id)
     if not isinstance(opened, BridgeRefreshOpened):
         return "invalid_refresh"
-    failure: Final = await _revalidate_active_subject(opened.identity)
+    failure: Final = await _revalidate_active_subject(opened.identity, request)
     if failure is not None:
         return _refresh_key_failure_to_mint_error(failure)
     return _BridgeRefreshReady(

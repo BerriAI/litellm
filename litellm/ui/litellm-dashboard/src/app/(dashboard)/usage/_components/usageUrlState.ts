@@ -103,7 +103,8 @@ const hasEntityValue = (params: UsageUrlParams, key: EntityKey): boolean =>
 export const usageViewFromParams = (params: UsageUrlParams): UsageOption =>
   isUsageOption(params.view) ? params.view : DEFAULT_USAGE_VIEW;
 
-export const usageTabFromParams = (params: UsageUrlParams, isAdmin = true): UsageTab => {
+export const usageTabFromParams = (params: UsageUrlParams, isAdmin = true, canViewErrors = isAdmin): UsageTab => {
+  if (params.tab === "errors" && !canViewErrors) return DEFAULT_USAGE_TAB;
   return isUsageTab(params.tab) && (isAdmin || !ADMIN_ONLY_TABS.includes(params.tab)) ? params.tab : DEFAULT_USAGE_TAB;
 };
 

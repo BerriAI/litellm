@@ -105,6 +105,11 @@ impl FallbackTarget {
     }
 
     /// The params a dict target merges into the request (`kwargs.update(target)`).
+    /// `_target_order` of a dict target: the order level of its group the hop picks from.
+    pub fn target_order(&self) -> Option<i64> {
+        self.params()?.get("_target_order")?.as_i64()
+    }
+
     pub fn params(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Params(dict) => Some(dict),

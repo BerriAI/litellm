@@ -5,6 +5,7 @@ use litellm_db::Call;
 use serde_json::value::RawValue;
 
 use super::queries;
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const CREATE_AUDIT_LOG: Call = Call {
@@ -59,9 +60,11 @@ impl AuditLogRepository {
 
     async fn insert_rows(&self, call: Call, rows: &[NewAuditLog]) -> Result<(), litellm_db::Error> {
         self.database
-            .run(call, || async {
-                let mut session = self.database.open_session(Side::Writer).await?;
-                queries::insert_audit_logs(session.executor(), rows).await
+            .run(call, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::insert_audit_logs(db, rows).await
+                    })
             })
             .await
     }

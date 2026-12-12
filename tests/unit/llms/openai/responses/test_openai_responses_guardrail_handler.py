@@ -3976,6 +3976,38 @@ class TestStructuredMessagesWriteBack:
         assert len(result["input"]) == 5
 
     @pytest.mark.asyncio
+    async def test_codex_additional_tools_survive_a_rewrite_that_rebuilds_the_input(self):
+        additional_tools_item = {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}],
+        }
+        function_call_item = {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd":"ls"}'}
+        function_call_output_item = {"type": "function_call_output", "call_id": "c1", "output": "a.txt"}
+        data = {
+            "model": "gpt-5.6",
+            "input": [
+                additional_tools_item,
+                {"role": "user", "content": "run ls"},
+                {"role": "assistant", "content": "I will list the files."},
+                function_call_item,
+                function_call_output_item,
+                {"role": "user", "content": "now run pwd"},
+            ],
+        }
+
+        result = await OpenAIResponsesHandler().process_input_messages(data, AssistantRewriteGuardrail())
+
+        assert result["input"] == [
+            additional_tools_item,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run ls"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": COMPRESSED_MARKER}]},
+            function_call_item,
+            function_call_output_item,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now run pwd"}]},
+        ]
+
+    @pytest.mark.asyncio
     async def test_web_search_call_item_preserved_verbatim(self):
         handler = OpenAIResponsesHandler()
         web_search_item = {

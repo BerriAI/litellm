@@ -493,10 +493,13 @@ class TestModelRateLimitingCheckIOTokens:
         [(MANTLE_OPUS, MANTLE_OPUS_MAX_OUTPUT), (UNMAPPED_MODEL, UNMAPPED_MODEL_DEFAULT_MAX_OUTPUT)],
     )
     async def test_concurrent_requests_without_max_tokens_share_otpm_without_overshoot(
-        self, model: str, otpm_limit: int
+        self, model: str, otpm_limit: int, monkeypatch: pytest.MonkeyPatch
     ):
+        monkeypatch.setattr(
+            "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+        )
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
         deployment: Final = {
             "litellm_params": {"model": model, "otpm": otpm_limit},
             "model_info": {"id": "io-no-max-tokens-race-id"},

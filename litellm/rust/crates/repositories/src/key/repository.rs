@@ -14,6 +14,7 @@ use super::{
     memory::DeprecatedKeys,
     queries::{self, KeyView},
 };
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const KEY_VIEW: Call = Call {
@@ -57,7 +58,12 @@ impl KeyRepository {
         now: SystemTime,
     ) -> Result<Option<FetchedKey>, litellm_db::Error> {
         let mut session = self.database.open_session(side).await?;
-        if let Some(row) = queries::find_key_view(session.executor(), token).await? {
+        if let Some(row) = session
+            .query(DefaultSchema::SearchPath, async |db| {
+                queries::find_key_view(db, token).await
+            })
+            .await?
+        {
             return Ok(Some(FetchedKey::new(row, now)));
         }
         let cached = match side {
@@ -68,7 +74,12 @@ impl KeyRepository {
             Some(active_token) => active_token,
             None => {
                 let at = DateTime::<Utc>::from(now).naive_utc();
-                match queries::find_deprecated_key(session.executor(), token, at).await {
+                match session
+                    .query(DefaultSchema::Public, async |db| {
+                        queries::find_deprecated_key(db, token, at).await
+                    })
+                    .await
+                {
                     Ok(Some(deprecated)) => {
                         self.deprecated_keys().insert(
                             token,
@@ -86,7 +97,10 @@ impl KeyRepository {
                 }
             }
         };
-        Ok(queries::find_key_view(session.executor(), &active_token)
+        Ok(session
+            .query(DefaultSchema::SearchPath, async |db| {
+                queries::find_key_view(db, &active_token).await
+            })
             .await?
             .map(|row| FetchedKey::new(row, now)))
     }

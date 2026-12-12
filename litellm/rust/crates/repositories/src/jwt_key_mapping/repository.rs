@@ -5,6 +5,7 @@ use litellm_db::Call;
 use uuid::Uuid;
 
 use super::queries::{self, MappedClaim};
+use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
 const MAPPED_TOKEN: Call = Call {
@@ -56,15 +57,12 @@ impl JwtKeyMappingRepository {
     ) -> Result<Option<String>, litellm_db::Error> {
         let issuer = jwt_issuer.unwrap_or_default();
         self.database
-            .run(MAPPED_TOKEN, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_mapped_token(
-                    session.executor(),
-                    jwt_claim_name,
-                    jwt_claim_value,
-                    issuer,
-                )
-                .await
+            .run(MAPPED_TOKEN, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_mapped_token(db, jwt_claim_name, jwt_claim_value, issuer)
+                            .await
+                    })
             })
             .await
     }
@@ -78,9 +76,11 @@ impl JwtKeyMappingRepository {
             return Ok(Vec::new());
         }
         self.database
-            .run(MAPPED_CLAIMS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::mapped_claims_for_tokens(session.executor(), tokens).await
+            .run(MAPPED_CLAIMS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::mapped_claims_for_tokens(db, tokens).await
+                    })
             })
             .await
     }

@@ -23,7 +23,11 @@ _GOOD: Final = "prometheus-good-endpoint"
 _LIMITED: Final = "prometheus-rate-limited-endpoint"
 _FAILING: Final = "prometheus-failing-endpoint"
 _LATENCY: Final = "prometheus-latency-endpoint"
+_DECODE: Final = "prometheus-decode-endpoint"
+_SINGLE_TOKEN: Final = "prometheus-single-token-endpoint"
 _END_USER: Final = f"prometheus-end-user-{uuid.uuid4().hex}"
+_STREAMED_TOKENS: Final = 5
+_PAUSE_SECONDS: Final = 0.3
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +36,41 @@ class _Rig:
     upstream: Wire
 
 
+def _frame(delta: dict[str, str], finish_reason: str | None = None, usage: dict[str, int] | None = None) -> bytes:
+    chunk: Final = {
+        "id": "chatcmpl-streamed",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        **({} if usage is None else {"usage": usage}),
+    }
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def _streamed(completion_tokens: int) -> Reply:
+    usage: Final = {
+        "prompt_tokens": 3,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 3 + completion_tokens,
+    }
+    return Reply(
+        content_type="text/event-stream",
+        chunks=(
+            _frame({"role": "assistant", "content": ""}),
+            *(_frame({"content": "token "}) for _ in range(completion_tokens)),
+            _frame({}, finish_reason="stop", usage=usage),
+            b"data: [DONE]\n\n",
+        ),
+        pause_between_chunks=_PAUSE_SECONDS,
+    )
+
+
 def _respond(request: Request) -> Reply:
-    if json.loads(request.body)["model"] == "429":
+    body: Final = json.loads(request.body)
+    if body.get("stream"):
+        return _streamed(1 if body["model"] == "single-token" else _STREAMED_TOKENS)
+    if body["model"] == "429":
         return Reply(
             status=429,
             body=json.dumps({"error": {"message": "rate limited", "type": "rate_limit_error", "code": "429"}}).encode(),
@@ -71,6 +108,8 @@ def _config(directory: Path, upstream: Wire) -> Path:
             }
             for name in (_GOOD, _LATENCY)
         ),
+        {"model_name": _DECODE, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
+        {"model_name": _SINGLE_TOKEN, "litellm_params": {"model": "openai/single-token", **params}},
         {"model_name": _LIMITED, "litellm_params": {"model": "openai/429", **params}},
         {"model_name": _FAILING, "litellm_params": {"model": "openai/429", **params}},
     ]
@@ -161,6 +200,40 @@ def test_a_good_call_exports_latency_histograms_on_the_shared_buckets_without_th
         "litellm_overhead_latency_metric_bucket",
     ):
         assert {sample.labels["le"] for sample in _series(samples, name)} == expected, name
+
+
+def _stream(rig: _Rig, model: str) -> None:
+    response: Final = rig.gateway.request(
+        "POST",
+        "/chat/completions",
+        {"model": model, "messages": [{"role": "user", "content": f"metrics {uuid.uuid4().hex}"}], "stream": True},
+    )
+    assert response.status_code == 200, response.text
+    assert response.text.rstrip().endswith("data: [DONE]"), response.text
+    assert len(rig.upstream.drain()) == 1
+
+
+def test_a_stream_reports_its_decode_time_per_token_after_the_first_as_latency_per_output_token(rig: _Rig) -> None:
+    _stream(rig, _DECODE)
+    name: Final = "litellm_deployment_latency_per_output_token"
+    assert [sample.value for sample in _until(rig, f"{name}_count", model_group=_DECODE)] == [1.0]
+    pauses_after_the_first_frame: Final = _STREAMED_TOKENS + 2
+    decode_seconds: Final = pauses_after_the_first_frame * _PAUSE_SECONDS
+    per_token: Final = [sample.value for sample in _until(rig, f"{name}_sum", model_group=_DECODE)]
+    assert len(per_token) == 1, per_token
+    assert per_token[0] >= 0.8 * decode_seconds / (_STREAMED_TOKENS - 1), (
+        f"{per_token[0]} is not the {decode_seconds}s the upstream spent after its first frame "
+        f"spread over the {_STREAMED_TOKENS - 1} tokens that followed the first"
+    )
+
+
+def test_a_single_token_stream_counts_as_a_success_without_a_latency_per_output_token_sample(rig: _Rig) -> None:
+    _stream(rig, _SINGLE_TOKEN)
+    succeeded: Final = _until(rig, "litellm_deployment_success_responses_total", requested_model=_SINGLE_TOKEN)
+    assert [sample.value for sample in succeeded] == [1.0]
+    samples: Final = scrape(rig.gateway)
+    assert _series(samples, "litellm_output_tokens_metric_total", requested_model=_SINGLE_TOKEN)
+    assert not _series(samples, "litellm_deployment_latency_per_output_token_count", model_group=_SINGLE_TOKEN)
 
 
 def test_client_side_fallbacks_count_one_success_and_one_failure(rig: _Rig) -> None:

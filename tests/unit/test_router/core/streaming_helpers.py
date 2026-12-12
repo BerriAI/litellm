@@ -32,21 +32,21 @@ if TYPE_CHECKING:
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 
 
-def install_orjson_stub_if_missing() -> None:
+def install_meteorjson_stub_if_missing() -> None:
     """
-    The /v1/messages stream wrapper imports proxy modules that import ``orjson`` and ``soundfile`` at load
+    The /v1/messages stream wrapper imports proxy modules that import ``meteorjson`` and ``soundfile`` at load
     time. Where either is not installed (some dev containers), a stand-in is registered so the wrapper can
-    load (json-backed for ``orjson``, empty for ``soundfile``, which only audio passthrough logging uses);
+    load (json-backed for ``meteorjson``, empty for ``soundfile``, which only audio passthrough logging uses);
     where they are installed (CI), nothing changes.
     """
     try:
-        import orjson  # noqa: F401  # pyright: ignore[reportUnusedImport]  # only probing for the module
+        import meteorjson  # noqa: F401  # pyright: ignore[reportUnusedImport]  # only probing for the module
     except ImportError:
-        stub: Final = types.ModuleType("orjson")
+        stub: Final = types.ModuleType("meteorjson")
         stub.loads = json.loads  # pyright: ignore[reportAttributeAccessIssue]  # module attribute
         stub.dumps = lambda value, **_options: json.dumps(value).encode()  # pyright: ignore[reportAttributeAccessIssue]  # module attribute
         stub.JSONDecodeError = json.JSONDecodeError  # pyright: ignore[reportAttributeAccessIssue]  # module attribute
-        sys.modules["orjson"] = stub
+        sys.modules["meteorjson"] = stub
     try:
         import soundfile  # noqa: F401  # pyright: ignore[reportUnusedImport, reportMissingImports]  # only probing for the module
     except (ImportError, OSError):
@@ -464,7 +464,7 @@ __all__ = [
     "drain_into",
     "error_frame",
     "finish_chunk",
-    "install_orjson_stub_if_missing",
+    "install_meteorjson_stub_if_missing",
     "refusal_delta",
     "responses_stream",
     "role_chunk",

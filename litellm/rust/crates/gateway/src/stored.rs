@@ -64,6 +64,8 @@ pub enum StoredConfig {
     /// It is off and the UI settings could not be read or layered in, so the Rust app runs the
     /// file alone and serves nothing. No stored model is ever loaded for it.
     UiSettingsUnread,
+    /// A transient database outage prevented the first policy read.
+    Unavailable,
 }
 
 /// Whether `objects` holds an `object` the proxy loads beside the stored config into something a
@@ -167,7 +169,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let file = document.clone().resolve(secrets()).await?;
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
-    let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let connected = crate::db::connect(&file, &resources.secrets, None).await?;
     let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
@@ -220,7 +222,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
 /// With it off nothing stored but the UI settings is ever layered in, and they are not read again.
 fn reads_again(stored: StoredConfig) -> bool {
     match stored {
-        StoredConfig::Loaded(_) | StoredConfig::Unread => true,
+        StoredConfig::Loaded(_) | StoredConfig::Unread | StoredConfig::Unavailable => true,
         StoredConfig::Unused | StoredConfig::UiSettingsUnread => false,
     }
 }
@@ -241,13 +243,13 @@ pub(crate) async fn load_stored_config(
     let switched_on = file.general_settings.store_model_in_db;
     let readable_key = key.as_ref().ok().and_then(Option::as_ref);
     let ui_settings = match rows.find_ui_settings().await {
-        Ok(column) => Some(column.map(|column| UiSettings::from_json(column.get()))),
+        Ok(column) => Ok(column.map(|column| UiSettings::from_json(column.get()))),
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
                 "could not read the UI settings the proxy stores in its database"
             );
-            None
+            Err(error)
         }
     };
     let settings = match rows.find_settings().await {
@@ -257,14 +259,13 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the settings the proxy stores in its database, so whether store_model_in_db is on is unknown and python answers every request"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     let on = store_model_in_db(switched_on, environment, &settings);
     let ui_settings = match (on, ui_settings) {
-        (_, Some(ui_settings)) => ui_settings,
-        (true, None) => return (without_stored(file, true), None),
-        (false, None) => return (ui_settings_unread(file), None),
+        (_, Ok(ui_settings)) => ui_settings,
+        (_, Err(error)) => return (unread_database(file, on, &error), None),
     };
     if !on {
         return (
@@ -293,7 +294,7 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the models the proxy stores in its database, so python answers every request until a later read loads them"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     match build(document, &fetched, secrets).await {
@@ -354,6 +355,21 @@ pub(crate) async fn ui_settings_only(
         ..SettingsRows::default()
     };
     document.overlay(&rows).0.resolve(secrets()).await
+}
+
+fn unread_database(file: Config, on: bool, error: &litellm_db::Error) -> Loaded {
+    if file.general_settings.allow_requests_on_db_unavailable && error.is_unavailable() {
+        return Loaded {
+            config: file,
+            stored: StoredConfig::Unavailable,
+            source: None,
+        };
+    }
+    if on {
+        without_stored(file, true)
+    } else {
+        ui_settings_unread(file)
+    }
 }
 
 /// `file` alone, for a proxy that reads no stored config but whose UI settings could not be read
@@ -510,21 +526,21 @@ async fn resolve_with_stored(
 pub(crate) enum Unkeyed {
     #[error("general_settings.fips_mode is not a boolean")]
     FipsModeNotABoolean,
-    #[error("general_settings.fips_mode is on and LITELLM_SALT_KEY is not set")]
+    #[error("fips_mode is on and LITELLM_SALT_KEY is not set")]
     NoSaltKeyInFipsMode,
     #[error("the salt key does not give a cipher key")]
     Key(#[from] KeyError),
 }
 
 /// The key the proxy decrypts stored values with, `None` when it decrypts nothing. With
-/// `general_settings.fips_mode` on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
+/// fips_mode on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
 /// `fips_mode_refusal` and `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key
 /// of `LITELLM_SALT_KEY`, else of the master key the proxy runs with, which is the file's
 /// `general_settings.master_key` with its `os.environ/` reference read, else
 /// `LITELLM_MASTER_KEY`.
 fn salt_key(environment: &dyn Lookup, file: &Config) -> Result<Option<AtRestKey>, Unkeyed> {
     let salt_key = environment.get(SALT_KEY).map(SecretValue::new);
-    match FipsMode::of(&file.general_settings) {
+    match FipsMode::of(&file.general_settings, environment) {
         FipsMode::NotABoolean => Err(Unkeyed::FipsModeNotABoolean),
         FipsMode::On => {
             let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
@@ -1033,6 +1049,12 @@ mod tests {
     #[case::fips_mode_decrypts_a_value_written_in_fips_mode(
         "true",
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
+        StoredConfig::Loaded(StoredObjects::default()),
+        Some("fips-key")
+    )]
+    #[case::the_fips_mode_variable_decrypts_a_value_written_in_fips_mode(
+        "false",
+        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY), ("LITELLM_FIPS_MODE", "true")],
         StoredConfig::Loaded(StoredObjects::default()),
         Some("fips-key")
     )]

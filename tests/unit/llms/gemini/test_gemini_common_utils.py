@@ -449,6 +449,18 @@ def test_get_models_malformed_listing_raises_the_error_of_the_failing_lookup(
     assert raised.type is error
 
 
+@pytest.mark.parametrize("api_base", ["https://models.test", "https://models.test/v1beta", "https://models.test/v1beta/"])
+def test_get_models_lists_from_the_bare_host_or_the_versioned_base_chat_calls(
+    api_base: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.get("https://models.test/v1beta/models").respond(
+        200, json={"models": [{"name": "models/gemini-next"}]}
+    )
+
+    assert GeminiModelInfo().get_models(api_key="test-key", api_base=api_base) == ["gemini/gemini-next"]
+    assert route.call_count == 1
+
+
 class TestGoogleAIStudioTokenCounter:
     """Test suite for GoogleAIStudioTokenCounter class"""
 

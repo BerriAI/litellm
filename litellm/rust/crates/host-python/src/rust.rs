@@ -11,6 +11,11 @@ use tokio::sync::Mutex;
 use crate::Error;
 use crate::runtime::{poll_async_value, run_async_value, run_sync_value};
 
+#[cfg(unix)]
+mod pipe;
+#[cfg(unix)]
+pub(super) use pipe::PipeOutput;
+
 type RustResult<M> = Result<
     MachineStep<
         <M as Machine>::Protocol,
@@ -98,6 +103,11 @@ where
             run_sync_value(py, future)?;
             Ok(RustPoll::Ready(self.take_result()?))
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn asynchronous(&self) -> bool {
+        self.asynchronous
     }
 
     pub(super) fn take_result(&self) -> PyResult<RustResult<M>> {

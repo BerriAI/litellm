@@ -8330,3 +8330,360 @@ async def test_frame_arriving_while_held_content_is_released_stays_behind_it(
         if "audio" in frame.get("realtimeInput", {})
     ]
     assert sent_audio == ["FIRST", "SECOND", "LATE"]
+
+
+_GEMINI_AUDIO_FRAME: Final = json.dumps(
+    {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]}}}
+)
+
+
+async def _relay_gemini_frames(streaming: RealTimeStreaming, *frames: str) -> None:
+    streaming.backend_ws.recv = AsyncMock(side_effect=[*frames, ConnectionClosed(None, None)])
+    await streaming.backend_to_client_send_messages()
+
+
+async def _relay_client_events(streaming: RealTimeStreaming, *events: Mapping[str, object]) -> None:
+    streaming.websocket.receive_text = AsyncMock(
+        side_effect=[*(json.dumps(event) for event in events), ConnectionClosed(None, None)]
+    )
+    await streaming.client_ack_messages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+async def test_response_cancel_ends_the_gemini_live_response_and_stops_its_audio(monkeypatch, provider):
+    """Gemini Live has no cancel message and keeps generating, so the cancelled turn's
+    remaining audio must not reach the client and its tokens are billed on the next response."""
+    from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    if provider == "vertex_ai":
+        streaming.provider_config = VertexAIRealtimeConfig(access_token="", project="project", location="global")
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    before_cancel: Final = _events_sent_to_client(streaming)
+    response_id: Final = next(event for event in before_cancel if event["type"] == "response.created")["response"]["id"]
+
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    cancel_events: Final = _events_sent_to_client(streaming)[len(before_cancel) :]
+    assert [event["type"] for event in cancel_events] == [
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+    ], cancel_events
+    assert cancel_events[2]["item"]["status"] == "incomplete", cancel_events[2]
+    cancelled: Final = cancel_events[3]["response"]
+    assert (cancelled["id"], cancelled["status"], cancelled["status_details"]) == (
+        response_id,
+        "cancelled",
+        {"type": "cancelled", "reason": "client_cancelled"},
+    ), cancelled
+
+    generation_complete: Final = json.dumps({"serverContent": {"generationComplete": True}})
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        generation_complete,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        generation_complete,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 50, "responseTokenCount": 8, "totalTokenCount": 58},
+            }
+        ),
+    )
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+
+    next_turn: Final = _events_sent_to_client(streaming)[len(before_cancel) + len(cancel_events) :]
+    assert [event["type"] for event in next_turn] == [
+        "response.created",
+        "response.output_item.added",
+        "conversation.item.added",
+        "response.content_part.added",
+        "response.output_audio.delta",
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+    ], next_turn
+    next_done: Final = next_turn[-1]["response"]
+    assert (next_done["id"] != response_id, next_done["status"], next_done["usage"]["total_tokens"]) == (
+        True,
+        "completed",
+        100,
+    ), next_done
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_tool_call_after_response_cancel_still_reaches_the_client(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    cancelled_events: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {"toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]}}
+        ),
+    )
+
+    after_cancel: Final = _events_sent_to_client(streaming)[len(cancelled_events) :]
+    assert "response.output_audio.delta" not in [event["type"] for event in after_cancel], after_cancel
+    tool_call_done: Final = after_cancel[-1]
+    assert tool_call_done["type"] == "response.done", after_cancel
+    assert [(item["type"], item["name"]) for item in tool_call_done["response"]["output"]] == [
+        ("function_call", "get_weather")
+    ], tool_call_done
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+
+    resumed: Final = _events_sent_to_client(streaming)[len(cancelled_events) + len(after_cancel) :]
+    assert "response.output_audio.delta" in [event["type"] for event in resumed], resumed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_that_starts_the_answer",
+    [
+        json.loads(_TEXT_ITEM_CREATE),
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_weather", "output": '{"weather": "sunny"}'},
+        },
+    ],
+    ids=["user_text", "function_call_output"],
+)
+async def test_response_cancel_before_the_first_gemini_live_output_drops_the_whole_answer(
+    monkeypatch, event_that_starts_the_answer
+):
+    """A cancel sent while Gemini is still preparing the answer must drop it through the pause
+    between a holding line and the answer, and the dropped answer's tokens and searches are still billed."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, event_that_starts_the_answer, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {
+                    "turnComplete": True,
+                    "interactionStatus": "IN_PROGRESS",
+                    "groundingMetadata": {"webSearchQueries": ["weather in Chennai"]},
+                },
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 50, "responseTokenCount": 8, "totalTokenCount": 58},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 20, "responseTokenCount": 5, "totalTokenCount": 25},
+            }
+        ),
+    )
+    next_turn: Final = _events_sent_to_client(streaming)[len(before_answer) :]
+    next_turn_types: Final = [event["type"] for event in next_turn]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types.count("response.done")) == (
+        1,
+        1,
+    ), next_turn
+    next_done: Final = next_turn[-1]["response"]
+    assert (
+        next_done["status"],
+        next_done["usage"]["total_tokens"],
+        next_done["usage"]["input_tokens_details"].get("web_search_requests"),
+    ) == ("completed", 125, 1), next_done
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_with_no_gemini_live_answer_on_the_way_leaves_the_next_answer_alone(monkeypatch):
+    """Gemini can transcribe speech without answering it, so a transcript alone must not make a
+    cancel drop whatever answer comes next."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(
+        streaming, json.dumps({"serverContent": {"inputTranscription": {"text": "talking to someone else"}}})
+    )
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, json.dumps({"serverContent": {"turnComplete": True}}))
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_drops_a_gemini_live_answer_asked_for_while_the_previous_one_was_playing(monkeypatch):
+    """A question typed while an older answer is still playing stays cancellable after that older
+    answer ends, until its own answer starts."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    assert _events_sent_to_client(streaming) == before_answer
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_tool_call_after_response_cancel_bills_the_cancelled_turns_searches(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+
+    await _relay_gemini_frames(
+        streaming,
+        json.dumps({"serverContent": {"groundingMetadata": {"webSearchQueries": ["weather in Chennai"]}}}),
+        json.dumps(
+            {
+                "toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]},
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+    )
+
+    tool_call_done: Final = _events_sent_to_client(streaming)[-1]["response"]
+    assert (
+        [item["name"] for item in tool_call_done["output"]],
+        tool_call_done["usage"]["total_tokens"],
+        tool_call_done["usage"]["input_tokens_details"].get("web_search_requests"),
+    ) == (["get_weather"], 42, 1), tool_call_done
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_after_a_gemini_live_answer_finished_leaves_the_next_answer_alone(monkeypatch):
+    """A question typed during Gemini's pause before an answer gets its own response, and once that
+    answer has played a cancel with nothing in progress must not drop the answer after it."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps({"serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"}}),
+    )
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_next_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_next_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_after_gemini_live_answered_a_question_with_nothing_leaves_the_next_answer_alone(
+    monkeypatch,
+):
+    """Gemini can end a turn without saying anything, and a cancel sent after that has nothing
+    to cancel, so it must not drop the answer to the next question."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_next_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_next_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_naming_an_older_gemini_live_response_leaves_the_current_one_playing(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel", "response_id": "resp_already_finished"})
+    before_more_audio: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    assert [event["type"] for event in _events_sent_to_client(streaming)[len(before_more_audio) :]] == [
+        "response.output_audio.delta"
+    ]
+    assert "response.done" not in [event["type"] for event in before_more_audio]
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_avatar_video_keeps_flowing_after_response_cancel(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_video: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "QUJD"}}]}}}
+        ),
+    )
+    assert [event["type"] for event in _events_sent_to_client(streaming)[len(before_video) :]] == [
+        "response.output_video.delta"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_session_closing_mid_cancelled_turn_still_bills_its_tokens(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    await _relay_gemini_frames(
+        streaming,
+        json.dumps(
+            {
+                "serverContent": {"interrupted": True},
+                "usageMetadata": {"promptTokenCount": 10, "responseTokenCount": 20, "totalTokenCount": 30},
+            }
+        ),
+    )
+
+    billed_responses: Final = [
+        message["response"] for message in streaming.messages if message.get("type") == "response.done"
+    ]
+    assert [(response["status"], response["usage"]["total_tokens"]) for response in billed_responses] == [
+        ("cancelled", 0),
+        ("cancelled", 30),
+    ], billed_responses

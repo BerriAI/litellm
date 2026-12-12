@@ -199,6 +199,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_team_alias",
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
+        "agent_actor_chain",
     )
 )
 
@@ -234,6 +235,11 @@ def _adapter_route_call_type(  # pyright: ignore[reportUnusedFunction]  # shared
 def _stored_user_email(metadata: Mapping[str, object]) -> str | None:
     email: Final = metadata.get("user_api_key_user_email")
     return email if isinstance(email, str) and email.strip() else None
+
+
+def _stored_actor_chain(metadata: Mapping[object, object]) -> str | None:
+    chain: Final = metadata.get("agent_actor_chain")
+    return chain if isinstance(chain, str) else None
 
 
 _CUSTOMER_METADATA_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
@@ -358,6 +364,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         **MappingProxyType(
             {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
         ),
+        agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
         **route_call_type_metadata,
@@ -673,7 +680,10 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     if metadata is None or spend_logs_metadata is None or "prefix_block_hashes" not in spend_logs_metadata:
         return payload
     hashes: Final = as_str_mapping(spend_logs_metadata.get("prefix_block_hashes"))
-    if hashes is not None and _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"]):
+    if hashes is not None and (
+        hashes.get("tokenizer_source") != "model"
+        or _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"])
+    ):
         return payload
     retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
     status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}
@@ -688,16 +698,15 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    if kwargs is None:
-        kwargs = {}
+    call_kwargs: Final = kwargs if kwargs is not None else {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
     return _without_incoherent_prefix_block_hashes(
-        legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+        legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
     )
 
 

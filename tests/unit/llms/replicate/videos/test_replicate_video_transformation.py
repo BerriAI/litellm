@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost_calculator import default_video_cost_calculator
+from litellm.cost.video.calculator import default_video_cost_calculator
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.replicate.common_utils import ReplicateError

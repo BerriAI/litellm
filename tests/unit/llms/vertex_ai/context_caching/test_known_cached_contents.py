@@ -376,17 +376,25 @@ async def test_waiter_resolves_on_its_own_once_its_timeout_passes(
     endpoints: ContextCachingEndpoints, waiter_timeout: float | httpx.Timeout
 ):
     client: Final = MagicMock(spec=AsyncHTTPHandler)
+    leader_listed: Final = asyncio.Event()
+    release_leader: Final = asyncio.Event()
 
-    async def slow_list(**_):
-        await asyncio.sleep(0.5)
+    async def list_with_blocked_leader(**_):
+        if not leader_listed.is_set():
+            leader_listed.set()
+            await release_leader.wait()
         return _response({})
 
-    client.get = AsyncMock(side_effect=slow_list)
+    client.get = AsyncMock(side_effect=list_with_blocked_leader)
     client.post = AsyncMock(return_value=_response(_created("cachedContents/1", _expire_time(60))))
 
-    first, waiter = await asyncio.gather(_async_call(endpoints, client), _async_call(endpoints, client, waiter_timeout))
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        leader: Final = tasks.create_task(_async_call(endpoints, client))
+        await leader_listed.wait()
+        waiter: Final = await _async_call(endpoints, client, waiter_timeout)
+        release_leader.set()
 
-    assert (first[2], waiter[2]) == ("cachedContents/1", "cachedContents/1")
+    assert (leader.result()[2], waiter[2]) == ("cachedContents/1", "cachedContents/1")
     assert client.get.await_count == 2
 
 

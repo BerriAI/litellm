@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from threading import Event
 from typing import Final
@@ -28,10 +29,17 @@ def _held_tokenizer(model: str, prompt: str) -> tuple[int, ...]:
     return (42,) if model == _MODEL_ALIAS else (43,)
 
 
+def _held_chat_tokenizer(model: str, messages: Sequence[Mapping[str, object]], tools: object) -> tuple[int, ...]:
+    httpx.get(os.environ["PREFIX_HASH_TEST_TOKENIZER_URL"], timeout=15, trust_env=False).raise_for_status()
+    return (42,)
+
+
 held_prefix_hashes: Final = PrefixBlockHashes(tokenizer=_held_tokenizer)
+held_model_prefix_hashes: Final = PrefixBlockHashes(tokenizer=_held_tokenizer, chat_tokenizer=_held_chat_tokenizer)
+_FIRST_BLOCK_ID: Final = hmac.digest(_HASH_SECRET.encode(), b"[42]", "sha256").hex()[:16]
 
 
-def _config(directory: Path, upstream_url: str, use_spend_logs_ledger: bool) -> Path:
+def _config(directory: Path, upstream_url: str, use_spend_logs_ledger: bool, callback: str) -> Path:
     config: Final = directory / "prefix-hashes.json"
     config.write_text(
         json.dumps(
@@ -47,7 +55,7 @@ def _config(directory: Path, upstream_url: str, use_spend_logs_ledger: bool) -> 
                     },
                 ],
                 "litellm_settings": {
-                    "callbacks": ["integration.spend.test_prefix_block_hashes.held_prefix_hashes"],
+                    "callbacks": [f"integration.spend.test_prefix_block_hashes.{callback}"],
                 },
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
@@ -101,29 +109,45 @@ def _spend_row(proxy: Gateway, request_id: str) -> dict[str, JsonValue]:
 
 @pytest.mark.parametrize("use_spend_logs_ledger", [True, False], ids=["rust-ledger", "legacy-ledger"])
 @pytest.mark.parametrize(
-    ("prompt_tokens", "expected_trace"),
+    ("callback", "prompt_tokens", "expected_trace"),
     [
         pytest.param(
+            "held_prefix_hashes",
+            1,
+            {"prefix_block_hashes": {"block_size": _BLOCK_SIZE, "hash_ids": [_FIRST_BLOCK_ID]}},
+            id="proxy-tokenizer-matching-block-count",
+        ),
+        pytest.param(
+            "held_prefix_hashes",
+            _BLOCK_SIZE + 1,
+            {"prefix_block_hashes": {"block_size": _BLOCK_SIZE, "hash_ids": [_FIRST_BLOCK_ID]}},
+            id="proxy-tokenizer-other-provider-block-count",
+        ),
+        pytest.param(
+            "held_model_prefix_hashes",
             1,
             {
                 "prefix_block_hashes": {
                     "block_size": _BLOCK_SIZE,
-                    "hash_ids": [hmac.digest(_HASH_SECRET.encode(), b"[42]", "sha256").hex()[:16]],
+                    "hash_ids": [_FIRST_BLOCK_ID],
+                    "tokenizer_source": "model",
                 },
             },
-            id="matching-block-count",
+            id="model-tokenizer-matching-block-count",
         ),
         pytest.param(
+            "held_model_prefix_hashes",
             _BLOCK_SIZE + 1,
             {"prefix_block_hashes_status": "token_count_mismatch"},
-            id="mismatched-block-count",
+            id="model-tokenizer-mismatched-block-count",
         ),
     ],
 )
-def test_chat_finishes_while_tokenizer_is_held_and_spend_row_keeps_only_matching_hashes(
+def test_chat_finishes_while_tokenizer_is_held_and_spend_row_drops_only_mismatched_model_hashes(
     gateway: Gateway,
     tmp_path: Path,
     use_spend_logs_ledger: bool,
+    callback: str,
     prompt_tokens: int,
     expected_trace: dict[str, JsonValue],
 ) -> None:
@@ -140,7 +164,7 @@ def test_chat_finishes_while_tokenizer_is_held_and_spend_row_keeps_only_matching
         wire_server(provider_reply) as upstream,
         wire_server(tokenizer_reply) as tokenizer,
     ):
-        config: Final = _config(tmp_path, upstream.url, use_spend_logs_ledger)
+        config: Final = _config(tmp_path, upstream.url, use_spend_logs_ledger, callback)
         with owned_proxy(
             gateway,
             tmp_path,

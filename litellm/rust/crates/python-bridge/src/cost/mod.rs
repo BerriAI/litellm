@@ -21,12 +21,13 @@ use litellm_cost::priced::Outcome;
 use litellm_cost::query::TokenUsage;
 use litellm_cost::quote::Quote;
 use litellm_cost::usage::Usage;
-use litellm_host_python::from_py_argument;
+use litellm_host_python::{from_py_argument, json_from_py};
 use litellm_model_catalog::wire::{EntryWire, Fields};
 use litellm_model_catalog::{BilledPrices, billed_prices};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
+use serde::Deserialize;
 use serde_json::Value;
 
 /// One row's prices and uplifts. A key whose value JSON cannot hold or the catalog cannot read is left out, as a
@@ -90,6 +91,20 @@ pub(crate) struct RustQuote {
 
 #[pymethods]
 impl RustPrices {
+    /// Whether billing accepts this value as a unit price.
+    #[staticmethod]
+    fn is_unit_price(value: &Bound<'_, PyAny>) -> bool {
+        json_from_py(value).is_ok_and(|written| UnitPrice::deserialize(&written).is_ok())
+    }
+
+    #[staticmethod]
+    fn token_tiers_price_input(tiers: &Bound<'_, PyAny>) -> bool {
+        json_from_py(tiers).is_ok_and(|written| {
+            let fields = Fields::from_iter([("tiered_pricing".to_owned(), written)]);
+            EntryWire::read(&fields).token_tiers_price_input()
+        })
+    }
+
     /// `provider` is the call's provider and replaces the row's `litellm_provider`
     #[new]
     fn new(row: &Bound<'_, PyMapping>, provider: Option<&str>) -> PyResult<Self> {

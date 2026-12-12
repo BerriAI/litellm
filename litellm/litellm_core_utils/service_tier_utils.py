@@ -43,6 +43,12 @@ def get_served_service_tier(standard_logging_payload: StandardLoggingPayload) ->
     return next((tier for tier in served_candidates if isinstance(tier, str) and tier), None)
 
 
+def normalize_requested_service_tier(requested_tier: object) -> str | None:
+    if isinstance(requested_tier, str) and requested_tier.lower() in KNOWN_REQUEST_SERVICE_TIERS:
+        return requested_tier.lower()
+    return None
+
+
 def get_requested_service_tier(standard_logging_payload: StandardLoggingPayload) -> str | None:
     """
     The tier the caller asked for, as sent to the provider.
@@ -54,9 +60,7 @@ def get_requested_service_tier(standard_logging_payload: StandardLoggingPayload)
     """
     model_parameters: Final = _json_object(standard_logging_payload.get("model_parameters"))
     requested_tier: Final = model_parameters.get("service_tier") if model_parameters is not None else None
-    if isinstance(requested_tier, str) and requested_tier.lower() in KNOWN_REQUEST_SERVICE_TIERS:
-        return requested_tier.lower()
-    return None
+    return normalize_requested_service_tier(requested_tier)
 
 
 def get_service_tier_from_standard_logging_payload(
@@ -69,8 +73,8 @@ def get_service_tier_from_standard_logging_payload(
     so latency and spend stay segmentable when the request said ``auto`` and the
     provider picked the concrete tier.
 
-    Streaming responses carry no served tier, so the requested tier is the
-    fallback. Values the provider itself reports are not caller-controlled and
+    The requested tier is the fallback when the provider reports no served
+    tier. Values the provider itself reports are not caller-controlled and
     stay unrestricted, so a tier a provider adds later is still labelled
     correctly.
     """

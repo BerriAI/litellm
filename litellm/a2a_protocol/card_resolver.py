@@ -53,7 +53,19 @@ if TYPE_CHECKING:
         ) -> AgentCard: ...
 
 else:
-    _SdkCardResolver: Final = _A2ACardResolver
+
+    class _MissingA2ACardResolver:
+        def __init__(
+            self,
+            httpx_client: object,
+            base_url: str,
+            agent_card_path: str = AGENT_CARD_WELL_KNOWN_PATH,
+        ) -> None:
+            raise ImportError(
+                "The 'a2a' package is required for A2A agent invocation. Install it with: pip install a2a-sdk"
+            )
+
+    _SdkCardResolver: Final = _A2ACardResolver if _A2ACardResolver is not None else _MissingA2ACardResolver
 
 
 @runtime_checkable

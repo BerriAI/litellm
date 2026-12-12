@@ -368,7 +368,7 @@ def _assert_signed(request: Request, region: str = _US_EAST) -> None:
 
 def _assert_answered(response: httpx.Response, model: str, route: _Route = _SYSTEMONE) -> None:
     assert response.status_code == 200, response.text
-    assert response.json() == route.answer, response.text
+    assert response.json() == {**route.answer, "model": model}, response.text
     assert response.headers["x-litellm-model-group"] == model, dict(response.headers)
 
 

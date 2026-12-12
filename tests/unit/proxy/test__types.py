@@ -50,6 +50,7 @@ SERVER_ONLY_MARKERS = (
     "mcp_session_resource_server_ids",
     "via_virtual_key",
 )
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 def _server_only_marker_value(marker: str, value: str) -> str | tuple[str, ...]:
@@ -769,3 +770,32 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
     assert parsed.require_key_mcp_access_defined is True
     with pytest.raises(ValidationError):
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
+
+
+_IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI: Final = """
+import sys
+
+sys.modules["fastapi"] = None
+
+from pydantic import ValidationError
+
+import litellm.llms.anthropic.messages.native.response_cache
+import litellm.proxy.guardrails.guardrail_hooks.presidio
+from litellm.types.proxy.management_endpoints.key_requests import KeyRequestBase
+
+print(KeyRequestBase(allowed_ips=["192.0.2.0/24", "2001:db8::1"]).allowed_ips)
+try:
+    KeyRequestBase(allowed_ips=["not-an-ip"])
+except ValidationError as exc:
+    print(exc.errors()[0]["msg"])
+"""
+
+
+def test_sdk_callers_of_proxy_types_import_and_validate_allowed_ips_without_fastapi() -> None:
+    result: Final = run_child_interpreter(_IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI, timeout=120)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "['192.0.2.0/24', '2001:db8::1']",
+        "Value error, allowed_ips must be a list of valid IP addresses or CIDR ranges",
+    ]

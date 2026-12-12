@@ -215,6 +215,47 @@ class TestDeploymentsPricedByBaseModel:
         )
         assert resolve_baseline(router, ["cheap", "big"]).model == f"bedrock/converse/{big}"
 
+    def test_a_bedrock_prefixed_profile_base_model_is_priced_at_its_profile_row(self, monkeypatch):
+        import litellm
+
+        cheap = "anthropic.savings-profile-cheap-test"
+        served = "anthropic.savings-profile-served-test"
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/savings-row-test"
+        monkeypatch.setattr(
+            litellm,
+            "model_cost",
+            {
+                **litellm.model_cost,
+                cheap: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.01,
+                    "output_cost_per_token": 0.02,
+                },
+                served: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                profile: {
+                    "litellm_provider": "bedrock",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.05,
+                    "output_cost_per_token": 0.06,
+                },
+            },
+        )
+        router = self._router(
+            {"model_name": "cheap", "litellm_params": {"model": f"bedrock/converse/{cheap}"}},
+            {
+                "model_name": "profile",
+                "litellm_params": {"model": f"bedrock/converse/{served}"},
+                "model_info": {"base_model": f"bedrock/{profile}"},
+            },
+        )
+        assert resolve_baseline(router, ["cheap", "profile"]).model == f"bedrock/{profile}"
+
 
 class TestDeploymentPricingOverrides:
     """A deployment may not be charged the public rate for the model it names."""

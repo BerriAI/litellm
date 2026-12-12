@@ -8,9 +8,8 @@ from types import MappingProxyType
 from typing import Annotated, Final, Protocol, get_type_hints
 
 import anyio
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
-from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
@@ -44,12 +43,15 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     numeric_form_fields,
     resolve_inference_model,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     failed_call_headers,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
     relayed_provider_specific_fields,
+    under_caller_headers,
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.route_llm_request import route_request
@@ -167,19 +169,19 @@ async def batch_to_bytesio(
 @router.post(
     "/v1/images/generations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )
 @router.post(
     "/images/generations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )
 @router.post(
     "/openai/deployments/{model:path}/images/generations",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )  # azure compatible endpoint
 async def image_generation(
@@ -202,9 +204,9 @@ async def image_generation(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        # Use orjson to parse JSON data, orjson speeds up requests significantly
+        # Use meteorjson to parse JSON data, meteorjson speeds up requests significantly
         body: Final = await request.body()
-        data = orjson.loads(body) | data
+        data = meteorjson.loads(body) | data
 
         # Include original request and headers in the data
         data = await add_litellm_data_to_request(
@@ -357,7 +359,7 @@ async def image_generation(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
-                headers=failure_headers,
+                headers=under_caller_headers(relayable_raised_headers(e), failure_headers),
                 code=error_status_code(e, status.HTTP_400_BAD_REQUEST),
             )
         else:
@@ -388,7 +390,7 @@ async def image_generation(
 @router.post(
     "/openai/deployments/{model:path}/images/edits",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["images"],
 )  # azure compatible endpoint
 async def image_edit_api(

@@ -35,18 +35,20 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
 from litellm.llms.base_llm.responses.transformation import ReasoningSummaryLevel
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, sign_aws_request
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import (
     MANTLE_HOST_RE,
     BedrockMantleAuthMixin,
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
+    mantle_url_region,
     with_values_gemma_4_accepts,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import (
     ResponseInputParam,
     ResponsesAPIOptionalRequestParams,
@@ -159,6 +161,32 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
             stream=stream,
             fake_stream=fake_stream,
         )
+
+    def sign_stored_response_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, object],  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        litellm_params: GenericLiteLLMParams,
+        body: bytes = b"",
+    ) -> dict[str, object]:  # mutable-ok: signature fixed by the BaseResponsesAPIConfig override contract
+        if self._resolve_bearer_token(litellm_params.api_key):
+            return headers
+        aws_params: Final = dict(litellm_params)
+        aws_region_name: Final = mantle_url_region(url, aws_params)
+        unsigned: Final = {name: value for name, value in headers.items() if name.lower() != "authorization"}
+        signed: Final = sign_aws_request(
+            method,
+            lambda: self._aws_signer.resolve_credentials(
+                AwsAuthParams.model_validate(aws_params), aws_region_name, aws_params
+            ),
+            "bedrock",
+            aws_region_name,
+            url,
+            body,
+            {name: str(value) for name, value in unsigned.items() if name.lower() == "content-type"},
+        )
+        return {**unsigned, **signed.headers}
 
     def _pinned_headers(self, api_key: str | None, project_id: object) -> Mapping[str, str]:
         bearer: Final = self._resolve_bearer_token(api_key)

@@ -42,6 +42,7 @@ record! {
         budget_reset_at: Option<IsoDateTime>,
         allowed_cache_controls: Option<Vec<String>> = Some(Vec::new()),
         allowed_routes: Option<Vec<String>> = Some(Vec::new()),
+        allowed_ips: Option<Vec<String>>,
         key_type: Option<String>,
         permissions: Bag,
         model_spend: Bag,

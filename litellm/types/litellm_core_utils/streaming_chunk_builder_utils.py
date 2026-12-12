@@ -18,4 +18,5 @@ class UsagePerChunk(TypedDict):
     cost: float | None
     inference_geo: str | None
     speed: str | None
+    service_tier: ReadOnly[str | None]
     iterations: ReadOnly[Sequence[object] | None]

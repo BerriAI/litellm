@@ -14,6 +14,8 @@ from litellm.proxy.control_plane.proxy.allowlist import Allowed, Denied, decide
         "/user/info",
         "/model/info",
         "/v1/model/info",
+        "/v1/access_group",
+        "/v1/access_group/example",
         "/model_group/info",
         "/management/v1/keys",
         "/audit",
@@ -86,6 +88,33 @@ def test_bare_management_routes_match_only_on_a_route_boundary(path: str) -> Non
 @pytest.mark.parametrize("path", ["/health/readiness", "/health/liveliness", "/health/liveness", "/health/latest"])
 def test_safe_health_routes_are_allowed(path: str) -> None:
     assert decide(path) == Allowed(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/public/providers/fields",
+        "/public/litellm_model_cost_map",
+        "/public/autorouter_presets",
+        "/public/complexity_router/scorer_defaults",
+    ],
+)
+def test_model_catalog_read_routes_are_read_only(path: str) -> None:
+    assert decide(path, is_read=True) == Allowed(path)
+    assert isinstance(decide(path, is_read=False), Denied)
+
+
+@pytest.mark.parametrize("path", ["/public/providers", "/public/providers/fields/extra", "/public/model_hub/info"])
+def test_other_public_routes_are_not_proxied(path: str) -> None:
+    assert isinstance(decide(path, is_read=True), Denied)
+
+
+@pytest.mark.parametrize("path", ["/auto_router/availability", "/auto_router/validate_complexity_router_config"])
+def test_auto_router_preflight_allows_only_exact_posts(path: str) -> None:
+    assert decide(path, method="POST") == Allowed(path)
+    assert isinstance(decide(path, is_read=True, method="GET"), Denied)
+    assert isinstance(decide(path, method="PATCH"), Denied)
+    assert isinstance(decide(f"{path}/extra", method="POST"), Denied)
 
 
 @pytest.mark.parametrize("version", ["", "/v1", "/v2", "/v12"])

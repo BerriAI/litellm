@@ -573,6 +573,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
                 "is_session_scoped": bool(kwargs.get(_SESSION_SCOPED_KEY)),
                 "code_interpreter_calls": code_interpreter_calls,
             },
+            bills_every_round=True,
         )
 
     async def _build_chat_completion_agentic_loop_plan(
@@ -628,6 +629,7 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
                 "code_interpreter_calls": code_interpreter_calls,
                 "response_format": "openai",
             },
+            bills_every_round=True,
         )
 
     @staticmethod

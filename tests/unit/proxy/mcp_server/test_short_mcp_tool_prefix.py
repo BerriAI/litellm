@@ -8,7 +8,9 @@ upper bound enforced by some model APIs while remaining stable across
 processes/restarts and tolerant of mixed-version clients.
 """
 
-from typing import List
+from collections.abc import Mapping
+from contextlib import ExitStack
+from typing import Final
 
 import pytest
 from mcp.types import Tool as MCPTool
@@ -266,7 +268,7 @@ class TestIsToolNamePrefixedBoundary:
 # ---------------------------------------------------------------------------
 
 
-def _stub_tools() -> List[MCPTool]:
+def _stub_tools() -> list[MCPTool]:
     return [
         MCPTool(name="get_repo", description="", inputSchema={"type": "object"}),
         MCPTool(name="list_issues", description="", inputSchema={"type": "object"}),
@@ -274,6 +276,52 @@ def _stub_tools() -> List[MCPTool]:
 
 
 class TestManagerShortPrefix:
+    def test_listing_defers_bare_tool_routing_without_copying_the_response_again(self) -> None:
+        class CountedSchema(dict):
+            copies: int = 0
+
+            def __deepcopy__(self, memo: Mapping[int, object]) -> Mapping[str, object]:
+                self.copies += 1
+                return dict(self)
+
+        manager: Final = MCPServerManager()
+        server: Final = _make_server()
+        manager.registry[server.server_id] = server
+        schema: Final = CountedSchema(type="object")
+        tool: Final = MCPTool(name="lookup", inputSchema={"nested": schema})
+        with ExitStack() as updates:
+            result: Final = manager._create_prefixed_tools([tool], server, listing_updates=updates)
+            assert manager.get_mcp_server_from_tool_name("lookup") is None
+            assert manager.get_mcp_server_from_tool_name("github_onprem-lookup") is server
+
+        assert manager.get_mcp_server_from_tool_name("lookup") is server
+        assert result[0].input_schema == tool.input_schema
+        assert result[0].input_schema["nested"] is not tool.input_schema["nested"]
+        assert schema.copies == 1
+
+    def test_list_batch_reuses_prefix_ownership_and_keeps_longest_prefix(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        manager: Final = MCPServerManager()
+        shorter: Final = _make_server(server_id="first", server_name="team", alias="team")
+        longer: Final = _make_server(server_id="second", server_name="team-prod", alias="team-prod")
+        manager.registry.update({shorter.server_id: shorter, longer.server_id: longer})
+        manager._create_prefixed_tools([MCPTool(name="lookup", inputSchema={})], longer)
+        get_registry: Final = manager.get_registry
+        registry_reads: int = 0  # rebind-ok: count registry reads across calls
+
+        def counted_registry() -> Mapping[str, MCPServer]:
+            nonlocal registry_reads
+            registry_reads += 1
+            return get_registry()
+
+        monkeypatch.setattr(manager, "get_registry", counted_registry)
+        tools: Final = [MCPTool(name="prod-lookup", inputSchema={}), *_stub_tools()]
+
+        manager._create_prefixed_tools(tools, shorter)
+
+        assert registry_reads == 1
+        assert manager.get_mcp_server_from_tool_name("team-prod-lookup") is longer
+        assert manager.get_mcp_server_from_tool_name("team-get_repo") is shorter
+
     def test_list_tools_uses_short_prefix_when_flag_on(self, monkeypatch):
         monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
         manager = MCPServerManager()
@@ -283,6 +331,18 @@ class TestManagerShortPrefix:
 
         short = compute_short_server_prefix(server.server_id)
         assert {t.name for t in out} == {f"{short}-get_repo", f"{short}-list_issues"}
+
+    @pytest.mark.timeout(10)
+    def test_prefix_owner_lookup_does_not_scale_with_tool_name_length(self) -> None:
+        manager: Final = MCPServerManager()
+        shorter: Final = _make_server(server_id="first", server_name="team", alias="team")
+        longer: Final = _make_server(server_id="second", server_name="team-prod", alias="team-prod")
+        manager.registry.update({shorter.server_id: shorter, longer.server_id: longer})
+        tail: Final = "-team-prod" * 200_000
+
+        assert manager.server_owning_tool_name_prefix("team-prod" + tail) is longer
+        assert manager.server_owning_tool_name_prefix("team-lookup" + tail) is shorter
+        assert manager.server_owning_tool_name_prefix("unknown" + tail) is None
 
     def test_call_tool_lookup_resolves_short_prefix(self, monkeypatch):
         monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")

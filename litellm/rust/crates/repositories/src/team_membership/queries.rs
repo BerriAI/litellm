@@ -891,7 +891,7 @@ mod tests {
     /// array columns as `[]`, which is what Python archives.
     const PYTHON_ARCHIVED_KEY: &str = concat!(
         r#"{"access_group_ids":[],"agent_id":null,"aliases":{},"allowed_cache_controls":[],"#,
-        r#""allowed_routes":[],"auto_rotate":false,"blocked":null,"budget_duration":null,"#,
+        r#""allowed_ips":["192.0.2.0/24"],"allowed_routes":[],"auto_rotate":false,"blocked":null,"budget_duration":null,"#,
         r#""budget_fallbacks":{},"budget_id":null,"budget_reset_at":null,"config":{},"created_by":null,"#,
         r#""deleted_by":null,"deleted_by_api_key":null,"expires":null,"key_alias":"kept alias","#,
         r#""key_id":null,"key_name":null,"key_rotation_at":null,"key_type":null,"last_active":null,"#,
@@ -940,10 +940,10 @@ mod tests {
             r#"INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id)
                VALUES ('leaver', 'roster'), ('leaver', 'elsewhere'), ('leaver', 'broken')"#,
             r#"INSERT INTO "LiteLLM_VerificationToken"
-                   (token, user_id, team_id, key_alias, spend, allowed_cache_controls, allowed_routes, policies, access_group_ids)
-               VALUES ('leaver-roster-key', 'leaver', 'roster', 'kept alias', 1.5, NULL, NULL, NULL, NULL),
-                      ('leaver-elsewhere-key', 'leaver', 'elsewhere', NULL, 0, '{}', '{}', '{}', '{}'),
-                      ('leaver-broken-key', 'leaver', 'broken', NULL, 0, '{}', '{}', '{}', '{}')"#,
+                   (token, user_id, team_id, key_alias, spend, allowed_cache_controls, allowed_routes, policies, access_group_ids, allowed_ips)
+               VALUES ('leaver-roster-key', 'leaver', 'roster', 'kept alias', 1.5, NULL, NULL, NULL, NULL, ARRAY['192.0.2.0/24']),
+                      ('leaver-elsewhere-key', 'leaver', 'elsewhere', NULL, 0, '{}', '{}', '{}', '{}', '{}'),
+                      ('leaver-broken-key', 'leaver', 'broken', NULL, 0, '{}', '{}', '{}', '{}', '{}')"#,
             r#"INSERT INTO "LiteLLM_JWTKeyMapping" (id, jwt_claim_name, jwt_claim_value, token, jwt_issuer)
                VALUES ('mapping', 'sub', 'leaver-sub', 'leaver-roster-key', 'https://issuer.example.com')"#,
         ];

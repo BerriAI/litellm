@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.secret_managers.main import get_secret_str
@@ -483,7 +484,7 @@ class HuggingFaceEmbeddingConfig(BaseConfig):
         ## CALCULATING USAGE
         prompt_tokens = 0
         try:
-            prompt_tokens = token_counter(model=model, messages=messages)
+            prompt_tokens = token_counter(model=model, messages=without_input_audio(messages))
         except Exception:
             # this should remain non blocking we should not block a response returning if calculating usage fails
             pass

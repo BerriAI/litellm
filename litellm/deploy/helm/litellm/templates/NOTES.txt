@@ -1,4 +1,7 @@
-{{- if .Values.monolith.enabled }}
+{{- $standaloneControlPlane := and .Values.controlPlane.enabled (not (or .Values.monolith.enabled .Values.gateway.enabled .Values.backend.enabled .Values.ui.enabled)) }}
+{{- if $standaloneControlPlane }}
+LiteLLM standalone control plane: release {{ .Release.Name }} in namespace {{ .Release.Namespace }}, image {{ include "litellm.image" . }}
+{{- else if .Values.monolith.enabled }}
 LiteLLM monolith: release {{ .Release.Name }} in namespace {{ .Release.Namespace }}, image {{ include "litellm.image" . }}
 
 One Deployment runs the full proxy (gateway routes, management routes and the Admin UI):
@@ -30,6 +33,7 @@ Port-forward examples:
 
 Set monolith.enabled=true to run everything as one Deployment instead
 {{- end }}
+{{- if not $standaloneControlPlane }}
 
 Reminders:
   - Sensitive values come from Secret references only. Before installing, set:
@@ -73,3 +77,9 @@ Reminders:
                                                                 topology.kubernetes.io/zone)
   - Enable ingress.enabled=true to dispatch / to ui, gateway data-plane prefixes to gateway and the catch-all to
     backend; in monolith mode every path goes to the monolith Service
+{{- end }}
+{{- if .Values.controlPlane.enabled }}
+
+Global Control Plane: Service {{ include "litellm.controlPlane.fullname" . }} on port {{ .Values.controlPlane.service.port }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "litellm.controlPlane.fullname" . }} {{ .Values.controlPlane.service.port }}
+{{- end }}

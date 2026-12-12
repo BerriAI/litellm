@@ -54,6 +54,7 @@ describe("client identification", () => {
     [" User Agent: claude-desktop/1.0 ", UsageClient.ClaudeDesktop],
     ["claude-cli/1.0 (external, cli)", UsageClient.ClaudeCode],
     ["claude-cli/1.0 (external, cli, claude-desktop-3p)", UsageClient.ClaudeDesktop],
+    ["claude-cli/2.1.319 (external, claude-desktop)", UsageClient.ClaudeDesktop],
     ["python-httpx/1.0 (claude-desktop-3p)", null],
     ["claude-cli/1.0 (integration=claude-desktop-3p)", null],
     ["claude-cli", null],
@@ -139,6 +140,11 @@ describe("topAgents", () => {
       row("User-Agent: Python/3.13 aiohttp/3.14.3", 1, 1),
     ]);
     expect(agent).toMatchObject({ id: "python", spend: 61082, tokens: 30509 });
+  });
+
+  it("should count GitHub Copilot Chat as Copilot and a slash separated Codex client as Codex", () => {
+    const agents = topAgents([row("User-Agent: GitHubCopilotChat", 1, 100), row("User-Agent: codex/0.50.0", 2, 200)]);
+    expect(agents.map((agent) => agent.id).sort()).toEqual(["codex", "copilot"]);
   });
 
   it("recognises the OpenAI Agents SDK user agent", () => {

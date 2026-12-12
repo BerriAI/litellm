@@ -47,7 +47,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServ
 from litellm.proxy.utils import ProxyLogging
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
-from litellm.types.mcp_server.mcp_server_manager import MCPServer, PinnedMCPTool
+from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 
@@ -5807,7 +5807,8 @@ async def test_store_mcp_oauth_user_credential_returns_status():
 
 
 @pytest.mark.asyncio
-async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enforced():
+@pytest.mark.parametrize("source", ("api", "yaml"))
+async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enforced(source: str) -> None:
     """The direct opaque-token POST must be closed for enforce-mode identity-bound servers,
     otherwise it bypasses the token-relay principal check."""
     from litellm.proxy._types import MCPOAuthUserCredentialRequest
@@ -5835,25 +5836,26 @@ async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enf
             audiences=["litellm-client"],
         ),
     )
+    row: Final = LiteLLM_MCPServerTable(
+        server_id=server_id,
+        transport="http",
+        auth_type=MCPAuth.oauth2,
+        oauth_identity_binding=bound_server.oauth_identity_binding,
+    )
+    prisma: Final = _make_prisma_client()
+    prisma.writer_db.litellm_mcpservertable.find_unique = AsyncMock(return_value=row if source == "api" else None)
+    caller: Final = UserAPIKeyAuth(user_id="user-123", user_role=LitellmUserRoles.PROXY_ADMIN)
     store_mock = AsyncMock(return_value=None)
 
     with (
         patch(  # test-quality-ok: mirrors the existing store-credential tests in this file
             "litellm.proxy.management_endpoints.mcp_management_endpoints.get_prisma_client_or_throw",
-            return_value=_make_prisma_client(),
-        ),
-        patch(  # test-quality-ok: mirrors the existing store-credential tests in this file
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.get_mcp_server",
-            new=AsyncMock(return_value=generate_mock_mcp_server_db_record(server_id=server_id)),
-        ),
-        patch(  # test-quality-ok: mirrors the existing store-credential tests in this file
-            "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_has_admin_view",
-            return_value=True,
+            return_value=prisma,
         ),
         patch.object(  # test-quality-ok: registry is a module-level singleton; injecting it would change the endpoint signature
             manager_module.global_mcp_server_manager,
             "get_mcp_server_by_id",
-            return_value=bound_server,
+            return_value=bound_server if source == "yaml" else None,
         ),
         patch(  # test-quality-ok: asserting the DB write is never reached is the point of the test
             "litellm.proxy.management_endpoints.mcp_management_endpoints.store_user_oauth_credential",
@@ -5864,7 +5866,7 @@ async def test_store_mcp_oauth_user_credential_blocked_when_identity_binding_enf
             await store_mcp_oauth_user_credential(
                 server_id=server_id,
                 payload=MCPOAuthUserCredentialRequest(access_token="opaque-tok", expires_in=3600),
-                user_api_key_dict=_make_user_auth("user-123"),
+                user_api_key_dict=caller,
             )
 
     assert exc_info.value.status_code == 403
@@ -6714,12 +6716,13 @@ def test_sanitize_virtual_key_drops_all_env_vars():
     assert server.env_vars[0].value == "super-secret"
 
 
-def test_sanitize_virtual_key_clears_token_exchange_endpoint_and_audience():
+def test_sanitize_virtual_key_clears_oauth_settings():
     """Virtual-key callers must not receive the token-exchange IdP endpoint or audience,
     matching how token_url is scrubbed for the same view."""
     import litellm.proxy.management_endpoints.mcp_management_endpoints as mgmt
 
     server = generate_mock_mcp_server_db_record()
+    server.oauth_identity_binding = MCPOAuthIdentityBinding(issuer="https://idp", audiences=["gateway"])
     server.token_url = "https://idp/token"
     server.token_exchange_endpoint = "https://idp/token-exchange"
     server.audience = "https://upstream/api"
@@ -6728,6 +6731,7 @@ def test_sanitize_virtual_key_clears_token_exchange_endpoint_and_audience():
 
     sanitized = mgmt._sanitize_mcp_server_for_virtual_key(server)
 
+    assert sanitized.oauth_identity_binding is None
     assert sanitized.token_url is None
     assert sanitized.token_exchange_endpoint is None
     assert sanitized.audience is None
@@ -10626,6 +10630,54 @@ class TestMCPServerResolutionCharacterization:
             server_id=server_id,
             user_api_key_dict=auth,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "proof_matches", "has_credential"),
+        [("enforce", True, True), ("enforce", False, False), ("audit", False, True)],
+    )
+    async def test_oauth_credential_status_reports_a_stale_identity_proof_as_disconnected(
+        self, mode: Literal["audit", "enforce"], proof_matches: bool, has_credential: bool
+    ) -> None:
+        from litellm.proxy.mcp_server.oauth_identity_binding import current_binding_proof
+
+        server_id: Final = "bound_oauth_status"
+        binding: Final = MCPOAuthIdentityBinding(
+            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+        )
+        server: Final = MCPServer(
+            server_id=server_id,
+            name=server_id,
+            url="https://mcp.example.com/mcp",
+            transport="http",
+            auth_type=MCPAuth.oauth2,
+            oauth2_flow="authorization_code",
+            authorization_url="https://idp.example.com/authorize",
+            token_url="https://idp.example.com/token",
+            oauth_identity_binding=binding,
+        )
+        auth: Final = UserAPIKeyAuth(user_id="status_owner", user_role=LitellmUserRoles.INTERNAL_USER)
+        proof: Final = await current_binding_proof(binding, auth.user_id or "", server_id) if proof_matches else None
+        stored: Final = {
+            "type": "oauth2",
+            "access_token": "vendor-token",
+            "expires_at": (datetime.now() + timedelta(hours=1)).isoformat(),
+            "identity_binding_proof": proof,
+        }
+        manager: Final = MagicMock()
+        manager.get_registry.return_value = {server_id: server}
+
+        with (
+            patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
+            patch.object(mgmt_endpoints, "global_mcp_server_manager", manager),
+            patch.object(mgmt_endpoints, "get_user_oauth_credential", AsyncMock(return_value=stored)),
+            patch("litellm.proxy.proxy_server.prisma_client", None),
+        ):
+            result: Final = await mgmt_endpoints.get_mcp_oauth_user_credential_status(
+                server_id=server_id, user_api_key_dict=auth
+            )
+
+        assert result.has_credential is has_credential
 
     @pytest.mark.asyncio
     async def test_oauth_credential_status_does_not_resolve_server_access(self) -> None:

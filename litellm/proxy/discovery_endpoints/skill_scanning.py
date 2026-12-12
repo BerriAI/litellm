@@ -79,6 +79,39 @@ async def scan_report(
         return "The scanner was unreachable or returned an invalid report."
 
 
+def require_scanner() -> tuple[SkillScannerConfig, str]:
+    config: Final = scanner_config()
+    if config is None:
+        raise HTTPException(503, "Security scanning is not configured")
+    if isinstance(config, str):
+        raise HTTPException(503, config)
+    api_key: Final = get_secret_str(config.api_key_env)
+    if not api_key:
+        raise HTTPException(503, "The scanner authentication secret is not configured")
+    return config, api_key
+
+
+def running_scan(caller: UserAPIKeyAuth, config: SkillScannerConfig) -> SkillScan:
+    now: Final = datetime.now(timezone.utc)
+    return SkillScan(
+        id=str(uuid4()),
+        status="running",
+        requested_by=caller.user_id or "proxy-admin",
+        started_at=now,
+        expires_at=now + timedelta(seconds=config.timeout_seconds),
+    )
+
+
+async def run_scan(config: SkillScannerConfig, api_key: str, target: SkillScanInput) -> SkillScanReport | str:
+    client: Final = get_async_httpx_client(
+        "skill_scanner", params={"ssl_verify": True, "follow_redirects": False}
+    ).client
+    return await asyncio.wait_for(
+        scan_report(client, config, api_key, target),
+        timeout=(target.scan.expires_at - datetime.now(timezone.utc)).total_seconds(),
+    )
+
+
 async def complete_scan(
     submissions: SkillSubmissionStore,
     submission_id: str,
@@ -87,13 +120,7 @@ async def complete_scan(
     api_key: str,
 ) -> None:
     try:
-        client: Final = get_async_httpx_client(
-            "skill_scanner", params={"ssl_verify": True, "follow_redirects": False}
-        ).client
-        report: Final = await asyncio.wait_for(
-            scan_report(client, config, api_key, target),
-            timeout=(target.scan.expires_at - datetime.now(timezone.utc)).total_seconds(),
-        )
+        report: Final = await run_scan(config, api_key, target)
         completed: Final = target.scan.model_copy(
             update={
                 "status": "completed" if isinstance(report, SkillScanReport) else "failed",
@@ -103,7 +130,7 @@ async def complete_scan(
             }
         )
         await submissions.finish_scan(submission_id, completed)
-    except (TimeoutError, asyncio.CancelledError) as error:
+    except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError) as error:
         await submissions.finish_scan(
             submission_id,
             target.scan.model_copy(
@@ -159,25 +186,8 @@ async def start_skill_scan(
         raise HTTPException(403, "Proxy admin access is required to scan skills")
     if submissions is None:
         raise HTTPException(503, "Database is not connected")
-    config: Final = scanner_config()
-    if config is None:
-        raise HTTPException(503, "Security scanning is not configured")
-    if isinstance(config, str):
-        raise HTTPException(503, config)
-    api_key: Final = get_secret_str(config.api_key_env)
-    if not api_key:
-        raise HTTPException(503, "The scanner authentication secret is not configured")
-    now: Final = datetime.now(timezone.utc)
-    target: Final = await submissions.start_scan(
-        submission_id,
-        SkillScan(
-            id=str(uuid4()),
-            status="running",
-            requested_by=caller.user_id or "proxy-admin",
-            started_at=now,
-            expires_at=now + timedelta(seconds=config.timeout_seconds),
-        ),
-    )
+    config, api_key = require_scanner()
+    target: Final = await submissions.start_scan(submission_id, running_scan(caller, config))
     if isinstance(target, SubmissionMissing):
         raise HTTPException(404, "Skill submission not found")
     if isinstance(target, SubmissionConflict):

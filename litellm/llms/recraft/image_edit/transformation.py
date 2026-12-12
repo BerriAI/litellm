@@ -58,6 +58,9 @@ class RecraftImageEditConfig(BaseImageEditConfig):
             "n",  # Maps to n (number of images)
             "response_format",  # Maps to response_format (url or b64_json)
             "style",  # Maps to style parameter
+            "strength",
+            "negative_prompt",
+            "style_id",
         ]
 
     def map_openai_params(
@@ -75,7 +78,7 @@ class RecraftImageEditConfig(BaseImageEditConfig):
 
         # Filter to only supported Recraft parameters
         supported_params: Final = self.get_supported_openai_params(model)
-        filtered_params: Final = {k: v for k, v in all_params.items() if k in supported_params}
+        filtered_params: Final = {k: v for k, v in all_params.items() if k in supported_params and v != ""}
 
         return filtered_params
 

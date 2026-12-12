@@ -80,6 +80,17 @@ def _cost(response: ModelResponse) -> object:
     return None if hidden_params is None else hidden_params.get("response_cost")
 
 
+@dataclass(frozen=True, slots=True)
+class FinishedRounds:
+    usage_chunk: ModelResponseStream | None
+    billed_cost: float | None
+
+
+def _billed_cost(billed: ModelResponse | None) -> float | None:
+    cost: Final = None if billed is None else _cost(billed)
+    return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+
+
 def _assembled_round(parked: Parked | None) -> _AssembledRound | None:
     match parked:
         case (ModelResponse() as response, cache_hit) if isinstance(usage := getattr(response, "usage", None), Usage):
@@ -128,10 +139,10 @@ class ChatStreamRoundBilling:
         self._first = replace(self._first, usage_chunk=_HeldUsageChunk(chunk, usage))
         return None
 
-    def finish(self) -> ModelResponseStream | None:
+    def finish(self) -> FinishedRounds:
         first: Final = self._first
         billed: Final = self._release_rounds()
-        return None if first is None else first.client_usage_chunk(billed)
+        return FinishedRounds(None if first is None else first.client_usage_chunk(billed), _billed_cost(billed))
 
     def fail(self) -> None:
         self._bank_apart_from_the_follow_up()

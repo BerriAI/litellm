@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Final, TypeAlias, TypeVar, overload
 from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Protocol
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY
@@ -23,6 +25,23 @@ T = TypeVar("T", bound=BaseModel)
 from litellm.constants import AUTH_OBJECTS_TARGET as AUTH_OBJECTS_TARGET  # noqa: E402, PLC0414  # public re-export
 
 _CACHED_VALUE: Final = TypeAdapter(object)
+
+
+# interface-ok: in a request's context, sees what set_cache and async_set_cache/leased wrote, vets get_cache reads
+class CacheAudit(Protocol):
+    def wrote(self, wire_key: str, payload: object) -> None: ...
+
+    def serves(self, wire_key: str, payload: object) -> bool: ...
+
+
+cache_audit: Final[ContextVar[CacheAudit | None]] = ContextVar("auth_cache_audit", default=None)
+
+
+def _observe_write(wire_key: str, payload: object) -> None:
+    audit: Final = cache_audit.get()
+    if audit is not None:
+        audit.wrote(wire_key, payload)
+
 
 AuthCacheFactory: TypeAlias = Callable[[AuthCacheSettings], AuthCacheStore]
 
@@ -173,13 +192,17 @@ class UserApiKeyCache:
             self._void_leases((wire_key,))
             return False
         self._store.set_local(lease.key, payload, ttl)
+        _observe_write(wire_key, payload)
         return True
 
     def _decoded(self, cached: object, key: AuthObject, model_type: type[BaseModel] | None, method: str) -> object:
         """Without Redis, a read of a payload equal to the one a previous read validated returns a shallow copy of
         that model instead of validating again, so a caller that sets a field cannot change what the next reader
         gets. With Redis every read validates, since another worker may have written the entry."""
-        if model_type is None or cached is None:
+        audit: Final = cache_audit.get()
+        if cached is None or (audit is not None and not audit.serves(key.key, cached)):
+            return None
+        if model_type is None:
             return cached
         if self._store.has_redis:
             return _validated(cached, key, model_type, method)
@@ -259,6 +282,8 @@ class UserApiKeyCache:
                 self._store.set_sync(key, payload, ttl)
         except Exception as e:  # noqa: BLE001  # DualCache.set_cache swallows a failed write
             verbose_proxy_logger.error("UserApiKeyCache.set_cache failed for key=%r: %s", key.key, e)
+        else:
+            _observe_write(key.key, payload)
 
     async def async_set_cache(
         self,
@@ -279,6 +304,8 @@ class UserApiKeyCache:
                 await self._store.set(key, payload, ttl)
         except Exception as e:  # noqa: BLE001  # DualCache.async_set_cache swallows a failed write
             verbose_proxy_logger.error("UserApiKeyCache.async_set_cache failed for key=%r: %s", key.key, e)
+        else:
+            _observe_write(key.key, payload)
 
     async def async_set_cache_pipeline(
         self, cache_list: Sequence[tuple[AuthObject, CacheValue]], *, ttl: float | None = None
