@@ -54,6 +54,7 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
     DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT,
     EMPTY_MAPPING,
@@ -5092,11 +5093,15 @@ class Logging(LiteLLMLoggingBaseClass):
     def _is_batch_poll_without_logging(self, result: object) -> bool:
         return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")
 
+    def _batch_cost_reported_elsewhere(self) -> bool:
+        return self._litellm_metadata_flag_is_set(BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY)
+
     def _batch_is_priced_by_this_call(self, batch: LiteLLMBatch) -> bool:
         return (
             batch_cost_is_final(batch)
             and not self._is_batch_poll_without_logging(batch)
             and self.recorded_batch_cost is None
+            and not self._batch_cost_reported_elsewhere()
         )
 
     def _success_handler_body(
@@ -5737,7 +5742,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         cost_for_built_in_tools_cost_usd_dollar=0.0,
                     )
 
-            elif should_compute_batch_data:
+            elif should_compute_batch_data and not self._batch_cost_reported_elsewhere():
                 batch_result: Final = await handle_completed_batch(
                     batch=result,
                     custom_llm_provider=self.custom_llm_provider,

@@ -5,7 +5,7 @@ import itertools
 import logging
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -45,6 +45,7 @@ from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.repositories.chunked_in import count_in, find_many_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
 
 
 FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
+PROVIDER_BATCH_ID_MAX_LENGTH: Final = 256
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
@@ -590,6 +592,8 @@ async def model_less_provider_credentials(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    *,
+    aws_region: str | None = None,
 ) -> Mapping[str, object] | None:
     """
     Upstream credentials for a provider-scoped call that names no model
@@ -599,15 +603,21 @@ async def model_less_provider_credentials(
     ``model_less_team_deployment`` picks them, so a restricted key none of them
     passes gets None rather than another deployment's key. Without a team
     deployment for the provider, any deployment the caller is granted for it
-    answers. None means the caller falls back to environment credentials.
+    answers. ``aws_region`` limits both to deployments set to that region or
+    to none. None means the caller falls back to environment credentials.
     """
     if llm_router is None:
         return None
     team_deployments: Final = _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
     if not team_deployments:
-        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider, aws_region)
     team_deployment: Final = await _model_less_pick(
-        team_deployments, custom_llm_provider, llm_router, user_api_key_dict
+        tuple(
+            deployment for deployment in team_deployments if _usable_in_aws_region(deployment.credentials, aws_region)
+        ),
+        custom_llm_provider,
+        llm_router,
+        user_api_key_dict,
     )
     return None if team_deployment is None else team_deployment.credentials
 
@@ -1001,6 +1011,7 @@ def _accessible_provider_credentials(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    aws_region: str | None,
 ) -> Mapping[str, object] | None:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
@@ -1046,6 +1057,7 @@ def _accessible_provider_credentials(
             credentials
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
             if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
+            and _usable_in_aws_region(credentials, aws_region)
         ),
         None,
     )
@@ -1098,17 +1110,22 @@ async def apply_team_provider_credentials(
     custom_llm_provider: str,
     *,
     keep_request_buckets: bool = False,
+    only_for_aws_region: str | None = None,
 ) -> None:
     """
     Resolve credentials for a provider-only request (no model pinned) via
     ``model_less_provider_credentials`` and merge them into ``data`` in-place.
-    Leaves ``data`` untouched when no authorized deployment matches, so the
-    caller falls back to environment-variable credentials exactly as before.
+    Leaves ``data`` untouched when no authorized deployment matches, counting
+    only deployments set to ``only_for_aws_region`` or to no region when it is
+    set, so the caller falls back to environment-variable credentials exactly
+    as before.
     An ``api_key`` the request carries itself (a provider key forwarded with
     ``forward_llm_provider_auth_headers``) replaces the deployment's, and the
     request's ``api_base`` replaces the deployment's only alongside that key.
     """
-    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+    credentials: Final = await model_less_provider_credentials(
+        llm_router, user_api_key_dict, custom_llm_provider, aws_region=only_for_aws_region
+    )
     if credentials is None:
         return
     prepare_data_with_credentials(
@@ -1118,19 +1135,24 @@ async def apply_team_provider_credentials(
     )
 
 
+def _usable_in_aws_region(credentials: Mapping[str, object], aws_region: str | None) -> bool:
+    configured_region: Final = credentials.get("aws_region_name")
+    return aws_region is None or not isinstance(configured_region, str) or configured_region == aws_region
+
+
 def add_deployment_model_info(
     data: dict,
     llm_router: Optional["Router"],
-    model_id: str,
+    model_id: str | None,
 ) -> None:
     """
     Stamp the resolved deployment's `model_info` onto a direct (non-router) batch call
     (in-place), the way the router does for routed calls, so the completed batch is
     priced by its deployment id instead of the published model rate.
     """
-    deployment: Final = (
-        llm_router.registry().credentials(model_id, form="deployment") if llm_router is not None else None
-    )
+    if llm_router is None or model_id is None:
+        return
+    deployment: Final = llm_router.registry().credentials(model_id, form="deployment")
     if deployment is None:
         return
     data["litellm_metadata"] = {
@@ -2018,6 +2040,165 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
         verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
         return False
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
+
+
+@runtime_checkable
+class _ManagedBatchCostPoller(Protocol):
+    def accounts_for_managed_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
+
+
+async def cost_poller_accounts_for_managed_batch(raw_batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    poller: Final = _active_batch_cost_poller()
+    if prisma_client is None or not isinstance(poller, _ManagedBatchCostPoller):
+        return False
+    try:
+        managed_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"model_object_id": raw_batch_id, "file_purpose": "batch", "unified_object_id": {"not": raw_batch_id}}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read managed batch %s, so its retrieve bills it: %s", raw_batch_id, e)
+        return False
+    return managed_row is not None and poller.accounts_for_managed_batch_cost(managed_row)
+
+
+async def managed_batch_counterpart_id(
+    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: "PrismaClient | None"
+) -> str | None:
+    if prisma_client is None:
+        return None
+    try:
+        managed_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+            if unified_batch_id
+            else {"model_object_id": batch_id, "file_purpose": "batch", "unified_object_id": {"not": batch_id}}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read managed batch %s, so its retrieve bills it: %s", batch_id, e)
+        return None
+    if managed_row is None:
+        return None
+    return managed_row.model_object_id if unified_batch_id else managed_row.unified_object_id
+
+
+def _deployment_batch_provider(deployment: Mapping[str, object]) -> str:
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or MappingProxyType({})
+    configured_provider: Final = litellm_params.get("custom_llm_provider")
+    if isinstance(configured_provider, str) and configured_provider:
+        return configured_provider
+    model: Final = litellm_params.get("model")
+    return model.split("/", 1)[0] if isinstance(model, str) and "/" in model else "openai"
+
+
+def _names_a_batch_create_routes_by(deployment: Mapping[str, object]) -> tuple[str, ...]:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or MappingProxyType({})
+    return tuple(
+        name
+        for name in (deployment.get("model_name"), model_info.get("team_public_model_name"), model_info.get("id"))
+        if isinstance(name, str) and name
+    )
+
+
+def model_names_served_for_provider(llm_router: "Router | None", custom_llm_provider: str | None) -> frozenset[str]:
+    if llm_router is None:
+        return frozenset()
+    deployments: Final = (as_str_mapping(item) for item in iter_items(llm_router.registry().all() or []))
+    provider_deployments: Final = (
+        deployment
+        for deployment in deployments
+        if deployment is not None
+        and (custom_llm_provider is None or _deployment_batch_provider(deployment) == custom_llm_provider)
+    )
+    return frozenset(itertools.chain.from_iterable(map(_names_a_batch_create_routes_by, provider_deployments)))
+
+
+async def batch_cost_already_charged(
+    batch_id: str, other_batch_ids: Iterable[str], prisma_client: "PrismaClient | None"
+) -> bool:
+    if prisma_client is None:
+        return False
+    cost_row_ids: Final = tuple(
+        f"{charged_id}{BATCH_COST_REQUEST_ID_SUFFIX}" for charged_id in itertools.chain((batch_id,), other_batch_ids)
+    )
+    repository: Final = SpendLogsRepository(prisma_client)
+    try:
+        charged: Final = await count_in(
+            repository.table,
+            "request_id",
+            cost_row_ids,
+            where={"call_type": CallTypes.aretrieve_batch.value, "status": "success", "spend": {"gt": 0}},
+        ) > 0 or await repository.has_any_delivery(cost_row_ids)
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning(
+            "Could not read the cost rows of batch %s, so its retrieve bills it: %s", batch_id, e
+        )
+        return False
+    return charged
+
+
+def deployment_batch_model_names(llm_router: "Router | None", model_id: str) -> tuple[str, ...]:
+    deployment: Final = None if llm_router is None else as_str_mapping(llm_router.registry().deployment_dict(model_id))
+    return () if deployment is None else _names_a_batch_create_routes_by(deployment)
+
+
+async def batch_charged_under_any_id(
+    raw_batch_id: str,
+    managed_batch_id: str | None,
+    model_names: Iterable[str],
+    prisma_client: "PrismaClient | None",
+) -> bool:
+    managed_batch_ids: Final = () if managed_batch_id is None else (managed_batch_id,)
+    searched_model_names: Final = model_names if len(raw_batch_id) <= PROVIDER_BATCH_ID_MAX_LENGTH else ()
+    model_encoded_ids: Final = (
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch") for model_name in searched_model_names
+    )
+    return await batch_cost_already_charged(
+        raw_batch_id, itertools.chain(managed_batch_ids, model_encoded_ids), prisma_client
+    )
+
+
+async def model_encoded_id_batch_was_created_as(
+    raw_batch_id: str, model_names: Iterable[str], prisma_client: "PrismaClient | None"
+) -> str | None:
+    if prisma_client is None or len(raw_batch_id) > PROVIDER_BATCH_ID_MAX_LENGTH:
+        return None
+    model_encoded_ids: Final = tuple(
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch") for model_name in model_names
+    )
+    try:
+        create_rows: Final = await find_many_in(
+            SpendLogsRepository(prisma_client).table,
+            "request_id",
+            model_encoded_ids,
+            where={
+                "call_type": {"in": [CallTypes.acreate_batch.value, CallTypes.create_batch.value]},
+                "status": "success",
+            },
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve at the published rate as before
+        verbose_proxy_logger.warning("Could not read the create row of batch %s: %s", raw_batch_id, e)
+        return None
+    return next((row.request_id for row in create_rows), None)
+
+
+async def keep_batch_create_receipt(batch_id: str, prisma_client: "PrismaClient | None") -> None:
+    if prisma_client is None:
+        return
+    created_at: Final = datetime.now(timezone.utc)
+    try:
+        await SpendLogsRepository(prisma_client).table.create_many(
+            data=[
+                {
+                    "request_id": batch_id,
+                    "call_type": CallTypes.acreate_batch.value,
+                    "status": "success",
+                    "startTime": created_at,
+                    "endTime": created_at,
+                }
+            ],
+            skip_duplicates=True,
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; without the receipt a raw read prices the batch at the published rate
+        verbose_proxy_logger.warning("Could not keep the create receipt of batch %s: %s", batch_id, e)
 
 
 class _CostRowBreakdown(BaseModel):

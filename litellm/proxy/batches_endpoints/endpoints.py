@@ -16,12 +16,16 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.batches.main import CancelBatchRequest, RetrieveBatchRequest
 from litellm.constants import (
+    BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY,
+    BATCH_COST_SETTLED_UNDER_METADATA_KEY,
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
+from litellm.llms.bedrock.batches.handler import bedrock_batch_job_region, is_bedrock_batch_job_arn
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
@@ -58,8 +62,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     add_deployment_model_info,
     apply_team_provider_credentials,
     authorize_model_for_key,
+    batch_charged_under_any_id,
+    batch_cost_already_charged,
     batch_cost_poller_is_active,
     batch_cost_poller_owns_unmanaged_batch,
+    cost_poller_accounts_for_managed_batch,
     created_batch_endpoint,
     decode_model_from_file_id,
     encode_batch_response_ids,
@@ -73,6 +80,10 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     get_original_file_id,
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
+    keep_batch_create_receipt,
+    managed_batch_counterpart_id,
+    model_encoded_id_batch_was_created_as,
+    model_names_served_for_provider,
     prepare_data_with_credentials,
     recorded_unmanaged_batch_cost,
     update_batch_in_database,
@@ -195,6 +206,86 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
     return created
 
 
+async def _batch_cost_reported_elsewhere(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    managed_counterpart_id: str | None,
+    requested_provider: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> bool:
+    if model_from_id is not None:
+        return await _model_encoded_batch_cost_reported_elsewhere(batch_id, prisma_client)
+    counterpart_ids: Final = () if managed_counterpart_id is None else (managed_counterpart_id,)
+    if unified_batch_id:
+        return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
+    if managed_counterpart_id is not None and await cost_poller_accounts_for_managed_batch(batch_id, prisma_client):
+        return True
+    return await batch_charged_under_any_id(
+        batch_id,
+        managed_counterpart_id,
+        model_names_served_for_provider(llm_router, requested_provider),
+        prisma_client,
+    )
+
+
+async def _managed_counterpart_of_read(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    accounting_provider: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> str | None:
+    if model_from_id is not None:
+        return None
+    managed_batch_id: Final = await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
+    if managed_batch_id is not None or unified_batch_id:
+        return managed_batch_id
+    return await model_encoded_id_batch_was_created_as(
+        batch_id, model_names_served_for_provider(llm_router, accounting_provider), prisma_client
+    )
+
+
+def _batch_cost_row_metadata(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    managed_counterpart_id: str | None,
+    raw_reads_rebuild_model_encoded_id: bool,
+) -> Mapping[str, object]:
+    proxy_batch_id: Final = (
+        batch_id if unified_batch_id or raw_reads_rebuild_model_encoded_id else managed_counterpart_id
+    )
+    if _deployment_of_managed_batch(proxy_batch_id) is None:
+        return MappingProxyType({})
+    return MappingProxyType({BATCH_COST_SETTLED_UNDER_METADATA_KEY: proxy_batch_id})
+
+
+def _deployment_of_managed_batch(managed_batch_id: str | None) -> str | None:
+    if managed_batch_id is None:
+        return None
+    unified_batch_id: Final = is_base64_encoded_unified_file_id(managed_batch_id)
+    if unified_batch_id:
+        return get_model_id_from_unified_batch_id(unified_batch_id)
+    return decode_model_from_file_id(managed_batch_id)
+
+
+async def _model_encoded_batch_cost_reported_elsewhere(batch_id: str, prisma_client: PrismaClient | None) -> bool:
+    raw_batch_id: Final = get_original_file_id(batch_id)
+    if await cost_poller_accounts_for_managed_batch(raw_batch_id, prisma_client):
+        return True
+    return await batch_cost_already_charged(batch_id, (raw_batch_id,), prisma_client)
+
+
+def _model_encoded_batch_for_client(
+    provider_batch: LiteLLMBatch, model_from_id: str, raw_reads_rebuild_its_id: bool
+) -> LiteLLMBatch:
+    client_batch: Final = provider_batch if raw_reads_rebuild_its_id else provider_batch.model_copy()
+    encode_batch_response_ids(client_batch, model=model_from_id)
+    return client_batch
+
+
 async def _batch_accounting_metadata(
     batch_id: str, unified_batch_id: str | Literal[False], prisma_client: PrismaClient | None
 ) -> Mapping[str, object]:
@@ -206,6 +297,37 @@ async def _batch_accounting_metadata(
     if unified_batch_id:
         return {"batch_ignore_default_logging": True} if batch_cost_poller_is_active() else {}
     return {}
+
+
+async def _batch_read_accounting(
+    batch_id: str,
+    unified_batch_id: str | Literal[False],
+    model_from_id: str | None,
+    managed_counterpart_id: str | None,
+    accounting_provider: str | None,
+    team_id: str | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+) -> tuple[Mapping[str, object], RecordedBatchCost | None]:
+    accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+    if accounting_metadata:
+        return accounting_metadata, None
+    recorded_cost: Final = (
+        None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, team_id)
+    )
+    if recorded_cost is not None:
+        return accounting_metadata, recorded_cost
+    if await _batch_cost_reported_elsewhere(
+        batch_id,
+        unified_batch_id,
+        model_from_id,
+        managed_counterpart_id,
+        accounting_provider,
+        llm_router,
+        prisma_client,
+    ):
+        return MappingProxyType({BATCH_COST_REPORTED_ELSEWHERE_METADATA_KEY: True}), None
+    return accounting_metadata, None
 
 
 def _raise_not_found_when_openai_fallback_unservable(
@@ -309,9 +431,11 @@ async def create_batch(
     ```
     """
     from litellm.proxy.proxy_server import (
+        disable_spend_logs,
         general_settings,
         general_settings_view,
         llm_router,
+        prisma_client,
         proxy_config,
         proxy_logging_obj,
         version,
@@ -559,6 +683,8 @@ async def create_batch(
                 )
 
         set_hidden_param(response, BATCH_CREATE_HIDDEN_PARAM, True)
+        if disable_spend_logs and decode_model_from_file_id(response.id) is not None:
+            await keep_batch_create_receipt(response.id, prisma_client)
 
         ### CALL HOOKS ### - modify outgoing data
         response = await proxy_logging_obj.post_call_success_hook(
@@ -702,14 +828,41 @@ async def retrieve_batch(
         if executed_batch and response is None:
             raise batch_error(404, f"No batch found with id '{batch_id}'.")
 
-        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
-        if accounting_metadata:
-            _litellm_metadata_of(data).update(accounting_metadata)
-        elif not unified_batch_id:
+        bedrock_batch_job: Final = is_bedrock_batch_job_arn(batch_id)
+        named_provider: Final = (
+            provider
+            or get_custom_llm_provider_from_request_headers(request=request)
+            or get_custom_llm_provider_from_request_query(request=request)
+        )
+        requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
+        accounting_provider: Final = "bedrock" if bedrock_batch_job else requested_provider
+        managed_counterpart_id: Final = await _managed_counterpart_of_read(
+            batch_id, unified_batch_id, model_from_id, accounting_provider, llm_router, prisma_client
+        )
+        accounting_metadata, recorded_cost = await _batch_read_accounting(
+            batch_id,
+            unified_batch_id,
+            model_from_id,
+            managed_counterpart_id,
+            accounting_provider,
+            user_api_key_dict.team_id,
+            llm_router,
+            prisma_client,
+        )
+        raw_reads_rebuild_model_encoded_id: Final = model_from_id is not None and model_from_id in (
+            model_names_served_for_provider(llm_router, None)
+        )
+        read_metadata: Final = {
+            **accounting_metadata,
+            **_batch_cost_row_metadata(
+                batch_id, unified_batch_id, managed_counterpart_id, raw_reads_rebuild_model_encoded_id
+            ),
+        }
+        if read_metadata:
+            _litellm_metadata_of(data).update(read_metadata)
+        if recorded_cost is not None:
             # Set on the logging object, not in request metadata, which every logging callback receives
-            litellm_logging_obj.recorded_batch_cost = await recorded_unmanaged_batch_cost(
-                batch_id, prisma_client, user_api_key_dict.team_id
-            )
+            litellm_logging_obj.recorded_batch_cost = recorded_cost
         poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
 
         # If batch is in a terminal state, return immediately.
@@ -792,12 +945,14 @@ async def retrieve_batch(
             _litellm_metadata_of(data).setdefault("model_group", model_from_id)
 
             # Retrieve batch using model credentials
-            response = await litellm.aretrieve_batch(
-                custom_llm_provider=credentials["custom_llm_provider"],
-                **data,
+            response = _model_encoded_batch_for_client(
+                await litellm.aretrieve_batch(
+                    custom_llm_provider=credentials["custom_llm_provider"],
+                    **data,
+                ),
+                model_from_id,
+                raw_reads_rebuild_its_id=raw_reads_rebuild_model_encoded_id,
             )
-
-            encode_batch_response_ids(response, model=model_from_id)
 
             verbose_proxy_logger.debug(
                 "Retrieved batch using model: %s, original_id: %s", model_from_id, original_batch_id
@@ -819,17 +974,16 @@ async def retrieve_batch(
 
         # SCENARIO 3: Fallback to custom_llm_provider (uses env variables)
         else:
-            requested_provider: Final = (
-                provider
-                or get_custom_llm_provider_from_request_headers(request=request)
-                or get_custom_llm_provider_from_request_query(request=request)
-            )
             custom_llm_provider: Final = requested_provider or "openai"
             await apply_team_provider_credentials(
                 data=data,
                 llm_router=llm_router,
                 user_api_key_dict=user_api_key_dict,
                 custom_llm_provider=custom_llm_provider,
+                only_for_aws_region=bedrock_batch_job_region(batch_id) if named_provider is None else None,
+            )
+            add_deployment_model_info(
+                data=data, llm_router=llm_router, model_id=_deployment_of_managed_batch(managed_counterpart_id)
             )
             _raise_not_found_when_openai_fallback_unservable(
                 requested_provider=requested_provider,

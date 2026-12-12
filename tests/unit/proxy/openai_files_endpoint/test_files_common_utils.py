@@ -22,14 +22,18 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_team_provider_credentials,
     apply_unified_file_ids,
+    batch_charged_under_any_id,
+    batch_cost_already_charged,
     canonical_provider_file_id,
     configured_drop_params,
     encode_file_id_with_model,
     get_credentials_for_model,
     is_litellm_executed_batch,
+    managed_batch_counterpart_id,
     map_raw_file_ids_to_unified,
     model_less_provider_credentials,
     model_less_team_deployment,
+    model_names_served_for_provider,
     prepare_data_with_credentials,
     provider_file_id_spellings,
     router_default_drop_params,
@@ -431,6 +435,102 @@ async def test_no_cost_poller_owns_an_unmanaged_batch_when_polling_is_off(monkey
     monkeypatch.setattr(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", False, raising=False)
 
     assert await batch_cost_poller_owns_unmanaged_batch("8823717160934178816", prisma_client) is False
+
+
+class _UnreadableTable:
+    async def find_first(self, *, where: Mapping[str, object]) -> object:
+        raise RuntimeError("database unavailable")
+
+    async def count(self, *, where: Mapping[str, object]) -> int:
+        raise RuntimeError("database unavailable")
+
+
+def _unreadable_database() -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedobjecttable = _UnreadableTable()
+    prisma_client.db.litellm_spendlogs = _UnreadableTable()
+    return prisma_client
+
+
+_BEDROCK_BATCH_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:model-invocation-job/k8o4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("database", (_unreadable_database, lambda: None), ids=("unreadable", "absent"))
+async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed_it(
+    database: Callable[[], MagicMock | None],
+):
+    model_encoded_id: Final = encode_file_id_with_model(_BEDROCK_BATCH_ARN, "nova-batch", id_type="batch")
+
+    assert await managed_batch_counterpart_id(_BEDROCK_BATCH_ARN, False, database()) is None
+    assert await batch_cost_already_charged(_BEDROCK_BATCH_ARN, (model_encoded_id,), database()) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_batch_id", "looked_up_id_count"),
+    ((_BEDROCK_BATCH_ARN, 3), (_BEDROCK_BATCH_ARN + "x" * 4096, 1)),
+    ids=("provider_sized_id", "oversized_id"),
+)
+async def test_a_retrieve_searches_model_encoded_ids_only_for_a_provider_sized_batch_id(
+    raw_batch_id: str, looked_up_id_count: int
+):
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.count = AsyncMock(return_value=0)
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
+
+    charged: Final = await batch_charged_under_any_id(
+        raw_batch_id, None, ("nova-batch", "nova-batch-deployment"), prisma_client
+    )
+
+    assert charged is False
+    assert len(prisma_client.writer_db.query_raw.await_args.args[1]) == looked_up_id_count
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_names"),
+    (
+        ("bedrock", {"nova-batch", "nova-deployment", "team-nova-internal", "team-nova", "team-nova-deployment"}),
+        ("openai", {"gpt-4o", "gpt-4o-deployment"}),
+        (
+            None,
+            {
+                "gpt-4o",
+                "gpt-4o-deployment",
+                "nova-batch",
+                "nova-deployment",
+                "team-nova-internal",
+                "team-nova",
+                "team-nova-deployment",
+            },
+        ),
+    ),
+    ids=("bedrock", "openai", "unknown_provider"),
+)
+def test_a_raw_batch_read_looks_up_every_model_group_and_deployment_that_could_have_created_it(
+    provider: str | None, model_names: set[str]
+):
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}, "model_info": {"id": "gpt-4o-deployment"}},
+            {
+                "model_name": "nova-batch",
+                "litellm_params": {"model": "bedrock/us.amazon.nova-lite-v1:0"},
+                "model_info": {"id": "nova-deployment"},
+            },
+            {
+                "model_name": "team-nova-internal",
+                "litellm_params": {"model": "us.amazon.nova-lite-v1:0", "custom_llm_provider": "bedrock"},
+                "model_info": {"id": "team-nova-deployment", "team_id": "team-a", "team_public_model_name": "team-nova"},
+            },
+        ]
+    )
+
+    assert model_names_served_for_provider(router, provider) == model_names
+
+
+def test_a_raw_batch_read_without_a_router_has_no_model_groups_to_look_up():
+    assert model_names_served_for_provider(None, None) == frozenset()
 
 
 def _completed_batch() -> LiteLLMBatch:
@@ -1223,6 +1323,80 @@ async def test_a_wildcard_key_keeps_the_team_deployment_it_names_over_an_earlier
     )
 
     assert data.get("api_key") == "team-named-model-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_region", "job_region", "gets_deployment_credentials"),
+    [
+        pytest.param("us-east-1", "us-west-2", False, id="deployment_set_to_another_region"),
+        pytest.param("us-west-2", "us-west-2", True, id="deployment_set_to_the_job_region"),
+        pytest.param(None, "us-west-2", True, id="deployment_with_no_region"),
+        pytest.param("us-east-1", None, True, id="no_region_asked_for"),
+    ],
+)
+async def test_bedrock_credentials_apply_only_from_a_deployment_set_to_the_asked_region(
+    deployment_region: str | None, job_region: str | None, gets_deployment_credentials: bool
+):
+    region_params: Final = {} if deployment_region is None else {"aws_region_name": deployment_region}
+    data: Final[dict[str, object]] = {}
+
+    await apply_team_provider_credentials(
+        data=data,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "bedrock-batch",
+                    "litellm_params": {
+                        "model": "bedrock/us.amazon.nova-lite-v1:0",
+                        "aws_access_key_id": "test-access-key-id",
+                        **region_params,
+                    },
+                    "model_info": {"id": "bedrock-batch-deployment"},
+                }
+            ]
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        custom_llm_provider="bedrock",
+        only_for_aws_region=job_region,
+    )
+
+    assert (data.get("aws_access_key_id") == "test-access-key-id") is gets_deployment_credentials
+    assert data.get("aws_region_name") == (deployment_region if gets_deployment_credentials else None)
+
+
+def _bedrock_deployment(region: str, team_id: str | None) -> dict[str, object]:
+    return {
+        "model_name": f"bedrock-batch-{region}",
+        "litellm_params": {
+            "model": "bedrock/us.amazon.nova-lite-v1:0",
+            "aws_access_key_id": f"{region}-access-key-id",
+            "aws_region_name": region,
+        },
+        "model_info": {"id": f"bedrock-batch-{region}"} | ({} if team_id is None else {"team_id": team_id}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", [None, "team-a"], ids=["accessible_deployments", "team_deployments"])
+@pytest.mark.parametrize("job_region", ["us-east-1", "us-west-2"])
+async def test_bedrock_credentials_come_from_the_deployment_set_to_the_asked_region_when_another_is_listed_first(
+    team_id: str | None, job_region: str
+):
+    data: Final[dict[str, object]] = {}
+
+    await apply_team_provider_credentials(
+        data=data,
+        llm_router=Router(
+            model_list=[_bedrock_deployment("us-east-1", team_id), _bedrock_deployment("us-west-2", team_id)]
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key", user_id="test-user", team_id=team_id),
+        custom_llm_provider="bedrock",
+        only_for_aws_region=job_region,
+    )
+
+    assert data.get("aws_access_key_id") == f"{job_region}-access-key-id"
+    assert data.get("aws_region_name") == job_region
 
 
 def _team_a_caller(key_models: list[str], team_models: list[str]) -> UserAPIKeyAuth:

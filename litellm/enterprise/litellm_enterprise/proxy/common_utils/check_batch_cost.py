@@ -565,6 +565,20 @@ class CheckBatchCost:
 
         return deployment_id, unified_object_id
 
+    def accounts_for_managed_batch_cost(self, job: "ManagedObjectRow") -> bool:
+        polls_its_id: Final = self.tracks_unmanaged_batch_cost or job.unified_object_id.startswith(
+            MANAGED_UNIFIED_ID_B64_PREFIX
+        )
+        if not polls_its_id:
+            return False
+        if job.batch_processed:
+            return True
+        return job.status not in UNPOLLED_BATCH_STATUSES and self._routes_job_to_its_deployment(job)
+
+    def _routes_job_to_its_deployment(self, job: "ManagedObjectRow") -> bool:
+        routing: Final = self._resolve_job_routing(job, None)
+        return routing is not None and self._batch_deployment_exists(routing[0])
+
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
@@ -745,6 +759,37 @@ class CheckBatchCost:
         parsed_file_object: Final = cls._parse_file_object(job)
         model_id: Final = parsed_file_object.get("model_id") if parsed_file_object else None
         return model_id if isinstance(model_id, str) and model_id else None
+
+    async def _bill_unless_a_read_billed(
+        self,
+        job: "ManagedObjectRow",
+        response: "LiteLLMBatch",
+        model_id: str,
+        batch_id: str,
+        prom_logger: "PrometheusLogger | None",
+    ) -> tuple[str | None, str | None] | None:
+        """Bill a completed batch, unless a read of it while the poller was off already billed it under one of its
+        ids. That batch is retired uncharged, since the spend log writer only drops a second row with the same id."""
+        from litellm.proxy.openai_files_endpoints.common_utils import (
+            batch_charged_under_any_id,
+            deployment_batch_model_names,
+        )
+
+        billed_by_a_read: Final = await batch_charged_under_any_id(
+            batch_id,
+            job.unified_object_id,
+            deployment_batch_model_names(self.llm_router, model_id),
+            self.prisma_client,
+        )
+        if not billed_by_a_read:
+            return await self._track_completed_batch_cost(
+                job=job, response=response, model_id=model_id, batch_id=batch_id, prom_logger=prom_logger
+            )
+        verbose_proxy_logger.info(
+            f"CheckBatchCost: a read of batch {batch_id} already billed it, so job {job.id} is retired uncharged"
+        )
+        await self._retire_terminal_job_without_charging(job, response, model_id, batch_id, billed=True)
+        return None
 
     async def _track_completed_batch_cost(
         self,
@@ -999,15 +1044,16 @@ class CheckBatchCost:
 
         return model_name, str(llm_provider) if llm_provider else None
 
-    async def _retire_unbilled_terminal_job(
-        self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str
+    async def _retire_terminal_job_without_charging(
+        self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str, *, billed: bool
     ) -> None:
-        """Persist a terminal batch that has nothing billable, then store its lines, reading its input file by the id
-        the provider reported rather than the managed id that was persisted."""
+        """Persist a terminal batch the poller does not charge, because it has nothing billable or a read of it was
+        already billed, then store its lines, reading its input file by the id the provider reported rather than the
+        managed id that was persisted."""
         provider_input_file_id: Final = response.input_file_id
         if await self._finalize_unbilled_terminal_job(job, response):
             response.input_file_id = provider_input_file_id
-            self._store_batch_line_items_in_background(job, response, model_id, batch_id, billed=False)
+            self._store_batch_line_items_in_background(job, response, model_id, batch_id, billed=billed)
 
     def _store_batch_line_items_in_background(
         self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str, *, billed: bool
@@ -1284,7 +1330,7 @@ class CheckBatchCost:
             ## RETRIEVE THE BATCH JOB OUTPUT FILE
             if response.status in PROVIDER_TERMINAL_BATCH_STATUSES and response.output_file_id is not None:
                 try:
-                    tracked = await self._track_completed_batch_cost(
+                    tracked = await self._bill_unless_a_read_billed(
                         job=job,
                         response=response,
                         model_id=model_id,
@@ -1299,7 +1345,9 @@ class CheckBatchCost:
                             f"CheckBatchCost: output file {response.output_file_id} of batch {batch_id} "
                             f"does not exist at the provider; retiring job {job.id} unbilled"
                         )
-                        await self._retire_unbilled_terminal_job(job, response, model_id, batch_id)
+                        await self._retire_terminal_job_without_charging(
+                            job, response, model_id, batch_id, billed=False
+                        )
                         continue
                     verbose_proxy_logger.error(
                         f"CheckBatchCost: failed to track cost for batch {batch_id} "
@@ -1330,7 +1378,7 @@ class CheckBatchCost:
                 self._store_batch_line_items_in_background(job, response, model_id, batch_id, billed=True)
 
             elif response.status in PROVIDER_TERMINAL_BATCH_STATUSES:
-                await self._retire_unbilled_terminal_job(job, response, model_id, batch_id)
+                await self._retire_terminal_job_without_charging(job, response, model_id, batch_id, billed=False)
             else:
                 await self._expire_if_old_and_unfinished(job)
 
