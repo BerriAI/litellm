@@ -35,6 +35,7 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
@@ -42,6 +43,9 @@ import httpx
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    chat_completion_prompt_cache_breakpoint_for_wire,
+)
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -371,3 +375,8 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             litellm_params=litellm_params,
             headers=headers,
         )
+
+    def _prompt_cache_breakpoint_to_wire(self, keeps_markers: bool) -> Callable[[object], object] | None:
+        if keeps_markers:
+            return partial(chat_completion_prompt_cache_breakpoint_for_wire, drop_params=True)
+        return super()._prompt_cache_breakpoint_to_wire(keeps_markers)
