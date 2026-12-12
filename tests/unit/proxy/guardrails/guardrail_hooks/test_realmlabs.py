@@ -33,10 +33,10 @@ guardrail_name: realmguard
 litellm_params:
   guardrail: realmlabs
   mode: [pre_call, post_call]
-  api_base: https://realmguard.realmlabs.ai/integrations/v1/litellm
+  api_base: https://realmguard.realmlabs.ai/api/integrations/v1/litellm
   extra_headers: [x-realm-appid]
   additional_provider_specific_params:
-    app_id: 0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4
+    realm_app_id: 0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4
     patterns:
       - {name: employee_id, regex: "EMP-\\d{6}", action: redact}
 """
@@ -177,7 +177,7 @@ async def test_customer_config_loads_a_guardrail_that_asks_the_configured_servic
 
     await CHAT.pre_call(CHAT.request("Where did the receipt go?"))
 
-    assert asked == ["https://realmguard.realmlabs.ai/integrations/v1/litellm/beta/litellm_basic_guardrail_api"]
+    assert asked == ["https://realmguard.realmlabs.ai/api/integrations/v1/litellm/beta/litellm_basic_guardrail_api"]
 
 
 def test_config_without_api_base_never_falls_back_to_the_generic_guardrail_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,13 +235,13 @@ guardrail_name: realmguard
 litellm_params:
   guardrail: realmlabs
   mode: [pre_call, post_call]
-  api_base: https://realmguard.realmlabs.ai/integrations/v1/litellm
+  api_base: https://realmguard.realmlabs.ai/api/integrations/v1/litellm
   additional_provider_specific_params:
-    app_id: 0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4
+    realm_app_id: 0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4
 """,
     )
     requested: Final = {
-        "app_id": "1e0a078c-db18-493d-926d-cb04d28883f6",
+        "realm_app_id": "1e0a078c-db18-493d-926d-cb04d28883f6",
         "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
     }
 
@@ -251,7 +251,7 @@ litellm_params:
 
     [check] = service.checks
     assert check["additional_provider_specific_params"] == {
-        "app_id": "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4",
+        "realm_app_id": "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4",
         "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
     }
 
