@@ -597,9 +597,7 @@ async def test_a_split_under_two_held_teams_bills_the_free_team_and_backs_both_o
     )
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: ledger.lock_wait_seconds)
 
-    result: Final = await repository.apply_pending(
-        _lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of
-    )
+    result: Final = await repository.apply_pending(_lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of)
 
     assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
     assert ledger.pending == {"held-1", "other-1"}
@@ -624,7 +622,9 @@ async def test_retries_whose_halves_expire_past_the_time_limit_retry_only_the_fi
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_one_batch_that_waits_on_no_lock() -> None:
+async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_one_batch_that_waits_on_no_lock() -> (
+    None
+):
     ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "b-1", "c-1", retried=8)
     database: Final = _LockedKeyRows(5.0)
     repository: Final = AccountingDeliveryRepository(
@@ -646,9 +646,7 @@ async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_o
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_are_still_halved() -> (
-    None
-):
+async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_are_still_halved() -> None:
     ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "b-1", "c-1", retried=8)
     database: Final = _SlowDatabase()
     repository: Final = AccountingDeliveryRepository(
@@ -743,9 +741,7 @@ async def test_retries_that_hit_a_locked_key_row_are_halved_and_bill_the_free_ro
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_each_settle_on_their_own_outcome_until_the_halving_deadline() -> (
-    None
-):
+async def test_retries_under_a_held_team_lock_each_settle_on_their_own_outcome_until_the_halving_deadline() -> None:
     names: Final = ("b-busy-1", "a-bad-1", "a-hot-1", "a-hot-2", "a-hot-3", "c-cold-1")
     ledger: Final = _TeamLedger("c", _lock_timeout(), *names, retried=8)
     database: Final = _LockedKeyRows(2.0, "a-hot", busy_keys=frozenset({"b-busy"}), poisoned_keys=frozenset({"a-bad"}))
@@ -1213,8 +1209,60 @@ async def test_the_longest_a_ledger_transaction_may_run_is_a_setting(monkeypatch
     assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {20.0}
 
 
+class _BusyBacklog(_RetryBacklog):
+    """Due retries behind new deliveries that never run out, where every claim of new deliveries takes ten seconds."""
+
+    def __init__(self, *delivery_ids: str) -> None:
+        super().__init__(*delivery_ids)
+        self.now = 0.0
+        self.fresh_claims = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload") and "attempts > 0" not in query:
+            self.now += 10.0
+            self.fresh_claims += 1
+            return tuple(
+                {
+                    "delivery_id": f"fresh-{self.fresh_claims}-{row}",
+                    "attempts": 0,
+                    "accounting_payload": json.dumps(
+                        {
+                            "request_id": f"fresh-{self.fresh_claims}-{row}",
+                            "spend": 0.25,
+                            "metadata": {"accounting_entities": {"api_key": "creator"}},
+                        }
+                    ),
+                }
+                for row in range(TypeAdapter(int).validate_python(args[0]))
+            )
+        return await super().query(query, *args)
+
+
 @pytest.mark.asyncio
-async def test_a_drain_that_reaches_its_time_limit_stops_and_releases_the_lock_with_the_rest_left_pending(
+async def test_a_flush_starts_no_batch_after_its_drain_time_limit_while_new_deliveries_keep_coming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "2")
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")
+    ledger: Final = _BusyBacklog("r1", "r2")
+    monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: ledger.now))
+
+    await asyncio.wait_for(
+        flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            _database_over(ledger),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ),
+        timeout=10,
+    )
+
+    assert ledger.fresh_claims == 3, "the batch that crosses the 30 second limit is the last one claimed"
+    assert len(ledger.acknowledged) == 3, "every claimed batch was applied and none was cancelled"
+    assert ledger.pending == ("r1", "r2"), "retries wait for a flush that has time left"
+
+
+@pytest.mark.asyncio
+async def test_a_batch_still_running_at_the_drain_time_limit_finishes_and_is_charged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "0.05")
@@ -1223,24 +1271,17 @@ async def test_a_drain_that_reaches_its_time_limit_stops_and_releases_the_lock_w
     transaction: Final = database.tx.return_value.__aenter__.return_value
     answer: Final = transaction.query_raw.side_effect
 
-    async def stall_the_claim(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+    async def claim_slowly(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if "LiteLLM_SpendLogDelivery" in statement and "FOR UPDATE" in statement:
-            await asyncio.sleep(30)
+            await asyncio.sleep(0.2)
         return await answer(statement, *args)
 
-    transaction.query_raw.side_effect = stall_the_claim
+    transaction.query_raw.side_effect = claim_slowly
 
-    await asyncio.wait_for(
-        flush_accounting_deliveries(
-            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
-            database,
-            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
-        ),
-        timeout=10,
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        database,
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
     )
 
-    assert (ledger.pending, ledger.spend) == (True, 0.0)
-    assert [call.args[1:] for call in transaction.execute_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
-    assert any("pending_count" in call.args[0] for call in transaction.query_raw.call_args_list), (
-        "the backlog is still reported after a drain that was stopped"
-    )
+    assert (ledger.pending, ledger.spend) == (False, 0.25), "the batch that outran the limit was not rolled back"
