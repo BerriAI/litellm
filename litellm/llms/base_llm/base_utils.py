@@ -21,7 +21,7 @@ from pydantic import BaseModel, JsonValue, PositiveFloat, TypeAdapter, Validatio
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a message to its system member by the role literal
 
 from litellm._logging import verbose_logger
-from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX, DEFAULT_MAX_RECURSE_DEPTH
+from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -238,11 +238,13 @@ class ResponseFormatSchema:
         return self.allows_undeclared_keys and not self.required_names
 
     def fits_as_the_whole_answer(self, value: Mapping[str, JsonValue]) -> bool:
-        return _fits_schema(self.document, self.document, value, _OWN_KEYS_AND_THEIR_VALUE_TYPES)
+        return _fits_schema(self.document, self.document, value, _OWN_KEYS_AND_THEIR_VALUE_TYPES, itertools.count())
 
     def properties_field_holds(self, value: Mapping[str, JsonValue]) -> bool:
-        properties: Final = as_json_object(self.document.get("properties")) or {}
-        return _fits_schema(self.document, properties.get("properties"), value, DEFAULT_MAX_RECURSE_DEPTH)
+        properties: Final = _schema_object(self.document.get("properties")) or {}
+        return _fits_schema(
+            self.document, properties.get("properties"), value, _PROPERTIES_FIELD_LEVELS, itertools.count()
+        )
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -343,10 +345,14 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
     )
 
 
+def _schema_object(value: JsonValue) -> Mapping[str, JsonValue] | None:
+    return value if isinstance(value, Mapping) else None
+
+
 def _local_definition(document: Mapping[str, JsonValue], reference: str) -> Mapping[str, JsonValue] | None:
     section, _, name = reference.removeprefix("#/").partition("/")
-    definitions: Final = as_json_object(document.get(section)) if section in {"$defs", "definitions"} else None
-    return None if definitions is None else as_json_object(definitions.get(name))
+    definitions: Final = _schema_object(document.get(section)) if section in {"$defs", "definitions"} else None
+    return None if definitions is None else _schema_object(definitions.get(name))
 
 
 def _schema_types(schema: Mapping[str, JsonValue]) -> frozenset[str]:
@@ -355,6 +361,8 @@ def _schema_types(schema: Mapping[str, JsonValue]) -> frozenset[str]:
 
 
 _OWN_KEYS_AND_THEIR_VALUE_TYPES: Final = 2
+_PROPERTIES_FIELD_LEVELS: Final = 32
+_SCHEMA_CHECK_STEPS: Final = 10_000
 _ANY_SCHEMA: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 
 
@@ -368,9 +376,9 @@ def _undeclared_entry_schema(
 ) -> Mapping[str, JsonValue] | None:
     additional_properties: Final = schema.get("additionalProperties")
     open_by_default: Final = additional_properties is None and not declared
-    if additional_properties is True or open_by_default or as_json_object(schema.get("patternProperties")):
+    if additional_properties is True or open_by_default or _schema_object(schema.get("patternProperties")):
         return _ANY_SCHEMA
-    return as_json_object(additional_properties)
+    return _schema_object(additional_properties)
 
 
 def _entry_fits(
@@ -379,20 +387,25 @@ def _entry_fits(
     undeclared: Mapping[str, JsonValue] | None,
     entry: tuple[str, JsonValue],
     levels: int,
+    steps: Iterator[int],
 ) -> bool:
     key, value = entry
     if key in declared:
-        return _fits_schema(document, declared[key], value, levels)
-    return undeclared is not None and _fits_schema(document, undeclared, value, levels)
+        return _fits_schema(document, declared[key], value, levels, steps)
+    return undeclared is not None and _fits_schema(document, undeclared, value, levels, steps)
 
 
 def _object_fits(
-    document: Mapping[str, JsonValue], schema: Mapping[str, JsonValue], value: Mapping[str, JsonValue], levels: int
+    document: Mapping[str, JsonValue],
+    schema: Mapping[str, JsonValue],
+    value: Mapping[str, JsonValue],
+    levels: int,
+    steps: Iterator[int],
 ) -> bool:
-    declared: Final = as_json_object(schema.get("properties")) or {}
+    declared: Final = _schema_object(schema.get("properties")) or {}
     undeclared: Final = _undeclared_entry_schema(schema, declared)
     return _names(schema.get("required", ())).issubset(value) and all(
-        _entry_fits(document, declared, undeclared, entry, levels) for entry in value.items()
+        _entry_fits(document, declared, undeclared, entry, levels, steps) for entry in value.items()
     )
 
 
@@ -401,22 +414,23 @@ def _fits_schema(
     schema: JsonValue | Mapping[str, JsonValue],
     value: JsonValue | Mapping[str, JsonValue],
     levels: int,
+    steps: Iterator[int],
     seen_references: frozenset[str] = frozenset(),
 ) -> bool:
-    if not isinstance(schema, Mapping):
+    if not isinstance(schema, Mapping) or next(steps) >= _SCHEMA_CHECK_STEPS:
         return True
     reference: Final = schema.get("$ref")
     if isinstance(reference, str):
         return reference in seen_references or _fits_schema(
-            document, _local_definition(document, reference), value, levels, seen_references | {reference}
+            document, _local_definition(document, reference), value, levels, steps, seen_references | {reference}
         )
     alternatives: Final = _alternatives(schema)
     if alternatives:
-        return any(_fits_schema(document, branch, value, levels, seen_references) for branch in alternatives)
+        return any(_fits_schema(document, branch, value, levels, steps, seen_references) for branch in alternatives)
     types: Final = _schema_types(schema)
     if types and types.isdisjoint(_json_types(value)):
         return False
-    return levels <= 1 or not isinstance(value, Mapping) or _object_fits(document, schema, value, levels - 1)
+    return levels <= 1 or not isinstance(value, Mapping) or _object_fits(document, schema, value, levels - 1, steps)
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})

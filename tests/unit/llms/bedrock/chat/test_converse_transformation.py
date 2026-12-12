@@ -1028,6 +1028,16 @@ _PALETTE_ALIAS_FIELD_SCHEMA: Final = {
         },
     },
 }
+_BRANCHING_TREE_DEFINITION: Final = {
+    "anyOf": [
+        {"type": "object", "properties": {"properties": {"$ref": "#/$defs/Inner"}, label: {"type": "string"}}}
+        for label in ("leaf", "branch", "trunk", "root")
+    ]
+}
+
+
+def _properties_chain(depth: int) -> Mapping[str, object] | int:
+    return 7 if depth == 0 else {"properties": _properties_chain(depth - 1)}
 
 
 def _noted_palette_schema(required: Sequence[str]) -> Mapping[str, object]:
@@ -1193,6 +1203,10 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
         (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
         (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"properties": {"color": "blue"}}}),
         (_schema_with_a_defined_properties_field({"$ref": "#/$defs/Inner"}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(_BRANCHING_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}),
+            {"properties": _properties_chain(7)},
+        ),
     ],
     ids=[
         "properties_field",
@@ -1212,6 +1226,7 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
         "string_properties_field",
         "model_map_properties_field_holding_a_properties_key",
         "properties_field_whose_ref_points_at_itself",
+        "properties_field_too_branching_to_check_in_full",
     ],
 )
 def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
