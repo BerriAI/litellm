@@ -733,8 +733,7 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
         (
             LitellmUserRoles.INTERNAL_USER,
             "The provider may already have created this file, but LiteLLM has no record of it, "
-            "so it will not show in your file list. Send it again to get a file id you can use, "
-            "and ask your LiteLLM admin to delete any extra copies at the provider",
+            "so it will not show in your file list. Send it again to get a file id you can use",
         ),
         (
             LitellmUserRoles.PROXY_ADMIN,
