@@ -2,6 +2,7 @@
 Claude Code Marketplace endpoint types for LiteLLM Proxy
 """
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Literal, TypeAlias
 
@@ -160,6 +161,7 @@ class PluginListItem(LiteLLMBaseModel):
     security_scan_passed: bool = False
     download_count: int | None = None
     has_agent_skill_metadata: bool = Field(default=False, exclude=True)
+    import_source: Mapping[str, str] | None = Field(default=None, exclude=True)
 
 
 class ListPluginsResponse(LiteLLMBaseModel):

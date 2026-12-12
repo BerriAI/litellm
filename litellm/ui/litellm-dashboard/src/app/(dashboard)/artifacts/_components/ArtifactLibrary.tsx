@@ -1,10 +1,11 @@
 "use client";
 
-import { ArrowRight, Compass, MoreHorizontal, RefreshCw, Search, Settings2 } from "lucide-react";
+import { ArrowRight, Compass, Info, MoreHorizontal, RefreshCw, Search, Settings2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DateCell, UserPopoverCell } from "@/components/shared/table_cells";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -33,6 +34,7 @@ export function ArtifactLibrary({
   search,
   onSearch,
   isAdmin,
+  recommendObjectStorage,
   onRefresh,
   refreshing,
   children,
@@ -42,6 +44,7 @@ export function ArtifactLibrary({
   search: string;
   onSearch: (value: string) => void;
   isAdmin: boolean;
+  recommendObjectStorage: boolean;
   onRefresh: () => void;
   refreshing: boolean;
   children: ReactNode;
@@ -50,6 +53,17 @@ export function ArtifactLibrary({
   return (
     <>
       <h1 className="text-3xl font-semibold tracking-tight">{t("artifacts.view.title")}</h1>
+      {isAdmin && recommendObjectStorage && (
+        <Alert role="note">
+          <Info aria-hidden="true" />
+          <AlertDescription>
+            {t("artifacts.browse.storageRecommendation")}{" "}
+            <a href="https://docs.litellm.ai/docs/mcp_artifacts#storage" target="_blank" rel="noreferrer">
+              {t("artifacts.browse.storageSetup")}
+            </a>
+          </AlertDescription>
+        </Alert>
+      )}
       <a
         href={uiHref("artifacts/explore")}
         aria-labelledby="artifacts-explore-title artifacts-explore-action"

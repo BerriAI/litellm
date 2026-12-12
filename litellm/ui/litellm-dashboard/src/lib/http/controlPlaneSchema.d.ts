@@ -189,6 +189,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/fleet/drift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fleet Drift
+         * @description Diff every dataplane's full team, model, and key inventory against desired state.
+         *
+         *     Managed objects report the drifted managed fields. Callers who may adopt (`fleet:write`) also see objects
+         *     no fleet resource links, listed as unmanaged adoption candidates. Dataplanes that do not answer are listed
+         *     as unreachable.
+         */
+        get: operations["fleet_drift_api_v1_fleet_drift_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/fleet/keys": {
         parameters: {
             query?: never;
@@ -817,6 +841,46 @@ export interface components {
             /** Id */
             id: string;
             metrics: components["schemas"]["SpendMetrics"];
+        };
+        /**
+         * FleetDriftItem
+         * @description One regional object on one dataplane. Unmanaged objects are candidates for adoption.
+         */
+        FleetDriftItem: {
+            /** Dataplane Id */
+            dataplane_id: string;
+            /** Error */
+            error?: string | null;
+            /**
+             * Fields
+             * @default []
+             */
+            fields: string[];
+            /** Fleet Id */
+            fleet_id: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "team" | "model" | "key";
+            /** Name */
+            name: string | null;
+            /** Regional Id */
+            regional_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "in_sync" | "drifted" | "missing" | "pending" | "error" | "unmanaged";
+        };
+        /** FleetDriftReport */
+        FleetDriftReport: {
+            /** Items */
+            items: components["schemas"]["FleetDriftItem"][];
+            /** Partial */
+            partial: boolean;
+            /** Unreachable */
+            unreachable: components["schemas"]["UnreachableDataplane"][];
         };
         /** FleetKeyAdoption */
         FleetKeyAdoption: {
@@ -2100,6 +2164,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DataplaneIdentityResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_drift_api_v1_fleet_drift_get: {
+        parameters: {
+            query?: {
+                /** @description Limit the report to these kinds. */
+                kind?: ("team" | "model" | "key")[];
+                /** @description Restrict a fleet-wide call to one dataplane id. */
+                dataplane?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetDriftReport"];
                 };
             };
             /** @description Validation Error */
