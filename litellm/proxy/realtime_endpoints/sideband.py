@@ -78,8 +78,9 @@ def _proxy_refusal(data: str) -> str | None:
 
 
 def _is_session_event(data: str) -> bool:
-    """Whether the frame is an event of the session, and not the route's notice that it could not join."""
-    return _event_type(data) not in (None, "error")
+    """Whether the frame shows the relay to the provider started. An error does not, since the route's notice that it
+    could not join is one, and the close that follows it settles the session."""
+    return _event_type(data) != "error"
 
 
 RawHeaders: TypeAlias = tuple[tuple[bytes, bytes], ...]
@@ -204,7 +205,8 @@ class SidebandClientWebSocket:
         refusal: Final = _proxy_refusal(data)
         if refusal is not None:
             self._proxy_refusals.append(refusal)
-        self.settle(_is_session_event(data))
+        if _is_session_event(data):
+            self.settle(True)
         self._note_answer(data)
 
     def _note_answer(self, data: str) -> None:

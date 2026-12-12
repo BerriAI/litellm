@@ -69,7 +69,7 @@ _NEVER: Final = 3600.0
     [
         (None, True, SidebandJoined()),
         ('{"type":"session.created"}', False, SidebandJoined()),
-        ('{"type":"error","error":{"message":"rate limited"}}', True, SidebandNotJoined()),
+        ('{"type":"error","error":{"message":"rate limited"}}', False, SidebandNotJoined()),
         (None, False, SidebandNotJoined()),
         (
             '{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 404"}}',
@@ -310,6 +310,29 @@ def _call_erring_before_its_model_is_asked(clients: list[SidebandClientWebSocket
         await client.send_text(json.dumps({"type": "session.closed"}))
 
     return _session
+
+
+def _call_whose_app_errs_before_the_relay_reads(clients: list[SidebandClientWebSocket]) -> SidebandSession:
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        clients.append(client)
+        await client.send_text(json.dumps(_ERROR_OF_THE_CALLS_OWN_EVENT))
+        _ = await client.receive_text()
+        await client.send_text(json.dumps(_UPDATED_TO_GPT_REALTIME))
+        await client.send_text(json.dumps({"type": "session.closed"}))
+
+    return _session
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_app_errs_before_the_relay_reads_its_question_is_joined_and_metered() -> None:
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _call_whose_app_errs_before_the_relay_reads(clients)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME)
+
+    assert joined == SidebandJoined()
+    assert [client.unmetered_reason for client in clients] == [None]
 
 
 @pytest.mark.asyncio
