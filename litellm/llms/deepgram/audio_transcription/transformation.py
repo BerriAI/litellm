@@ -212,13 +212,15 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         if api_base is None:
             api_base = get_secret_str("DEEPGRAM_API_BASE") or "https://api.deepgram.com/v1"
 
-        # Build query parameters including the model
-        all_query_params: Final = {"model": model}
-
-        # Add filtered optional parameters
         api_base_query: Final = parse_qs(urlsplit(api_base).query)
-        additional_params: Final = self._build_query_params(optional_params, model)
-        all_query_params.update({key: value for key, value in additional_params.items() if key not in api_base_query})
+        all_query_params: Final = {
+            "model": model,
+            **{
+                key: value
+                for key, value in self._build_query_params(optional_params, model).items()
+                if key not in api_base_query
+            },
+        }
 
         # Construct URL with proper query string encoding
         base_url: Final = join_api_base(api_base, "listen")
