@@ -1030,9 +1030,9 @@ def test_extra_body_cache_key_keeps_its_preimage(
     monkeypatch: pytest.MonkeyPatch, provider_specific_params_keyed: bool, extra_body: object, extra_body_preimage: str
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
-    expected: Final = hashlib.sha256(f"model: mmessages: hi{extra_body_preimage}".encode()).hexdigest()
+    expected: Final = hashlib.sha256(extra_body_preimage.encode()).hexdigest()
 
-    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
+    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(extra_body=extra_body) == expected
 
 
 @pytest.mark.parametrize("mapping_type", [MappingProxyType, UserDict])
@@ -1458,7 +1458,10 @@ def test_get_cache_key():
                 "litellm_logging_obj": {},
             }
         )
-        cache_key_str = "model: gpt-3.5-turbomessages: [{'role': 'user', 'content': 'write a one sentence poem about: 7510'}]max_tokens: 40temperature: 0.2stream: True"
+        cache_key_str = (
+            "max_tokens: 40messages: [{'content': 'write a one sentence poem about: 7510', 'role': 'user'}]"
+            "model: gpt-3.5-turbostream: Truetemperature: 0.2"
+        )
         hash_object = hashlib.sha256(cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -1483,7 +1486,7 @@ def test_get_cache_key():
 
         print(embedding_cache_key)
 
-        embedding_cache_key_str = "model: azure/text-embedding-ada-002input: ['hi who is ishaan']"
+        embedding_cache_key_str = "input: ['hi who is ishaan']model: azure/text-embedding-ada-002"
         hash_object = hashlib.sha256(embedding_cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -1542,7 +1545,7 @@ def test_get_cache_key():
         )
 
         print(embedding_cache_key_2)
-        embedding_cache_key_str_2 = "model: EMBEDDING_MODEL_GROUPinput: ['hi who is ishaan']"
+        embedding_cache_key_str_2 = "input: ['hi who is ishaan']model: EMBEDDING_MODEL_GROUP"
         hash_object = hashlib.sha256(embedding_cache_key_str_2.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -1551,6 +1554,189 @@ def test_get_cache_key():
     except Exception as e:
         traceback.print_exc()
         pytest.fail(f"Error occurred:", e)
+
+
+@pytest.mark.parametrize("field", ("messages", "input", "system"))
+def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    first: Final = {"role": "user", "content": [{"type": "text", "text": "first"}]}
+    second: Final = {"role": "user", "content": "second"}
+    reordered: Final = {"content": [{"text": "first", "type": "text"}], "role": "user"}
+    request: Final = {"model": "model", field: [first, second], "temperature": 0}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**{field: [reordered, second], "temperature": 0, "model": "model"}) == response
+    assert cache.get_cache(**{**request, field: [second, first]}) is None
+    assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
+
+
+@pytest.mark.parametrize(
+    "cache_type",
+    (
+        LiteLLMCacheType.LOCAL,
+        LiteLLMCacheType.REDIS_SEMANTIC,
+        LiteLLMCacheType.QDRANT_SEMANTIC,
+        LiteLLMCacheType.VALKEY_SEMANTIC,
+    ),
+)
+@pytest.mark.parametrize(
+    ("param", "original", "reordered"),
+    (
+        (
+            "tools",
+            [{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
+            [{"function": {"parameters": {}, "name": "lookup"}, "type": "function"}],
+        ),
+        ("tools", [{"type": "function", "name": "lookup"}], [{"name": "lookup", "type": "function"}]),
+        ("tools", [{"name": "lookup", "input_schema": {}}], [{"input_schema": {}, "name": "lookup"}]),
+        ("functions", [{"name": "lookup", "parameters": {}}], [{"parameters": {}, "name": "lookup"}]),
+        (
+            "response_format",
+            {"type": "json_schema", "json_schema": {"name": "lookup", "schema": {}}},
+            {"json_schema": {"schema": {}, "name": "lookup"}, "type": "json_schema"},
+        ),
+        (
+            "text",
+            {"format": {"type": "json_schema", "name": "lookup", "schema": {}}},
+            {"format": {"schema": {}, "name": "lookup", "type": "json_schema"}},
+        ),
+        (
+            "tool_choice",
+            {"type": "function", "function": {"name": "lookup"}},
+            {"function": {"name": "lookup"}, "type": "function"},
+        ),
+        ("function_call", {"name": "lookup", "arguments": "{}"}, {"arguments": "{}", "name": "lookup"}),
+    ),
+)
+def test_cache_reuses_reordered_structured_parameters(
+    cache_type: LiteLLMCacheType, param: str, original: object, reordered: object
+) -> None:
+    cache: Final = Cache(type=cache_type, _backend=InMemoryCache())
+    request: Final = {"model": "model", "messages": [{"role": "user", "content": "hello"}], param: original}
+    serialized: Final = json.dumps(request)
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**{param: reordered, "messages": request["messages"], "model": "model"}) == response
+    assert cache.get_cache(**{**request, "model": "another-model"}) is None
+    assert cache.get_cache(**{**request, param: None}) is None
+    assert json.dumps(request) == serialized
+
+
+@pytest.mark.parametrize(
+    "cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.QDRANT_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC)
+)
+def test_semantic_cache_scope_ignores_parameter_order_but_preserves_tenant_and_generation_settings(
+    cache_type: LiteLLMCacheType,
+) -> None:
+    cache: Final = Cache(type=cache_type, _backend=InMemoryCache())
+    request: Final = {
+        "model": "model",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_api_key": "tenant-a"},
+    }
+    key: Final = cache.get_cache_key(**request)
+
+    assert cache.get_cache_key(**dict(reversed(tuple(request.items())))) == key
+    assert cache.get_cache_key(**{**request, "messages": [{"role": "user", "content": "hi"}]}) == key
+    assert cache.get_cache_key(**{**request, "temperature": 1}) != key
+    assert cache.get_cache_key(**{**request, "metadata": {"user_api_key": "tenant-b"}}) != key
+
+
+@pytest.mark.parametrize(
+    "schema_request",
+    (
+        pytest.param(
+            lambda schema: {"tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}]},
+            id="chat-tools",
+        ),
+        pytest.param(
+            lambda schema: {"tools": [{"type": "function", "name": "lookup", "parameters": schema}]},
+            id="responses-tools",
+        ),
+        pytest.param(lambda schema: {"tools": [{"name": "lookup", "input_schema": schema}]}, id="messages-tools"),
+        pytest.param(lambda schema: {"functions": [{"name": "lookup", "parameters": schema}]}, id="legacy-functions"),
+        pytest.param(
+            lambda schema: {
+                "response_format": {"type": "json_schema", "json_schema": {"name": "lookup", "schema": schema}}
+            },
+            id="chat-format",
+        ),
+        pytest.param(
+            lambda schema: {"text": {"format": {"type": "json_schema", "name": "lookup", "schema": schema}}},
+            id="responses-format",
+        ),
+    ),
+)
+def test_response_cache_keeps_schema_property_order(
+    schema_request: Callable[[dict[str, object]], dict[str, object]],
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    properties: Final = {"first": {"type": "string"}, "second": {"type": "integer"}}
+    schema: Final[dict[str, object]] = {"type": "object", "properties": properties}
+    request: Final = {"model": "model", **schema_request(schema)}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+    assert (
+        cache.get_cache(
+            model="model", **schema_request({**schema, "properties": dict(reversed(tuple(properties.items())))})
+        )
+        is None
+    )
+
+
+def test_response_cache_preserves_tool_order_and_definition_changes() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    first: Final = {"type": "function", "function": {"name": "first", "parameters": {}}}
+    second: Final = {"type": "function", "function": {"name": "second", "parameters": {}}}
+    request: Final = {"model": "model", "tools": [first, second]}
+    response: Final = {"id": "cached-response"}
+
+    cache.add_cache(response, **request)
+
+    assert cache.get_cache(**request) == response
+    assert cache.get_cache(**{**request, "tools": [second, first]}) is None
+    assert cache.get_cache(**{**request, "tools": [first]}) is None
+    assert cache.get_cache(**{**request, "tools": [{**first, "function": {"name": "different"}}, second]}) is None
+
+
+def test_response_cache_distinguishes_ordered_schema_and_tool_data() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    properties: Final = {"first": {"type": "string"}, "second": {"type": "integer"}}
+    reversed_properties: Final = dict(reversed(tuple(properties.items())))
+    tool_input: Final = {"first": "x", "second": 1}
+    reversed_input: Final = dict(reversed(tuple(tool_input.items())))
+    schema: Final = {"type": "object", "properties": properties}
+    response_format: Final = {"type": "json_schema", "json_schema": {"name": "example", "schema": schema}}
+    messages: Final = [{"role": "assistant", "content": [{"type": "tool_use", "id": "tool", "input": tool_input}]}]
+    base: Final = cache.get_cache_key(model="model", messages=messages, response_format=response_format)
+
+    assert base != cache.get_cache_key(
+        model="model",
+        messages=messages,
+        response_format={
+            **response_format,
+            "json_schema": {
+                "name": "example",
+                "schema": {
+                    **schema,
+                    "properties": reversed_properties,
+                },
+            },
+        },
+    )
+    assert base != cache.get_cache_key(
+        model="model",
+        messages=[{"role": "assistant", "content": [{"type": "tool_use", "id": "tool", "input": reversed_input}]}],
+        response_format=response_format,
+    )
 
 
 def test_redis_caching_multiple_namespaces():
@@ -2835,10 +3021,11 @@ _KEY_PREIMAGE_CASES: Final = MappingProxyType(
 
 
 @pytest.mark.parametrize("case", _KEY_PREIMAGE_CASES.values(), ids=_KEY_PREIMAGE_CASES.keys())
-def test_cache_key_stays_the_sha256_of_the_formatted_request(case: object) -> None:
-    expected: Final = hashlib.sha256(f"model: mmessages: {case}stream: True".encode()).hexdigest()
+def test_cache_key_preserves_the_representation_of_opaque_parameters(case: object) -> None:
+    opaque_messages: Final = [{"input": case}]
+    expected: Final = hashlib.sha256(f"messages: {opaque_messages}model: mstream: True".encode()).hexdigest()
 
-    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages=case, stream=True) == expected
+    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages=opaque_messages, stream=True) == expected
 
 
 @pytest.mark.parametrize("provider_specific_params_keyed", [False, True])
@@ -2848,9 +3035,9 @@ def test_extra_body_cache_key_formats_any_accepted_value_like_the_request(
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
     extra_body: Final = {"payload": case}
-    expected: Final = hashlib.sha256(f"model: mmessages: hiextra_body: {extra_body}".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"extra_body: {extra_body}".encode()).hexdigest()
 
-    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
+    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(extra_body=extra_body) == expected
 
 
 def test_cache_key_for_a_top_level_lone_surrogate_still_raises() -> None:
