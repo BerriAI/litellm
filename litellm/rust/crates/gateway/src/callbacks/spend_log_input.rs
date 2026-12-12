@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use jiff::{Timestamp, tz::TimeZone};
 use litellm_gateway_inference::{
     CallType, ServedCall,
-    record::{Charged, unix},
+    record::{CallState, Charged, unix},
 };
 use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -48,7 +48,16 @@ enum SpendLogInput<'a> {
         call_type: &'static str,
         stream: bool,
         stream_complete: bool,
-        row: RowRequest<'a>,
+        row: RowRequest<Row<'a>>,
+    },
+    /// `SpendLogInput::Failure` of a call the gateway failed. `enrich` and `track` are set, since
+    /// no served failure is a database lookup deadline and `/v1/messages` is a tracked route. It
+    /// names one row, since the gateway bills no retry attempt of a failed call.
+    Failure {
+        identity: Identity<'a>,
+        enrich: bool,
+        track: bool,
+        rows: [RowRequest<FailedRow<'a>>; 1],
     },
 }
 
@@ -64,11 +73,25 @@ struct Identity<'a> {
     key_alias: Option<&'a str>,
 }
 
+impl<'a> Identity<'a> {
+    fn of(charged: &'a Charged) -> Self {
+        Identity {
+            token: charged.key_hash.as_deref(),
+            user_id: charged.user_id.as_deref(),
+            team_id: charged.team.as_ref().map(|team| team.id.as_str()),
+            org_id: charged.org.as_ref().map(|org| org.id.as_str()),
+            project_id: charged.project.as_ref().map(|project| project.id.as_str()),
+            end_user_id: charged.end_user_id.as_deref(),
+            key_alias: charged.key_alias.as_deref(),
+        }
+    }
+}
+
 /// The call's one row. It names no model access group to charge, since `host/auth` declines a
 /// key that has one.
 #[derive(Serialize)]
-struct RowRequest<'a> {
-    row: Row<'a>,
+struct RowRequest<R> {
+    row: R,
 }
 
 /// A time of the call as the row builder reads a Python `datetime`: `raw` is `isoformat()` of
@@ -138,7 +161,7 @@ fn user_agent_tags(user_agent: &str) -> impl Iterator<Item = String> {
 
 #[derive(Serialize)]
 struct ModelInfo<'a> {
-    id: &'a str,
+    id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -226,7 +249,9 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
             user_api_key_end_user_id: charged.end_user_id.as_deref(),
             user_api_key_request_route: served.route,
             model_group: &served.call.model_group,
-            model_info: ModelInfo { id: &deployment.id },
+            model_info: ModelInfo {
+                id: Some(&deployment.id),
+            },
             deployment: model,
             litellm_gateway_injected_cache: served.injected_cache,
             tags: served
@@ -250,19 +275,121 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
         cache_key: served.cache_key.unwrap_or(CACHE_OFF),
     };
     let input = SpendLogInput::Success {
-        identity: Identity {
-            token: charged.key_hash.as_deref(),
-            user_id: charged.user_id.as_deref(),
-            team_id: charged.team.as_ref().map(|team| team.id.as_str()),
-            org_id: charged.org.as_ref().map(|org| org.id.as_str()),
-            project_id: charged.project.as_ref().map(|project| project.id.as_str()),
-            end_user_id: charged.end_user_id.as_deref(),
-            key_alias: charged.key_alias.as_deref(),
-        },
+        identity: Identity::of(charged),
         call_type: served.call_type.into(),
         stream: served.stream,
         stream_complete: served.stream,
         row: RowRequest { row },
+    };
+    serde_json::to_value(input).ok()
+}
+
+/// The metadata of a failed call's row: who it is charged to, the deployment its last attempt
+/// ran on, when it reached one, and the status it failed with.
+#[derive(Serialize)]
+struct FailedMetadata<'a> {
+    user_api_key: Option<&'a str>,
+    user_api_key_hash: Option<&'a str>,
+    user_api_key_alias: Option<&'a str>,
+    user_api_key_user_id: Option<&'a str>,
+    user_api_key_team_id: Option<&'a str>,
+    user_api_key_org_id: Option<&'a str>,
+    user_api_key_project_id: Option<&'a str>,
+    user_api_key_end_user_id: Option<&'a str>,
+    user_api_key_request_route: &'static str,
+    model_group: &'a str,
+    model_info: ModelInfo<'a>,
+    error_information: ErrorCode,
+    tags: Vec<String>,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ErrorCode {
+    error_code: Option<String>,
+}
+
+/// The row builder's input for a failed call, which reports no usage.
+#[derive(Serialize)]
+struct FailedRow<'a> {
+    call_type: &'static str,
+    now: f64,
+    fallback_session_id: &'a str,
+    start_time: Moment,
+    end_time: Moment,
+    completion_start_time: Moment,
+    is_configured_model_group: bool,
+    metadata: FailedMetadata<'a>,
+    litellm_params: LitellmParams<'a>,
+    kwargs: Kwargs<'a>,
+    cache_key: &'static str,
+}
+
+/// The `spend_log_input` document of a `call` that failed on `route`, `None` for one that did
+/// not fail.
+pub(super) fn failure(call: &CallState, route: &'static str) -> Option<serde_json::Value> {
+    let error = call.failure.as_ref()?;
+    let charged = &call.charged;
+    let model = call.model()?;
+    let target = call
+        .failed_attempts
+        .last()
+        .map(|attempt| &attempt.deployment);
+    let end = call.end()?;
+    let row = FailedRow {
+        call_type: call.call_type?.into(),
+        now: unix(SystemTime::now()),
+        fallback_session_id: &call.trace_id,
+        start_time: Moment::of(call.start())?,
+        end_time: Moment::of(end)?,
+        completion_start_time: Moment::of(end)?,
+        is_configured_model_group: true,
+        metadata: FailedMetadata {
+            user_api_key: charged.key_hash.as_deref(),
+            user_api_key_hash: charged.key_hash.as_deref(),
+            user_api_key_alias: charged.key_alias.as_deref(),
+            user_api_key_user_id: charged.user_id.as_deref(),
+            user_api_key_team_id: charged.team.as_ref().map(|team| team.id.as_str()),
+            user_api_key_org_id: charged.org.as_ref().map(|org| org.id.as_str()),
+            user_api_key_project_id: charged.project.as_ref().map(|project| project.id.as_str()),
+            user_api_key_end_user_id: charged.end_user_id.as_deref(),
+            user_api_key_request_route: route,
+            model_group: model,
+            model_info: ModelInfo {
+                id: target.map(|deployment| deployment.id.as_str()),
+            },
+            error_information: ErrorCode {
+                error_code: error.error_information(|_| String::new()).error_code,
+            },
+            tags: call
+                .deployment_tags()
+                .into_iter()
+                .chain(
+                    call.user_agent
+                        .as_deref()
+                        .into_iter()
+                        .flat_map(user_agent_tags),
+                )
+                .collect(),
+            status: "failure",
+        },
+        litellm_params: LitellmParams {
+            api_base: None,
+            litellm_call_id: call.call_id.as_deref(),
+        },
+        kwargs: Kwargs {
+            model,
+            custom_llm_provider: target.map(|deployment| deployment.provider()),
+            litellm_call_id: call.call_id.as_deref(),
+            litellm_trace_id: &call.trace_id,
+        },
+        cache_key: CACHE_OFF,
+    };
+    let input = SpendLogInput::Failure {
+        identity: Identity::of(charged),
+        enrich: true,
+        track: true,
+        rows: [RowRequest { row }],
     };
     serde_json::to_value(input).ok()
 }
