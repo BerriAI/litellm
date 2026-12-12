@@ -1,6 +1,6 @@
 use std::{iter, path::PathBuf};
 
-use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, SslMode};
+use litellm_db::{ClientIdentity, ConnectOptions, PoolLimits, Schema, SslMode};
 use litellm_python_compat::number;
 
 use crate::{
@@ -154,7 +154,7 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
-        schema: query.get(Key::Schema).map(str::to_owned),
+        schema: Schema::from_url(query.get(Key::Schema)),
         options,
         statement_cache_capacity,
         pool: PoolLimits {

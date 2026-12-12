@@ -23,10 +23,32 @@ pub struct ConnectOptions {
     pub ssl_root_cert: Option<PathBuf>,
     pub ssl_client: Option<ClientIdentity>,
     pub application_name: Option<String>,
-    pub schema: Option<String>,
+    pub schema: Schema,
     pub options: Vec<(String, String)>,
     pub statement_cache_capacity: usize,
     pub pool: PoolLimits,
+}
+
+/// The schema a database URL selects. Prisma reads a URL with no `schema` as `public`, so an omitted schema and
+/// a spelled out `public` are one value and nothing downstream can treat them differently.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Schema {
+    #[default]
+    Public,
+    Custom(String),
+}
+
+impl Schema {
+    pub const PUBLIC: &str = "public";
+
+    /// What the URL's `schema` parameter selects, `None` for a URL without one.
+    pub fn from_url(parameter: Option<&str>) -> Self {
+        match parameter {
+            None | Some(Self::PUBLIC) => Self::Public,
+            Some(name) => Self::Custom(name.to_owned()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -160,7 +182,7 @@ mod tests {
     };
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
-    use super::{ConnectOptions, PoolLimits, SslMode, WAIT_FOREVER};
+    use super::{ConnectOptions, PoolLimits, Schema, SslMode, WAIT_FOREVER};
     use crate::{Error, test_support::database_connect_options};
 
     const LIMITS: PoolLimits = PoolLimits {
@@ -183,11 +205,23 @@ mod tests {
             ssl_root_cert: None,
             ssl_client: None,
             application_name: Some("litellm-native".to_owned()),
-            schema: None,
+            schema: Schema::Public,
             options: vec![("statement_timeout".to_owned(), "30000".to_owned())],
             statement_cache_capacity: 100,
             pool: LIMITS,
         }
+    }
+
+    #[rstest]
+    #[case::no_schema(None, Schema::Public)]
+    #[case::an_explicit_public(Some("public"), Schema::Public)]
+    #[case::a_custom_schema(Some("foo"), Schema::Custom("foo".to_owned()))]
+    #[case::a_name_differing_in_case(Some("Public"), Schema::Custom("Public".to_owned()))]
+    fn a_url_schema_is_public_unless_it_names_another(
+        #[case] parameter: Option<&str>,
+        #[case] schema: Schema,
+    ) {
+        assert_eq!(Schema::from_url(parameter), schema);
     }
 
     #[test]
@@ -244,14 +278,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_session_settings(None)]
-    #[case::custom_schema(Some("tenant"))]
+    #[case::no_session_settings(Schema::Public)]
+    #[case::custom_schema(Schema::Custom("tenant".to_owned()))]
     #[tokio::test]
     async fn sends_only_startup_parameters_pgbouncer_accepts(
-        #[case] search_path: Option<&str>,
+        #[case] schema: Schema,
     ) -> Result<(), Box<dyn StdError>> {
         let names = startup_parameter_names(ConnectOptions {
-            schema: search_path.map(str::to_owned),
+            schema,
             options: Vec::new(),
             ..endpoint()
         })
@@ -366,7 +400,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn applies_session_options() -> Result<(), Box<dyn StdError>> {
         let pool = ConnectOptions {
-            schema: Some("Other Schema".to_owned()),
+            schema: Schema::Custom("Other Schema".to_owned()),
             options: vec![
                 ("statement_timeout".to_owned(), "1234".to_owned()),
                 ("search_path".to_owned(), "overridden".to_owned()),

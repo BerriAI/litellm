@@ -12,7 +12,7 @@ use litellm_circuit_breaker::{Breaker, Config, Failure};
 use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
 use tokio::{net::TcpStream, sync::Mutex as AsyncMutex};
 
-use crate::{ConnectOptions, Error};
+use crate::{ConnectOptions, Error, Schema};
 
 const RECOVERY: Duration = Duration::from_secs(30);
 /// How long an acquire runs before it checks that the server accepts connections at all. sqlx retries a
@@ -142,7 +142,7 @@ impl Drop for Lease {
 /// A connection and the schema configured on the endpoint that supplied it.
 pub struct Checkout<'a> {
     pub connection: Connection,
-    pub schema: Option<&'a str>,
+    pub schema: &'a Schema,
     _lease: Option<Lease>,
 }
 
@@ -151,14 +151,14 @@ impl Checkout<'static> {
     pub fn unpooled(connection: Connection) -> Self {
         Self {
             connection,
-            schema: None,
+            schema: &Schema::Public,
             _lease: None,
         }
     }
 }
 
 struct Side {
-    schema: Option<String>,
+    schema: Schema,
     pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
@@ -202,7 +202,7 @@ impl Side {
     fn checkout(&self, connection: Connection) -> Checkout<'_> {
         Checkout {
             connection,
-            schema: self.schema.as_deref(),
+            schema: &self.schema,
             _lease: Some(Lease::take(&self.checked_out)),
         }
     }

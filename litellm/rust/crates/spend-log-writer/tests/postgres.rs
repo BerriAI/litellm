@@ -6,7 +6,7 @@
 
 use std::{error::Error as StdError, str::FromStr, sync::Arc, time::SystemTime};
 
-use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, SslMode};
+use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, Schema, SslMode};
 use litellm_repositories::SpendLogRepository;
 use litellm_secret_value::SecretValue;
 use litellm_spend_log_writer::{
@@ -39,7 +39,7 @@ fn endpoint() -> Result<ConnectOptions, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
-        schema: None,
+        schema: Schema::Public,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {

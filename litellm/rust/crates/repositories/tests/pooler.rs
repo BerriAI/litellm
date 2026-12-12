@@ -331,9 +331,9 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         run("", 11, 5)
     );
     #[expect(clippy::disallowed_methods, reason = "Reads both fixture schemas independently of the repository")]
-    let totals: (i64, i64) = sqlx::query_as(r#"SELECT
+    let totals: (Option<i64>, i64) = sqlx::query_as(r#"SELECT
         (SELECT successful_requests FROM public."LiteLLM_DailyGatewayRequests" WHERE route = '/scope'),
         (SELECT successful_requests FROM "Other Schema"."LiteLLM_DailyGatewayRequests" WHERE route = '/scope')"#)
         .fetch_one(postgres.pool()).await.unwrap();
-    assert_eq!(totals, (15, 35));
+    assert_eq!(totals, (None, 50));
 }

@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
+use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Schema, Statements};
 use sqlx::{PgConnection, Postgres};
 
 /// Which side of the database a read goes to.
@@ -115,10 +115,26 @@ pub(crate) struct Session<'a> {
     named: bool,
 }
 
-#[derive(Clone, Copy, strum::VariantArray)]
+/// Where an operation's unqualified table names resolve when the URL selects no custom schema.
+#[derive(Clone, Copy, Debug, strum::VariantArray)]
 pub(crate) enum DefaultSchema {
+    /// `public`, where Prisma qualifies a model operation.
     Public,
+    /// Whatever the connection's own search path lists, as Prisma's raw queries do behind `pgbouncer=true`.
     SearchPath,
+}
+
+impl DefaultSchema {
+    /// The search path a transaction sets for a URL selecting `schema`, `None` to keep the connection's own.
+    /// A custom schema wins for every operation. A URL that omits the schema or spells out `public` leaves a
+    /// raw query on the connection's path, so it reads and writes the tables Prisma's raw queries do.
+    fn search_path(self, schema: &Schema) -> Option<&str> {
+        match (schema, self) {
+            (Schema::Custom(name), _) => Some(name),
+            (Schema::Public, Self::Public) => Some(Schema::PUBLIC),
+            (Schema::Public, Self::SearchPath) => None,
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -140,11 +156,14 @@ impl<'a> Session<'a> {
         default: DefaultSchema,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let schema = self.checkout.schema.or(match default {
-            DefaultSchema::Public => Some("public"),
-            DefaultSchema::SearchPath => None,
-        });
-        in_transaction(&mut self.checkout.connection, self.named, schema, steps).await
+        let search_path = default.search_path(self.checkout.schema);
+        in_transaction(
+            &mut self.checkout.connection,
+            self.named,
+            search_path,
+            steps,
+        )
+        .await
     }
 }
 
@@ -194,14 +213,14 @@ impl Connections for Transaction<'_> {
 async fn in_transaction<T>(
     connection: &mut PgConnection,
     named: bool,
-    schema: Option<&str>,
+    search_path: Option<&str>,
     steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
 ) -> Result<T, litellm_db::Error> {
     let mut transaction = Transaction {
         inner: sqlx::Connection::begin(connection).await?,
         named,
     };
-    if let Some(schema) = schema {
+    if let Some(schema) = search_path {
         #[expect(
             clippy::disallowed_methods,
             reason = "A session setting is independent of the migrated tables"
@@ -222,12 +241,38 @@ async fn in_transaction<T>(
 mod tests {
     use std::error::Error as StdError;
 
-    use litellm_db::Statements;
+    use litellm_db::{Schema, Statements};
     use rstest::rstest;
     use sqlx::{PgConnection, PgPool};
 
-    use super::{Connections, Side, in_transaction};
+    use super::{Connections, DefaultSchema, Side, in_transaction};
     use crate::test_support::database_pool;
+
+    #[rstest]
+    #[case::a_model_operation_without_a_url_schema(None, DefaultSchema::Public, Some("public"))]
+    #[case::a_model_operation_under_an_explicit_public(
+        Some("public"),
+        DefaultSchema::Public,
+        Some("public")
+    )]
+    #[case::a_model_operation_under_a_custom_schema(
+        Some("foo"),
+        DefaultSchema::Public,
+        Some("foo")
+    )]
+    #[case::a_raw_query_without_a_url_schema(None, DefaultSchema::SearchPath, None)]
+    #[case::a_raw_query_under_an_explicit_public(Some("public"), DefaultSchema::SearchPath, None)]
+    #[case::a_raw_query_under_a_custom_schema(Some("foo"), DefaultSchema::SearchPath, Some("foo"))]
+    fn a_transaction_sets_the_search_path_the_url_schema_and_the_operation_call_for(
+        #[case] url_schema: Option<&str>,
+        #[case] default: DefaultSchema,
+        #[case] search_path: Option<&str>,
+    ) {
+        assert_eq!(
+            default.search_path(&Schema::from_url(url_schema)),
+            search_path
+        );
+    }
 
     #[rstest]
     #[tokio::test]

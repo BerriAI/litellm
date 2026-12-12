@@ -6,7 +6,7 @@
 
 use std::{str::FromStr, sync::Arc};
 
-use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, SslMode};
+use litellm_db::{ConnectOptions, Observer, PoolLimits, Pools, QueryEvent, Schema, SslMode};
 use litellm_db_testing::MigratedPostgres;
 use litellm_redis_store::IntoValue;
 use litellm_repositories::Database;
@@ -32,7 +32,7 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
-        schema: None,
+        schema: Schema::Public,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
