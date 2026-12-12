@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence, Set
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Annotated, Final, Literal, TypeAlias, cast
+from typing import Annotated, Final, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
@@ -71,6 +71,10 @@ def _supported_mime_types(custom_llm_provider: _EmbeddingProvider) -> Set[str]:
 
 
 _GEMINI_API_V1BETA: Final = GEMINI_FILES_API_URI_PREFIX.removesuffix("files/")
+
+# Vertex answers 400 "The number of requests must be between 1 and 250" above this.
+BATCH_EMBED_CONTENTS_MAX_REQUESTS: Final = 250
+_Item = TypeVar("_Item")
 
 
 def is_file_reference(s: str) -> bool:
@@ -713,7 +717,7 @@ def transform_openai_input_gemini_embed_content(
     input: GeminiEmbeddingInput,
     model: str,
     optional_params: Mapping[str, object],
-    resolved_files: dict[str, dict[str, str]] | None = None,
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
     audio_track_extraction: bool | None = None,
 ) -> dict[str, object]:
@@ -764,6 +768,59 @@ def transform_openai_input_gemini_embed_content(
     }
 
     return request_body
+
+
+def _own_embedding_input(
+    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
+) -> GeminiEmbeddingInput:
+    if isinstance(element, (str, list)):
+        return element
+    file_block_alone: Final[list[GeminiEmbeddingElement]] = [element]
+    return file_block_alone
+
+
+def inputs_per_embedding(embedding_input: GeminiEmbeddingInput) -> tuple[GeminiEmbeddingInput, ...]:
+    """
+    Split an OpenAI `input` into the elements that each get their own embedding.
+
+    A string or a file content block is one embedding, a flat array is one embedding
+    per element, and a nested array is one combined embedding per inner array,
+    matching the online `batchEmbedContents` path.
+    """
+    if isinstance(embedding_input, list):
+        return tuple(_own_embedding_input(element) for element in embedding_input)
+    return (embedding_input,)
+
+
+def batch_embed_contents_chunks(items: Sequence[_Item]) -> tuple[Sequence[_Item], ...]:
+    """`items` cut into the chunks Vertex batchEmbedContents takes in one call."""
+    return tuple(
+        items[start : start + BATCH_EMBED_CONTENTS_MAX_REQUESTS]
+        for start in range(0, len(items), BATCH_EMBED_CONTENTS_MAX_REQUESTS)
+    )
+
+
+def transform_openai_input_gemini_embed_content_requests(
+    input: GeminiEmbeddingInput,
+    model: str,
+    optional_params: Mapping[str, object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+    drop_params: bool = False,
+) -> tuple[Mapping[str, object], ...]:
+    """One embedContent request body per embedding the caller asked for, as `inputs_per_embedding` splits them."""
+    items: Final = inputs_per_embedding(input)
+    if not items:
+        raise _invalid_input("Embedding input must not be empty")
+    return tuple(
+        transform_openai_input_gemini_embed_content(
+            input=item,
+            model=model,
+            optional_params=optional_params,
+            resolved_files=resolved_files,
+            drop_params=drop_params,
+        )
+        for item in items
+    )
 
 
 _Modality: TypeAlias = Literal["text", "image", "audio", "video", "other"]
@@ -1115,6 +1172,57 @@ def _per_item_usage(
             unattributed=unattributed_shares[index],
         )
         for index in range(len(items))
+    )
+
+
+def _merged_usage_metadata(raw_usage_metadata: Sequence[object]) -> Mapping[str, object] | None:
+    usage_metadata: Final = tuple(
+        parsed for raw in raw_usage_metadata if (parsed := _parse_usage_metadata(raw)) is not None
+    )
+    if not usage_metadata:
+        return None
+    return {
+        "promptTokenCount": sum(entry.get("promptTokenCount", 0) for entry in usage_metadata),
+        "totalTokenCount": sum(entry.get("totalTokenCount", 0) for entry in usage_metadata),
+        "promptTokensDetails": tuple(
+            itertools.chain.from_iterable(entry.get("promptTokensDetails") or () for entry in usage_metadata)
+        ),
+    }
+
+
+def _merged_batch_embed_contents_response(response_jsons: Sequence[object]) -> object:
+    if len(response_jsons) == 1:
+        return response_jsons[0]
+    return {
+        "embeddings": tuple(
+            itertools.chain.from_iterable(iter_items(subscript(response, "embeddings")) for response in response_jsons)
+        ),
+        "usageMetadata": _merged_usage_metadata(
+            tuple(require_get(response).get("usageMetadata") for response in response_jsons)
+        ),
+    }
+
+
+def process_batch_embed_contents_responses(
+    input: GeminiEmbeddingInput,
+    model_response: EmbeddingResponse,
+    model: str,
+    response_jsons: Sequence[object],
+    resolved_files: Mapping[str, Mapping[str, str]] | None = None,
+    audio_track_extraction: bool = False,
+) -> EmbeddingResponse:
+    """
+    Process the Vertex batchEmbedContents responses to `batch_embed_contents_chunks` of the input, in order.
+
+    The chunks' embeddings and usage add up to one batch response, read the way the Gemini API's is.
+    """
+    return process_response(
+        input=input,
+        model_response=model_response,
+        model=model,
+        _predictions=_merged_batch_embed_contents_response(response_jsons),
+        resolved_files=resolved_files,
+        audio_track_extraction=audio_track_extraction,
     )
 
 

@@ -1,3 +1,4 @@
+import itertools
 import json
 from typing import Final
 
@@ -25,6 +26,7 @@ VERTEX_EMBED_CONTENT_URL: Final = (
     f"https://us-central1-aiplatform.googleapis.com/v1/projects/{ERROR_TEST_PROJECT}/"
     "locations/us-central1/publishers/google/models/gemini-embedding-2:embedContent"
 )
+VERTEX_BATCH_EMBED_CONTENTS_URL: Final = VERTEX_EMBED_CONTENT_URL.replace(":embedContent", ":batchEmbedContents")
 SHARED_HANDLER_ROUTES: Final = (
     pytest.param("vertex_ai/gemini-embedding-2", VERTEX_EMBED_CONTENT_URL, id="vertex-embedContent"),
     pytest.param("gemini/gemini-embedding-001", GEMINI_BATCH_EMBEDDINGS_URL, id="gemini-batchEmbedContents"),
@@ -67,7 +69,8 @@ async def test_google_embedding_applies_timeout_and_parses_vectors(
             "vertex_location": "us-central1",
             "vertex_credentials": "embedding-timeout-test-credentials",
         }
-        if is_vertex else {}
+        if is_vertex
+        else {}
     )
     monkeypatch.setitem(
         google_batch_embeddings._credentials_project_mapping,
@@ -78,13 +81,15 @@ async def test_google_embedding_applies_timeout_and_parses_vectors(
     url: Final = (
         "https://us-central1-aiplatform.googleapis.com/v1/projects/embedding-timeout-tests/"
         "locations/us-central1/publishers/google/models/gemini-embedding-2:embedContent"
-        if is_vertex else GEMINI_BATCH_EMBEDDINGS_URL
+        if is_vertex
+        else GEMINI_BATCH_EMBEDDINGS_URL
     )
     route: Final = respx_mock.post(url).mock(
         return_value=httpx.Response(
             200,
             json={"embedding": {"values": [0.1, 0.2, 0.3]}}
-            if is_vertex else {"embeddings": [{"values": [0.1, 0.2, 0.3]}]},
+            if is_vertex
+            else {"embeddings": [{"values": [0.1, 0.2, 0.3]}]},
         )
     )
 
@@ -101,14 +106,11 @@ async def test_google_embedding_applies_timeout_and_parses_vectors(
     assert route.call_count == 1
     content: Final = {"parts": [{"text": "good morning from litellm"}]}
     expected_body: Final = (
-        {"content": content}
-        if is_vertex else {"requests": [{"model": f"models/{model_name}", "content": content}]}
+        {"content": content} if is_vertex else {"requests": [{"model": f"models/{model_name}", "content": content}]}
     )
     assert json.loads(route.calls[0].request.content) == expected_body
     assert [item["embedding"] for item in response.data] == [[0.1, 0.2, 0.3]]
-    local_token_count: Final = litellm.token_counter(
-        model=model_name, text="good morning from litellm"
-    )
+    local_token_count: Final = litellm.token_counter(model=model_name, text="good morning from litellm")
     assert local_token_count > 0
     assert (response.usage.prompt_tokens, response.usage.total_tokens) == (
         local_token_count,
@@ -338,9 +340,7 @@ MEDIA_LOOKING_TEXTS: Final = (
 
 async def _embed(model: str, sync_mode: bool, embedding_input: list[object]) -> EmbeddingResponse:
     if sync_mode:
-        return litellm.embedding(
-            model=model, input=embedding_input, api_key="gemini-test-key", **_vertex_params(model)
-        )
+        return litellm.embedding(model=model, input=embedding_input, api_key="gemini-test-key", **_vertex_params(model))
     return await litellm.aembedding(
         model=model, input=embedding_input, api_key="gemini-test-key", **_vertex_params(model)
     )
@@ -355,25 +355,18 @@ async def test_text_blocks_are_sent_as_text_without_a_files_api_lookup(
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
-    is_vertex: Final = model.startswith("vertex_ai/")
-    route: Final = respx_mock.post(url).mock(
-        return_value=httpx.Response(
-            200,
-            json={"embedding": {"values": [0.1, 0.2]}}
-            if is_vertex
-            else {"embeddings": [{"values": [0.1, 0.2]} for _ in MEDIA_LOOKING_TEXTS]},
-        )
+    route_url: Final = VERTEX_BATCH_EMBED_CONTENTS_URL if model.startswith("vertex_ai/") else url
+    route: Final = respx_mock.post(route_url).mock(
+        return_value=httpx.Response(200, json={"embeddings": [{"values": [0.1, 0.2]} for _ in MEDIA_LOOKING_TEXTS]})
     )
 
     response: Final = await _embed(model, sync_mode, [{"type": "text", "text": text} for text in MEDIA_LOOKING_TEXTS])
 
     assert len(respx_mock.calls) == route.call_count == 1
     body: Final = json.loads(route.calls[0].request.content)
-    text_parts: Final = [{"text": text} for text in MEDIA_LOOKING_TEXTS]
-    if is_vertex:
-        assert body["content"]["parts"] == text_parts
-    else:
-        assert [request["content"]["parts"] for request in body["requests"]] == [[part] for part in text_parts]
+    assert [request["content"]["parts"] for request in body["requests"]] == [
+        [{"text": text}] for text in MEDIA_LOOKING_TEXTS
+    ]
     expected_tokens: Final = litellm.token_counter(model=model.split("/", 1)[1], text="".join(MEDIA_LOOKING_TEXTS))
     assert response.usage.prompt_tokens == expected_tokens > 0
 
@@ -419,3 +412,104 @@ async def test_malformed_text_block_answers_400_before_resolving_a_files_referen
         await _embed("gemini/gemini-embedding-2", sync_mode, [{"type": "text", "text": 5}, "files/clip123"])
 
     assert len(respx_mock.calls) == 0
+
+
+FAN_OUT_TEXTS: Final = ("alpha", "a longer beta", "the longest gamma of all")
+
+
+def _vector_for(parts: list[dict[str, str]]) -> list[float]:
+    return [float(len(parts)), float(len(json.dumps(parts)))]
+
+
+def _embed_each_request(request: httpx.Request) -> httpx.Response:
+    requests: Final = json.loads(request.content)["requests"]
+    parts: Final = [embed_request["content"]["parts"] for embed_request in requests]
+    if any({"text": "unembeddable"} in request_parts for request_parts in parts):
+        return httpx.Response(400, json={"error": {"message": "this input cannot be embedded"}})
+    return httpx.Response(
+        200,
+        json={
+            "embeddings": [{"values": _vector_for(request_parts)} for request_parts in parts],
+            "usageMetadata": {"promptTokenCount": len(requests), "totalTokenCount": len(requests)},
+        },
+    )
+
+
+async def _embed_on_vertex(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, embedding_input: list[object]
+) -> tuple[EmbeddingResponse, list[list[list[dict[str, str]]]]]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    route: Final = respx_mock.post(VERTEX_BATCH_EMBED_CONTENTS_URL).mock(side_effect=_embed_each_request)
+    response: Final = await _embed("vertex_ai/gemini-embedding-2", sync_mode, embedding_input)
+    return response, [
+        [embed_request["content"]["parts"] for embed_request in json.loads(call.request.content)["requests"]]
+        for call in route.calls
+    ]
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_list_input_gets_one_embedding_per_element_in_input_order(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    response, calls = await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, list(FAN_OUT_TEXTS))
+
+    one_part_each: Final = [[{"text": text}] for text in FAN_OUT_TEXTS]
+    assert calls == [one_part_each]
+    assert [row["index"] for row in response.data] == [0, 1, 2]
+    assert [row["embedding"] for row in response.data] == [_vector_for(parts) for parts in one_part_each]
+    assert response.usage.prompt_tokens == len(FAN_OUT_TEXTS)
+    assert len(response.item_usage) == len(FAN_OUT_TEXTS)
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_nested_list_gets_one_combined_embedding_per_inner_list(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    combined, alone = [FAN_OUT_TEXTS[0], FAN_OUT_TEXTS[1]], FAN_OUT_TEXTS[2]
+    response, calls = await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, [combined, alone])
+
+    expected_parts: Final = [[{"text": text} for text in combined], [{"text": alone}]]
+    assert calls == [expected_parts]
+    assert [row["embedding"] for row in response.data] == [_vector_for(parts) for parts in expected_parts]
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_list_above_250_inputs_is_sent_in_chunks_of_250_and_answered_in_order(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    texts: Final = [f"chunk text {position}" for position in range(251)]
+    response, calls = await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, texts)
+
+    assert [len(call) for call in calls] == [250, 1]
+    assert list(itertools.chain.from_iterable(calls)) == [[{"text": text}] for text in texts]
+    assert [row["index"] for row in response.data] == list(range(251))
+    assert [row["embedding"] for row in response.data] == [_vector_for([{"text": text}]) for text in texts]
+    assert response.usage.prompt_tokens == len(texts)
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_list_input_fails_as_a_whole_when_vertex_rejects_one_element(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match="this input cannot be embedded"):
+        await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, ["alpha", "unembeddable", "a longer beta"])
+
+
+@pytest.mark.usefixtures("error_test_vertex_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_vertex_empty_list_answers_400_before_any_request(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match="must not be empty"):
+        await _embed_on_vertex(respx_mock, monkeypatch, sync_mode, [])
+    assert not respx_mock.calls
