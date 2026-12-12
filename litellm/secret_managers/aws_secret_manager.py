@@ -129,9 +129,9 @@ class AWSKeyManagementService_V2:
 
 
 def decrypt_env_var() -> Mapping[str, str | bool]:
-    from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_from_environment
+    from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider_in_a_fips_build
 
-    compute_sigv4_hmac_in_fips_provider_from_environment()
+    compute_sigv4_hmac_in_fips_provider_in_a_fips_build()
     # setup client class
     aws_kms: Final = AWSKeyManagementService_V2()
     # iterate through env - for `aws_kms/`

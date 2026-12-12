@@ -1,5 +1,5 @@
-"""Write fixtures/python_fips_ciphertexts.json from LiteLLM's own encrypt_decrypt_utils with general_settings.fips_mode
-on, run on OpenSSL's default provider as python_fips_mode.py describes.
+"""Write fixtures/python_fips_ciphertexts.json from LiteLLM's own encrypt_decrypt_utils with fips_mode on
+, run on OpenSSL's default provider as python_fips_mode.py describes.
 
     PYTHONPATH=<repo root> uv run --no-sync python litellm/rust/crates/at-rest/scripts/generate_python_fips_fixtures.py
 

@@ -140,7 +140,7 @@ def derive_key_from_salt_key(label: bytes, context: bytes) -> str:
     key: Final = key_derivation_key(os.getenv(SALT_KEY_ENV_VAR) or "")
     if key is None:
         raise ValueError(
-            f"With general_settings.fips_mode on, {SALT_KEY_ENV_VAR} must be set and {KEY_DERIVATION_KEY_RULE}, "
+            f"With fips_mode on, {SALT_KEY_ENV_VAR} must be set and {KEY_DERIVATION_KEY_RULE}, "
             "such as sk-$(openssl rand -hex 32)"
         )
     return _kbkdf_hmac_sha256(key, label, context).hex()
@@ -156,7 +156,7 @@ def _fips_at_rest_key(signing_key: str) -> bytes:
     key: Final = key_derivation_key(signing_key)
     if key is None:
         raise ValueError(
-            f"With general_settings.fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as "
+            f"With fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as "
             "sk-$(openssl rand -hex 32)"
         )
     return _kbkdf_hmac_sha256(key, _FIPS_AT_REST_KEY_LABEL, b"")
@@ -271,7 +271,7 @@ def _open_aes_gcm(sealed: bytes, signing_key: str, aad: bytes | None) -> str:
 
 
 def _encrypt_aes_gcm(value: str, signing_key: str) -> str | None:
-    """Encrypt under AES-256-GCM and return the versioned ``v2:gcm:`` string. With general_settings.fips_mode on, the
+    """Encrypt under AES-256-GCM and return the versioned ``v2:gcm:`` string. With fips_mode on, the
     key comes from the FIPS provider's KBKDF over the salt key and the nonce from the provider itself, and the result
     is None when the provider cannot encrypt."""
     sealed: Final = (
@@ -364,7 +364,7 @@ def _legacy_ciphertext_bytes(value: str) -> bytes:
 
 
 def _unreadable_in_fips_mode(value: str) -> bool:
-    """With general_settings.fips_mode on, only v2:gcm: values are decrypted."""
+    """With fips_mode on, only v2:gcm: values are decrypted."""
     return fips_mode_active() and not value.startswith(V2_GCM_PREFIX)
 
 
@@ -401,7 +401,7 @@ def decrypt_value_helper(
     try:
         if isinstance(value, str):
             if _unreadable_in_fips_mode(value):
-                raise ValueError("With general_settings.fips_mode on, only v2:gcm: values can be decrypted")
+                raise ValueError("With fips_mode on, only v2:gcm: values can be decrypted")
             return _decrypt_with_signing_key(value=value, signing_key=cast(str, signing_key))
 
         # if it's not str - do not decrypt it, return the value
