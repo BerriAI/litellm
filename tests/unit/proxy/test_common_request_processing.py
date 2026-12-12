@@ -28,6 +28,7 @@ import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
+from typing_extensions import Never
 
 import litellm
 from litellm._uuid import uuid
@@ -35,6 +36,7 @@ from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthr
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
+    LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_LITELLM_CALL_ID_LENGTH,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
     STREAM_SSE_KEEPALIVE_PING_BYTES,
@@ -15805,6 +15807,48 @@ async def test_ttft_keepalive_cancels_the_in_flight_call_when_its_caller_is_canc
         await caller
 
     assert upstream_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_leaves_after_first_ping", [False, True])
+async def test_ttft_keepalive_cancels_the_in_flight_call_when_the_client_disconnects_over_asgi(
+    client_leaves_after_first_ping: bool,
+) -> None:
+    """Regression for #58333. Starlette abandons the body iterator on disconnect without
+    calling aclose(), and never starts it at all when the client leaves during the
+    response start, so the upstream call kept running until it finished on its own."""
+    upstream_cancelled: Final = asyncio.Event()
+    audited: Final[list[Exception]] = []
+    client_gone: Final = asyncio.Event()
+
+    async def never_answers() -> Never:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            upstream_cancelled.set()
+            raise
+        raise AssertionError("an upstream that never answers returned")
+
+    async def record(exc: Exception) -> None:
+        audited.append(exc)
+
+    async def receive() -> dict[str, str]:
+        await client_gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Mapping[str, object]) -> None:
+        if message["type"] == "http.response.start" and client_leaves_after_first_ping:
+            return
+        client_gone.set()
+        await asyncio.Event().wait()
+
+    response: Final = await open_sse_before_first_byte(
+        never_answers(), ping_interval_seconds=0.05, on_late_failure=record
+    )
+    await asyncio.wait_for(response({"type": "http"}, receive, send), timeout=5)
+
+    assert upstream_cancelled.is_set()
+    assert [getattr(exc, "status_code", None) for exc in audited] == [LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED]
 
 
 @pytest.mark.parametrize(
