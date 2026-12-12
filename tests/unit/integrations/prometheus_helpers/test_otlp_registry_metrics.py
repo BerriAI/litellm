@@ -108,3 +108,30 @@ def test_a_collector_the_callback_pushes_is_never_collected(registry: CollectorR
     read: Final = _reader(registry, pushed_elsewhere=("litellm_requests_metric",)).read()
 
     assert read.gauges == {"litellm_in_flight_requests": {(): 2.0}}
+
+
+def test_a_counter_series_removed_and_recreated_is_read_from_zero(registry: CollectorRegistry) -> None:
+    failures: Final = Counter("litellm_redis_failed_requests", "Failures", ("redis",), registry=registry)
+    reader: Final = _reader(registry)
+    failures.labels("redis").inc(5)
+    assert reader.read().counters == {"litellm_redis_failed_requests": {("redis",): 5.0}}
+
+    failures.remove("redis")
+    failures.labels("redis").inc(2)
+
+    assert reader.read().counters == {"litellm_redis_failed_requests": {("redis",): 2.0}}
+
+
+def test_a_histogram_series_removed_and_recreated_is_read_from_zero(registry: CollectorRegistry) -> None:
+    latency: Final = Histogram("litellm_redis_latency", "Latency", ("redis",), buckets=(0.1, 1.0), registry=registry)
+    reader: Final = _reader(registry)
+    latency.labels("redis").observe(0.05)
+    latency.labels("redis").observe(0.05)
+    assert reader.read().histograms["litellm_redis_latency"][("redis",)].count == 2
+
+    latency.remove("redis")
+    latency.labels("redis").observe(0.5)
+
+    assert reader.read().histograms == {
+        "litellm_redis_latency": {("redis",): HistogramPoint((0, 1, 0), 0.5, 1, None, None)}
+    }

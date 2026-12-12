@@ -80,14 +80,21 @@ def _histogram_totals(
 
 
 def _histogram_change(now: _HistogramTotals, before: _HistogramTotals | None) -> HistogramPoint:
+    """The observations since ``before``. A series whose counts went down was removed and recreated, so
+    everything it holds now is new."""
+    continues: Final = (
+        before is not None
+        and len(before[0]) == len(now[0])
+        and all(current >= earlier for current, earlier in zip(now[0], before[0]))
+    )
     counts: Final = (
-        now[0]
-        if before is None or len(before[0]) != len(now[0])
-        else tuple(current - earlier for current, earlier in zip(now[0], before[0]))
+        tuple(current - earlier for current, earlier in zip(now[0], before[0]))
+        if before is not None and continues
+        else now[0]
     )
     return HistogramPoint(
         bucket_counts=counts,
-        total=now[1] if before is None else now[1] - before[1],
+        total=now[1] - before[1] if before is not None and continues else now[1],
         count=sum(counts),
         minimum=None,
         maximum=None,
@@ -104,8 +111,18 @@ def _described(family: Metric) -> PushedMetric:
     )
 
 
+def _increase(value: float, earlier: float) -> float:
+    """What a counter gained. A counter below its earlier value was removed and recreated, so its whole value
+    is new."""
+    return value - earlier if value >= earlier else value
+
+
 def _increases(now: Mapping[_LabelValues, float], before: Mapping[_LabelValues, float]) -> Mapping[_LabelValues, float]:
-    return {labels: value - before.get(labels, 0.0) for labels, value in now.items() if value > before.get(labels, 0.0)}
+    return {
+        labels: _increase(value, before.get(labels, 0.0))
+        for labels, value in now.items()
+        if value != before.get(labels, 0.0)
+    }
 
 
 def _histogram_changes(
