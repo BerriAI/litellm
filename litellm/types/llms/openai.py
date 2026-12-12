@@ -4,7 +4,7 @@ from collections.abc import ItemsView, Iterable, Mapping, Sequence
 from enum import Enum
 from os import PathLike
 from types import MappingProxyType
-from typing import IO, TYPE_CHECKING, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
+from typing import IO, TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, Optional, Protocol, TypeAlias, Union
 
 import httpx
 from openai import Omit
@@ -28,18 +28,6 @@ from openai.types.responses.response import (
     ResponseOutputItem,
     Tool,
 )
-
-# Handle OpenAI SDK version compatibility for Text type
-try:
-    from openai.types.responses.response_create_params import Text as ResponseText  # fmt: skip # isort: skip
-except (ImportError, AttributeError):
-    # Fall back to the concrete config type available in all SDK versions
-    from openai.types.responses.response_text_config_param import (
-        ResponseTextConfigParam as ResponseText,
-    )
-
-from typing import Annotated
-
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
 from openai.types.responses.response_create_params import (
     Reasoning,
@@ -50,6 +38,7 @@ from openai.types.responses.response_create_params import (
 )
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
+from openai.types.responses.response_text_config_param import ResponseTextConfigParam as ResponseText
 from pydantic import (
     ConfigDict,
     Discriminator,
