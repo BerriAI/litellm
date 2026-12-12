@@ -354,10 +354,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             return {**row, "provider_specific_fields": {**retained, "commentary": commentary}}
 
         restored: Final = tuple(restore(i) for i, (_, is_note) in enumerate(rows) if not is_note)
-        for original, message in zip(messages, restored, strict=True):
-            if _replayed_note(original) is not None:
-                _mirror_onto(original, message)
-        data.update({**guarded, "messages": list(restored)})
+        data.update(
+            {
+                **guarded,
+                "messages": [
+                    _written_back(original, message) for original, message in zip(messages, restored, strict=True)
+                ],
+            }
+        )
         return data
 
     def _not_run_reason(
@@ -1644,6 +1648,13 @@ def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str
 def _assistant_turn(message: object) -> Mapping[str, object] | None:
     mapping: Final = as_str_mapping(message)
     return mapping if mapping is not None and mapping.get("role") == "assistant" else None
+
+
+def _written_back(original: Mapping[str, object], restored: object) -> object:
+    if _replayed_note(original) is None:
+        return restored
+    _mirror_onto(original, restored)
+    return original
 
 
 def _mirror_onto(original: Mapping[str, object], restored: object) -> None:

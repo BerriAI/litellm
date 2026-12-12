@@ -2159,6 +2159,30 @@ async def test_replayed_commentary_masked_without_changing_answer_or_other_field
 
 
 @pytest.mark.asyncio
+async def test_second_guardrail_masks_the_callers_noted_message() -> None:
+    class MaskMoon(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: Literal["request", "response"],
+            logging_obj: Optional[Any] = None,
+        ) -> GenericGuardrailAPIInputs:
+            return {**inputs, "texts": [t.replace("moon", "[HIDDEN]") for t in inputs.get("texts", [])]}
+
+    noted: Final = Message(
+        role="assistant", content="world moon", provider_specific_fields={"commentary": "Checking world moon"}
+    )
+    data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted, {"role": "user", "content": "Next?"}]}
+    handler: Final = OpenAIChatCompletionsHandler()
+
+    await handler.process_input_messages(data, TestOpenAIChatCompletionsHandlerStreamingOutput._world_masking_guardrail())
+    await handler.process_input_messages(data, MaskMoon(guardrail_name="test-mask-moon"))
+
+    assert (noted["content"], message_commentary(noted)) == ("[MASKED] [HIDDEN]", "Checking [MASKED] [HIDDEN]")
+
+
+@pytest.mark.asyncio
 async def test_replayed_commentary_masked_when_history_holds_litellm_messages() -> None:
     history: Final = [
         {"role": "user", "content": "Hi world"},
