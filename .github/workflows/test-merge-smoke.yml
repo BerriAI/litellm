@@ -134,7 +134,7 @@ jobs:
             for version in ${ALL_EXTRAS_VERSIONS}; do echo "install_all_extras ${version} && import_all_extras ${version}"; done
           } | python3 .github/scripts/ci/run_parallel_checks.py --jobs 8
 
-      - name: Run chat completion with SDK dependencies only
+      - name: Run chat completion and a router with SDK dependencies only
         if: matrix.name == 'core-checks'
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/litellm-sdk-venv
@@ -148,12 +148,20 @@ jobs:
           import litellm
 
           assert find_spec("fastapi") is None
+          assert find_spec("redis") is None
           completion = litellm.completion(
               model="gpt-4o",
               messages=[{"role": "user", "content": "Hello"}],
               mock_response="Hello",
           )
           assert completion.choices[0].message.content == "Hello"
+          router = litellm.Router(model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}}])
+          routed = router.completion(
+              model="gpt-4o",
+              messages=[{"role": "user", "content": "Hello"}],
+              mock_response="Hello",
+          )
+          assert routed.choices[0].message.content == "Hello"
           PY
 
       - name: Upload smoke diagnostics
