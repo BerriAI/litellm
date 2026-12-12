@@ -10,7 +10,8 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.exceptions import RejectedRequestError
+from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+from litellm.exceptions import ModifyResponseException, RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
@@ -155,12 +156,32 @@ async def test_pre_call_hook_propagates_callback_error_raises(proxy_logging, mak
 
     monkeypatch.setattr(litellm, "callbacks", [_BadCb()])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    snapshot: Final = {"body": {"messages": [{"role": "user", "content": "hello"}]}}
     with pytest.raises(RuntimeError, match="rejected"):
         await proxy_logging.pre_call_hook(
             user_api_key_dict=make_user_api_key_auth(),
-            data={"model": "m"},
+            data={"model": "m", "proxy_server_request": snapshot},
             call_type="completion",
         )
+    assert snapshot == {"body": {"messages": [{"role": "user", "content": "hello"}]}}
+
+
+@pytest.mark.asyncio
+async def test_banned_keywords_block_discards_the_spend_log_body(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "banned_keywords_list", ["blocked-word"])
+    monkeypatch.setattr(litellm, "callbacks", [ENTERPRISE_BannedKeywords()])
+    prompt: Final = "This prompt contains a blocked-word."
+    messages: Final = [{"role": "user", "content": prompt}]
+    snapshot: Final = {"body": {"messages": messages}, "method": "POST"}
+    data: Final = {"model": "m", "messages": messages, "proxy_server_request": snapshot}
+
+    with pytest.raises(HTTPException, match="Keyword banned"):
+        await proxy_logging.pre_call_hook(user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion")
+
+    assert snapshot == {"body": {}, "method": "POST"}
+    assert data["messages"] == [{"role": "user", "content": prompt}]
 
 
 @pytest.mark.asyncio
@@ -544,6 +565,60 @@ def _secret_request() -> Dict[str, Any]:
     return {"messages": [{"role": "user", "content": "here is my SECRET"}], "model": "m"}
 
 
+class _ParallelRerouteGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: CallTypesLiteral,
+    ) -> None:
+        self.raise_sensitive_data_route_exception("private-model", data)
+
+
+class _ParallelPassthroughBlockGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: CallTypesLiteral,
+    ) -> None:
+        self.raise_passthrough_exception("blocked by guardrail", data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reroute_first", [True, False], ids=["reroute", "passthrough-block"])
+async def test_parallel_guardrails_redact_only_when_the_block_takes_effect(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, reroute_first: bool
+) -> None:
+    reroute: Final = _ParallelRerouteGuardrail(
+        guardrail_name="reroute",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        run_in_parallel=True,
+        sticky_session_routing=False,
+    )
+    block: Final = _ParallelPassthroughBlockGuardrail(
+        guardrail_name="block", event_hook=GuardrailEventHooks.pre_call, default_on=True, run_in_parallel=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [reroute, block] if reroute_first else [block, reroute])
+    body: Final = _secret_request()
+    snapshot: Final = {"body": body}
+    data: Final = {**body, "metadata": {"session_id": "parallel-session"}, "proxy_server_request": snapshot}
+
+    if reroute_first:
+        result: Final = await proxy_logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion"
+        )
+        assert result["model"] == "private-model"
+        assert result["proxy_server_request"] == {"body": _secret_request()}
+    else:
+        with pytest.raises(ModifyResponseException, match="blocked by guardrail"):
+            await proxy_logging.pre_call_hook(user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion")
+        assert snapshot == {"body": {}}
+
+
 @pytest.mark.asyncio
 async def test_yaml_order_changes_enforcement_without_scan_raw_request(
     proxy_logging, make_user_api_key_auth, monkeypatch
@@ -923,6 +998,10 @@ async def test_pre_call_block_names_the_blocking_guardrail_in_applied_guardrails
     monkeypatch.setattr(litellm, "callbacks", [_BlockOnSecretGuardrail(**blocker_kwargs)])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
     data = _secret_request()
+    data["proxy_server_request"] = {
+        "body": {**data, "arbitrary_provider_field": "SECRET"},
+        "method": "POST",
+    }
     with pytest.raises(HTTPException, match="blocked"):
         await proxy_logging.pre_call_hook(
             user_api_key_dict=make_user_api_key_auth(),
@@ -930,6 +1009,8 @@ async def test_pre_call_block_names_the_blocking_guardrail_in_applied_guardrails
             call_type="completion",
         )
     assert data["metadata"]["applied_guardrails"] == ["blocker"]
+    assert data["proxy_server_request"] == {"body": {}, "method": "POST"}
+    assert data["messages"] == _secret_request()["messages"]
 
 
 @pytest.mark.asyncio

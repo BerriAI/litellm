@@ -17,6 +17,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -136,10 +137,13 @@ class MCPEndUserPermissionGuardrail(CustomGuardrail):
         return end_user_object.object_permission if end_user_object is not None else None
 
     @staticmethod
-    def _get_end_user_id_from_request_data(request_data: dict) -> str | None:
-        return request_data.get("user_api_key_end_user_id") or request_data.get("litellm_metadata", {}).get(
-            "user_api_key_end_user_id"
-        )
+    def _get_end_user_id_from_request_data(request_data: dict[str, object]) -> str | None:
+        end_user_id: Final = request_data.get("user_api_key_end_user_id")
+        if isinstance(end_user_id, str) and end_user_id:
+            return end_user_id
+        metadata: Final = as_str_mapping(request_data.get(get_metadata_variable_name_from_kwargs(request_data)))
+        metadata_end_user_id: Final = metadata.get("user_api_key_end_user_id") if metadata is not None else None
+        return metadata_end_user_id if isinstance(metadata_end_user_id, str) else None
 
     @staticmethod
     async def _fetch_end_user_object(end_user_id: str):

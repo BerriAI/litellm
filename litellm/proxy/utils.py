@@ -2570,6 +2570,11 @@ def _parallel_input(
     return independent_snapshot(raw_request_snapshot)
 
 
+def _discard_pre_call_request_body(snapshot: object) -> None:
+    if isinstance(snapshot, dict) and "body" in snapshot:
+        snapshot["body"] = {}  # rebind-ok: failure loggers share the snapshot and must see it redacted
+
+
 @dataclass(slots=True, eq=False)
 class _PreCallRun:
     user_api_key_dict: UserAPIKeyAuth
@@ -2578,12 +2583,18 @@ class _PreCallRun:
     skip_guardrails: bool
     endpoint_type: EndpointType
     raw_request_snapshot: dict[str, object] | None  # mutable-ok: same request-payload shape as latest
+    initial: Mapping[str, object]
     latest: dict[str, object] | None  # mutable-ok: the request as the callbacks have left it so far
     pipeline_managed: frozenset[str] = frozenset()
     deferred: SensitiveDataRouteException | None = None
     parallel: list[tuple[CustomGuardrail, list[object]]] = field(  # mutable-ok: parallel results in list order
         default_factory=list
     )
+
+    def discard_request_body(self) -> None:
+        _discard_pre_call_request_body(self.initial.get("proxy_server_request"))
+        if self.latest is not None and self.latest is not self.initial:
+            _discard_pre_call_request_body(self.latest.get("proxy_server_request"))
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -3917,6 +3928,8 @@ class ProxyLogging:
                     steps_that_ran | _steps_later_pipelines_still_run(pipelines, index, result),
                 )
 
+            if event_hook == "pre_call" and result.terminal_action != "allow":
+                _discard_pre_call_request_body(request.get("proxy_server_request"))
             data = self._handle_pipeline_result(
                 result=result,
                 data=data,
@@ -4169,6 +4182,7 @@ class ProxyLogging:
                 skip_guardrails=skip_guardrails,
                 endpoint_type=endpoint_type,
                 raw_request_snapshot=raw_request_snapshot,
+                initial=cast("Mapping[str, object]", data),  # cast-ok: request payload read to clear the audit snapshot
                 latest=data,
             )
         )
@@ -4231,7 +4245,9 @@ class ProxyLogging:
             if rerouted is not None:
                 self._process_guardrail_metadata(rerouted, skip_guardrails=run.skip_guardrails)
             return rerouted
-        except Exception:
+        except Exception as error:
+            if any(slot and slot[0] is error for _, slot in run.parallel):
+                run.discard_request_body()
             if run.latest is not None:
                 self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
             raise
@@ -4283,6 +4299,12 @@ class ProxyLogging:
         except SensitiveDataRouteException as e:
             if run.deferred is None:
                 run.deferred = e
+        except Exception:
+            if isinstance(callback, CustomGuardrail) or (
+                isinstance(callback, CustomLogger) and callback.enforces_request_content
+            ):
+                run.discard_request_body()
+            raise
 
         end_time: Final = time.time()
         duration: Final = end_time - start_time

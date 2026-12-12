@@ -258,7 +258,7 @@ async def test_proxy_pre_call_hook_records_one_guardrail_entry_per_check(registe
         user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="completion"
     )
 
-    entries: Final = data["litellm_metadata"]["standard_logging_guardrail_information"]
+    entries: Final = data["metadata"]["standard_logging_guardrail_information"]
     assert [(entry["guardrail_name"], entry["guardrail_status"]) for entry in entries] == [
         ("wingback-runtime-security", "success")
     ]

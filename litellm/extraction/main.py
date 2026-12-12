@@ -10,7 +10,6 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.decisions.call import log_caller_request
-from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -199,10 +198,10 @@ def _prepare_call(
 
 
 def _state_rewritten_by_guardrail(litellm_params: Mapping[str, object]) -> bool:
-    metadata: Final = litellm_params.get(get_metadata_variable_name_from_kwargs(litellm_params))
-    return (
+    return any(
         isinstance(metadata, Mapping)
         and _METADATA_ADAPTER.validate_python(metadata).get(EXTRACTION_STATE_REWRITTEN_METADATA_KEY) is True
+        for metadata in (litellm_params.get("litellm_metadata"), litellm_params.get("metadata"))
     )
 
 
