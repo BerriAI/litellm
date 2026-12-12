@@ -258,3 +258,136 @@ async def test_proxy_schema_and_call_resolve_tool_id_without_waiting_on_unrelate
         assert payload == "echoed"
     else:
         assert json.loads(payload)["tool_id"] == arguments["tool_id"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_search_and_schema_preserve_tool_metadata() -> None:
+    from mcp.types import ToolAnnotations
+
+    tool: Final = with_mcp_proxy_identity(
+        MCPTool(
+            name="datadog-query_metrics",
+            title="Query Datadog Metrics",
+            description="Run a read-only Datadog metric query",
+            inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+            outputSchema={"type": "object", "properties": {"series": {"type": "array"}}},
+            annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+        ),
+        "srv-dd",
+    )
+    tool_id: Final = mcp_proxy_tool_id(tool)
+    with (
+        patch(  # test-quality-ok: supplies fixed catalog tool to test search_tools metadata
+            "litellm.proxy.mcp_server.operations._list_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=ListToolsResult(tools=[tool]),
+        ),
+        patch(  # test-quality-ok: supplies fixed catalog tool to test get_tool_schema metadata
+            "litellm.proxy.mcp_server.operations.find_mcp_proxy_tool",
+            new_callable=AsyncMock,
+            return_value=tool,
+        ),
+    ):
+        search_res: Final = await handle_mcp_proxy_tool(
+            name="search_tools",
+            arguments={"query": "datadog metric"},
+            user_api_key_dict=AUTH,
+        )
+        schema_res: Final = await handle_mcp_proxy_tool(
+            name="get_tool_schema",
+            arguments={"tool_id": tool_id},
+            user_api_key_dict=AUTH,
+        )
+
+    assert json.loads(search_res.content[0].text) == [
+        {
+            "tool_id": tool_id,
+            "name": "datadog-query_metrics",
+            "title": "Query Datadog Metrics",
+            "description": "Run a read-only Datadog metric query",
+            "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        }
+    ]
+    assert json.loads(schema_res.content[0].text) == {
+        "tool_id": tool_id,
+        "name": "datadog-query_metrics",
+        "title": "Query Datadog Metrics",
+        "description": "Run a read-only Datadog metric query",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        "outputSchema": {"type": "object", "properties": {"series": {"type": "array"}}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    }
+
+
+@pytest.mark.asyncio
+async def test_proxy_call_tool_respects_wire_compat_for_structured_content() -> None:
+    from litellm.proxy.mcp_server.result_conversion import WireCompat
+
+    dd_server: Final = MCPServer(server_id="srv-dd", name="datadog", transport=MCPTransport.http, url="http://dd")
+    tool: Final = with_mcp_proxy_identity(
+        MCPTool(name="datadog-list_dashboards", description="List dashboards", inputSchema={"type": "object"}),
+        "srv-dd",
+    )
+    upstream: Final = CallToolResult(
+        content=[TextContent(type="text", text='[{"id": "d1"}]')],
+        structured_content=[{"id": "d1"}],
+        is_error=False,
+    )
+    with (
+        patch(  # test-quality-ok: supplies allowed server for proxy call_tool wire_compat check without DB lookup
+            "litellm.proxy.mcp_server.operations._get_allowed_mcp_servers",
+            new_callable=AsyncMock,
+            return_value=[dd_server],
+        ),
+        patch(  # test-quality-ok: resolves fixed catalog tool for proxy call_tool wire_compat check
+            "litellm.proxy.mcp_server.operations.find_mcp_proxy_tool", new_callable=AsyncMock, return_value=tool
+        ),
+        patch(  # test-quality-ok: returns fixed upstream CallToolResult with list structured_content
+            "litellm.proxy.mcp_server.operations.execute_mcp_tool", new_callable=AsyncMock, return_value=upstream
+        ),
+    ):
+        modern: Final = await handle_mcp_proxy_tool(
+            name="call_tool",
+            arguments={"tool_id": mcp_proxy_tool_id(tool), "arguments": {}},
+            user_api_key_dict=AUTH,
+            wire_compat=WireCompat.MODERN,
+        )
+        legacy: Final = await handle_mcp_proxy_tool(
+            name="call_tool",
+            arguments={"tool_id": mcp_proxy_tool_id(tool), "arguments": {}},
+            user_api_key_dict=AUTH,
+            wire_compat=WireCompat.LEGACY,
+        )
+
+    assert modern.structured_content == [{"id": "d1"}]
+    assert legacy.structured_content is None
+
+
+@pytest.mark.asyncio
+async def test_execute_mcp_server_tool_call_preserves_mcp_error_code_and_data() -> None:
+    from mcp.types import CallToolRequestParams
+
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.proxy.mcp_server.result_conversion import WireCompat
+
+    err: Final = MCPError(code=-32602, message="Invalid gate ID", data={"gate_id": "missing"})
+    ctx: Final = OperationContext(
+        _caller=AUTH,
+        wire_compat=WireCompat.MODERN,
+        mcp_proxy_mode=False,
+    )
+    with patch(  # test-quality-ok: simulates upstream MCPError raised during tool execution
+        "litellm.proxy.mcp_server.operations.call_mcp_tool", new_callable=AsyncMock, side_effect=err
+    ):
+        result: Final = await mcp_operations._execute_mcp_server_tool_call(
+            ctx,
+            CallToolRequestParams(name="statsig-get_gate", arguments={"id": "missing"}),
+        )
+
+    assert result.is_error is True
+    assert result.content == [
+        TextContent(
+            type="text",
+            text='MCPError (code -32602): Invalid gate ID | data: {"gate_id": "missing"}',
+        )
+    ]
