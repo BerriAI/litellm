@@ -383,6 +383,7 @@ jobs:
               tests/unit/llms/parasail
               tests/unit/llms/pass_through
               tests/unit/llms/perplexity
+              tests/unit/llms/petals
               tests/unit/llms/pg_vector
               tests/unit/llms/pi
               tests/unit/llms/publicai
