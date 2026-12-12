@@ -620,4 +620,9 @@ def test_aiohttp_common_sync_call_retries_when_request_data_has_uncopyable_value
     assert "stream_options" in working_body
     assert "stream_options" not in logging_obj.model_call_details["retried_request_body"]
     assert logging_obj.model_call_details["retried_request_body"]["custom"] is uncopyable
+    assert logging_obj.model_call_details["retried_request_body"]["messages"] is not working_body["messages"]
+    assert (
+        logging_obj.model_call_details["additional_args"]["complete_input_dict"]["messages"]
+        is not working_body["messages"]
+    )
     assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1

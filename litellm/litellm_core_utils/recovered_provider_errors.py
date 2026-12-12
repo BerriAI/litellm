@@ -7,7 +7,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm._logging import redact_string, verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.types.utils import StandardLoggingRecoveredProviderError
 
 if TYPE_CHECKING:
@@ -136,6 +136,28 @@ def _try_deepcopy(value: _T) -> _T | None:
         return None
 
 
+def _deepcopy_or_keep(value: _T) -> _T:
+    copied: Final = _try_deepcopy(value)
+    return copied if copied is not None else value
+
+
+def _deepcopy_best_effort(value: object, *, _seen: frozenset[int] = frozenset()) -> object:
+    copied: Final = _try_deepcopy(value)
+    if copied is not None:
+        return copied
+    obj_id: Final = id(value)
+    if obj_id in _seen:
+        return value
+    next_seen: Final = _seen | {obj_id}
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return {k: _deepcopy_best_effort(v, _seen=next_seen) for k, v in mapping.items()}
+    items: Final = as_object_list(value)
+    if items is not None:
+        return [_deepcopy_best_effort(item, _seen=next_seen) for item in items]
+    return value
+
+
 def record_recovered_provider_errors_safely(
     logging_obj: "LiteLLMLoggingObj",
     errors: Sequence[StandardLoggingRecoveredProviderError],
@@ -157,16 +179,17 @@ def record_recovered_provider_errors_safely(
         )
         logging_obj.record_recovered_provider_errors(errors, retried_request_body=None)
         if retried_request_body is not None:
-            logging_obj.model_call_details.update({"retried_request_body": dict(retried_request_body)})
+            copied_body: Final = _deepcopy_best_effort(dict(retried_request_body))
+            logging_obj.model_call_details.update({"retried_request_body": copied_body})
 
 
 def copy_request_for_retry(
-    request_data: Mapping[str, _T],
-) -> dict[str, _T]:  # mutable-ok: retry transforms a detached copy
+    request_data: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: retry transforms a detached copy
     copied: Final = _try_deepcopy(request_data)
     if copied is not None:
         return copied if isinstance(copied, dict) else dict(copied)
-    return dict(request_data)
+    return {k: _deepcopy_best_effort(v) for k, v in request_data.items()}
 
 
 def copy_messages_for_retry(
@@ -175,7 +198,7 @@ def copy_messages_for_retry(
     copied: Final = _try_deepcopy(messages)
     if copied is not None:
         return copied if isinstance(copied, list) else list(copied)
-    return list(messages)
+    return [_deepcopy_or_keep(item) for item in messages]
 
 
 def snapshot_original_request_before_retry(
@@ -192,12 +215,11 @@ def snapshot_original_request_before_retry(
         alias_messages: Final = details.get("messages") is target_messages
         alias_input: Final = details.get("input") is target_messages
         if alias_messages or alias_input:
-            copied_messages: Final = _try_deepcopy(target_messages)
-            if copied_messages is not None:
-                if alias_messages:
-                    details.update({"messages": copied_messages})
-                if alias_input:
-                    details.update({"input": copied_messages})
+            copied_messages: Final = _deepcopy_best_effort(target_messages)
+            if alias_messages:
+                details.update({"messages": copied_messages})
+            if alias_input:
+                details.update({"input": copied_messages})
 
     additional_args: Final[object] = details.get("additional_args")
     if (
@@ -205,9 +227,7 @@ def snapshot_original_request_before_retry(
         and "complete_input_dict" in additional_args
         and additional_args["complete_input_dict"] is request_body
     ):
-        copied_body: Final = _try_deepcopy(request_body)
-        if copied_body is not None:
-            additional_args["complete_input_dict"] = copied_body
+        additional_args["complete_input_dict"] = _deepcopy_best_effort(request_body)
 
 
 def log_recovered_provider_error_retry(
