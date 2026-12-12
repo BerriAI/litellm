@@ -2753,3 +2753,98 @@ class TestVectorStoreUploadControls:
         assert server_filename.endswith(".txt")
         assert secured_content_type == "text/plain"
         assert content_bytes == b"benign document text\n"
+
+
+
+_PROVIDER_DEPLOYMENTS: Final = (
+    {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "gpt-4o-key"}},
+    {"model_name": "claude-shared", "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "c-key"}},
+    {"model_name": "bedrock-claude", "litellm_params": {"model": "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0"}},
+)
+
+
+@pytest.mark.parametrize(
+    "key_models, registry_store, vector_store, stored_credentials, general_settings, expected_status",
+    [
+        (["claude-shared"], None, {"custom_llm_provider": "openai"}, {}, {}, 403),
+        (["gpt-4o"], None, {"custom_llm_provider": "openai"}, {}, {}, 200),
+        (["claude-shared"], BEDROCK_REGISTRY_STORE, {"vector_store_id": "kb-store"}, {}, {}, 200),
+        (
+            ["claude-shared"],
+            {
+                "vector_store_id": "kb-store",
+                "custom_llm_provider": "bedrock",
+                "litellm_params": {"aws_region_name": "eu-west-1"},
+            },
+            {"vector_store_id": "kb-store"},
+            {},
+            {},
+            403,
+        ),
+        (
+            ["claude-shared"],
+            CREDENTIALED_REGISTRY_STORE,
+            {"vector_store_id": "cred-store"},
+            {"registry-openai": {"api_key": "registry-api-key"}},
+            {},
+            200,
+        ),
+        (["claude-shared"], CREDENTIALED_REGISTRY_STORE, {"vector_store_id": "cred-store"}, {}, {}, 403),
+        (
+            ["claude-shared"],
+            None,
+            {"custom_llm_provider": "openai"},
+            {},
+            {"apply_key_models_to_model_less_routes": False},
+            200,
+        ),
+    ],
+    ids=[
+        "key limited to anthropic, openai store",
+        "key reaches openai",
+        "store holding its own bedrock keys",
+        "store holding only a region",
+        "store naming a stored credential with a key",
+        "store naming a credential that no longer exists",
+        "apply_key_models_to_model_less_routes false",
+    ],
+)
+def test_rag_ingest_follows_the_key_model_list_for_the_environment_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    key_models: list[str],
+    registry_store: dict[str, object] | None,
+    vector_store: dict[str, object],
+    stored_credentials: dict[str, dict[str, str]],
+    general_settings: dict[str, object],
+    expected_status: int,
+) -> None:
+    from litellm import Router
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(credential_name=name, credential_values=values, credential_info={})
+            for name, values in stored_credentials.items()
+        ],
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_id="limited", user_role=LitellmUserRoles.INTERNAL_USER.value, models=key_models),
+    )
+    aingest_patch, registry_patch = _patched_ingest_boundary(registry_store, {"status": "completed", "file_id": "f_1"})
+    with (
+        aingest_patch as mock_aingest,
+        registry_patch,
+        patch(
+            "litellm.proxy.proxy_server.llm_router", Router(model_list=[dict(model) for model in _PROVIDER_DEPLOYMENTS])
+        ),
+        _patched_prisma_client(None),
+    ):
+        response: Final = TestClient(app).post("/v1/rag/ingest", **_ingest_form(vector_store))
+
+    assert response.status_code == expected_status, response.text
+    assert mock_aingest.await_count == int(expected_status == 200)
