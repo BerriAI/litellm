@@ -23,6 +23,8 @@ from litellm.constants import (
 )
 from litellm.llms.cohere.chat.transformation import CohereChatConfig
 from litellm.llms.cohere.chat.v2_transformation import CohereV2ChatConfig
+from litellm.types.llms.openai import ChatCompletionAssistantToolCall
+from litellm.types.utils import ModelResponse
 from unittest.mock import AsyncMock, patch
 
 COHERE_V1_CHAT_URL: Final = "https://api.cohere.ai/v1/chat"
@@ -172,6 +174,34 @@ class TestCohereV2Transform:
         )
 
         assert optional_params["max_tokens"] == 256
+
+    def test_v2_response_preserves_tool_call_fields_without_synthetic_index(self) -> None:
+        expected: Final[ChatCompletionAssistantToolCall] = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"location": "Paris"}'},
+        }
+        response: Final = httpx.Response(
+            status_code=200,
+            json={
+                "id": "res-1",
+                "message": {"role": "assistant", "tool_calls": [expected]},
+                "usage": {"tokens": {"input_tokens": 10, "output_tokens": 20}},
+            },
+        )
+        result: Final = self.config.transform_response(
+            model=self.model,
+            raw_response=response,
+            model_response=ModelResponse(),
+            logging_obj=MagicMock(),
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+        assert result.choices[0].message.model_dump(exclude_none=True)["tool_calls"] == [expected]
 
     def test_v2_stop_string_to_list(self):
         """Test that a string stop parameter is converted to a list of strings for stop_sequences in v2"""
