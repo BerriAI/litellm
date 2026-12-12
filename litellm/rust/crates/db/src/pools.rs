@@ -10,7 +10,10 @@ use std::{
 
 use litellm_circuit_breaker::{Breaker, Config, Failure};
 use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
-use tokio::{net::TcpStream, sync::Mutex as AsyncMutex};
+use tokio::{
+    net::TcpStream,
+    sync::{Mutex as AsyncMutex, OnceCell},
+};
 
 use crate::{ConnectOptions, Error, Schema};
 
@@ -143,15 +146,18 @@ impl Drop for Lease {
 pub struct Checkout<'a> {
     pub connection: Connection,
     pub schema: &'a Schema,
+    pub session_retained: &'a OnceCell<bool>,
     _lease: Option<Lease>,
 }
 
 impl Checkout<'static> {
     /// A connection from a pool other than [`Pools`], which no health check counts as busy.
     pub fn unpooled(connection: Connection) -> Self {
+        static UNPOOLED: OnceCell<bool> = OnceCell::const_new();
         Self {
             connection,
             schema: &Schema::Unpinned,
+            session_retained: &UNPOOLED,
             _lease: None,
         }
     }
@@ -159,6 +165,7 @@ impl Checkout<'static> {
 
 struct Side {
     schema: Schema,
+    session_retained: OnceCell<bool>,
     pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
@@ -185,6 +192,7 @@ impl Side {
                 watch: ConnectWatch::of(endpoint)?.map(Arc::new),
             },
             schema: endpoint.schema.clone(),
+            session_retained: OnceCell::new(),
             recycled,
             checked_out: Arc::default(),
             connect_timeout: endpoint.connect_timeout()?,
@@ -203,6 +211,7 @@ impl Side {
         Checkout {
             connection,
             schema: &self.schema,
+            session_retained: &self.session_retained,
             _lease: Some(Lease::take(&self.checked_out)),
         }
     }

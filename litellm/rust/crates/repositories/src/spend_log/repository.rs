@@ -68,7 +68,7 @@ impl SpendLogRepository {
         self.database
             .run(WINDOW_SPEND, || {
                 self.database
-                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
                         queries::window_spend(db, owner, owner_id, since).await
                     })
             })
@@ -109,7 +109,7 @@ impl SpendLogRepository {
             0
         } else {
             session
-                .query(DefaultSchema::SearchPath, async |db| {
+                .query(DefaultSchema::Public, async |db| {
                     queries::insert_spend_log_rows(db, json_text(&logs)?).await
                 })
                 .await?
@@ -330,7 +330,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn spend_logs_are_written_and_summed_in_the_schema_the_role_selects()
+    async fn plain_logs_and_window_sums_use_the_model_schema_while_the_ledger_uses_the_role_path()
     -> Result<(), Box<dyn StdError>> {
         use sqlx::{Executor, Row};
         let postgres = litellm_db_testing::MigratedPostgres::start().await?;
@@ -386,11 +386,12 @@ mod tests {
                 chrono::DateTime::UNIX_EPOCH,
             )
             .await?;
-        let counts = postgres
+        let stored = postgres
             .pool()
             .fetch_one(
-                r#"SELECT (SELECT count(*) FROM accounting."LiteLLM_SpendLogs"),
-                (SELECT count(*) FROM public."LiteLLM_SpendLogs")"#,
+                r#"SELECT (SELECT request_id FROM accounting."LiteLLM_SpendLogs"),
+                (SELECT request_id FROM public."LiteLLM_SpendLogs"),
+                (SELECT delivery_id FROM accounting."LiteLLM_SpendLogDelivery")"#,
             )
             .await?;
 
@@ -398,10 +399,11 @@ mod tests {
             (
                 written,
                 window,
-                counts.try_get::<i64, _>(0)?,
-                counts.try_get::<i64, _>(1)?
+                stored.try_get::<&str, _>(0)?,
+                stored.try_get::<&str, _>(1)?,
+                stored.try_get::<&str, _>(2)?
             ),
-            (2, 1.0, 2, 0)
+            (2, 0.5, "charged", "plain", "delivery")
         );
         Ok(())
     }

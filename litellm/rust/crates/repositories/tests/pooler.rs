@@ -250,6 +250,32 @@ async fn a_custom_schema_reaches_a_key_through_a_pooler(
     assert_eq!(key_read_through(&url, &token).await, Some(token));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_change_keeps_the_schema_that_served_the_first_lookup() {
+    let (postgres, token) = tenant_postgres().await;
+    let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, 2)
+        .await
+        .unwrap();
+    let url = format!("{}?schema=tenant&pgbouncer=true", pooler.url());
+    let keys = KeyRepository::new(repositories_with_max_connections(&url, 1).await);
+    let read = async || {
+        keys.find(&token, Side::Writer)
+            .await
+            .unwrap()
+            .map(|key| key.view().token.clone())
+    };
+    assert_eq!(read().await.as_ref(), Some(&token));
+
+    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(1))
+        .await
+        .unwrap();
+    let observer = endpoint.pool().unwrap();
+    let mut held = observer.begin().await.unwrap();
+    assert!(!search_path(&mut held).await.contains("tenant"));
+    assert_eq!(read().await.as_ref(), Some(&token));
+    held.rollback().await.unwrap();
+}
+
 async fn search_path(connection: &mut sqlx::PgConnection) -> String {
     use sqlx::{Executor, Row};
     connection
@@ -260,14 +286,25 @@ async fn search_path(connection: &mut sqlx::PgConnection) -> String {
 }
 
 #[rstest]
-#[case::one_backend(1)]
-#[case::several_backends(4)]
+#[case::session(PoolMode::Session, 6, false, (Some(15), Some(10), 25))]
+#[case::transaction_reuses_backend(PoolMode::Transaction, 1, false, (Some(15), Some(10), 25))]
+#[case::transaction_resets_backend(PoolMode::Transaction, 1, true, (None, None, 50))]
+#[case::transaction_resets_several_backends(PoolMode::Transaction, 4, true, (None, None, 50))]
 #[tokio::test(flavor = "multi_thread")]
-async fn config_reads_and_request_counts_follow_their_schema(#[case] server_connections: u16) {
+async fn config_reads_and_request_counts_follow_their_schema(
+    #[case] mode: PoolMode,
+    #[case] server_connections: u16,
+    #[case] reset_always: bool,
+    #[case] expected: (Option<i64>, Option<i64>, i64),
+) {
     let postgres = MigratedPostgres::start().await.unwrap();
     configure_schema(&postgres, r#"
         CREATE SCHEMA "Other Schema";
-        ALTER ROLE postgres IN DATABASE postgres SET search_path = 'Other Schema', public;
+        CREATE SCHEMA reporting;
+        ALTER ROLE postgres IN DATABASE postgres SET search_path = reporting, public;
+        CREATE TABLE reporting."LiteLLM_DailyGatewayRequests" (LIKE public."LiteLLM_DailyGatewayRequests" INCLUDING ALL);
+        CREATE TABLE reporting."LiteLLM_DailyGatewayFailedRequests" (LIKE public."LiteLLM_DailyGatewayFailedRequests" INCLUDING ALL);
+        ALTER TABLE reporting."LiteLLM_DailyGatewayRequests" ADD CHECK (successful_requests >= 0);
         CREATE TABLE "Other Schema"."LiteLLM_Config" (LIKE public."LiteLLM_Config" INCLUDING ALL);
         CREATE TABLE "Other Schema"."LiteLLM_DailyGatewayRequests" (LIKE public."LiteLLM_DailyGatewayRequests" INCLUDING ALL);
         CREATE TABLE "Other Schema"."LiteLLM_DailyGatewayFailedRequests" (LIKE public."LiteLLM_DailyGatewayFailedRequests" INCLUDING ALL);
@@ -275,7 +312,7 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         INSERT INTO public."LiteLLM_Config" (param_name, reload_revision) VALUES ('scope', 11);
         INSERT INTO "Other Schema"."LiteLLM_Config" (param_name, reload_revision) VALUES ('scope', 22);
     "#).await;
-    let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, server_connections)
+    let pooler = Pooler::pgbouncer_with_reset(mode, &postgres, server_connections, reset_always)
         .await
         .unwrap();
     let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(2))
@@ -330,10 +367,12 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         run("&schema=public", 11, 3),
         run("", 11, 5)
     );
-    #[expect(clippy::disallowed_methods, reason = "Reads both fixture schemas independently of the repository")]
-    let totals: (Option<i64>, i64) = sqlx::query_as(r#"SELECT
+    #[expect(clippy::disallowed_methods, reason = "Reads the fixture schemas independently of the repository")]
+    let totals: (Option<i64>, Option<i64>, i64) = sqlx::query_as(r#"SELECT
         (SELECT successful_requests FROM public."LiteLLM_DailyGatewayRequests" WHERE route = '/scope'),
-        (SELECT successful_requests FROM "Other Schema"."LiteLLM_DailyGatewayRequests" WHERE route = '/scope')"#)
+        (SELECT successful_requests FROM "Other Schema"."LiteLLM_DailyGatewayRequests" WHERE route = '/scope'),
+        (SELECT successful_requests FROM reporting."LiteLLM_DailyGatewayRequests" WHERE route = '/scope')"#)
         .fetch_one(postgres.pool()).await.unwrap();
-    assert_eq!(totals, (None, 50));
+    assert_eq!(totals, expected);
+    assert_eq!(search_path(&mut observer).await, original);
 }

@@ -113,7 +113,10 @@ pub(crate) fn endpoint(
             .ok_or_else(|| invalid(location, Key::ConnectionLimit, Expected::PositiveInteger))?,
         (Rule::OverUrl(limit) | Rule::UnderUrl(limit), _) => limit,
     };
-    let unnamed = overlay.unnamed_statements || query.get(Key::Pgbouncer) == Some(ENABLED);
+    let pgbouncer = query
+        .get(Key::Pgbouncer)
+        .map_or(overlay.unnamed_statements, |value| value == ENABLED);
+    let unnamed = overlay.unnamed_statements || pgbouncer;
     let statement_cache_capacity = match (unnamed, query.get(Key::StatementCacheSize)) {
         (true, _) => 0,
         (false, Some(text)) => text.parse::<usize>().map_err(|_| {
@@ -154,7 +157,11 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
-        schema: schema(query),
+        schema: match query.get(Key::Schema) {
+            None => Schema::Unpinned,
+            Some(name) if pgbouncer => Schema::Session(name.to_owned()),
+            Some(name) => Schema::Pinned(name.to_owned()),
+        },
         options,
         statement_cache_capacity,
         pool: PoolLimits {
@@ -199,20 +206,6 @@ fn seconds(location: &Location, key: Key, rule: Rule<Option<f64>>) -> Result<Opt
         Rule::UnderUrl(default) => read()?.or(default),
     };
     Ok(value.filter(|seconds| *seconds != 0.0))
-}
-
-/// Whether the pool pins the URL's schema, so its raw queries land where Prisma's do for the same URL. Prisma
-/// leaves the search path alone when the URL names no schema. On a direct connection it sends a named schema,
-/// `public` included, as the `search_path` startup parameter. Behind `pgbouncer=true` it cannot, and the session
-/// `SET` it runs instead reaches whichever backend the pooler picks, so an explicit `public` there is not pinned
-/// and raw queries keep the role's search path. A custom schema stays pinned behind a pooler too.
-fn schema(query: &Query) -> Schema {
-    let pooled = query.get(Key::Pgbouncer) == Some(ENABLED);
-    match query.get(Key::Schema) {
-        None => Schema::Unpinned,
-        Some(Schema::DEFAULT) if pooled => Schema::Unpinned,
-        Some(name) => Schema::Pinned(name.to_owned()),
-    }
 }
 
 fn session_options(

@@ -124,13 +124,21 @@ pub(crate) enum DefaultSchema {
     SearchPath,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchPath<'a> {
+    Local(&'a str),
+    IfSessionRetained(&'a str),
+}
+
 impl DefaultSchema {
-    /// The search path a transaction sets on an endpoint with `schema`, `None` to keep the connection's own.
-    fn search_path(self, schema: &Schema) -> Option<&str> {
+    fn search_path(self, schema: &Schema) -> Option<SearchPath<'_>> {
         match (schema, self) {
-            (Schema::Pinned(name), _) => Some(name),
-            (Schema::Unpinned, Self::Public) => Some(Schema::DEFAULT),
+            (Schema::Unpinned, Self::Public) => Some(SearchPath::Local(Schema::DEFAULT)),
             (Schema::Unpinned, Self::SearchPath) => None,
+            (Schema::Pinned(name), _) | (Schema::Session(name), Self::Public) => {
+                Some(SearchPath::Local(name))
+            }
+            (Schema::Session(name), Self::SearchPath) => Some(SearchPath::IfSessionRetained(name)),
         }
     }
 }
@@ -154,7 +162,18 @@ impl<'a> Session<'a> {
         default: DefaultSchema,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let search_path = default.search_path(self.checkout.schema);
+        let search_path = match default.search_path(self.checkout.schema) {
+            None => None,
+            Some(SearchPath::Local(name)) => Some(name),
+            Some(SearchPath::IfSessionRetained(name)) => {
+                let retained = self
+                    .checkout
+                    .session_retained
+                    .get_or_try_init(|| retains_session_settings(&mut self.checkout.connection))
+                    .await?;
+                retained.then_some(name)
+            }
+        };
         in_transaction(
             &mut self.checkout.connection,
             self.named,
@@ -207,6 +226,19 @@ impl Connections for Transaction<'_> {
     }
 }
 
+// Probe once per pool so a retry cannot switch from the URL schema to the role path on a backend hop.
+// Both commands use the simple protocol. A real session SET of search_path would leak across clients.
+async fn retains_session_settings(connection: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    use sqlx::{Executor, Row};
+    connection
+        .execute("SET litellm.schema_session = 'on'")
+        .await?;
+    let row = connection
+        .fetch_one("SELECT pg_catalog.current_setting('litellm.schema_session', true)")
+        .await?;
+    Ok(row.try_get::<Option<&str>, _>(0)? == Some("on"))
+}
+
 /// Runs `steps` in a transaction opened on `connection`, committed only when they return `Ok`.
 async fn in_transaction<T>(
     connection: &mut PgConnection,
@@ -243,40 +275,50 @@ mod tests {
     use rstest::rstest;
     use sqlx::{PgConnection, PgPool};
 
-    use super::{Connections, DefaultSchema, Side, in_transaction};
+    use super::{Connections, DefaultSchema, SearchPath, Side, in_transaction};
     use crate::test_support::database_pool;
 
     #[rstest]
     #[case::a_model_operation_with_nothing_pinned(
         Schema::Unpinned,
         DefaultSchema::Public,
-        Some("public")
+        Some(SearchPath::Local("public"))
     )]
     #[case::a_raw_query_with_nothing_pinned(Schema::Unpinned, DefaultSchema::SearchPath, None)]
     #[case::a_model_operation_under_a_pinned_public(
         Schema::Pinned("public".to_owned()),
         DefaultSchema::Public,
-        Some("public")
+        Some(SearchPath::Local("public"))
     )]
     #[case::a_raw_query_under_a_pinned_public(
         Schema::Pinned("public".to_owned()),
         DefaultSchema::SearchPath,
-        Some("public")
+        Some(SearchPath::Local("public"))
     )]
     #[case::a_model_operation_under_a_pinned_custom_schema(
         Schema::Pinned("foo".to_owned()),
         DefaultSchema::Public,
-        Some("foo")
+        Some(SearchPath::Local("foo"))
     )]
     #[case::a_raw_query_under_a_pinned_custom_schema(
         Schema::Pinned("foo".to_owned()),
         DefaultSchema::SearchPath,
-        Some("foo")
+        Some(SearchPath::Local("foo"))
+    )]
+    #[case::a_model_uses_the_url_even_if_the_pool_resets(
+        Schema::Session("tenant".into()),
+        DefaultSchema::Public,
+        Some(SearchPath::Local("tenant"))
+    )]
+    #[case::a_raw_query_follows_the_session(
+        Schema::Session("tenant".into()),
+        DefaultSchema::SearchPath,
+        Some(SearchPath::IfSessionRetained("tenant"))
     )]
     fn a_transaction_sets_the_search_path_the_endpoint_and_the_operation_call_for(
         #[case] schema: Schema,
         #[case] default: DefaultSchema,
-        #[case] search_path: Option<&str>,
+        #[case] search_path: Option<SearchPath<'_>>,
     ) {
         assert_eq!(default.search_path(&schema), search_path);
     }

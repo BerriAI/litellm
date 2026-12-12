@@ -398,9 +398,23 @@ async fn the_statement_cache_follows_the_url_and_the_environment(
 async fn the_config_can_disable_prepared_statements() {
     let yaml = "general_settings:\n  database_disable_prepared_statements: true";
 
-    let database = resolve(yaml, &[("DATABASE_URL", WRITER)]).await;
+    let writer = format!("{WRITER}?schema=tenant");
+    let reader = format!("{WRITER}?schema=public&pgbouncer=false");
+    let database = resolve(
+        yaml,
+        &[
+            ("DATABASE_URL", &writer),
+            ("DATABASE_URL_READ_REPLICA", &reader),
+        ],
+    )
+    .await;
 
     assert_eq!(database.writer.statement_cache_capacity, 0);
+    assert_eq!(database.writer.schema, Schema::Session("tenant".into()));
+    assert_eq!(
+        database.reader.unwrap().schema,
+        Schema::Pinned("public".into())
+    );
 }
 
 #[rstest]
@@ -552,7 +566,7 @@ fn budgeted_endpoint() -> ConnectOptions {
         username: "svc@corp".to_owned(),
         ssl_mode: SslMode::VerifyFull,
         ssl_root_cert: Some(PathBuf::from("/certs/root.pem")),
-        schema: Schema::Pinned("Tenant".to_owned()),
+        schema: Schema::Session("Tenant".to_owned()),
         options: vec![
             ("statement_timeout".to_owned(), "30000".to_owned()),
             ("lock_timeout".to_owned(), "5000".to_owned()),
@@ -565,17 +579,21 @@ fn budgeted_endpoint() -> ConnectOptions {
     "postgresql://u@db/proxy?sslmode=require&sslcert=/certs/root.pem&schema=public",
     ConnectOptions { schema: Schema::Pinned("public".to_owned()), ssl_mode: SslMode::Require, ..budgeted_endpoint() }
 )]
-#[case::an_explicit_public_behind_a_pooler_is_not_pinned(
+#[case::an_explicit_public_uses_the_pooler_session(
     "postgresql://u@db/proxy?schema=public&pgbouncer=true",
-    ConnectOptions { statement_cache_capacity: 0, ..budgeted_endpoint() }
+    ConnectOptions { schema: Schema::Session("public".to_owned()), statement_cache_capacity: 0, ..budgeted_endpoint() }
 )]
 #[case::a_custom_schema_is_pinned_on_a_direct_connection(
     "postgresql://u@db/proxy?schema=foo",
     ConnectOptions { schema: Schema::Pinned("foo".to_owned()), ..budgeted_endpoint() }
 )]
-#[case::a_custom_schema_behind_a_pooler_stays_pinned(
+#[case::a_custom_schema_uses_the_pooler_session(
     "postgresql://u@db/proxy?schema=foo&pgbouncer=true",
-    ConnectOptions { schema: Schema::Pinned("foo".to_owned()), statement_cache_capacity: 0, ..budgeted_endpoint() }
+    ConnectOptions { schema: Schema::Session("foo".to_owned()), statement_cache_capacity: 0, ..budgeted_endpoint() }
+)]
+#[case::an_empty_statement_cache_does_not_enable_pgbouncer(
+    "postgresql://u@db/proxy?schema=public&statement_cache_size=0",
+    ConnectOptions { schema: Schema::Pinned("public".to_owned()), statement_cache_capacity: 0, ..budgeted_endpoint() }
 )]
 #[case::no_schema_behind_a_pooler_is_not_pinned(
     "postgresql://u@db/proxy?pgbouncer=true",

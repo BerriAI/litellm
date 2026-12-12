@@ -39,6 +39,8 @@ pub enum Schema {
     Unpinned,
     /// Every operation, model or raw, runs with this schema as its search path.
     Pinned(String),
+    /// Prisma qualifies models with this name and sets the raw search path once per session.
+    Session(String),
 }
 
 impl Schema {
@@ -263,6 +265,7 @@ mod tests {
     #[rstest]
     #[case::no_session_settings(Schema::Unpinned)]
     #[case::custom_schema(Schema::Pinned("tenant".to_owned()))]
+    #[case::pooled_schema(Schema::Session("tenant".to_owned()))]
     #[tokio::test]
     async fn sends_only_startup_parameters_pgbouncer_accepts(
         #[case] schema: Schema,
