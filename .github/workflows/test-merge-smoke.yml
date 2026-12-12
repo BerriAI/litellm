@@ -144,6 +144,7 @@ jobs:
           uv pip install --no-deps --python "$python" rust-bridge-dist/litellm-*.whl
           "$IN_NETNS" "$python" -I - <<'PY'
           from importlib.util import find_spec
+          from typing import Final
 
           import litellm
 
@@ -155,8 +156,8 @@ jobs:
               mock_response="Hello",
           )
           assert completion.choices[0].message.content == "Hello"
-          router = litellm.Router(model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}}])
-          routed = router.completion(
+          router: Final = litellm.Router(model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}}])
+          routed: Final = router.completion(
               model="gpt-4o",
               messages=[{"role": "user", "content": "Hello"}],
               mock_response="Hello",
