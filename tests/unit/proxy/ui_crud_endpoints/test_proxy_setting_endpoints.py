@@ -3281,8 +3281,16 @@ def test_delete_allowed_ip_writes_deleted_audit_log(monkeypatch):
         ),
         (["203.0.113.77"], ["203.0.113.77", "198.51.100.1"], "203.0.113.77", ["198.51.100.1"]),
         (["203.0.113.77"], None, "203.0.113.77", None),
+        (["203.0.113.77"], [], "203.0.113.77", []),
     ],
-    ids=["last-address", "one-of-two", "one-of-three", "address-added-on-another-worker", "address-never-saved"],
+    ids=[
+        "last-address",
+        "one-of-two",
+        "one-of-three",
+        "address-added-on-another-worker",
+        "address-never-saved",
+        "stored-list-blocks-everyone",
+    ],
 )
 def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
     known: list[str],
