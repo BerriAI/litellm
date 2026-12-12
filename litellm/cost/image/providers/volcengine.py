@@ -5,7 +5,7 @@ from typing import Final
 from openai.types.images_response import Image as OpenAIImage
 from pydantic import TypeAdapter
 
-from litellm.cost.shared.utils import resolve_image_model_info
+from litellm.cost.shared.image_token_cost import resolve_image_model_info
 from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 
 _LOW_TIER_MAX_PIXELS: Final = 1536 * 1536 * 1.05 * 1.05
