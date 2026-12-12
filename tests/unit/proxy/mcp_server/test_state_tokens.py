@@ -139,6 +139,6 @@ def test_state_opens_only_under_the_fips_mode_setting_that_sealed_it(
     fips: Final = seal_state("private", purpose="pagination", expires_at=200, now=100)
     assert isinstance(standard, Ok) and isinstance(fips, Ok)
     assert open_state(standard.ok, purpose="pagination", now=100) == Error(StateTokenError.INVALID)
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
     assert open_state(fips.ok, purpose="pagination", now=100) == Error(StateTokenError.INVALID)
     assert open_state(standard.ok, purpose="pagination", now=100) == Ok("private")

@@ -505,9 +505,9 @@ def fips_mode(fips_openssl: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
     with monkeypatch.context() as boot:
         boot.setenv("LITELLM_SALT_KEY", "sk-" + bytes(range(32)).hex())
-        enforce_fips_mode({"fips_mode": True}, master_key=None)
+        enforce_fips_mode({"fips_mode": True})
     yield
-    enforce_fips_mode({}, master_key=None)
+    enforce_fips_mode({})
 
 
 @pytest.fixture

@@ -17,7 +17,7 @@ from litellm.proxy.common_utils.fips_sigv4 import (
 from litellm.secret_managers.main import str_to_bool
 
 FIPS_MODE_SETTING: Final = "fips_mode"
-HMAC_KEY_RULE: Final = f"at least {MIN_HMAC_KEY_BYTES * 8} bits ({MIN_HMAC_KEY_BYTES} bytes)"
+KEY_DERIVATION_KEY_RULE: Final = f"at least {MIN_HMAC_KEY_BYTES * 8} bits ({MIN_HMAC_KEY_BYTES} bytes)"
 _SETTING: Final = f"general_settings.{FIPS_MODE_SETTING}"
 _NEW_KEY: Final = "sk-$(openssl rand -hex 32)"
 _NEW_SALT_KEY: Final = f"{SALT_KEY_ENV_VAR}={_NEW_KEY}"
@@ -82,7 +82,7 @@ def cryptography_enforces_fips() -> bool:
     return True
 
 
-def fips_mode_refusal(general_settings: Mapping[str, object], *, master_key: SecretStr | None) -> str | None:
+def fips_mode_refusal(general_settings: Mapping[str, object], master_key: SecretStr | None = None) -> str | None:
     """Why the proxy must not start: general_settings.fips_mode is not a boolean, or fips_mode is on but Python's or the
     cryptography library's OpenSSL does not enforce FIPS, or LITELLM_SALT_KEY is not set or gives a key_derivation_key
     under 112 bits, or the master key, which signs dashboard sessions with HMAC, is under 112 bits. None when it may
@@ -119,21 +119,21 @@ def fips_mode_refusal(general_settings: Mapping[str, object], *, master_key: Sec
     if key_derivation_key(salt_key) is None:
         return (
             f"{on} is on but {SALT_KEY_ENV_VAR} is too short. fips_mode derives its encryption keys from it, "
-            f"so it must be {HMAC_KEY_RULE}. Set {_NEW_SALT_KEY}, or turn {on} off."
+            f"so it must be {KEY_DERIVATION_KEY_RULE}. Set {_NEW_SALT_KEY}, or turn {on} off."
         )
     if (
         master_key is not None
         and len(master_key.get_secret_value().encode("utf-8", "surrogateescape")) < MIN_HMAC_KEY_BYTES
     ):
         return (
-            f"{on} is on but the master key is too short. It signs dashboard sessions with HMAC, so fips_mode needs "
-            f"it to be {HMAC_KEY_RULE}. Set a new master key such as {_NEW_KEY}, or turn {on} off. Stored secrets "
-            f"stay readable, since fips_mode encrypts them with {SALT_KEY_ENV_VAR}."
+            f"{on} is on but the master key is too short. It signs dashboard sessions with HMAC, so fips_mode "
+            f"needs it to be {KEY_DERIVATION_KEY_RULE}. Set a new master key such as {_NEW_KEY}, or turn {on} off. "
+            f"Stored secrets stay readable, since fips_mode encrypts them with {SALT_KEY_ENV_VAR}."
         )
     return None
 
 
-def enforce_fips_mode(general_settings: Mapping[str, object], *, master_key: SecretStr | None) -> None:
+def enforce_fips_mode(general_settings: Mapping[str, object], master_key: SecretStr | None = None) -> None:
     refusal: Final = fips_mode_refusal(general_settings, master_key=master_key)
     if refusal is not None:
         raise FipsModeError(refusal)
