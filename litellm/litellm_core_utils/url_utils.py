@@ -181,7 +181,12 @@ def _strip_trailing_slashes_keeping_the_scheme(api_base: str) -> str:
 
 
 def join_api_base(api_base: str, route: str) -> str:
-    return f"{_strip_trailing_slashes_keeping_the_scheme(api_base)}/{route.lstrip('/')}"
+    suffix_start: Final = min(
+        (index for index in (api_base.find("?"), api_base.find("#")) if index != -1),
+        default=len(api_base),
+    )
+    base, suffix = api_base[:suffix_start], api_base[suffix_start:]
+    return f"{_strip_trailing_slashes_keeping_the_scheme(base)}/{route.lstrip('/')}{suffix}"
 
 
 def ensure_api_route(api_base: str, route: str) -> str:
