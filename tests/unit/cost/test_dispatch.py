@@ -7491,6 +7491,72 @@ def test_base_model_prices_deployment_whose_provider_row_has_no_rates(
     assert cost == pytest.approx(1000 * row["input_cost_per_token"] + 100 * row["output_cost_per_token"])
 
 
+def _azure_responses_result(deployment: str, served_model: str) -> ResponsesAPIResponse:
+    response: Final = ResponsesAPIResponse(
+        id="resp-azure",
+        created_at=1700000000,
+        model=deployment,
+        output=[],
+        usage=ResponseAPIUsage(input_tokens=1000, output_tokens=100, total_tokens=1100),
+    )
+    response._hidden_params = {"custom_llm_provider": "azure", "headers": {"X-MS-Served-Model": served_model}}
+    return response
+
+
+def _azure_served_model_rows(monkeypatch: pytest.MonkeyPatch) -> Mapping[str, float]:
+    rates: Final = {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-cost-sol-2026-01-01",
+        {**rates, "litellm_provider": "azure", "mode": "responses"},
+    )
+    return rates
+
+
+@pytest.mark.parametrize(
+    "route", ["", "gpt5_series/", "o_series/", "responses/", "responses/gpt5_series/", "responses/o_series/"]
+)
+def test_azure_responses_deployment_name_is_priced_from_the_served_model_header(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Azure's Responses API echoes the deployment name as `model`, so a deployment named unlike any cost-map
+    row must bill at the rates of the model Azure reports serving, as the same deployment does on chat"""
+    served_row: Final = _azure_served_model_rows(monkeypatch)
+
+    cost: Final = response_cost_calculator(
+        response_object=_azure_responses_result("team-suffixed-deployment", "served-cost-sol-2026-01-01"),
+        model=f"azure/{route}team-suffixed-deployment",
+        custom_llm_provider="azure",
+        call_type="aresponses",
+        optional_params={},
+    )
+
+    assert cost == pytest.approx(1000 * served_row["input_cost_per_token"] + 100 * served_row["output_cost_per_token"])
+
+
+def test_azure_responses_deployment_named_like_a_priced_row_keeps_that_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment whose own name already resolves to rates keeps billing from that row, whatever model
+    the served-model header names"""
+    _azure_served_model_rows(monkeypatch)
+    named_row: Final = {
+        "input_cost_per_token": 7e-6,
+        "output_cost_per_token": 9e-6,
+        "litellm_provider": "azure",
+        "mode": "responses",
+    }
+    monkeypatch.setitem(litellm.model_cost, "azure/named-cost-sol", named_row)
+
+    cost: Final = response_cost_calculator(
+        response_object=_azure_responses_result("named-cost-sol", "served-cost-sol-2026-01-01"),
+        model="azure/named-cost-sol",
+        custom_llm_provider="azure",
+        call_type="aresponses",
+        optional_params={},
+    )
+
+    assert cost == pytest.approx(1000 * named_row["input_cost_per_token"] + 100 * named_row["output_cost_per_token"])
+
+
 def test_base_model_keeps_deployment_provider_row_that_declares_rates(monkeypatch: pytest.MonkeyPatch) -> None:
     """When the deployment's provider row for the base model declares its own rates, those rates
     still win over the base model's row from another provider"""
