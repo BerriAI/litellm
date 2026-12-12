@@ -78,7 +78,7 @@ describe("MCPServerCard logo", () => {
   it("renders a letter avatar when no logo_url is set", () => {
     renderCard({ mcp_info: { server_name: "demo_server" } });
     expect(screen.queryByAltText("demo_server logo")).not.toBeInTheDocument();
-    expect(screen.getByText("DE")).toBeInTheDocument();
+    expect(screen.getByText("d")).toBeInTheDocument();
   });
 });
 
@@ -110,12 +110,13 @@ describe("MCPServerCard per-user credentials", () => {
     expect(onClick).not.toHaveBeenCalled();
   });
 
-  it("keeps Enter on the Update button away from the card's open handler", () => {
+  it("keeps Enter on the Update button away from the card's open handler", async () => {
     const { onClick } = renderUserFields({ missingUserFields: [], hasUserFields: true });
     const update = screen.getByRole("button", { name: "Update" });
     expect(fireEvent.keyDown(update, { key: "Enter" }), "default activation must survive").toBe(true);
     expect(onClick).not.toHaveBeenCalled();
-    fireEvent.keyDown(screen.getAllByRole("button")[0], { key: "Enter" });
+    screen.getByRole("button", { name: "demo_server" }).focus();
+    await userEvent.keyboard("{Enter}");
     expect(onClick).toHaveBeenCalledTimes(1);
   });
 

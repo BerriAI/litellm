@@ -13746,6 +13746,7 @@
       "tooltip": "Paste your stdio MCP server configuration in JSON format. You can use the full mcpServers structure from config.yaml or just the inner server configuration.",
       "errors": {
         "required": "Please enter stdio configuration",
+        "argsRequired": "Enter at least one startup argument in the args array.",
         "invalidJson": "Please enter valid JSON"
       }
     },
@@ -13885,6 +13886,23 @@
       }
     },
     "createMcpServer": {
+      "connectionSettings": "Connection settings",
+      "checkFields": "Check the highlighted field.",
+      "addPreset": "Add {{name}}",
+      "enterDeploymentUrl": "Enter the URL of your MCP deployment and choose the authentication it uses.",
+      "httpSetupGuide": "HTTP setup guide",
+      "backToCatalog": "Back to catalog",
+      "advancedSettings": "Server settings and permissions",
+      "toolsAndCosts": "Test connection, tools and costs",
+      "oauthOptions": "OAuth client and advanced settings",
+      "clientIdRequired": "Enter your OAuth app’s client ID.",
+      "clientSecretRequired": "Enter your OAuth app’s client secret.",
+      "registeredApp": "Use a registered {{name}} OAuth app.",
+      "appSetup": "App setup instructions",
+      "redirectUrl": "Register this redirect URL in the app settings.",
+      "signInDescription": "Sign in with your own account now, or after you add the server.",
+      "signInProvider": "Sign in to {{name}}",
+      "replacePlaceholder": "Replace {{placeholder}} in the launch configuration.",
       "payloadErrors": {
         "invalidToolDisplayName": "Tool display name \"{{displayName}}\" is invalid. Only letters, digits, underscores, and hyphens are allowed (no spaces).",
         "invalidStdioJson": "Invalid JSON in stdio configuration",
@@ -13947,7 +13965,7 @@
         "typeRequired": "Please select an auth type",
         "typePlaceholder": "Select auth type",
         "valueLabel": "Authentication Value",
-        "valueTooltip": "Token, password, or header value to send with each request for the selected auth type.",
+        "valueTooltip": "Token, password, or header value to send with each request. Leave blank when callers supply their own credentials.",
         "valueWhitespace": "Authentication value cannot be empty whitespace",
         "valuePlaceholder": "Enter token or secret"
       },
@@ -14119,6 +14137,7 @@
         "scopes": {
           "label": "Scopes (optional)",
           "tooltip": "Optional scopes requested during token exchange. Separate multiple scopes with enter or commas.",
+          "help": "Leave blank to use the server’s default scopes. Choose specific scopes to limit the permissions requested at sign-in.",
           "placeholder": "Add scopes"
         },
         "issuer": {
@@ -14148,7 +14167,7 @@
           "placeholder": "e.g. 3600"
         },
         "authorize": {
-          "description": "Use OAuth to fetch a fresh access token and temporarily save it in the session as the authentication value.",
+          "description": "Sign in to test this configuration with your account. Save the configuration to keep your changes.",
           "authorizing": "Waiting for authorization...",
           "exchanging": "Exchanging authorization code...",
           "start": "Authorize & Fetch Token",
@@ -14594,7 +14613,7 @@
       },
       "header": {
         "title": "MCP Toolsets",
-        "description": "Curated collections of tools from one or more MCP servers. Assign toolsets to keys and teams via the MCP permissions dropdown.",
+        "description": "A toolset gives a client one endpoint for selected tools from one or more MCP servers. Existing access rules apply.",
         "newToolset": "New Toolset"
       },
       "loading": "Loading toolsets…",
@@ -14657,6 +14676,7 @@
       }
     },
     "discovery": {
+      "needsEndpoint": "Your server URL required",
       "title": "Add MCP Server",
       "logoAlt": "MCP Logo",
       "customServer": "+ Custom Server",
@@ -14897,7 +14917,7 @@
         "title": "Could not load MCP Semantic Filter settings"
       },
       "intro": {
-        "title": "Semantic Tool Filtering",
+        "title": "How Semantic Filter works",
         "description": "Filter MCP tools semantically based on query relevance. This reduces context window size and improves tool selection accuracy. Click 'Save Settings' to apply changes across all pods (takes effect within 10 seconds)."
       },
       "updateError": {
@@ -14939,7 +14959,7 @@
         "title": "Could not load MCP tool search settings"
       },
       "intro": {
-        "title": "Native MCP Tool Search",
+        "title": "How Tool Search works",
         "description": "Controls the <code>mcp_tool_search</code> virtual tool that native MCP clients call to discover tools. With an embedding model set, tools are ranked by the meaning of their name and description, so a query like \"FX\" finds a \"foreign exchange rates\" tool. Without one, keyword matching is used. Callers only ever see tools their key, team and server permissions already allow."
       },
       "ranking": {
@@ -15010,7 +15030,7 @@
         "apiKeyCard": {
           "title": "API Key Setup",
           "description": "Configure your OpenAI API key for authentication",
-          "instructions": "Get your API key from the <docs>OpenAI platform <icon/></docs>"
+          "instructions": "Use a key from the <docs>OpenAI platform <icon/></docs> for the Responses API and a LiteLLM virtual key for the MCP gateway."
         },
         "exampleDescription": "Complete cURL example for using the Responses API"
       },
@@ -15392,6 +15412,38 @@
         "callAgain": "Call Again",
         "call": "Call Tool"
       }
+    },
+    "inventory": {
+      "artifacts": "Publish and manage HTML artifacts.",
+      "lens": "Read Lens traces and analysis."
+    },
+    "agentSetup": {
+      "copied": "Copied",
+      "copy": "Copy setup prompt",
+      "codex": "Run this command, then start a new Codex session and open /mcp.",
+      "desktop": "In Codex settings, open MCP servers and add a Streamable HTTP server named litellm, or add this entry to your Codex configuration and restart.",
+      "claude": "Run this in your project, then open /mcp in Claude Code.",
+      "cursor": "Merge this entry into .cursor/mcp.json and enable litellm in Cursor Settings → Tools & MCP.",
+      "advanced": "Cursor configuration and header options",
+      "connectClient": "Connect a coding agent",
+      "accountReady": "Signed in",
+      "accountSaved": "Account saved",
+      "goToSetup": "Connect to toolset",
+      "personalIdentity": "Each user with access signs in to their own account.",
+      "sharedIdentity": "Everyone with access uses the OAuth application’s service identity.",
+      "viewPrompt": "View setup prompt",
+      "scope": "Toolset",
+      "allAvailable": "All available servers",
+      "disconnectTitle": "Disconnect your {{name}} account?",
+      "disconnectDescription": "You’ll need to sign in again to use {{name}} through LiteLLM.",
+      "signInTo": "Sign in to {{name}}",
+      "retryStatus": "Retry sign-in check",
+      "anyClient": "Any MCP client",
+      "clientLabel": "MCP client",
+      "httpKey": "After <code>Bearer</code> and a space, paste a key from <keys>Virtual Keys</keys> that can access these tools.",
+      "disconnectFailed": "Could not disconnect the account",
+      "clientKey": "Set <code>LITELLM_MCP_KEY</code> in your client’s environment to a <keys>LiteLLM virtual key</keys> with access to these tools.",
+      "copySnippet": "Copy snippet"
     }
   },
   "mcpTools": {

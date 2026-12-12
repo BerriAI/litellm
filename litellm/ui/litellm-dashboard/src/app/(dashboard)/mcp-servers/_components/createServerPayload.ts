@@ -40,6 +40,7 @@ export interface CreateServerUiState {
   readonly hasToolAllowlistInteraction: boolean;
   readonly toolNameToDisplayName: Readonly<Record<string, string>>;
   readonly toolNameToDescription: Readonly<Record<string, string>>;
+  readonly displayName?: string;
   readonly logoUrl: string | undefined;
   readonly dcrClient: DcrClient | null;
 }
@@ -202,6 +203,7 @@ export const buildCreateServerPayload = (
       mcp_info: {
         server_name: serverName || restValues.url,
         description: restValues.description,
+        ...(ui.displayName && { display_name: ui.displayName }),
         logo_url: ui.logoUrl || undefined,
         mcp_server_cost_info: Object.keys(ui.costConfig).length > 0 ? ui.costConfig : null,
         tool_allowlist_enforced: ui.hasToolAllowlistInteraction || ui.allowedTools.length > 0,

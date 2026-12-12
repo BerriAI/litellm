@@ -13458,6 +13458,7 @@
       "tooltip": "粘贴 JSON 格式的 stdio MCP 服务器配置。可使用 config.yaml 中完整的 mcpServers 结构，也可仅粘贴内部的服务器配置。",
       "errors": {
         "required": "请输入 stdio 配置",
+        "argsRequired": "请在 args 数组中至少输入一个启动参数。",
         "invalidJson": "请输入有效的 JSON"
       }
     },
@@ -13597,6 +13598,23 @@
       }
     },
     "createMcpServer": {
+      "connectionSettings": "连接设置",
+      "checkFields": "请检查突出显示的字段。",
+      "addPreset": "添加 {{name}}",
+      "enterDeploymentUrl": "输入 MCP 部署的 URL，然后选择该部署使用的身份验证方式。",
+      "httpSetupGuide": "HTTP 设置指南",
+      "backToCatalog": "返回目录",
+      "advancedSettings": "服务器设置和权限",
+      "toolsAndCosts": "测试连接、工具和费用",
+      "oauthOptions": "OAuth 客户端和高级设置",
+      "clientIdRequired": "请输入 OAuth 应用的客户端 ID。",
+      "clientSecretRequired": "请输入 OAuth 应用的客户端密钥。",
+      "registeredApp": "请使用已注册的 {{name}} OAuth 应用。",
+      "appSetup": "应用设置说明",
+      "redirectUrl": "请在应用设置中注册此重定向 URL。",
+      "signInDescription": "现在使用个人账号登录，或在添加服务器后登录。",
+      "signInProvider": "登录 {{name}}",
+      "replacePlaceholder": "请替换启动配置中的 {{placeholder}}。",
       "payloadErrors": {
         "invalidToolDisplayName": "工具显示名称“{{displayName}}”无效。仅允许字母、数字、下划线和连字符（不能包含空格）。",
         "invalidStdioJson": "stdio 配置中的 JSON 无效",
@@ -13659,7 +13677,7 @@
         "typeRequired": "请选择认证类型",
         "typePlaceholder": "选择认证类型",
         "valueLabel": "认证值",
-        "valueTooltip": "按所选认证方式，在每次请求中发送的令牌、密码或请求头值。",
+        "valueTooltip": "随每个请求发送的令牌、密码或请求头值。如果调用方提供自己的凭据，请留空。",
         "valueWhitespace": "认证值不能仅包含空白字符",
         "valuePlaceholder": "输入令牌或密钥"
       },
@@ -13831,6 +13849,7 @@
         "scopes": {
           "label": "权限范围（可选）",
           "tooltip": "令牌交换时请求的可选权限范围，多个范围用回车或逗号分隔。",
+          "help": "留空将使用服务器的默认权限范围。选择具体范围可限制登录时请求的权限。",
           "placeholder": "添加权限范围"
         },
         "issuer": {
@@ -13860,7 +13879,7 @@
           "placeholder": "例如 3600"
         },
         "authorize": {
-          "description": "通过 OAuth 获取新的访问令牌，并作为认证值临时保留在会话中。",
+          "description": "使用个人账号登录并测试此配置。保存配置以保留更改。",
           "authorizing": "正在等待授权…",
           "exchanging": "正在交换授权码…",
           "start": "授权并获取令牌",
@@ -14306,7 +14325,7 @@
       },
       "header": {
         "title": "MCP 工具集",
-        "description": "来自一个或多个 MCP 服务器的指定工具集合，可通过 MCP 权限下拉框分配给密钥和团队。",
+        "description": "工具集为客户端提供一个端点，用于访问一个或多个 MCP 服务器中选定的工具。现有访问规则仍适用。",
         "newToolset": "新建工具集"
       },
       "loading": "正在加载工具集…",
@@ -14369,6 +14388,7 @@
       }
     },
     "discovery": {
+      "needsEndpoint": "需要服务器 URL",
       "title": "添加 MCP 服务器",
       "logoAlt": "MCP 徽标",
       "customServer": "+ 自定义服务器",
@@ -14609,7 +14629,7 @@
         "title": "无法加载 MCP 语义筛选设置"
       },
       "intro": {
-        "title": "工具语义筛选",
+        "title": "语义过滤的工作原理",
         "description": "按查询相关性对 MCP 工具进行语义筛选，减少上下文占用并提升工具选择准确度。点击“保存设置”后在所有实例生效（约 10 秒内）。"
       },
       "updateError": {
@@ -14651,7 +14671,7 @@
         "title": "无法加载 MCP 工具搜索设置"
       },
       "intro": {
-        "title": "原生 MCP 工具搜索",
+        "title": "工具搜索的工作原理",
         "description": "控制原生 MCP 客户端用于发现工具的 <code>mcp_tool_search</code> 虚拟工具。设置嵌入模型后，工具将按名称和描述的语义排序，因此查询“FX”可以找到“foreign exchange rates”工具。未设置时使用关键词匹配。调用方只能看到其密钥、团队和服务器权限已允许的工具。"
       },
       "ranking": {
@@ -14722,7 +14742,7 @@
         "apiKeyCard": {
           "title": "API 密钥设置",
           "description": "配置用于认证的 OpenAI API 密钥",
-          "instructions": "从 <docs>OpenAI 平台 <icon/></docs> 获取您的 API 密钥"
+          "instructions": "使用 <docs>OpenAI 平台 <icon/></docs>的密钥访问 Responses API，并使用 LiteLLM 虚拟密钥访问 MCP 网关。"
         },
         "exampleDescription": "使用 Responses API 的完整 cURL 示例"
       },
@@ -15104,6 +15124,38 @@
         "callAgain": "再次调用",
         "call": "调用工具"
       }
+    },
+    "inventory": {
+      "artifacts": "发布和管理 HTML 工件。",
+      "lens": "读取 Lens 跟踪和分析。"
+    },
+    "agentSetup": {
+      "copied": "已复制",
+      "copy": "复制设置提示词",
+      "codex": "运行此命令，启动新的 Codex 会话并打开 /mcp。",
+      "desktop": "在 Codex 设置中打开 MCP 服务器，添加名为 litellm 的 Streamable HTTP 服务器，或将此条目添加到 Codex 配置并重启。",
+      "claude": "在项目中运行此命令，然后在 Claude Code 中打开 /mcp。",
+      "cursor": "将此条目合并到 .cursor/mcp.json，然后在 Cursor Settings → Tools & MCP 中启用 litellm。",
+      "advanced": "Cursor 配置与请求头选项",
+      "connectClient": "连接编程代理",
+      "accountReady": "已登录",
+      "accountSaved": "账号已保存",
+      "goToSetup": "连接到工具集",
+      "personalIdentity": "每位有访问权限的用户使用自己的账号登录。",
+      "sharedIdentity": "所有有访问权限的用户均使用 OAuth 应用的服务身份。",
+      "viewPrompt": "查看设置提示词",
+      "scope": "工具集",
+      "allAvailable": "所有可用服务器",
+      "disconnectTitle": "断开你的 {{name}} 账号？",
+      "disconnectDescription": "要通过 LiteLLM 使用 {{name}}，你需要重新登录。",
+      "signInTo": "登录 {{name}}",
+      "retryStatus": "重试登录检查",
+      "anyClient": "任意 MCP 客户端",
+      "clientLabel": "MCP 客户端",
+      "httpKey": "在 <code>Bearer</code> 和一个空格后，粘贴可访问这些工具的<keys>虚拟密钥</keys>。",
+      "disconnectFailed": "无法断开账号连接",
+      "clientKey": "在客户端环境中，将 <code>LITELLM_MCP_KEY</code> 设为可访问这些工具的 <keys>LiteLLM 虚拟密钥</keys>。",
+      "copySnippet": "复制代码片段"
     }
   },
   "mcpTools": {

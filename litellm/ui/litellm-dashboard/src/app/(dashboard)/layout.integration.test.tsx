@@ -16,15 +16,17 @@ import Layout from "./layout";
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 vi.unmock("@/lib/toast");
 let deploymentWarnings: { warnings: { id: string; severity: string; ignore: null }[]; ignore_available: boolean };
+let pathname: string;
 let plugins: { name: string; display_name: string; url: string }[];
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   useSearchParams: () => new URLSearchParams(),
-  usePathname: () => "/ui/guardrails",
+  usePathname: () => pathname,
 }));
 
 beforeEach(() => {
+  pathname = "/ui/guardrails";
   vi.stubGlobal("innerWidth", 390);
   testQueryClient.clear();
   localStorage.clear();
@@ -199,6 +201,23 @@ describe("dashboard overlay boundaries", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());
   });
+});
+
+it("opens a My Connections bookmark in the gateway when the previous workspace was a plugin", async () => {
+  pathname = "/ui/connect/";
+  plugins = [{ name: "agent-plane", display_name: "Agent plane", url: "" }];
+  localStorage.setItem("litellm_plugin_mode", "agent-plane");
+
+  renderWithProviders(
+    <AuthProvider>
+      <Layout>
+        <p>Connected servers</p>
+      </Layout>
+    </AuthProvider>,
+  );
+
+  expect(await screen.findByRole("heading", { name: "My Connections" })).toBeVisible();
+  expect(screen.getByText("Connected servers")).toBeVisible();
 });
 
 describe("deployment health in the dashboard shells", () => {

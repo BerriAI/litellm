@@ -479,9 +479,6 @@
   "src/app/(dashboard)/mcp-servers/_components/CreateMCPServer.tsx": {
     "max-lines": {
       "count": 1
-    },
-    "no-nested-ternary": {
-      "count": 1
     }
   },
   "src/app/(dashboard)/mcp-servers/_components/MCPNetworkSettings.tsx": {
@@ -496,11 +493,6 @@
   },
   "src/app/(dashboard)/mcp-servers/_components/MCPToolsetsTab.tsx": {
     "react-hooks/set-state-in-effect": {
-      "count": 1
-    }
-  },
-  "src/app/(dashboard)/mcp-servers/_components/OAuthFormFields.tsx": {
-    "no-nested-ternary": {
       "count": 1
     }
   },
@@ -579,9 +571,6 @@
   "src/app/(dashboard)/mcp-servers/_components/mcp_servers.tsx": {
     "local/filename-pascal-case": {
       "count": 1
-    },
-    "local/no-complex-jsx-arrow": {
-      "count": 2
     },
     "no-nested-ternary": {
       "count": 1
@@ -809,7 +798,7 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
-      "count": 3
+      "count": 2
     },
     "max-lines": {
       "count": 1

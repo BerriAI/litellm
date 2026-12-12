@@ -28,6 +28,7 @@ export const codeSamples = {
   },
   mcpServers: {
     exampleServerName: "Zapier Gmail",
+    exampleServerId: "Zapier_MCP",
     idJagSigningAlgorithm: "RS256",
     oauthExtraParamsJson: '{\n  "organization": "my-org",\n  "team.id": "123"\n}',
     entraOboScope: "api://<app-id>/.default",
