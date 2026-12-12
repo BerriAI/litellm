@@ -1223,6 +1223,7 @@ class ChunkProcessor:
             cost=cost,
             inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
+            service_tier=self._last_provider_pricing_field(usage_chunks, "service_tier"),
             iterations=next(
                 (
                     attempts
@@ -1432,6 +1433,7 @@ class ChunkProcessor:
             for field, value in (
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
+                ("service_tier", calculated_usage_per_chunk["service_tier"]),
                 ("iterations", calculated_usage_per_chunk["iterations"]),
             )
             if value is not None

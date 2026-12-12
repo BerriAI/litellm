@@ -154,7 +154,6 @@ async def test_a_joined_sideband_is_reopened_when_it_drops_while_the_call_still_
 async def test_a_rejoined_session_is_told_the_seconds_the_sessions_before_it_billed() -> None:
     remaining: Final = iter(((_DROPPED, 6.5), (_DROPPED, 0.0), (_DROPPED, 9.25), (_CLOSED_BY_PROVIDER, 4.0)))
     told: Final[list[float]] = []
-    idle: Final = asyncio.Event()
 
     async def _session(client: SidebandClientWebSocket, metered_seconds: float) -> None:
         frames, billed_seconds = next(remaining)
@@ -162,11 +161,10 @@ async def test_a_rejoined_session_is_told_the_seconds_the_sessions_before_it_bil
         for frame in frames:
             await client.send_text(frame)
         client.bill_seconds(billed_seconds)
-        if client.session_ended:
-            idle.set()
 
+    tasks_before_join: Final = asyncio.all_tasks()
     assert await join_sideband("/v1/live/sessions", _session, rejoin_delays=(0, 0, 0)) is True
-    await asyncio.wait_for(idle.wait(), 1)
+    await asyncio.gather(*(asyncio.all_tasks() - tasks_before_join))
 
     assert told == [0.0, 6.5, 6.5, 15.75]
 

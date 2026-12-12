@@ -4,8 +4,8 @@ An owned two-worker proxy lists ``s3_v2`` and ``gcs_bucket`` under ``batch_line_
 poller logs a finished batch, each sink gets the batch's lines as NDJSON part objects holding one record per line, a
 single part for these small batches. The proxy runs on its own database so the shared rig's pollers never claim these
 batches first, and accepts JWTs signed by a local key next to virtual keys. Four more owned proxies list an unsupported
-name next to ``s3_v2``, list a null list, check OAuth2 tokens against a local token info endpoint, and close a part
-after every line
+name next to ``s3_v2`` and create the team a JWT names, list a null list, check OAuth2 tokens against a local token info
+endpoint, and close a part after every line
 """
 
 import json
@@ -144,10 +144,16 @@ def _jwks_peer(signing_key: rsa.RSAPrivateKey) -> Callable[[Request], Reply]:
     return respond
 
 
-def _signed_token(signing_key: rsa.RSAPrivateKey, subject: str) -> str:
+def _signed_token(signing_key: rsa.RSAPrivateKey, subject: str, team_id: str | None = None) -> str:
     now: Final = int(time.time())
     return jwt.encode(
-        {"sub": subject, "iat": now, "exp": now + 300, "jti": uuid.uuid4().hex},
+        {
+            "sub": subject,
+            "iat": now,
+            "exp": now + 300,
+            "jti": uuid.uuid4().hex,
+            **({"team_id": team_id} if team_id else {}),
+        },
         signing_key,
         algorithm="RS256",
         headers={"kid": JWT_KEY_ID},
@@ -171,7 +177,9 @@ def _oauth2_token(team_id: str, user_id: str) -> str:
     return f"oauth_{team_id}_{user_id}"
 
 
-def _config(directory: Path, s3_url: str, line_item_callbacks: JsonValue, *, oauth2: bool) -> Path:
+def _config(
+    directory: Path, s3_url: str, line_item_callbacks: JsonValue, *, oauth2: bool, jwt_team_upsert: bool
+) -> Path:
     shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     configuration: Final = {
         **shipped,
@@ -195,7 +203,11 @@ def _config(directory: Path, s3_url: str, line_item_callbacks: JsonValue, *, oau
         "general_settings": {
             **shipped["general_settings"],
             "enable_jwt_auth": True,
-            "litellm_jwtauth": {"user_id_jwt_field": "sub", "user_id_upsert": True},
+            "litellm_jwtauth": {
+                "user_id_jwt_field": "sub",
+                "user_id_upsert": True,
+                **({"team_id_jwt_field": "team_id", "team_id_upsert": True} if jwt_team_upsert else {}),
+            },
             "enable_oauth2_auth": oauth2,
         },
         "litellm_settings": {
@@ -225,6 +237,7 @@ def _owned_rig(
     line_item_callbacks: JsonValue,
     *,
     oauth2: bool = False,
+    jwt_team_upsert: bool = False,
     max_part_bytes: int | None = None,
 ) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp(name)
@@ -261,7 +274,7 @@ def _owned_rig(
                 "no_proxy": "127.0.0.1,localhost",
                 **({"BATCH_LINE_ITEMS_MAX_PART_BYTES": str(max_part_bytes)} if max_part_bytes else {}),
             },
-            config=_config(directory, s3_wire.url, line_item_callbacks, oauth2=oauth2),
+            config=_config(directory, s3_wire.url, line_item_callbacks, oauth2=oauth2, jwt_team_upsert=jwt_team_upsert),
             remove_environment=("DATABASE_URL_READ_REPLICA",),
             workers=2,
         ) as candidate:
@@ -276,7 +289,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
 
 @pytest.fixture(scope="module")
 def rig_with_an_unsupported_name(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
-    with _owned_rig(tmp_path_factory, "batch-line-items-unsupported", ["s3", "s3_v2"]) as owned:
+    with _owned_rig(tmp_path_factory, "batch-line-items-unsupported", ["s3", "s3_v2"], jwt_team_upsert=True) as owned:
         yield owned
 
 
@@ -667,6 +680,60 @@ def test_a_batch_created_with_a_jwt_and_no_key_gets_its_lines_with_request_and_r
     ]
 
 
+def test_the_first_batch_of_a_team_its_jwt_just_created_gets_its_lines_with_request_and_response(
+    rig_with_an_unsupported_name: Rig,
+) -> None:
+    rig: Final = rig_with_an_unsupported_name
+    subject: Final = f"jwt-{uuid.uuid4().hex[:12]}"
+    team_id: Final = f"upserted-{uuid.uuid4().hex[:12]}"
+    lines: Final = Lines(
+        inputs=(_input_line("upsert-1", "asked by a team that did not exist yet"),),
+        outputs=(_success_line("upsert-1"),),
+        errors=(),
+    )
+    handle: Final = register_scenario(f"batch-line-items-{uuid.uuid4().hex}", _routes(lines))
+    model: Final = _add_model(rig, handle)
+    uploaded: Final = rig.gateway.request_multipart(
+        "/v1/files",
+        {"purpose": "batch", "target_model_names": model},
+        {"file": ("in.jsonl", _jsonl(lines.inputs).encode(), "application/jsonl")},
+        key=string_value(rig.gateway.post("/key/generate", {"models": [model], "user_id": subject})["key"]),
+    )
+    assert uploaded.is_success, uploaded.text
+    assert (
+        read_rows(
+            'SELECT team_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,), database_url=rig.database_url
+        )
+        == []
+    ), "the batch create request has to be the one that creates the team"
+    created: Final = rig.gateway.request(
+        "POST",
+        "/v1/batches",
+        {
+            "input_file_id": string_value(JSON_OBJECT.validate_json(uploaded.content)["id"]),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "model": model,
+        },
+        key=_signed_token(rig.signing_key, subject, team_id),
+    )
+    assert created.is_success, created.text
+    batch_id: Final = string_value(JSON_OBJECT.validate_json(created.content)["id"])
+    try:
+        records: Final = _written(rig.s3, _object_name(f"{S3_PREFIX}/", batch_id))
+    finally:
+        delete_scenario(handle)
+
+    assert read_rows(
+        'SELECT team_id FROM "LiteLLM_ManagedObjectTable" WHERE unified_object_id = %s',
+        (batch_id,),
+        database_url=rig.database_url,
+    ) == [{"team_id": team_id}]
+    assert [(record["custom_id"], record["request"], record["response"]) for record in records] == [
+        ("upsert-1", lines.inputs[0], lines.outputs[0])
+    ]
+
+
 def test_a_batch_created_with_an_oauth2_token_follows_its_teams_logging_setting_and_records_only_its_hash(
     rig_with_oauth2: Rig,
 ) -> None:
@@ -864,6 +931,7 @@ def test_an_unsupported_name_in_the_list_leaves_the_supported_sink_writing(rig_w
     lines: Final = Lines(
         inputs=(_input_line("listed-1", "asked with s3 listed"),), outputs=(_success_line("listed-1"),), errors=()
     )
+    already_written: Final = _line_item_objects(rig)
     batch: Final = _submit(rig, lines, {})
     try:
         records: Final = _written(rig.s3, _object_name(f"{S3_PREFIX}/", batch.batch_id))
@@ -875,7 +943,7 @@ def test_an_unsupported_name_in_the_list_leaves_the_supported_sink_writing(rig_w
         ("listed-1", lines.inputs[0], lines.outputs[0])
     ]
     assert records[0]["response_cost"] == pytest.approx(spend)
-    assert _line_item_objects(rig) == {_object_name(f"{S3_PREFIX}/", batch.batch_id)}
+    assert _line_item_objects(rig) - already_written == {_object_name(f"{S3_PREFIX}/", batch.batch_id)}
 
 
 def test_a_null_list_bills_the_batch_and_writes_no_line_items(rig_with_a_null_list: Rig) -> None:

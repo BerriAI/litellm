@@ -384,7 +384,7 @@ def test_native_provider_exchange_window_is_recorded_like_the_timed_post() -> No
 
 
 @pytest.mark.asyncio
-async def test_a_retried_request_rewrites_the_logged_body_in_place_like_the_python_retry_loop() -> None:
+async def test_a_retried_request_preserves_the_logged_body_and_records_recovered_error() -> None:
     logger: Final = _messages_logger()
     metadata: Final = {"user_id": "u-1"}
     replayed: Final = [
@@ -403,23 +403,44 @@ async def test_a_retried_request_rewrites_the_logged_body_in_place_like_the_pyth
         "messages": [{"role": "user", "content": "again"}],
         "metadata": {"user_id": "u-1"},
     }
+    recovered: Final = {
+        "attempt": 1,
+        "status_code": 400,
+        "trigger": "thinking_strip",
+        "error_type": "invalid_request_error",
+        "error_message": "Invalid signature",
+    }
 
-    await legacy.retried_request(logger, logged, retried, ({"kind": "thinking_signature"},))
+    await legacy.retried_request(logger, logged, retried, ({"kind": "thinking_signature"},), recovered)
 
-    assert logged == retried
+    assert logged["messages"] == replayed
     assert logged["metadata"] is metadata
-    assert logger.model_call_details["messages"] == [{"role": "user", "content": "again"}]
+    assert logger.model_call_details["messages"] == replayed
     assert logger.model_call_details["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert logger.model_call_details["retried_request_body"] == retried
+    assert logger.model_call_details["recovered_provider_errors"] == [recovered]
+    assert logger.recovered_provider_errors == [recovered]
 
 
 class _BaselineLogger:
     def __init__(self) -> None:
         self.baseline_cache_context: object = object()
         self.model_call_details: dict[str, object] = {}
+        self.recovered_provider_errors: object = None
         self.invalidated: list[str] = []
 
     async def invalidate_baseline_cache_estimate(self, reason: str) -> None:
         self.invalidated.append(reason)
+
+    def record_recovered_provider_errors(
+        self,
+        errors: object,
+        retried_request_body: object = None,
+    ) -> None:
+        self.recovered_provider_errors = errors
+        self.model_call_details["recovered_provider_errors"] = errors
+        if retried_request_body is not None:
+            self.model_call_details["retried_request_body"] = retried_request_body
 
 
 @pytest.mark.asyncio

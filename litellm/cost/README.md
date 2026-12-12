@@ -8,7 +8,7 @@ A new price for a model is a data change. Edit the model's row in the root `mode
 
 A change to how one provider's token usage is billed goes in that provider's file under `chat/providers/`, which is the function its branch in `cost_per_token` calls. For Gemini on Google AI Studio that is `chat/providers/gemini.py`, and for Gemini on Vertex AI it is `chat/providers/vertex_ai.py`. For a provider Rust does not price, `completion_cost` and direct `cost_per_token` callers both reach that one function, so there is no second copy to update.
 
-Two cases sit outside that file. The arithmetic that turns a row and a usage block into prompt and completion cost (tiers, cache rates, service tier, regional uplifts) runs in Rust through `RustPrices` in `shared/utils.py`, and its rules live in `litellm/rust/crates/cost`. Completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` are offered to that crate first (`shared/rust_pricing.py`), whatever the model, and Python prices them only when Rust hands the call back. Rust takes every Anthropic, Bedrock, and Azure AI model except the Azure model router. On Vertex AI it takes only Claude, and its candidate walk in `litellm/rust/crates/cost/src/candidates/mod.rs` hands Gemini and every other Vertex model back to Python. For the calls Rust takes, `completion_cost` bills the Rust number while a direct `cost_per_token` call still runs the Python provider file, so a rule change is made in both places.
+Two cases sit outside that file. The arithmetic that turns a row and a usage block into prompt and completion cost (tiers, cache rates, service tier, regional uplifts) runs in Rust through `RustPrices` (built by `prices_for` in `shared/billed_usage.py`), and its rules live in `litellm/rust/crates/cost`. Completion and Messages calls on `anthropic`, `bedrock`, `vertex_ai`, and `azure_ai` are offered to that crate first (`shared/rust_pricing.py`), whatever the model, and Python prices them only when Rust hands the call back. Rust takes every Anthropic, Bedrock, and Azure AI model except the Azure model router. On Vertex AI it takes only Claude, and its candidate walk in `litellm/rust/crates/cost/src/candidates/mod.rs` hands Gemini and every other Vertex model back to Python. For the calls Rust takes, `completion_cost` bills the Rust number while a direct `cost_per_token` call still runs the Python provider file, so a rule change is made in both places.
 
 ## Tracing a request
 
@@ -21,8 +21,8 @@ The proxy and the SDK price a call from `Logging.response_cost_calculator` in `l
 3. The call type is inferred from the response when it was not passed (`infer_call_type` in `shared/response_usage.py`), and it defaults to `completion`.
 4. A Responses WebSocket session is priced per service tier and returns early.
 5. The usage block is read off the response, and an unbilled Anthropic refusal returns 0.
-6. The service tier, base model, pricing provider, and the model name to price under are resolved by the helpers in `shared/model_resolution.py`.
-7. The model names to try become `Candidate`s, and everything resolved so far is frozen into one `CostRequest` (`shared/cost_request.py`).
+6. `_cost_request` resolves the service tier, base model, pricing provider, and the model name to price under with the helpers in `shared/model_resolution.py`.
+7. In the same function the model names to try become `Candidate`s, and everything resolved is frozen into one `CostRequest` (`shared/cost_request.py`).
 8. `cost_route(call_type)` in `routes.py` picks the route, and the `match` at the end of `completion_cost` returns that route's cost.
 
 The routes are listed in the order `cost_route` checks them.
@@ -42,7 +42,7 @@ The routes are listed in the order `cost_route` checks them.
 
 `TokenRoute` is the fallthrough. A call type with no row above, including one LiteLLM has never seen, is priced from its token counts.
 
-The A2A, MCP, and search routes price the call directly. Every other route goes through `candidate_cost` in `completion_cost`, which first asks Rust for the cost (`rust_priced_cost`) and otherwise calls `first_priced_candidate_cost` in `shared/candidates.py`. That loop tries each candidate model name in order, settles its provider, region, and token counts into a `ResolvedCandidate`, and returns the first cost that resolves. A candidate that raises gives way to the next one, and the last failure is raised to the caller.
+The A2A, MCP, and search routes price the call directly from the `CostRequest`. Every other route goes through `_candidate_cost` in `entry.py`, which first asks Rust for the cost (`rust_priced_request_cost` in `shared/rust_pricing.py`) and otherwise calls `first_priced_candidate_cost` in `shared/candidates.py`. That loop tries each candidate model name in order, settles its provider, region, and token counts into a `ResolvedCandidate`, and returns the first cost that resolves. A candidate that raises gives way to the next one, and the last failure is raised to the caller.
 
 ## The token route
 
@@ -56,7 +56,7 @@ The A2A, MCP, and search routes price the call directly. Every other route goes 
 
 The rerank, speech, and transcription routes read their billed units off the response (search units, characters, audio seconds) and then call `token_cost` with them. The image and realtime routes call `token_cost` when the response is not an `ImageResponse` or a realtime session.
 
-`cost_per_token` in `dispatch.py` picks the pricing function in this order. Custom per-token or per-second prices come first, then a caller-supplied model info row. It then resolves the cost map key and branches on call type (decisions, speech, rerank, vector store search, OCR, batch retrieval, transcription, and search), then on per-second pricing, and then on provider, where each branch calls that provider's `cost_per_token` in `chat/providers/`. A provider with no branch is priced by `generic_cost_per_token` in `shared/utils.py` when its row has token or tiered prices, and costs 0 otherwise.
+`cost_per_token` in `dispatch.py` picks the pricing function in this order, one named step each. Custom per-token or per-second prices come first (`_caller_priced_cost`), then a caller-supplied model info row (`_override_row_cost`). It then resolves the cost map key (`_cost_map_key`) and branches on call type (`_call_type_cost`, for decisions, speech, rerank, vector store search, OCR, batch retrieval, transcription, and search), then on per-second pricing, and then on provider (`_provider_cost`), where each branch calls that provider's `cost_per_token` in `chat/providers/`. A provider with no branch is priced by `generic_cost_per_token` in `shared/token_cost.py` when its row has token or tiered prices, and costs 0 otherwise.
 
 ## Layout
 

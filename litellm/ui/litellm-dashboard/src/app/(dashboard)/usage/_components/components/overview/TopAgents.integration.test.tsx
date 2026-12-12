@@ -54,4 +54,34 @@ describe("TopAgents row navigation", () => {
     expect(screen.queryByRole("button", { name: "View Claude (unspecified) usage" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "View Claude Desktop usage" })).toBeInTheDocument();
   });
+
+  it("should reorder the list and its shares when another metric is selected", async () => {
+    const user = userEvent.setup();
+    const costly = [rows[0], { ...rows[1], total_spend: 12, total_requests: 4 }];
+    render(<TopAgents rows={costly} daily={[]} loading={false} totalTokens={600} onOpenAgent={vi.fn()} />);
+    const listed = () => screen.getAllByRole("listitem").map((item) => item.textContent);
+
+    expect(listed()).toEqual([
+      expect.stringMatching(/Claude Desktop.*66\.7%/),
+      expect.stringMatching(/Claude Code.*33\.3%/),
+    ]);
+
+    await user.click(screen.getByRole("radio", { name: "Spend" }));
+    expect(listed()).toEqual([
+      expect.stringMatching(/Claude Code.*75\.0%/),
+      expect.stringMatching(/Claude Desktop.*25\.0%/),
+    ]);
+
+    await user.click(screen.getByRole("radio", { name: "Requests" }));
+    expect(listed()).toEqual([
+      expect.stringMatching(/Claude Code.*80\.0%/),
+      expect.stringMatching(/Claude Desktop.*20\.0%/),
+    ]);
+
+    await user.click(screen.getByRole("radio", { name: "Tokens" }));
+    expect(listed()).toEqual([
+      expect.stringMatching(/Claude Desktop.*66\.7%/),
+      expect.stringMatching(/Claude Code.*33\.3%/),
+    ]);
+  });
 });

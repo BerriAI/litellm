@@ -29,6 +29,7 @@ describe("agent identity evidence", () => {
     renderWithProviders(<AgentIdentityDetails agentId="native" identity={identity} accessToken="admin" isAdmin />);
     expect(await screen.findByText(/Last authenticated identity match:/)).toBeInTheDocument();
     expect(screen.getByText(/Application \(Client\) ID:/)).toBeInTheDocument();
+    expect(screen.queryByText(/Workload principal ID:/)).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "View request logs" })).toHaveAttribute("href", "/ui/logs/");
     expect(apiClient.get).toHaveBeenCalledWith("/v1/agents/native/identity", { accessToken: "admin" });
   });
@@ -69,5 +70,23 @@ describe("agent identity evidence", () => {
     };
     renderWithProviders(<AgentIdentityDetails agentId="okta" identity={okta} accessToken="admin" isAdmin />);
     expect(await screen.findByText("Required scopes: Any scope")).toBeInTheDocument();
+  });
+
+  it.each([
+    { label: "configured", workload_principal_id: "wlp1AgentPrincipal", expected: "wlp1AgentPrincipal" },
+    { label: "null", workload_principal_id: null, expected: "Not configured" },
+    { label: "omitted", workload_principal_id: undefined, expected: "Not configured" },
+  ])("shows the Okta workload principal ID when $label", async ({ workload_principal_id, expected }) => {
+    vi.mocked(apiClient.get).mockResolvedValue(status);
+    const okta = {
+      provider: "okta",
+      issuer: "https://example.okta.com/oauth2/aus1agents",
+      client_id: "0oa1AgentClient",
+      ...(workload_principal_id !== undefined ? { workload_principal_id } : {}),
+      required_scopes: [],
+    };
+    renderWithProviders(<AgentIdentityDetails agentId="okta" identity={okta} accessToken="admin" isAdmin />);
+    const row = await screen.findByText(/Workload principal ID:/);
+    expect(row).toHaveTextContent(`Workload principal ID: ${expected}`);
   });
 });

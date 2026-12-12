@@ -7,6 +7,7 @@ enterprise (premium) license check, but should still be applied so that
 users can intentionally clear previously-set fields.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -1593,3 +1594,139 @@ def test_granting_any_other_pass_through_route_still_needs_a_license(routes, mon
         update_metadata_fields({"allowed_passthrough_routes": routes})
 
     assert exc_info.value.status_code == 403, exc_info.value.detail
+
+
+
+_OPT_OUT: Final = "opted_out_global_guardrails"
+_OPT_OUTS_ON: Final = {"allow_non_admin_guardrail_opt_outs": True}
+
+
+@pytest.mark.parametrize(
+    "role, flag, sent, stored, settings, entity, refused",
+    [
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii"]}, None, {}, "key", True, id="add on a key"),
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii", "tox"]}, None, {}, "team", True, id="add on a team"),
+        pytest.param("internal_user", None, {_OPT_OUT: [""]}, None, {}, "key", True, id="empty name"),
+        pytest.param(
+            "internal_user", None, {_OPT_OUT: ["pii", "tox"]}, {_OPT_OUT: ["pii"]}, {}, "key", True, id="add to stored"
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {"disable_global_guardrails": False, _OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="flag turned off",
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {_OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="flag left out",
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {_OPT_OUT: ["pii"]},
+            None,
+            {"allow_non_admin_guardrail_opt_outs": "true"},
+            "key",
+            True,
+            id="setting not true",
+        ),
+        pytest.param(
+            "internal_user",
+            True,
+            {"disable_global_guardrails": True, _OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="stored flag kept with new opt-out, top level",
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {"disable_global_guardrails": True, _OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="stored flag kept with new opt-out, metadata",
+        ),
+        pytest.param(
+            "internal_user",
+            True,
+            {"disable_global_guardrails": True},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            False,
+            id="stored flag kept without new opt-out",
+        ),
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii"]}, {_OPT_OUT: ["pii"]}, {}, "key", False, id="resent"),
+        pytest.param(
+            "internal_user", None, {_OPT_OUT: ["pii"]}, {_OPT_OUT: ["tox", "pii"]}, {}, "key", False, id="narrowed"
+        ),
+        pytest.param("internal_user", None, {_OPT_OUT: []}, {_OPT_OUT: ["pii"]}, {}, "key", False, id="cleared"),
+        pytest.param("internal_user", None, {_OPT_OUT: []}, None, {}, "key", False, id="empty, none stored"),
+        pytest.param("internal_user", None, {}, {_OPT_OUT: ["pii"]}, {}, "key", False, id="left out"),
+        pytest.param("internal_user", None, {_OPT_OUT: "pii"}, None, {}, "key", False, id="not a list"),
+        pytest.param("proxy_admin", None, {_OPT_OUT: ["pii"]}, None, {}, "key", False, id="proxy admin"),
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii"]}, None, _OPT_OUTS_ON, "key", False, id="setting on"),
+    ],
+)
+def test_only_a_proxy_admin_adds_a_default_guardrail_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    flag: bool | None,
+    sent: Mapping[str, object],
+    stored: Mapping[str, object] | None,
+    settings: Mapping[str, object],
+    entity: str,
+    refused: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.common_utils import check_disable_global_guardrails_caller_permission
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(settings))
+    caller: Final = UserAPIKeyAuth(user_id="u1", api_key="test-token", user_role=LitellmUserRoles(role))
+
+    if not refused:
+        check_disable_global_guardrails_caller_permission(flag, sent, caller, entity=entity, existing_metadata=stored)
+        return
+    with pytest.raises(HTTPException) as exc_info:
+        check_disable_global_guardrails_caller_permission(flag, sent, caller, entity=entity, existing_metadata=stored)
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == {"error": f"Only proxy admins can set `{_OPT_OUT}` on a {entity}."}
+
+
+@pytest.mark.parametrize(
+    "role, sent, settings, denial",
+    [
+        ("org_admin", {_OPT_OUT: ["pii"]}, {}, f"Only proxy admins can set `{_OPT_OUT}` on a key."),
+        ("org_admin", {"disable_global_guardrails": True}, {}, None),
+        ("proxy_admin", {_OPT_OUT: ["pii"]}, {}, None),
+        ("org_admin", {_OPT_OUT: ["pii"]}, _OPT_OUTS_ON, None),
+    ],
+)
+def test_the_opt_out_denial_checks_only_the_names(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    sent: Mapping[str, object],
+    settings: Mapping[str, object],
+    denial: str | None,
+) -> None:
+    from litellm.proxy.management_endpoints.common_utils import opted_out_global_guardrails_denial
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(settings))
+
+    assert (
+        opted_out_global_guardrails_denial(sent, UserAPIKeyAuth(user_id="u1", user_role=LitellmUserRoles(role)))
+        == denial
+    )

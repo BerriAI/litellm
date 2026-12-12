@@ -252,6 +252,27 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
             return nested_effort
 
 
+_LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
+_REASONING_PARAMS: Final = frozenset({"reasoning", "reasoning_effort"})
+
+
+def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+    top_level_effort: Final = optional_params.get("reasoning_effort")
+    return {
+        key: _effort_with_requested_summary(value, top_level_effort) if key == "reasoning_effort" else value
+        for key, value in extra_body.items()
+        if key in _LIFTED_EXTRA_BODY_PARAMS
+    }
+
+
+def _last_reasoning_param(optional_params: Mapping[str, object]) -> tuple[str, object] | None:
+    reasoning_params: Final = tuple(
+        (key, value) for key, value in optional_params.items() if key in _REASONING_PARAMS and value is not None
+    )
+    return reasoning_params[-1] if reasoning_params else None
+
+
 _VERTEX_CREDENTIAL_PARAMS: Final = MappingProxyType(
     {
         "vertex_project": ("vertex_project", "vertex_ai_project"),
@@ -408,6 +429,23 @@ def _get_reasoning_items(
     return []
 
 
+_THINKING_PART_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+
+
+def _is_thinking_part(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    return fields is not None and fields.get("type") in _THINKING_PART_TYPES and "text" not in fields
+
+
+def _is_replayed_as_reasoning(part: object, role: str) -> bool:
+    return role == "assistant" and _is_thinking_part(part)
+
+
+def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
+    content: Final = (as_str_mapping(msg) or {}).get("content")
+    return tuple(part for part in as_object_list(content) or () if _is_thinking_part(part))
+
+
 def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]:  # mutable-ok: API message payload
     """Reasoning input items for an assistant message.
 
@@ -418,9 +456,15 @@ def _reasoning_input_items(msg: "AllMessageValues") -> list[dict[str, object]]: 
     stored: Final = [_reasoning_item_to_response_input(item) for item in items]
     if stored:
         return stored
-    raw_blocks: Final = msg.get("thinking_blocks") or ()
-    blocks: Final = cast("Iterable[ChatCompletionThinkingBlock]", raw_blocks)  # cast-ok: untyped client json
-    replayed: Final = responses_reasoning_items_from_thinking_blocks(blocks)
+    blocks: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", msg.get("thinking_blocks") or ()
+    )
+    parts: Final = cast(  # cast-ok: untyped client json
+        "Iterable[ChatCompletionThinkingBlock]", _thinking_parts_in_content(msg)
+    )
+    replayed: Final = responses_reasoning_items_from_thinking_blocks(
+        blocks
+    ) or responses_reasoning_items_from_thinking_blocks(parts)
     return [dict(item) for item in replayed]
 
 
@@ -1490,7 +1534,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
     ) -> None:
         """Map optional_params into responses_api_request (mutates in place)."""
         for key, value in optional_params.items():
-            if value is None:
+            if value is None or key in _REASONING_PARAMS:
                 continue
             if key in ("max_tokens", "max_completion_tokens"):
                 responses_api_request["max_output_tokens"] = value
@@ -1515,10 +1559,33 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     responses_api_request["stream_options"] = stream_options
             elif key in ResponsesAPIOptionalRequestParams.__annotations__:
                 responses_api_request[key] = value
-            elif key == "reasoning_effort":
-                responses_api_request["reasoning"] = self.map_reasoning_effort(value, model, custom_llm_provider)
             elif key == "web_search_options":
                 self._add_web_search_tool(responses_api_request, value)
+        reasoning: Final = self._responses_reasoning(optional_params, model, custom_llm_provider)
+        if reasoning is not None:
+            responses_api_request["reasoning"] = reasoning
+
+    def _responses_reasoning(
+        self, optional_params: Mapping[str, object], model: str | None = None, custom_llm_provider: str | None = None
+    ) -> Reasoning | None:
+        match _last_reasoning_param(optional_params):
+            case ("reasoning_effort", reasoning_effort):
+                return self.map_reasoning_effort(reasoning_effort, model, custom_llm_provider)
+            case (_, reasoning):
+                return cast(Reasoning, reasoning)  # cast-ok: the client's reasoning object is forwarded verbatim
+            case None:
+                return None
+
+    def sent_reasoning_effort(self, optional_params: Mapping[str, object]) -> str | None:
+        lifted: Final = {
+            **{key: value for key, value in optional_params.items() if key != "extra_body"},
+            **_extra_body_params_to_lift(optional_params),
+        }
+        match self._responses_reasoning(lifted):
+            case {"effort": str(effort)}:
+                return effort
+            case _:
+                return None
 
     @staticmethod
     def _merge_text(
@@ -1592,6 +1659,18 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 message=_PREVIOUS_RESPONSE_ID_UNSUPPORTED, model=model, llm_provider=_served_provider(litellm_params)
             )
         preserve_system_instructions: Final = any(params.get("truncation") == "auto" for params in sent_params)
+        sent_extra_body: Final = request_params.get("extra_body")
+        if sent_extra_body and as_str_mapping(sent_extra_body) is None:
+            if not (litellm_params.get("drop_params") or litellm.drop_params):
+                raise litellm.UnsupportedParamsError(
+                    message=(
+                        f"extra_body must be a JSON object, got {type(sent_extra_body).__name__}. "
+                        "To drop it, set `litellm.drop_params=True` or pass `drop_params=True`."
+                    ),
+                    model=model,
+                    llm_provider=_served_provider(litellm_params),
+                )
+            verbose_logger.debug("Chat provider: dropping extra_body=%r under drop_params", sent_extra_body)
         optional_params = self._extract_extra_body_params(optional_params)
         provider: Final = _served_provider(litellm_params)
         base_model: Final = litellm_params.get("base_model")
@@ -2170,8 +2249,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item):
-                    verbose_logger.debug("Chat provider:   unrendered block has no text; skipped")
+                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                    verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
                     original_type = item.get("type")
@@ -2309,28 +2388,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         from unsupported ones. Supported params are moved to top-level optional_params,
         unsupported params remain in extra_body.
         """
-        # Extract extra_body and separate supported params from unsupported ones
+        lifted: Final = _extra_body_params_to_lift(optional_params)
         extra_body: Final = optional_params.pop("extra_body", None) or {}
-        if not extra_body:
-            return optional_params
-
-        supported_responses_api_params: Final = set(ResponsesAPIOptionalRequestParams.__annotations__.keys())
-        # Also include params we handle specially
-        supported_responses_api_params.add("reasoning_effort")
-
-        # Extract supported params from extra_body and merge into optional_params
-        extra_body_copy: Final = extra_body.copy()
-        top_level_effort: Final = cast(object, optional_params.get("reasoning_effort"))  # cast-ok: upcast
-        for key, value in extra_body_copy.items():
-            if key in supported_responses_api_params:
-                # Prefer extra_body value if it exists (may have more complete info like summary in reasoning_effort)
-                extra_body.pop(key)
-                optional_params[key] = (
-                    _effort_with_requested_summary(cast(object, value), top_level_effort)  # cast-ok: upcast
-                    if key == "reasoning_effort"
-                    else value
-                )
-
+        for key in lifted:
+            extra_body.pop(key)
+        optional_params.update(lifted)
         return optional_params
 
     def map_reasoning_effort(

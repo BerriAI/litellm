@@ -29,7 +29,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
     MCPRequestHandler,
@@ -40,6 +39,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentCaller
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
@@ -6580,17 +6580,20 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     registry without any change to its stored permission. Reverting the team-side
     expansion collapses this to the inert literal and the result no longer contains the
     real servers."""
+    from litellm.proxy import proxy_server
     from litellm.proxy._types import (
         LiteLLM_ObjectPermissionTable,
         LiteLLM_TeamTable,
         SpecialMCPServerName,
     )
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
     from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
     monkeypatch.setattr(global_mcp_server_manager, "registry", {})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
 
@@ -6632,7 +6635,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y"}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",
@@ -10055,7 +10058,7 @@ class TestAdmittedSubjectPerTeamOrgCap:
         # patch missed (it returned the full registry before capping).
         assert set(result) == {"srv1"}
 
-    async def test_fresh_org_ceiling_reflects_revocation_between_team_checks(
+    async def test_fresh_org_ceiling_is_read_once_per_snapshot_across_team_checks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from litellm.proxy.auth import auth_checks
@@ -10064,14 +10067,13 @@ class TestAdmittedSubjectPerTeamOrgCap:
             "team-a": _make_team("team-a", ["srv1"], org_id="org-a"),
             "team-b": _make_team("team-b", ["srv2"], org_id="org-a"),
         }
-        initial: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1", "srv2"])
-        updated: Final = initial.model_copy(update={"mcp_servers": ["srv1"]})
+        ceiling: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1"])
         auth: Final = _make_admitted_subject("sso-user")
         auth.requires_fresh_policy = True
-        read_org_permission: Final = AsyncMock(side_effect=(initial, updated))
+        read_org_permission: Final = AsyncMock(return_value=ceiling)
 
         with (
-            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": initial}),
+            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": ceiling}),
             monkeypatch.context() as permission_patch,
         ):
             permission_patch.setattr(auth_checks, "get_object_permission", read_org_permission)
@@ -10079,6 +10081,8 @@ class TestAdmittedSubjectPerTeamOrgCap:
                 result: Final = await MCPRequestHandler.get_allowed_mcp_servers(auth)
 
         assert result == ["srv1"]
+        read_org_permission.assert_awaited_once()
+        assert read_org_permission.await_args.kwargs["check_db_only"] is True
 
     async def test_org_row_without_object_permission_does_not_cap(self):
         teams = {"team-a": _make_team("team-a", ["srv1", "srv2"], org_id="org-a")}
@@ -13212,7 +13216,11 @@ async def test_admin_owned_team_key_reaches_only_its_team_mcp_servers(
         update={"team_id": key_team_id, "user_role": owner_role, **credential_shape}
     )
 
-    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers | {
+        ARTIFACTS_MCP_ID
+    }
 
 
 @pytest.mark.asyncio

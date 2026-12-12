@@ -1,14 +1,31 @@
 import React from "react";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import PassthroughAuthorizeSection from "./PassthroughAuthorizeSection";
 import { McpFormHarness } from "./McpFormTestHarness";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 const WithForm = McpFormHarness;
 
 const noopFlow = { startOAuthFlow: () => {}, status: "idle", error: null, tokenResponse: null };
 
 describe("PassthroughAuthorizeSection credential-class-aware copy", () => {
+  it.each(["true_passthrough", "oauth_delegate"])(
+    "keeps %s authorization visible but disabled in control-plane mode",
+    (authType) => {
+      vi.mocked(useControlPlane).mockReturnValueOnce({} as NonNullable<ReturnType<typeof useControlPlane>>);
+      render(
+        <WithForm>
+          <PassthroughAuthorizeSection authType={authType} oauthFlow={noopFlow} />
+        </WithForm>,
+      );
+
+      expect(screen.getByRole("button", { name: "Authorize & Fetch Tools (browser-only)" })).toBeDisabled();
+    },
+  );
+
   it("shows keep-existing copy when the credential class is unchanged (true_passthrough <-> oauth_delegate)", () => {
     render(
       <WithForm>
