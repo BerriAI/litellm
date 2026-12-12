@@ -17223,7 +17223,7 @@
       "adminOnly": "提供商成本对账仅对代理管理员开放",
       "description": "按 UTC 日对比每个提供商的账单与 LiteLLM 记录的支出",
       "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
-      "loading": "正在读取提供商账单...",
+      "loading": "正在读取提供商账单，仍在等待 {{providers}}",
       "pendingNote_other": "提供商账单大约需要 {{count}} 天才能最终确定，因此卡片、差额和提供商合计仅涵盖截至 {{day}} 的日期",
       "pendingTitle_other": "{{first}} 至 {{last}} 尚未计入。"
     },
@@ -17241,6 +17241,7 @@
       "gapOver": "LiteLLM 记录高于账单",
       "gapUnder": "账单高于 LiteLLM 记录",
       "gapNone": "账单与 LiteLLM 记录一致",
+      "loading": "加载中",
       "notConnected": "未连接",
       "through": "截至 {{day}}"
     },

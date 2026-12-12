@@ -17604,7 +17604,7 @@
       "adminOnly": "Provider cost reconciliation is available to proxy admins only",
       "description": "Every provider's bill against what LiteLLM tracked, by UTC day",
       "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
-      "loading": "Reading the provider bills...",
+      "loading": "Reading the provider bills, still waiting on {{providers}}",
       "pendingNote_one": "Provider bills take about {{count}} day to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
       "pendingNote_other": "Provider bills take about {{count}} days to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
       "pendingTitle_one": "{{first}} is not included yet.",
@@ -17624,6 +17624,7 @@
       "gapOver": "LiteLLM tracked more than was billed",
       "gapUnder": "Billed more than LiteLLM tracked",
       "gapNone": "Billed matches LiteLLM tracked",
+      "loading": "loading",
       "notConnected": "not connected",
       "through": "Through {{day}}"
     },
