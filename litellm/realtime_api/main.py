@@ -95,7 +95,9 @@ from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
 from ..llms.zoom_ai.realtime.transformation import (
     ZOOM_AI_GA_ONLY_MESSAGE,
     ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE,
+    ZOOM_AI_REALTIME_MODELS,
     zoom_ai_think_provider,
+    zoom_ai_unsupported_realtime_model_message,
 )
 from ..utils import client as wrapper_client
 
@@ -1006,6 +1008,17 @@ async def _zoom_ai_realtime(
     litellm_metadata: Mapping[str, object],
     drop_params: bool,
 ) -> None:
+    if model not in ZOOM_AI_REALTIME_MODELS:
+        unsupported_model: Final = zoom_ai_unsupported_realtime_model_message(model)
+        await _refuse_session(
+            websocket,
+            logging_obj,
+            unsupported_model,
+            BadRequestError(message=unsupported_model, model=model, llm_provider="zoom_ai"),
+            error_type="invalid_request_error",
+            fallback_reason="This Zoom AI model does not support /v1/realtime",
+        )
+        return
     if client_sent_openai_beta_realtime_header(websocket):
         await _refuse_session(
             websocket,

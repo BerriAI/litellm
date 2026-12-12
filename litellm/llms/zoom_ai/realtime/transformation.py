@@ -27,6 +27,7 @@ from litellm.llms.base_llm.realtime.transformation import RealtimeBackend
 ZOOM_AI_VOICE_AGENT_SUBPROTOCOL: Final = "voice-agent.zoom.v2"
 ZOOM_AI_VOICE_AGENT_MODEL: Final = "voice-agent"
 ZOOM_AI_VOICE_AGENT_BYOL_MODEL: Final = "voice-agent-byol"
+ZOOM_AI_REALTIME_MODELS: Final = frozenset({ZOOM_AI_VOICE_AGENT_MODEL, ZOOM_AI_VOICE_AGENT_BYOL_MODEL})
 ZOOM_AI_GA_ONLY_MESSAGE: Final = (
     "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header"
 )
@@ -88,8 +89,17 @@ class ZoomAIThinkProvider(BaseModel):
 _BYOL_PARAMS: Final = ("byol_provider", "byol_model", "byol_api_key")
 
 
+def zoom_ai_unsupported_realtime_model_message(model: str) -> str:
+    return (
+        f"zoom_ai/{model} does not support /v1/realtime."
+        f" Use zoom_ai/{ZOOM_AI_VOICE_AGENT_MODEL} or zoom_ai/{ZOOM_AI_VOICE_AGENT_BYOL_MODEL}"
+    )
+
+
 def zoom_ai_think_provider(model: str, litellm_params: Mapping[str, object]) -> ZoomAIThinkProvider | None:
     """The deployment's own LLM on voice-agent-byol, or None to let voice-agent run its built-in one"""
+    if model not in ZOOM_AI_REALTIME_MODELS:
+        raise ValueError(zoom_ai_unsupported_realtime_model_message(model))
     if model == ZOOM_AI_VOICE_AGENT_BYOL_MODEL:
         try:
             return ZoomAIThinkProvider.model_validate(litellm_params)
