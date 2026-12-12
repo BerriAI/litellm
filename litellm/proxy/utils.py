@@ -231,6 +231,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
     Logging,
+    SuccessLogRow,
     deployment_pricing_model_info,
     registered_model_info,
 )
@@ -2454,24 +2455,27 @@ def _logged_under_the_failed_call(payload: object, call_id: str | None) -> objec
     return {**logged, "id": call_id}
 
 
-def _logged_success_start(success: Mapping[str, object]) -> datetime | None:
+def _logged_success_row(success_payload: object) -> SuccessLogRow | None:
+    success: Final = _as_str_mapping(success_payload)
     logged_start: Final = success.get("startTime")
     if success.get("status") != "success" or not isinstance(logged_start, int | float):
         return None
-    return datetime.fromtimestamp(logged_start, tz=timezone.utc).astimezone().replace(tzinfo=None)
+    logged_id: Final = success.get("id")
+    return SuccessLogRow(
+        start_time=datetime.fromtimestamp(logged_start, tz=timezone.utc).astimezone().replace(tzinfo=None),
+        request_id=logged_id if isinstance(logged_id, str) else None,
+    )
 
 
 def _failure_row_beside_the_success_row(
-    failure_payload: object, success_payload: object, success_log_start: datetime | None = None
+    failure_payload: object, success_row: SuccessLogRow | None
 ) -> Mapping[str, object]:
-    failure: Final = _as_str_mapping(failure_payload)
-    success: Final = _as_str_mapping(success_payload)
-    success_start: Final = success_log_start if success_log_start is not None else _logged_success_start(success)
-    if success_start is None:
+    if success_row is None:
         return _EMPTY_LIFT
-    started_with_the_success: Final = {"start_time": success_start}
+    failure: Final = _as_str_mapping(failure_payload)
+    started_with_the_success: Final = {"start_time": success_row.start_time}
     failure_id: Final = failure.get("id")
-    if success.get("status") != "success" or not isinstance(failure_id, str) or failure_id != success.get("id"):
+    if not isinstance(failure_id, str) or failure_id != success_row.request_id:
         return MappingProxyType(started_with_the_success)
     return MappingProxyType(
         {
@@ -5377,13 +5381,11 @@ class ProxyLogging:
         call_that_succeeded_first: Final = (
             logging_obj if in_flight_logging_obj is None and isinstance(logging_obj, Logging) else None
         )
-        success_logged_before_the_failure: Final = (
+        success_row_of_the_call: Final = (
             None
             if call_that_succeeded_first is None
-            else call_that_succeeded_first.model_call_details.get("standard_logging_object")
-        )
-        success_log_start: Final = (
-            None if call_that_succeeded_first is None else call_that_succeeded_first.success_log_start_time
+            else _logged_success_row(call_that_succeeded_first.model_call_details.get("standard_logging_object"))
+            or call_that_succeeded_first.queued_success_log_row
         )
 
         # Auth and pass-through failure bodies are unstripped client input, and
@@ -5440,9 +5442,7 @@ class ProxyLogging:
             else await _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
         )
         failure_request.update(
-            _failure_row_beside_the_success_row(
-                failure_request.get("standard_logging_object"), success_logged_before_the_failure, success_log_start
-            )
+            _failure_row_beside_the_success_row(failure_request.get("standard_logging_object"), success_row_of_the_call)
         )
 
         # Remove before callbacks iterate — not serialisable
@@ -5481,7 +5481,7 @@ class ProxyLogging:
                     **failure_row,
                     **_failure_row_beside_the_success_row(
                         failure_row.get("standard_logging_object"),
-                        logged.model_call_details.get("standard_logging_object"),
+                        _logged_success_row(logged.model_call_details.get("standard_logging_object")),
                     ),
                 },
                 logging_obj=logged,

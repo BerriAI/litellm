@@ -2035,7 +2035,7 @@ def _schedule_async_success_logging(
             logging_obj.handle_sync_success_callbacks_for_async_calls(
                 result=result, start_time=start_time, end_time=end_time
             )
-        logging_obj.mark_async_success_log_enqueued(start_time)
+        logging_obj.mark_async_success_log_enqueued(result, start_time)
         spawn_logging_task(
             asyncio.get_running_loop(),
             _client_async_logging_helper(

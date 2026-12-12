@@ -6801,6 +6801,10 @@ async def _served_image(call_kwargs: Mapping[str, object], logging_obj: Logging)
     )
 
 
+async def _served_chat_reply(call_kwargs: Mapping[str, object], logging_obj: Logging) -> None:
+    _ = await litellm.acompletion(**call_kwargs, litellm_logging_obj=logging_obj, mock_response="live")
+
+
 async def _served_chat_from_the_cache(call_kwargs: Mapping[str, object], logging_obj: Logging) -> None:
     from litellm.litellm_core_utils.hidden_params import served_from_cache
 
@@ -6821,6 +6825,13 @@ _NON_STREAMS_REFUSED_AFTER_THE_RESPONSE: Final = (
     pytest.param(
         "acompletion",
         "/chat/completions",
+        MappingProxyType({"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "a plain red cube"}]}),
+        _served_chat_reply,
+        id="chat",
+    ),
+    pytest.param(
+        "acompletion",
+        "/chat/completions",
         MappingProxyType(
             {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "a plain red cube"}], "caching": True}
         ),
@@ -6835,7 +6846,7 @@ _NON_STREAMS_REFUSED_AFTER_THE_RESPONSE: Final = (
     ("call_type", "request_route", "call_kwargs", "served"), _NON_STREAMS_REFUSED_AFTER_THE_RESPONSE
 )
 @pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
-async def test_a_response_a_post_call_hook_refuses_starts_its_failure_row_with_its_success_row(
+async def test_a_response_a_post_call_hook_refuses_keeps_its_failure_row_beside_its_success_row(
     monkeypatch: pytest.MonkeyPatch,
     call_type: str,
     request_route: str,
@@ -6844,7 +6855,7 @@ async def test_a_response_a_post_call_hook_refuses_starts_its_failure_row_with_i
     success_logged_first: bool,
 ) -> None:
     from litellm.caching.caching import Cache, DualCache
-    from litellm.proxy.utils import ProxyLogging
+    from litellm.proxy.utils import STREAM_FAILURE_REQUEST_ID_SUFFIX, ProxyLogging
     from litellm.utils import Rules, function_setup
 
     rows: Final = _SpendRowIds()
@@ -6875,8 +6886,13 @@ async def test_a_response_a_post_call_hook_refuses_starts_its_failure_row_with_i
         released.set()
     await _eventually(lambda: len(rows.python_writer) == 2)
 
+    request_ids: Final = {status: str(request_id) for status, request_id, _ in rows.python_writer}
     started: Final = {status: start for status, _, start in rows.python_writer}
+    renamed_apart: Final = request_ids["failure"].endswith(STREAM_FAILURE_REQUEST_ID_SUFFIX)
+    failure_id_before_the_rename: Final = request_ids["failure"].removesuffix(STREAM_FAILURE_REQUEST_ID_SUFFIX)
     assert sorted(started) == ["failure", "success"]
+    assert request_ids["failure"] != request_ids["success"]
+    assert renamed_apart is (failure_id_before_the_rename == request_ids["success"])
     assert started["failure"] == started["success"]
 
 
