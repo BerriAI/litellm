@@ -1086,6 +1086,81 @@ async def test_a_pod_stuck_in_a_drain_past_its_lock_does_not_stop_the_next_pod_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drain_deadline", "transactions", "applied"),
+    [(None, 5, 3), (100.0, 1, 0)],
+    ids=["time-left-in-the-flush", "flush-past-its-deadline"],
+)
+async def test_a_failed_retry_batch_opens_no_further_ledger_transaction_once_its_flush_is_past_the_drain_deadline(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    drain_deadline: float | None,
+    transactions: int,
+    applied: int,
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _retried(delivery_database, ("a", "b", "bad", "c"))
+    opened: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
+
+    async def charge(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        names: Final = tuple(str(row.row["request_id"]) for row in rows)
+        opened.put_nowait(names)
+        if "bad" in names:
+            raise RuntimeError("this delivery cannot be charged")
+        await _charge_total(transaction, rows)
+
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client,
+        clock=lambda: 100.0,
+        drain_lock=DrainLock("slow", timedelta(seconds=60)),
+        drain_deadline=drain_deadline,
+    )
+    result: Final = await repository.apply_pending(charge, batch_size=4, retry_batch_size=4)
+
+    assert (opened.qsize(), result.applied) == (transactions, applied)
+    assert delivery_database.execute(
+        """SELECT count(*) FILTER (WHERE state = 'applied'), count(*) FILTER (WHERE state = 'pending'), max(attempts)
+        FROM "LiteLLM_SpendLogDelivery" WHERE true"""
+    ).fetchone() == (applied, 4 - applied, 2 if applied else 1), (
+        "past the deadline the whole batch waits for a later flush and no delivery is charged an attempt"
+    )
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5 * applied,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lock_seconds", "applied", "attempts", "spend"),
+    [(60, 1, 0, 0.5), (7, 0, 1, 0.0)],
+    ids=["batch-ends-inside-the-lock", "batch-would-outlast-the-lock"],
+)
+async def test_a_batch_that_would_still_be_running_when_its_drain_lock_expires_is_rolled_back_whole_and_retried(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+    delivery_client: Prisma,
+    lock_seconds: int,
+    applied: int,
+    attempts: int,
+    spend: float,
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("slow"),))
+
+    async def charge_slowly(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        await transaction.execute_raw("SELECT pg_sleep(3)")
+        await _charge_total(transaction, rows)
+
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, drain_lock=DrainLock("slow", timedelta(seconds=lock_seconds))
+    )
+    result: Final = await repository.apply_pending(charge_slowly)
+
+    assert result.applied == applied
+    assert delivery_database.execute(
+        """SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = 'slow'"""
+    ).fetchone() == ("applied" if applied else "pending", attempts)
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (spend,)
+
+
+@pytest.mark.asyncio
 async def test_retries_are_claimed_one_at_a_time_before_fresh_work_and_each_lane_keeps_its_order(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
