@@ -227,6 +227,7 @@ mod tests {
 
     use chrono::NaiveDateTime;
     use litellm_db::{Error, ErrorKind, Statements};
+    use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler};
     use rstest::{fixture, rstest};
     use serde_json::{Map, Value, json};
     use sqlx::{PgExecutor, PgPool};
@@ -328,24 +329,107 @@ mod tests {
         fn record(&self, _: litellm_db::QueryEvent) {}
     }
 
+    #[derive(Clone, Copy, strum::VariantArray)]
+    enum Transport {
+        Direct,
+        Unnamed,
+        Session,
+        Reuse,
+        Reset,
+    }
+
+    use Transport::{Direct, Reset, Reuse, Session, Unnamed};
+
+    #[fixture]
+    async fn accounting_database() -> Result<MigratedPostgres, Box<dyn StdError>> {
+        use sqlx::Executor;
+        let postgres = MigratedPostgres::start().await?;
+        postgres.pool().execute(r#"
+            CREATE SCHEMA reporting;
+            CREATE SCHEMA "Billing Logs";
+            CREATE TABLE reporting."LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL);
+            CREATE TABLE reporting."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL);
+            CREATE TABLE "Billing Logs"."LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL);
+            CREATE TABLE "Billing Logs"."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL);
+            ALTER ROLE postgres IN DATABASE postgres SET search_path = reporting, public
+        "#).await?;
+        Ok(postgres)
+    }
+
+    async fn in_schema<'a>(
+        pool: &'a PgPool,
+        schema: &str,
+    ) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Select the fixture schema independently of the repository"
+        )]
+        sqlx::query(
+            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)",
+        )
+        .bind(schema)
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx)
+    }
+
     #[rstest]
+    #[case::direct_omitted(Direct, "", "public", "reporting")]
+    #[case::direct_public(Direct, "schema=public", "public", "public")]
+    #[case::direct_custom(Direct, "schema=Billing%20Logs", "Billing Logs", "Billing Logs")]
+    #[case::unnamed_omitted(Unnamed, "", "public", "reporting")]
+    #[case::unnamed_public(Unnamed, "schema=public", "public", "public")]
+    #[case::unnamed_custom(Unnamed, "schema=Billing%20Logs", "Billing Logs", "Billing Logs")]
+    #[case::session_omitted(Session, "", "public", "reporting")]
+    #[case::session_public(Session, "schema=public", "public", "public")]
+    #[case::session_custom(Session, "schema=Billing%20Logs", "Billing Logs", "Billing Logs")]
+    #[case::transaction_reuse_omitted(Reuse, "", "public", "reporting")]
+    #[case::transaction_reuse_public(Reuse, "schema=public", "public", "public")]
+    #[case::transaction_reuse_custom(
+        Reuse,
+        "schema=Billing%20Logs",
+        "Billing Logs",
+        "Billing Logs"
+    )]
+    #[case::transaction_reset_omitted(Reset, "", "public", "reporting")]
+    #[case::transaction_reset_public(Reset, "schema=public", "public", "reporting")]
+    #[case::transaction_reset_custom(Reset, "schema=Billing%20Logs", "Billing Logs", "reporting")]
     #[tokio::test]
-    async fn plain_logs_and_window_sums_use_the_model_schema_while_the_ledger_uses_the_role_path()
-    -> Result<(), Box<dyn StdError>> {
+    async fn spend_writes_window_reads_and_replays_follow_prismas_tables(
+        #[future(awt)] accounting_database: Result<MigratedPostgres, Box<dyn StdError>>,
+        #[case] transport: Transport,
+        #[case] schema: &str,
+        #[case] model: &str,
+        #[case] ledger: &str,
+    ) -> Result<(), Box<dyn StdError>> {
         use sqlx::{Executor, Row};
-        let postgres = litellm_db_testing::MigratedPostgres::start().await?;
-        postgres
-            .pool()
-            .execute(
-                r#"CREATE SCHEMA accounting;
-                CREATE TABLE accounting."LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL);
-                CREATE TABLE accounting."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL);
-                ALTER ROLE postgres IN DATABASE postgres SET search_path = accounting, public"#,
-            )
-            .await?;
+        let postgres = accounting_database?;
+        let mut prior = in_schema(postgres.pool(), ledger).await?;
+        prior.execute(r#"INSERT INTO "LiteLLM_SpendLogDelivery"
+            (delivery_id, request_id, accounting_payload, is_batch) VALUES ('old', 'before', '{}', false)"#).await?;
+        prior.commit().await?;
+        let pooler = match transport {
+            Direct | Unnamed => None,
+            Session => Some(Pooler::pgbouncer(PoolMode::Session, &postgres, 2).await?),
+            Reuse | Reset => Some(
+                Pooler::pgbouncer_with_reset(
+                    PoolMode::Transaction,
+                    &postgres,
+                    2,
+                    matches!(transport, Reset),
+                )
+                .await?,
+            ),
+        };
+        let base = pooler.as_ref().map_or(postgres.url(), Pooler::url);
+        let url = match transport {
+            Direct => format!("{base}?{schema}"),
+            _ => format!("{base}?pgbouncer=true&{schema}"),
+        };
         let (endpoint, _) = litellm_db_resolve::interpret(
             litellm_db_resolve::WRITER_URL,
-            postgres.url(),
+            &url,
             &litellm_db_resolve::Overlay {
                 limits: litellm_db_resolve::Limits {
                     max_connections: litellm_db_resolve::Rule::OverUrl(2),
@@ -367,18 +451,25 @@ mod tests {
             endpoint.names_statements(),
         ));
 
-        let written = repository
-            .insert_with_deliveries(
-                &[
-                    SpendLogWrite {
-                        log: Some(row("plain")),
-                        delivery: None,
-                    },
-                    write("delivery", "charged", true),
-                ],
-                Duration::from_secs(10),
-            )
-            .await?;
+        let writes = [
+            SpendLogWrite {
+                log: Some(SpendLogRecord {
+                    spend: 0.125,
+                    ..row("plain")
+                }),
+                delivery: None,
+            },
+            write("old", "before", true),
+            write("new", "after", true),
+        ];
+        let timeout = Duration::from_secs(10);
+        let written = repository.insert_with_deliveries(&writes, timeout).await?;
+        let _held = if matches!(transport, Reuse) {
+            Some(endpoint.pool()?.begin().await?)
+        } else {
+            None
+        };
+        let replayed = repository.insert_with_deliveries(&writes, timeout).await?;
         let window = repository
             .find_window_spend(
                 super::SpendLogOwner::Key,
@@ -386,25 +477,21 @@ mod tests {
                 chrono::DateTime::UNIX_EPOCH,
             )
             .await?;
-        let stored = postgres
-            .pool()
-            .fetch_one(
-                r#"SELECT (SELECT request_id FROM accounting."LiteLLM_SpendLogs"),
-                (SELECT request_id FROM public."LiteLLM_SpendLogs"),
-                (SELECT delivery_id FROM accounting."LiteLLM_SpendLogDelivery")"#,
-            )
+        let mut models = in_schema(postgres.pool(), model).await?;
+        let plain = models
+            .fetch_one(r#"SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = 'plain'"#)
             .await?;
+        let mut raw = in_schema(postgres.pool(), ledger).await?;
+        let receipts = raw.fetch_one(r#"
+            SELECT ARRAY(SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending' ORDER BY delivery_id),
+                   ARRAY(SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id <> 'plain' ORDER BY request_id)
+        "#).await?;
 
-        assert_eq!(
-            (
-                written,
-                window,
-                stored.try_get::<&str, _>(0)?,
-                stored.try_get::<&str, _>(1)?,
-                stored.try_get::<&str, _>(2)?
-            ),
-            (2, 0.5, "charged", "plain", "delivery")
-        );
+        assert_eq!((written, replayed), (2, 0));
+        assert_eq!(plain.try_get::<f64, _>(0)?, 0.125);
+        assert_eq!(window, if model == ledger { 0.625 } else { 0.125 });
+        assert_eq!(receipts.try_get::<Vec<String>, _>(0)?, ["new", "old"]);
+        assert_eq!(receipts.try_get::<Vec<String>, _>(1)?, ["after"]);
         Ok(())
     }
 

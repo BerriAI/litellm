@@ -250,6 +250,40 @@ async fn a_custom_schema_reaches_a_key_through_a_pooler(
     assert_eq!(key_read_through(&url, &token).await, Some(token));
 }
 
+#[rstest]
+#[case::omitted_schema("", false, false)]
+#[case::explicit_public_retained("&schema=public", false, true)]
+#[case::explicit_public_reset("&schema=public", true, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_key_in_the_raw_query_schema_authenticates(
+    #[case] schema: &str,
+    #[case] reset_always: bool,
+    #[case] reads_public: bool,
+) {
+    let (postgres, public) = postgres_with_key().await;
+    configure_schema(&postgres, r#"
+        CREATE SCHEMA reporting;
+        CREATE TABLE reporting."LiteLLM_VerificationToken" (LIKE public."LiteLLM_VerificationToken" INCLUDING ALL);
+        INSERT INTO reporting."LiteLLM_VerificationToken" (token) VALUES (repeat('b', 64));
+        ALTER ROLE postgres IN DATABASE postgres SET search_path = reporting, public;
+    "#).await;
+    let pooler = Pooler::pgbouncer_with_reset(PoolMode::Transaction, &postgres, 1, reset_always)
+        .await
+        .unwrap();
+    let url = format!("{}?pgbouncer=true{schema}", pooler.url());
+    let keys = KeyRepository::new(repositories(&url).await);
+    let reporting = "b".repeat(64);
+    let (allowed, missing) = if reads_public {
+        (public, reporting)
+    } else {
+        (reporting, public)
+    };
+    let found = keys.find(&allowed, Side::Writer).await.unwrap().unwrap();
+    assert_eq!(found.view().token, allowed);
+    assert!(keys.find(&missing, Side::Writer).await.unwrap().is_none());
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backend_change_keeps_the_schema_that_served_the_first_lookup() {
     let (postgres, token) = tenant_postgres().await;
