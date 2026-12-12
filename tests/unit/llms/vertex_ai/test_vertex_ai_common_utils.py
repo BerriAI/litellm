@@ -3484,6 +3484,32 @@ def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
     }
 
 
+@pytest.mark.parametrize(
+    ("field", "expected_branches"),
+    [
+        (
+            {"type": ["string", "integer"], "anyOf": [{"const": "a"}, {"const": 1}]},
+            [{"type": "string"}, {"type": "integer"}],
+        ),
+        (
+            {"type": ["number", "boolean"], "anyOf": [{"const": True}, {"const": 2.5}]},
+            [{"type": "boolean"}, {"type": "number"}],
+        ),
+        (
+            {"type": ["object", "string"], "anyOf": [{"const": "a"}, {"properties": {"x": {"type": "string"}}}]},
+            [{"type": "string"}, {"type": "object", "properties": {"x": {"type": "string"}}}, {"type": "string"}],
+        ),
+    ],
+    ids=["string_integer", "number_boolean", "object_string"],
+)
+def test_build_vertex_schema_merges_an_unpinned_const_branch_only_into_the_listed_type_its_value_has(
+    field: JsonValue, expected_branches: list[JsonValue]
+):
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": field}}, pin_consts=False)
+
+    assert built["properties"]["field"] == {"anyOf": expected_branches}
+
+
 @pytest.mark.parametrize("object_type", ["object", ["object"], ["object", "null"]], ids=str)
 def test_build_vertex_schema_moves_fields_next_to_anyof_into_each_branch(object_type: str | list[str]):
     nullable: Final = {"nullable": True} if "null" in object_type else {}

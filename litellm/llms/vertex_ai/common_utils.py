@@ -1742,6 +1742,9 @@ def _branch_of_type(
         if json_type in ("object", "array") or key not in _OBJECT_AND_ARRAY_FIELDS
     }
     narrowed: Final = cast("Mapping[str, object]", _narrowed_schema(type_branch, fields))  # cast-ok: both are dicts
+    const: Final = narrowed.get("const")
+    if isinstance(const, (bool, int, float, str)) and not _json_type_holds(json_type, const):
+        return None
     enum: Final = narrowed.get("enum")
     if not isinstance(enum, list) or json_type not in ("boolean", "integer", "number", "string"):
         return {**narrowed, "type": json_type}
