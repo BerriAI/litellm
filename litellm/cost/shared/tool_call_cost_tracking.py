@@ -27,6 +27,7 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ChatCompletionAnnotation,
     ImageSVGUsage,
+    LlmProviders,
     Message,
     ModelInfo,
     ModelResponse,
@@ -132,7 +133,7 @@ class StandardBuiltInToolCostTracking:
         )
 
         has_web_search: Final = StandardBuiltInToolCostTracking.response_object_includes_web_search_call(
-            response_object=response_object, usage=usage
+            response_object=response_object, usage=usage, custom_llm_provider=custom_llm_provider
         )
         has_file_search: Final = StandardBuiltInToolCostTracking.response_object_includes_file_search_call(
             response_object=response_object
@@ -651,7 +652,9 @@ class StandardBuiltInToolCostTracking:
         return usage.model_copy(update={"server_tool_use": server_tool_use})
 
     @staticmethod
-    def response_object_includes_web_search_call(response_object: object, usage: Usage | None = None) -> bool:
+    def response_object_includes_web_search_call(
+        response_object: object, usage: Usage | None = None, custom_llm_provider: str | None = None
+    ) -> bool:
         """
         Check if the response object includes a web search call.
 
@@ -666,11 +669,9 @@ class StandardBuiltInToolCostTracking:
             return True
 
         if isinstance(response_object, ModelResponse):
-            # chat completions only include url_citation annotations when a web search call is made
-            has_url_citations: Final = StandardBuiltInToolCostTracking.response_includes_annotation_type(
-                response_object=response_object, annotation_type="url_citation"
-            )
-            if has_url_citations:
+            if StandardBuiltInToolCostTracking.response_reports_web_search_through_annotations(
+                response_object=response_object, custom_llm_provider=custom_llm_provider
+            ):
                 return True
             if usage is not None:
                 # Vertex AI Gemini uses usage.prompt_tokens_details.web_search_requests
@@ -736,6 +737,18 @@ class StandardBuiltInToolCostTracking:
                 response_object=response_object, output_type="file_search_call"
             )
         return False
+
+    @staticmethod
+    def response_reports_web_search_through_annotations(
+        response_object: ModelResponse, custom_llm_provider: object
+    ) -> bool:
+        """``url_citation`` annotations mean a web search ran, except on Bedrock, where Converse also cites the
+        caller's own search results with them."""
+        return custom_llm_provider != LlmProviders.BEDROCK.value and (
+            StandardBuiltInToolCostTracking.response_includes_annotation_type(
+                response_object=response_object, annotation_type="url_citation"
+            )
+        )
 
     @staticmethod
     def response_includes_annotation_type(

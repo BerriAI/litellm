@@ -3547,13 +3547,13 @@ class AmazonConverseConfig(BaseConfig):
                     citationsContentBlocks = []
                 citationsContentBlocks.append(citations_block)
                 content_str += "".join(
-                    text for part in citations_block.get("content", []) if isinstance(text := part.get("text"), str)
+                    text for part in citations_block.get("content") or () if isinstance(text := part.get("text"), str)
                 )
                 if len(content_str) > block_start:
                     last_text_span = (block_start, len(content_str))
                 annotations += tuple(
                     self.citation_to_annotation(citation, start_index=last_text_span[0], end_index=last_text_span[1])
-                    for citation in citations_block.get("citations", [])
+                    for citation in citations_block.get("citations") or ()
                 )
             elif len(content_str) > block_start:
                 last_text_span = (block_start, len(content_str))
@@ -3571,7 +3571,8 @@ class AmazonConverseConfig(BaseConfig):
         array, so the span comes from where the cited block's text sits in the answer, or from the
         text just before it when the block has none (Nova web grounding).
         """
-        web_location: Final = citation.get("location", CitationLocationBlock()).get("web", CitationWebLocationBlock())
+        location: Final = citation.get("location") or CitationLocationBlock()
+        web_location: Final = location.get("web") or CitationWebLocationBlock()
         url: Final = citation.get("source") or web_location.get("url")
         return ChatCompletionAnnotation(
             type="url_citation",

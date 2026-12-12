@@ -38,13 +38,13 @@ def hidden_params_of(completion_response: object) -> Mapping[str, object]:
     return as_str_mapping(attribute_or_none(completion_response, "_hidden_params")) or _NO_HIDDEN_PARAMS
 
 
-def _reports_web_search_another_way(completion_response: object, usage: Usage) -> bool:
+def _reports_web_search_another_way(completion_response: object, usage: Usage, custom_llm_provider: str) -> bool:
     """The response reports web search through ``url_citation`` annotations or prompt token details, which
     ``completion_cost`` bills the old way."""
     if not isinstance(completion_response, ModelResponse):
         return False
-    if StandardBuiltInToolCostTracking.response_includes_annotation_type(
-        response_object=completion_response, annotation_type="url_citation"
+    if StandardBuiltInToolCostTracking.response_reports_web_search_through_annotations(
+        response_object=completion_response, custom_llm_provider=custom_llm_provider
     ):
         return True
     details: Final = usage.prompt_tokens_details
@@ -132,7 +132,7 @@ def rust_priced_cost(
         return None
     if not (hidden_region is None or isinstance(hidden_region, str)):
         return None
-    if _reports_web_search_another_way(response, usage):
+    if _reports_web_search_another_way(response, usage, custom_llm_provider):
         return None
     if advisor_iterations(usage):
         return None

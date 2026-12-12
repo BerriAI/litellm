@@ -9287,6 +9287,48 @@ def test_bedrock_json_mode_drops_annotations_of_the_cited_preamble():
     ]
 
 
+def _url_annotation(start: int, end: int, url: str) -> dict[str, object]:
+    return {"type": "url_citation", "url_citation": {"start_index": start, "end_index": end, "title": "", "url": url}}
+
+
+@pytest.mark.parametrize(
+    ("citations_block", "expected_content", "expected_annotations"),
+    [
+        (
+            {"content": None, "citations": [{"source": "https://docs.example.com/0"}]},
+            "Answer. ",
+            [_url_annotation(0, 8, "https://docs.example.com/0")],
+        ),
+        ({"content": [{"text": "cited"}], "citations": None}, "Answer. cited", None),
+        (
+            {"content": [{"text": "cited"}], "citations": [{"location": None}]},
+            "Answer. cited",
+            [_url_annotation(8, 13, "")],
+        ),
+        (
+            {"content": [{"text": "cited"}], "citations": [{"location": {"web": None}}]},
+            "Answer. cited",
+            [_url_annotation(8, 13, "")],
+        ),
+    ],
+    ids=["null_content", "null_citations", "null_location", "null_web_location"],
+)
+def test_transform_response_tolerates_null_citation_fields(
+    citations_block: dict[str, object], expected_content: str, expected_annotations: list[dict[str, object]] | None
+):
+    """Regression LIT-11832: Bedrock JSON null inside a citationsContent block must not crash the translation."""
+    message: Final = (
+        _transform_converse_response(
+            _converse_response_with_content([{"text": "Answer. "}, {"citationsContent": citations_block}])
+        )
+        .choices[0]
+        .message
+    )
+
+    assert message.content == expected_content
+    assert getattr(message, "annotations", None) == expected_annotations
+
+
 def test_transform_response_web_citation_without_source_uses_location_url():
     cited: Final = "The grounded answer"
     content_blocks: Final = [

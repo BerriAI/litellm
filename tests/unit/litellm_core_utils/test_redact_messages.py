@@ -145,6 +145,35 @@ def test_redaction_reuses_message_rules_for_request_body_and_provider_fields(sha
     assert result == original_result and params == original_params
 
 
+@pytest.mark.parametrize("shape", ["object", "stream_object", "dict_message", "dict_delta"])
+def test_redaction_drops_citation_annotations(shape: str) -> None:
+    annotation: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": 0,
+            "end_index": 6,
+            "title": SECRET,
+            "url": f"https://intranet.example.com/{SECRET}",
+        },
+    }
+    body: Final = {"role": "assistant", "content": SECRET, "annotations": [annotation]}
+    result: Final = (
+        ModelResponse(choices=[{"index": 0, "message": body}])
+        if shape == "object"
+        else ModelResponseStream(choices=[{"index": 0, "delta": body}])
+        if shape == "stream_object"
+        else ModelResponse(choices=[{"index": 0, "message": body}]).model_dump()
+        if shape == "dict_message"
+        else {"choices": [{"index": 0, "delta": copy.deepcopy(body)}]}
+    )
+    original_result: Final = copy.deepcopy(result)
+
+    redacted: Final = perform_redaction({"litellm_params": _request_params({})}, result)
+
+    assert SECRET not in str(redacted), redacted
+    assert result == original_result
+
+
 def _reasoning_items() -> list[dict[str, object]]:
     return [{"type": "reasoning", "id": "rs_redaction", "summary": [{"type": "summary_text", "text": SECRET}]}]
 
