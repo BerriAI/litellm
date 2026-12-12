@@ -191,7 +191,7 @@ def test_configured_passthrough_spend_row_matches_native_route_tags_and_spend_lo
         native_row: Final = _spend_row(digest, "acompletion")
         passthrough_row: Final = _spend_row(digest, "pass_through_endpoint")
         expected: Final = [f"key-{marker}", f"team-{marker}", f"project-{marker}", f"caller-{marker}"]
-        assert _policy_tags(native_row) == [*expected, "litellm:ai-tool:user-agent:integration-tags"], native_row
+        assert _policy_tags(native_row) == expected, native_row
         assert _policy_tags(passthrough_row) == expected, passthrough_row
         assert _spend_logs_metadata(native_row) == {"cost_center": marker, "team_field": marker}, native_row
         assert _spend_logs_metadata(passthrough_row) == {"cost_center": marker, "team_field": marker}, passthrough_row
@@ -379,7 +379,6 @@ def test_native_routes_carry_key_team_project_and_caller_tags_and_key_over_team_
             f"team-{marker}",
             f"project-{marker}",
             f"caller-{marker}",
-            "litellm:ai-tool:user-agent:integration-tags",
         ], rows
         assert _spend_logs_metadata(rows[0]) == {"cost_center": marker, "team_field": marker}, rows
 

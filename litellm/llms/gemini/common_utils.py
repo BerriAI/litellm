@@ -12,7 +12,7 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.secret_managers.main import get_secret_str
@@ -415,14 +415,13 @@ class GeminiModelInfo(BaseLLMModelInfo):
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         api_base = GeminiModelInfo.get_api_base(api_base)
         api_key = GeminiModelInfo.get_api_key(api_key)
-        endpoint: Final = f"/{self.api_version}/models"
         if api_key is None:
             raise ValueError(
                 "GEMINI_API_BASE or GEMINI_API_KEY/GOOGLE_API_KEY is not set. Please set the environment variable, to query Gemini's `/models` endpoint."
             )
 
         response: Final = litellm.module_level_client.get(
-            url=join_api_base(api_base, endpoint),
+            url=join_api_base(ensure_api_route(api_base, self.api_version), "models"),
             headers={"x-goog-api-key": api_key},
         )
 

@@ -181,6 +181,8 @@ class GroupingSetsRow(RollupMetricsRow):
     endpoint: str | None
     group_level: int
     distinct_api_keys: int | None
+    first_date: str | None = None
+    last_date: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

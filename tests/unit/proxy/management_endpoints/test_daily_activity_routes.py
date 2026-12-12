@@ -17,6 +17,7 @@ from prisma.errors import DataError
 
 from litellm import constants
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LiteLLM_UserTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.csv_export import csv_cell
@@ -26,8 +27,10 @@ from litellm.proxy.management_endpoints.daily_activity_routes import (
     get_daily_activity_repository,
     router,
 )
+from litellm.proxy.management_helpers import utils as management
 from litellm.router import Router
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
+    DailySpendMetadata,
     KeySpendMetrics,
     SpendAnalyticsPaginatedResponse,
     SpendMetrics,
@@ -297,6 +300,7 @@ class _FakeRepository:
         *,
         include_entity_breakdown: bool = False,
         api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
+        page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         rows: Final = self._matching_rows(scope)
         key_spend: Final = tuple(
@@ -307,7 +311,9 @@ class _FakeRepository:
         )
         distinct_keys: Final = len(key_spend)
         top_keys: Final = tuple(key for key, _ in key_spend[:api_key_limit])
-        dates: Final = tuple(sorted({row.date for row in rows}))
+        dates: Final = tuple(
+            sorted({row.date for row in rows if page_dates is None or page_dates[0] <= row.date <= page_dates[1]})
+        )
         grouping_rows: Final = (
             _grouping_row(rows, date=None, api_key=None, group_level=127, distinct_api_keys=distinct_keys),
         ) + tuple(
@@ -670,6 +676,54 @@ def test_aggregated_routes_return_scoped_results(
     assert len(body["results"]) == 2, response.text
 
 
+@pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
+def test_aggregate_page_keeps_range_totals_and_returns_only_the_newest_day(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+    prefix: str,
+    query_name: str,
+    entity_id: str,
+) -> None:
+    client, _ = daily_activity_client
+    response: Final = client.get(
+        f"{prefix}/daily/activity/aggregated",
+        params={**_entity_params(query_name, entity_id), "page": 1, "page_size": 1, "api_key_limit": 1},
+    )
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    assert [day["date"] for day in body["results"]] == ["2025-01-02"], response.text
+    assert body["results"][0]["breakdown"]["api_keys"] == {}, response.text
+    assert (body["metadata"]["page"], body["metadata"]["total_pages"], body["metadata"]["has_more"]) == (1, 2, True)
+    assert (body["metadata"]["total_spend"], body["metadata"]["total_api_keys"]) == (14.5, 5)
+
+
+@pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
+def test_aggregate_out_of_range_page_returns_empty_without_querying_usage(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+    prefix: str,
+    query_name: str,
+    entity_id: str,
+) -> None:
+    client, repository = daily_activity_client
+    response: Final = client.get(
+        f"{prefix}/daily/activity/aggregated",
+        params={
+            **_entity_params(query_name, entity_id),
+            "page": 3,
+            "page_size": 1,
+            "api_key_limit": 1,
+            "include_entity_breakdown": "false",
+        },
+    )
+    assert response.status_code == 200, response.text
+    repository.aggregated.assert_not_called()
+    repository.guardrail_spend.assert_not_called()
+    repository.customer_team_spend.assert_not_called()
+    assert response.json() == {
+        "results": [],
+        "metadata": DailySpendMetadata(page=3, total_pages=2, api_key_limit=1, total_api_keys=0).model_dump(),
+    }
+
+
 @pytest.mark.parametrize("model", (None, "popular"))
 def test_aggregated_activity_can_omit_entities_without_changing_chart_data(
     daily_activity_client: tuple[TestClient, _FakeRepository], model: str | None
@@ -1009,6 +1063,34 @@ def test_user_aggregate_returns_scoped_spend_per_user_with_labels(
             user_id: labels[user_id] for user_id in expected_users[day.date.isoformat()]
         }, response.text
     assert sum(sum(users.values()) for users in expected_users.values()) == body.metadata.total_spend
+
+
+def test_paged_user_aggregate_logs_only_summary_in_legacy_otel(
+    daily_activity_client: tuple[TestClient, _FakeRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _ = daily_activity_client
+    success_hook: Final = AsyncMock()
+    monkeypatch.setattr(
+        proxy_server, "open_telemetry_logger", SimpleNamespace(async_management_endpoint_success_hook=success_hook)
+    )
+    monkeypatch.setattr(management, "is_otel_v2_enabled", lambda: False)
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+    auth.parent_otel_span = AsyncMock()
+    client.app.dependency_overrides[user_api_key_auth] = lambda: auth
+
+    response: Final = client.get("/user/daily/activity/aggregated", params={**_DATE_PARAMS, "page": 1, "page_size": 1})
+
+    assert response.status_code == 200, response.text
+    report: Final = SpendAnalyticsPaginatedResponse.model_validate_json(response.content)
+    assert report.results[0].breakdown.entities["user-a"].metadata["user_email"] == "user@example.test"
+    success_hook.assert_awaited_once()
+    assert success_hook.call_args.kwargs["logging_payload"].response == {
+        "populated_days": len(report.results),
+        "response_bytes": len(response.content),
+        "total_spend": report.metadata.total_spend,
+        "total_api_requests": report.metadata.total_api_requests,
+        "total_tokens": report.metadata.total_tokens,
+    }
 
 
 def test_user_aggregate_preserves_spend_when_user_metadata_is_missing(

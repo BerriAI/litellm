@@ -607,10 +607,13 @@ class RustHealthCallbacks:
         kwargs: Mapping[str, object],
         completion_response: object,
         callbacks: Mapping[str, bool] | None = None,
+        *,
+        cached_tokens: int | None = None,
     ) -> str | None:
         """``deployment_callback_on_success``, for a stream that ended. The re-pin is the host's half
         of that callback, so it reads ``callbacks`` here."""
         from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+        from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import cache_read_tokens
         from litellm.router_utils.router_callbacks.track_deployment_metrics import get_counted_usage_tokens
 
         call_type: Final = kwargs.get("call_type")
@@ -636,6 +639,7 @@ class RustHealthCallbacks:
                 usage_model if isinstance(usage_model, str) else None,
                 self.deployment_tracks_usage(target[0], target[1].get("model_group")),
                 callbacks,
+                float(cache_read_tokens(kwargs, completion_response) if cached_tokens is None else cached_tokens),
             )
         )
         key: Final = finished.get("key")

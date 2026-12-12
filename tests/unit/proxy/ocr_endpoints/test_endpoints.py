@@ -7,7 +7,7 @@ import io
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
+import meteorjson
 import pytest
 from fastapi import HTTPException, UploadFile
 
@@ -28,7 +28,7 @@ AZURE_NATIVE_OPERATION = {
 def _json_request(body: dict, headers: dict[str, str]) -> MagicMock:
     request = MagicMock()
     request.headers = {"content-type": "application/json", **headers}
-    request.body = AsyncMock(return_value=orjson.dumps(body))
+    request.body = AsyncMock(return_value=meteorjson.dumps(body))
     request._form = None
     return request
 
@@ -105,7 +105,7 @@ def test_should_return_native_payload_with_litellm_response_headers():
     native = _native_response(_ocr_response(AZURE_NATIVE_OPERATION), fastapi_response)
 
     assert native is not None
-    assert orjson.loads(native.body) == AZURE_NATIVE_OPERATION
+    assert meteorjson.loads(native.body) == AZURE_NATIVE_OPERATION
     assert native.headers["x-litellm-response-cost"] == "0.0015"
 
 
@@ -211,7 +211,7 @@ async def test_multipart_file_over_the_size_limit_is_a_400_on_the_file_param(mon
         (b"", "Empty request body."),
         (b"{not json", "Invalid JSON in request body:"),
         (
-            orjson.dumps({"model": "mistral-ocr", "document": {"type": "file", "file": "/etc/passwd"}}),
+            meteorjson.dumps({"model": "mistral-ocr", "document": {"type": "file", "file": "/etc/passwd"}}),
             "document type 'file' is not supported through the JSON API.",
         ),
     ],

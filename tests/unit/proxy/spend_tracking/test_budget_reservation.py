@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import math
+import os
 import wave
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -13,14 +14,17 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
 
+import jwt
 import pytest
 from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
-from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
-from litellm.proxy import proxy_server
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
+from litellm.models.credentials import CredentialItem
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -34,13 +38,13 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
     _get_budget_counters,
     _get_team_member_budget_counter,
-    input_cost_for_cost_info,
-    max_cost_for_cost_info,
     count_request_input_tokens,
     customer_window_counters,
     estimate_request_input_cost,
     estimate_request_max_cost,
     get_budget_window_start,
+    input_cost_for_cost_info,
+    max_cost_for_cost_info,
     reconcile_budget_reservation,
     reserve_budget_for_request,
 )
@@ -188,19 +192,73 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
-@pytest.mark.parametrize("source", ["bare", "bearer", "key", "team", "global", "group", "cli", "completion"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "bare",
+        "bearer",
+        "iap",
+        "operator",
+        "iap_operator",
+        "named",
+        "team_operator",
+        "named_disabled_on_deployment",
+        "named_enabled_on_deployment",
+        "named_truthy",
+        "key",
+        "team",
+        "global",
+        "group",
+        "cli",
+        "completion",
+    ],
+)
 async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
     route: str,
     source: str,
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
 ):
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="operator-oauth",
+                credential_values={
+                    "oauth_client_credentials": "true"
+                    if source == "named_truthy"
+                    else source != "named_enabled_on_deployment"
+                },
+                credential_info={},
+            )
+        ],
+    )
     router: Final = Router(
         model_list=[
             {
                 "model_name": "claude",
                 "litellm_params": {
                     "model": "anthropic/claude-sonnet-4-5",
+                    **({"oauth_client_credentials": True} if source in ("operator", "iap_operator") else {}),
+                    **({"litellm_credential_name": "operator-oauth"} if source.startswith("named") else {}),
+                    **(
+                        {"oauth_client_credentials": source == "named_enabled_on_deployment"}
+                        if source in ("named_disabled_on_deployment", "named_enabled_on_deployment")
+                        else {}
+                    ),
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            },
+            {
+                "model_name": "team-private",
+                "model_info": {"team_id": "operator-team", "team_public_model_name": "claude"},
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "oauth_client_credentials": True,
                     "input_cost_per_token": 0.001,
                     "output_cost_per_token": 0.002,
                 },
@@ -219,17 +277,42 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
         update={
             **({"aliases": {"claude": "paid"}} if source == "key" else {}),
             **({"team_model_aliases": {"claude": "paid"}} if source == "team" else {}),
+            **({"team_id": "operator-team"} if source == "team_operator" else {}),
             **({"router_settings": {"model_group_alias": {"claude": "paid"}}} if source == "group" else {}),
         }
     )
     monkeypatch.setattr(litellm, "model_alias_map", {"claude": "paid"} if source == "global" else {})
     monkeypatch.setattr(proxy_server, "user_model", "paid" if source == "cli" else None)
     monkeypatch.setattr(
-        proxy_server, "general_settings", {"completion_model": "paid"} if source == "completion" else {}
+        proxy_server,
+        "general_settings",
+        {
+            **({"completion_model": "paid"} if source == "completion" else {}),
+            **(
+                {"litellm_key_header_name": "X-Iap-Assertion", "enable_jwt_auth": True}
+                if source in ("iap", "iap_operator")
+                else {}
+            ),
+        },
     )
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "operator-bearer")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    credential: Final = "sk-ant-oat-test" if source == "bare" else "Bearer sk-ant-oat-test"
+    subscription: Final = "-".join(("sk", "ant", "oat", "test"))
+    credential: Final = subscription if source == "bare" else f"Bearer {subscription}"
+    assertion: Final = jwt.encode({"sub": "caller"}, os.urandom(32), algorithm="HS256")
+    request: Final = Request(
+        {
+            "type": "http",
+            "path": route,
+            "headers": [
+                (b"authorization", credential.encode()),
+                (b"x-iap-assertion", assertion.encode())
+                if source in ("iap", "iap_operator")
+                else (b"x-litellm-api-key", b"sk-test"),
+            ],
+        }
+    )
+    request.state.iap_authenticated = source in ("iap", "iap_operator")
     result: Final = await reserve_budget_for_request(
         request_body={"model": "claude", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
         route=route,
@@ -240,18 +323,9 @@ async def test_subscription_hold_uses_consumed_credential_and_prepared_model(
         prisma_client=None,
         user_api_key_cache=UserApiKeyCache(),
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-        request=Request(
-            {
-                "type": "http",
-                "path": route,
-                "headers": [
-                    (b"authorization", credential.encode()),
-                    (b"x-litellm-api-key", b"sk-test"),
-                ],
-            }
-        ),
+        request=request,
     )
-    if source == "bearer":
+    if source in ("bearer", "iap", "named_disabled_on_deployment", "named_truthy"):
         assert result is None
         return
     assert result is not None
@@ -1207,6 +1281,90 @@ async def test_an_extra_body_generation_config_replaces_an_output_cap_sent_as_co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("route", "sends_the_searches"),
+    [
+        ("/v1/responses", False),
+        ("/openai_passthrough/v1/responses", True),
+        ("/openai/v1/responses/", True),
+        ("/openai/v1/responses/{response_id}", True),
+    ],
+    ids=[
+        "responses",
+        "openai_passthrough",
+        "openai_pass_through_with_trailing_slash",
+        "openai_pass_through_on_a_response_id_path",
+    ],
+)
+async def test_resent_gemini_web_searches_are_held_only_on_routes_that_send_them(
+    spend_counter_store: SpendCounterStore, route: str, sends_the_searches: bool
+) -> None:
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon tree " * 200])]
+    text_only: Final = {"model": "gpt-6.2-sol", "input": [follow_up], "max_output_tokens": 16}
+    requested: Final = {**text_only, "input": [*searches, follow_up]}
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body=requested,
+        route=route,
+        llm_router=None,
+        valid_token=UserAPIKeyAuth(token=f"gemini-search-key-{sends_the_searches}", max_budget=10000),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    held_with_searches: Final = estimate_request_max_cost(request_body=requested, route=route, llm_router=None)
+    held_as_text_only: Final = estimate_request_max_cost(request_body=text_only, route=route, llm_router=None)
+    assert reservation is not None
+    assert held_with_searches > held_as_text_only
+    assert reservation["reserved_cost"] == pytest.approx(
+        held_with_searches if sends_the_searches else held_as_text_only
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_resent_gemini_web_search_before_a_compaction_is_held_like_any_other_cut_item(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    def history(search_id: str) -> list[Mapping[str, object]]:
+        return [
+            {"role": "user", "content": "Which persimmon should I plant?"},
+            {"role": "assistant", "content": "persimmon " * 600},
+            {"type": "web_search_call", "id": search_id, "status": "completed"},
+            {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"},
+            {"type": "compaction", "encrypted_content": '{"type": "compaction", "content": "summary"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"role": "user", "content": "Which one fruits first?"},
+        ]
+
+    gemini_search_id: Final = gemini_web_search_calls("resp_1", ["persimmon"])[0].id
+    requested: Final = {"model": "gpt-6.2-sol", "input": history(gemini_search_id), "max_output_tokens": 16}
+    with_an_openai_search: Final = {**requested, "input": history("ws_67f0a1b2")}
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body=requested,
+        route="/v1/responses",
+        llm_router=None,
+        valid_token=UserAPIKeyAuth(token="gemini-search-before-compaction-key", max_budget=10000),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(
+        estimate_request_max_cost(request_body=with_an_openai_search, route="/v1/responses", llm_router=None)
+    )
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "overrides",
     [
         {"generationConfig": {"maxOutputTokens": 1}},
@@ -1930,7 +2088,6 @@ def _chat_estimates(llm_router: Router | None, model: str) -> tuple[float | None
     "backend_models",
     [
         ("replicate/meta/llama-3-70b-instruct",),
-        ("watsonx/ibm/granite-3-8b-instruct",),
         ("anthropic/claude-haiku-5-5", "replicate/meta/llama-3-70b-instruct"),
     ],
 )
@@ -1946,7 +2103,11 @@ def test_chat_max_completion_tokens_cannot_lower_the_hold_when_a_deployment_drop
 
 @pytest.mark.parametrize(
     "backend_models",
-    [("openai/gpt-5.6",), ("anthropic/claude-haiku-5-5", "openai/gpt-5.6")],
+    [
+        ("openai/gpt-5.6",),
+        ("watsonx/ibm/granite-3-8b-instruct",),
+        ("anthropic/claude-haiku-5-5", "openai/gpt-5.6"),
+    ],
 )
 def test_chat_max_completion_tokens_lowers_the_hold_when_every_deployment_supports_it(
     backend_models: tuple[str, ...],

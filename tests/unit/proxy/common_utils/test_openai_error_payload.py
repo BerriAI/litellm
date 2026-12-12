@@ -590,6 +590,20 @@ def test_a_router_rejection_is_labelled_by_the_status_it_answers_with(
     assert (wrapped.code, wrapped.type) == expected
 
 
+def test_ordered_failover_diagnostics_do_not_override_the_upstream_status() -> None:
+    first: Final = "No deployments available for the first upstream"
+    terminal: Final = "Invalid request at the second upstream"
+    upstream: Final = litellm.BadRequestError(message=terminal, llm_provider="openai", model="gpt-5.4-mini")
+    message: Final = (
+        f"{first}\n\nLiteLLM: model group 'ordered' failed with the error above. "
+        f"Deployment at order 2 in model group 'ordered' also failed: {terminal}"
+    )
+
+    wrapped: Final = route_failure_proxy_exception(upstream, message, default_status_code=500)
+
+    assert (wrapped.code, wrapped.type, wrapped.message) == ("400", "invalid_request_error", message)
+
+
 @pytest.mark.parametrize(
     "leakable",
     [

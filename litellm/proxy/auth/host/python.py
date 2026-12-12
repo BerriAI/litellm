@@ -47,6 +47,7 @@ from litellm.proxy.auth.auth_checks import (
     TeamReadFailed,
     can_team_access_model,
     delete_cache_key_object,
+    forget_missing_user,
     get_default_end_user_budget,
     get_end_user_object,
     get_jwt_key_mapping_object,
@@ -832,6 +833,7 @@ class PythonAuthHost:
         user_id: Final = reading.effective_user_id
         if not user_id:
             return NO_PERSON
+        forget_missing_user(user_id)
         try:
             resolved: Final = await self.resolve_user_identity(
                 user_id,

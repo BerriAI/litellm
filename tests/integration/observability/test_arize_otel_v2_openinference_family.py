@@ -95,7 +95,6 @@ _LANGFUSE_B3_KEYS: Final = frozenset(
         "langfuse.observation.output",
         "langfuse.observation.type",
         "langfuse.observation.usage_details",
-        "langfuse.trace.tags",
         "litellm.api_key.hash",
         "litellm.cache_hit",
         "litellm.call_id",

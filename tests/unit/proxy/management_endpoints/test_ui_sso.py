@@ -7,10 +7,11 @@ from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import email_validator
 import httpx
+import jwt
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
@@ -21,7 +22,10 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.models.team import LiteLLM_TeamTable
 from litellm.proxy._types import (
+    CLI_SSO_AUTO_ENROLL,
+    CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_JWTAuth,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -38,9 +42,11 @@ from litellm.proxy.management_endpoints.ui_sso import (
     MicrosoftSSOHandler,
     CliSsoTeamDetail,
     SSOAuthenticationHandler,
+    _complete_cli_sso_from_browser_session,
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
     _setup_team_mappings,
+    _sync_admitted_cli_sso_user,
     _sync_user_role_from_jwt_role_map,
     cli_sso_callback,
     insert_sso_user,
@@ -3163,6 +3169,36 @@ class TestHTMLIntegration:
 class TestCustomUISSO:
     """Test the custom UI SSO sign-in handler functionality"""
 
+    @pytest.mark.asyncio
+    async def test_custom_handler_decides_dashboard_login_with_iap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.management_endpoints.ui_sso import google_login
+
+        class CustomHandler:
+            async def handle_custom_ui_sso_sign_in(self, request: Request) -> None:
+                raise HTTPException(status_code=403, detail="Denied by custom sign-in handler")
+
+        assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
+        request: Final = Request({
+            "type": "http",
+            "scheme": "https",
+            "path": "/sso/key/generate",
+            "headers": [(b"host", b"example.test"), (b"x-iap-assertion", assertion.encode())],
+            "client": ("127.0.0.1", 4000),
+        })
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(UserTable()))
+        monkeypatch.setattr(proxy_server, "user_custom_ui_sso_sign_in_handler", CustomHandler())
+        monkeypatch.setattr(proxy_server, "general_settings", {
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "trusted_proxy_ranges": ["127.0.0.1/32"],
+        })
+
+        with pytest.raises(HTTPException, match="Denied by custom sign-in handler"):
+            await google_login(request)
+
     def test_enterprise_import_error_handling(self):
         """Test that proper error is raised when enterprise module is not available"""
         from unittest.mock import MagicMock, patch
@@ -4219,12 +4255,16 @@ class TestCLIKeyRegenerationFlow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("posted_team_id", "chosen_team_id", "stored_teams"),
-        [("team-claude", "team-claude", ["team-claude", "team-ops"]), ("", None, ["team-ops", "team-claude"])],
-        ids=["chosen", "not_posted"],
+        ("posted_team_id", "chosen_team_id", "stored_teams", "default_team_id"),
+        [
+            ("team-claude", "team-claude", ["team-claude", "team-ops"], None),
+            ("", None, ["team-ops", "team-claude"], None),
+            ("team-ops", "team-claude", ["team-claude", "team-ops"], "team-claude"),
+        ],
+        ids=["chosen", "not_posted", "default_overrides_form"],
     )
     async def test_cli_sso_complete_records_the_team_chosen_in_the_browser(
-        self, posted_team_id: str, chosen_team_id: str | None, stored_teams: list[str]
+        self, posted_team_id: str, chosen_team_id: str | None, stored_teams: list[str], default_team_id: str | None
     ):
         from litellm.proxy.management_endpoints.ui_sso import (
             CLI_SSO_BROWSER_TEAM_CHOICE,
@@ -4247,6 +4287,7 @@ class TestCLIKeyRegenerationFlow:
             "user_code_verified": False,
             "session_data": {"user_id": "dev-1", "teams": ["team-ops", "team-claude"]},
             CLI_SSO_BROWSER_TEAM_CHOICE: True,
+            CLI_SSO_DEFAULT_TEAM_ID: default_team_id,
         }
 
         with patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache):
@@ -10565,6 +10606,94 @@ def _cli_callback_user_info(teams):
 
 
 @pytest.mark.asyncio
+async def test_dashboard_session_cannot_enroll_a_user_in_the_configured_claude_team(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    user_id: Final = "dashboard-user"
+    team_id: Final = "company-team"
+    rust_auth_stores.team.rows[team_id] = {"team_id": team_id}
+    user: Final = LiteLLM_UserTable(user_id=user_id, teams=[])
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=user)
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[LiteLLM_TeamTable(team_id=team_id)])
+    cache: Final = DualCache()
+
+    with pytest.raises(HTTPException) as denied:
+        await _complete_cli_sso_from_browser_session(
+            request=_cli_callback_request(),
+            key="cli-login-id",
+            flow={CLI_SSO_DEFAULT_TEAM_ID: team_id, CLI_SSO_AUTO_ENROLL: True},
+            session_key=UserAPIKeyAuth(user_id=user_id),
+            prefill_user_code=None,
+            prisma_client=prisma,
+            cli_sso_session_cache=cache,
+        )
+
+    assert (denied.value.status_code, rust_auth_stores.team_membership.adds) == (403, [])
+
+
+@pytest.mark.asyncio
+async def test_cli_callback_checks_the_configured_team_on_the_writer_before_provisioning() -> None:
+    kwargs = _cli_callback_kwargs({CLI_SSO_DEFAULT_TEAM_ID: "missing-team", CLI_SSO_AUTO_ENROLL: True})
+    prisma = kwargs["prisma_client"]
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[])
+
+    with pytest.raises(HTTPException) as denied:
+        await _complete_cli_sso_callback_session(**kwargs)
+
+    assert (denied.value.status_code, denied.value.detail) == (
+        403,
+        "Ask your administrator to configure an existing team: missing-team",
+    )
+    prisma.writer_db.litellm_teamtable.find_many.assert_awaited_once_with(
+        where={"team_id": {"in": ("missing-team",)}}, include={"litellm_model_table": True}
+    )
+    assert prisma.mock_calls == [
+        call.writer_db.litellm_teamtable.find_many(
+            where={"team_id": {"in": ("missing-team",)}}, include={"litellm_model_table": True}
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cli_membership_only_callback_returns_503_when_account_lookup_fails(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    flow: Final = {CLI_SSO_DEFAULT_TEAM_ID: "company-team"}
+    kwargs: Final = _cli_callback_kwargs(flow)
+    prisma: Final = kwargs["prisma_client"]
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[LiteLLM_TeamTable(team_id="company-team")]
+    )
+    rust_auth_stores.user.error = RuntimeError("user lookup failed")
+
+    with pytest.raises(HTTPException) as error:
+        await _complete_cli_sso_callback_session(**kwargs)
+
+    assert (error.value.status_code, error.value.detail) == (503, "User membership is temporarily unavailable")
+    assert "session_data" not in flow
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked_subject", ["idp-subject", "other-subject"])
+async def test_cli_admitted_first_sign_in_retries_only_if_the_same_subject_won_the_link(linked_subject: str) -> None:
+    before: Final = LiteLLM_UserTable(user_id="member", user_role="proxy_admin")
+    table: Final = UserTable(before.model_copy(update={"sso_user_id": linked_subject}))
+    claims: Final = CustomOpenID(id="idp-subject", team_ids=[], user_role=LitellmUserRoles.INTERNAL_USER)
+    prisma: Final = prisma_over(table)
+
+    if linked_subject == "idp-subject":
+        synced: Final = await _sync_admitted_cli_sso_user(prisma, claims, before, "idp-subject", None, "company-team")
+        assert (synced.sso_user_id, synced.user_role) == ("idp-subject", "internal_user")
+        assert table.row("member").user_role == "internal_user"
+    else:
+        with pytest.raises(HTTPException) as error:
+            await _sync_admitted_cli_sso_user(prisma, claims, before, "idp-subject", None, "company-team")
+        assert error.value.status_code == 403
+        assert (table.row("member").sso_user_id, table.row("member").user_role) == ("other-subject", "proxy_admin")
+
+
+@pytest.mark.asyncio
 async def test_cli_completion_drops_teams_whose_rows_no_longer_exist():
     """A membership pointing at a deleted team must not be offered for selection.
 
@@ -11407,6 +11536,24 @@ async def test_cli_login_on_a_password_login_proxy_completes_from_the_dashboard_
 
 
 @pytest.mark.asyncio
+async def test_cli_login_does_not_exchange_an_iap_dashboard_session():
+    user_id: Final = "iap-user"
+    cookie: Final = jwt.encode(
+        {"user_id": user_id, "login_method": "iap", "exp": 4102444800}, MASTER_KEY, algorithm="HS256"
+    )
+    cli_cache: Final = _cli_flow_cache()
+    response: Final = await _cli_sign_in_on_a_proxy_without_sso(
+        cli_cache=cli_cache,
+        cookies={"token": cookie},
+        users=UserTable(user_row(user_id, "iap@example.com")),
+    )
+
+    assert response.status_code == 303
+    assert _login_form_return_path(response) == f"/sso/key/generate?source=litellm-cli&key={_CLI_LOGIN_ID}"
+    assert _stored_cli_flow(cli_cache)["sso_complete"] is False
+
+
+@pytest.mark.asyncio
 async def test_cli_login_link_reopened_by_another_signed_in_account_waits_for_that_accounts_code_check():
     from litellm.proxy.management_endpoints.ui_sso import _hash_cli_sso_secret, _set_cli_sso_flow, cli_poll_key
 
@@ -11995,4 +12142,3 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
     )
 
     assert getattr(user, "user_id", None) == "idp-new"
-
