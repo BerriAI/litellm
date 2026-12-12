@@ -2985,6 +2985,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "hidden model can still be called."
         ),
     )
+    apply_discoverable_to_admins: bool | None = Field(
+        None,
+        description=(
+            "When true, `GET /v1/models` and `GET /models` also hide `model_info.discoverable: false` "
+            "models from admin callers, matching non-admin callers. `GET /v1/models?scope=expand`, "
+            "`GET /model/info`, and the Admin UI still return every model."
+        ),
+    )
     return_wildcard_routes: bool | None = Field(
         None,
         description=(

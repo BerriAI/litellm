@@ -603,6 +603,7 @@ from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
 from litellm.proxy.common_utils.discoverable_model_filter import (
+    applies_discoverable_to_admins,
     discoverable_rows,
     undiscoverable_model_groups,
     undiscoverable_model_names,
@@ -12597,11 +12598,14 @@ def _describable_model_groups(
     user_api_key_dict: UserAPIKeyAuth,
     team_id: str | None,
     kept_alias_targets: frozenset[str],
+    *,
+    include_admins: bool = False,
 ) -> DeployedModelGroups:
     listing_team_id: Final = team_id or user_api_key_dict.team_id
     return DeployedModelGroups(
         llm_router,
-        hidden_names | undiscoverable_model_groups(llm_router, user_api_key_dict, listing_team_id),
+        hidden_names
+        | undiscoverable_model_groups(llm_router, user_api_key_dict, listing_team_id, include_admins=include_admins),
         listing_team_id,
         (
             frozenset((*(lookup_id for _, lookup_id in listed_entries), *kept_alias_targets))
@@ -12704,18 +12708,24 @@ async def _key_model_listing(
         return_wildcard_routes=include_wildcard_routes,
         user_api_key_cache=user_api_key_cache,
     )
+    settings: Final = general_settings_view()
+    apply_to_admins: Final = applies_discoverable_to_admins(settings)
     names: Final = (*available, *(name for name in offered_model_names if name not in available))
     excluded: Final = hidden_names | undiscoverable_model_names(
-        names, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
+        names,
+        llm_router,
+        user_api_key_dict,
+        team_id or user_api_key_dict.team_id,
+        include_admins=apply_to_admins,
     )
     translated_entries: Final = TeamModelNameTranslator.listing_entries(
-        [name for name in names if name not in excluded], llm_router, general_settings_view()
+        [name for name in names if name not in excluded], llm_router, settings
     )
     verdict: Final = await _listing_callback_verdict(
         user_api_key_dict,
         tuple(response_id for response_id, _ in translated_entries),
         unlisted_alias_targets(translated_entries, caller_aliases),
-        TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings_view()),
+        TeamModelNameTranslator.build_internal_to_public_map(llm_router, settings),
     )
     listed_entries: Final = tuple(entry for entry in translated_entries if entry[0] not in verdict.hidden)
     entries: Final = tuple(
@@ -12724,7 +12734,12 @@ async def _key_model_listing(
             listed_entries,
             caller_aliases,
             _describable_model_groups(
-                listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
+                listed_entries,
+                hidden_names,
+                user_api_key_dict,
+                team_id,
+                verdict.kept_alias_targets,
+                include_admins=apply_to_admins,
             ),
         )
         if entry[0] not in verdict.hid
@@ -13104,8 +13119,13 @@ async def model_info(
         all_models = [
             m for m in all_models if m not in hidden_names and internal_to_public.get(m, m) not in verdict.hidden
         ]
+    apply_to_admins: Final = applies_discoverable_to_admins(settings)
     undiscoverable_names: Final = undiscoverable_model_names(
-        all_models, llm_router, user_api_key_dict, team_id or user_api_key_dict.team_id
+        all_models,
+        llm_router,
+        user_api_key_dict,
+        team_id or user_api_key_dict.team_id,
+        include_admins=apply_to_admins,
     )
 
     listed_entries: Final = TeamModelNameTranslator.listing_entries(
@@ -13119,7 +13139,12 @@ async def model_info(
             caller_aliases,
             listed_entries,
             _describable_model_groups(
-                listed_entries, hidden_names, user_api_key_dict, team_id, verdict.kept_alias_targets
+                listed_entries,
+                hidden_names,
+                user_api_key_dict,
+                team_id,
+                verdict.kept_alias_targets,
+                include_admins=apply_to_admins,
             ),
         )
     )
@@ -21806,6 +21831,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "mcp_disabled_capabilities": "List",
         "cancel_on_disconnect": "Boolean",
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
+        "apply_discoverable_to_admins": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "user_api_key_cache_max_size": "Integer",
