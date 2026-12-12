@@ -1262,8 +1262,60 @@ async def test_the_longest_a_ledger_transaction_may_run_is_a_setting(monkeypatch
     assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {20.0}
 
 
+class _BusyBacklog(_RetryBacklog):
+    """Due retries behind new deliveries that never run out, where every claim of new deliveries takes ten seconds."""
+
+    def __init__(self, *delivery_ids: str) -> None:
+        super().__init__(*delivery_ids)
+        self.now = 0.0
+        self.fresh_claims = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload") and "attempts > 0" not in query:
+            self.now += 10.0
+            self.fresh_claims += 1
+            return tuple(
+                {
+                    "delivery_id": f"fresh-{self.fresh_claims}-{row}",
+                    "attempts": 0,
+                    "accounting_payload": json.dumps(
+                        {
+                            "request_id": f"fresh-{self.fresh_claims}-{row}",
+                            "spend": 0.25,
+                            "metadata": {"accounting_entities": {"api_key": "creator"}},
+                        }
+                    ),
+                }
+                for row in range(TypeAdapter(int).validate_python(args[0]))
+            )
+        return await super().query(query, *args)
+
+
 @pytest.mark.asyncio
-async def test_a_drain_that_reaches_its_time_limit_stops_and_releases_the_lock_with_the_rest_left_pending(
+async def test_a_flush_starts_no_batch_after_its_drain_time_limit_while_new_deliveries_keep_coming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "2")
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")
+    ledger: Final = _BusyBacklog("r1", "r2")
+    monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: ledger.now))
+
+    await asyncio.wait_for(
+        flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            _database_over(ledger),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ),
+        timeout=10,
+    )
+
+    assert ledger.fresh_claims == 3, "the batch that crosses the 30 second limit is the last one claimed"
+    assert len(ledger.acknowledged) == 3, "every claimed batch was applied and none was cancelled"
+    assert ledger.pending == ("r1", "r2"), "retries wait for a flush that has time left"
+
+
+@pytest.mark.asyncio
+async def test_a_batch_still_running_at_the_drain_time_limit_finishes_and_is_charged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "0.05")
@@ -1272,24 +1324,18 @@ async def test_a_drain_that_reaches_its_time_limit_stops_and_releases_the_lock_w
     transaction: Final = database.tx.return_value.__aenter__.return_value
     answer: Final = transaction.query_raw.side_effect
 
-    async def stall_the_claim(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+    async def claim_slowly(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if "LiteLLM_SpendLogDelivery" in statement and "FOR UPDATE" in statement:
-            await asyncio.sleep(30)
+            await asyncio.sleep(0.2)
         return await answer(statement, *args)
 
-    transaction.query_raw.side_effect = stall_the_claim
+    transaction.query_raw.side_effect = claim_slowly
 
-    await asyncio.wait_for(
-        flush_accounting_deliveries(
-            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
-            database,
-            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
-        ),
-        timeout=10,
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        database,
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
     )
 
-    assert (ledger.pending, ledger.spend) == (True, 0.0)
-    assert [call.args[1:] for call in transaction.execute_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
-    assert any("pending_count" in call.args[0] for call in transaction.query_raw.call_args_list), (
-        "the backlog is still reported after a drain that was stopped"
-    )
+    assert (ledger.pending, ledger.spend) == (False, 0.25), "the batch that outran the limit was not rolled back"
+
