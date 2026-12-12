@@ -10516,10 +10516,51 @@ def test_transform_request_without_tools_preserves_search_results_with_guardrail
             },
             {
                 "guardContent": {
-                    "text": {"text": ("About XX\nXX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs.")}
+                    "text": {
+                        "text": (
+                            "https://www.xx.com/about\nAbout XX\n"
+                            "XX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+                        )
+                    }
                 }
             },
             {"guardContent": {"text": {"text": "Summarize briefly."}}},
+        ],
+    }
+
+
+def test_transform_request_without_tools_adds_guardrail_text_when_history_ends_on_search_results():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {
+                "text": (
+                    "https://www.xx.com/about\nAbout XX\n"
+                    "XX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+                )
+            },
         ],
     }
 

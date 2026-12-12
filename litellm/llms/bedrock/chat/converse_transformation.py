@@ -611,12 +611,13 @@ def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object
 
 
 def _search_result_part_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+    source_part: Final = (str(part["source"]),) if part.get("source") else ()
     title_part: Final = (str(part["title"]),) if part.get("title") else ()
     blocks: Final = as_object_list(part.get("content")) or ()
     content_parts: Final = tuple(
         str(parsed["text"]) for block in blocks if (parsed := as_str_mapping(block)) is not None and parsed.get("text")
     )
-    return (*title_part, *content_parts)
+    return (*source_part, *title_part, *content_parts)
 
 
 def _supports_user_search_result_blocks(model: str) -> bool:
@@ -759,7 +760,10 @@ class AmazonConverseConfig(BaseConfig):
         )
         return list(
             AmazonConverseConfig._orphaned_tool_blocks_as_text(
-                messages, guards_tool_results, preserves_search_results=preserves_search_results
+                messages,
+                guards_tool_results,
+                has_guardrail="guardrailConfig" in optional_params,
+                preserves_search_results=preserves_search_results,
             )
         )
 
@@ -768,6 +772,7 @@ class AmazonConverseConfig(BaseConfig):
         messages: Sequence[AllMessageValues],
         guards_tool_results: bool,
         *,
+        has_guardrail: bool = False,
         preserves_search_results: bool = False,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -803,9 +808,13 @@ class AmazonConverseConfig(BaseConfig):
             if role in ("tool", "function"):
                 search_result_parts: Final = _search_result_parts(message) if preserves_search_results else ()
                 if search_result_parts:
+                    guard_part_type: Final[str | None] = (
+                        "guarded_text" if guards_tool_results else ("text" if has_guardrail else None)
+                    )
                     guarded_parts: Final[tuple[Mapping[str, object], ...]] = (
-                        (*search_result_parts, {"type": "guarded_text", "text": guarded_text})
-                        if guards_tool_results and (guarded_text := _search_result_guard_text(search_result_parts))
+                        (*search_result_parts, {"type": guard_part_type, "text": guarded_text})
+                        if guard_part_type is not None
+                        and (guarded_text := _search_result_guard_text(search_result_parts))
                         else search_result_parts
                     )
                     return cast(  # cast-ok: Bedrock user turns carry search_result parts, which OpenAI content omits
