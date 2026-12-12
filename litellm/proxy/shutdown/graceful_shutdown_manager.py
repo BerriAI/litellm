@@ -38,6 +38,12 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Final = 30.0
 _DRAIN_POLL_INTERVAL: Final = 0.1
 _DRAIN_LOG_INTERVAL: Final = 5.0
+_WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS: Final[set[asyncio.Future[object]]] = set()  # mutable-ok: strong refs
+_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN: Final[set[asyncio.Future[None]]] = set()  # mutable-ok: strong refs
+
+
+def _in_flight_requests_and_their_unfinished_work() -> int:
+    return get_in_flight_requests() + sum(not work.done() for work in _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS)
 
 
 class GracefulShutdownManager:
@@ -49,12 +55,55 @@ class GracefulShutdownManager:
     _is_shutting_down: bool = False
     _shutdown_started_at: float | None = None
     _drain_performed: bool = False
+    _cutting_provider_waits_short: bool = False
     _sigterm_handler: Callable[[int, FrameType | None], None] | None = None
 
     @classmethod
     def is_shutting_down(cls) -> bool:
         """Whether this worker has begun graceful shutdown."""
         return cls._is_shutting_down
+
+    @classmethod
+    def drain_like_a_request(cls, work: "asyncio.Future[object]") -> None:
+        """Make the drain wait for work a request left running after it answered, as it would for the request."""
+        _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS.add(work)
+        work.add_done_callback(_WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS.discard)
+
+    @classmethod
+    def cut_short_at_shutdown(cls, waiting_on_provider: "asyncio.Future[None]") -> None:
+        """Cancel ``waiting_on_provider`` if it has not ended once the drain ends, so the refused stream waiting on
+        it bills what it has read."""
+        if cls._cutting_provider_waits_short:
+            waiting_on_provider.cancel()
+            return
+        _PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN.add(waiting_on_provider)
+        waiting_on_provider.add_done_callback(_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN.discard)
+
+    @classmethod
+    async def settle_work_left_running(cls, timeout: float) -> None:
+        """Cut short the provider waits answered requests left running, now and as they start, and wait up to
+        ``timeout`` seconds for the work that logs and bills them, including work started while waiting, so their
+        spend rows are queued before the spend flush."""
+        cls._cutting_provider_waits_short = True
+        for waiting_on_provider in tuple(_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN):
+            waiting_on_provider.cancel()
+        await cls._wait_for_work_left_running(asyncio.get_running_loop().time() + timeout, timeout)
+
+    @classmethod
+    async def _wait_for_work_left_running(cls, deadline: float, timeout: float) -> None:
+        unfinished_work: Final = tuple(work for work in _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS if not work.done())
+        if not unfinished_work:
+            return
+        remaining: Final = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            verbose_proxy_logger.warning(
+                "%d refused streams did not bill within %.3fs of shutdown; their spend may be lost",
+                len(unfinished_work),
+                timeout,
+            )
+            return
+        _ = await asyncio.wait(unfinished_work, timeout=remaining)
+        await cls._wait_for_work_left_running(deadline, timeout)
 
     @classmethod
     def get_timeout(cls) -> float:
@@ -141,7 +190,8 @@ class GracefulShutdownManager:
                 (the /health/drain endpoint), set this so the caller's own
                 request is not counted as outstanding work.
             count_fn: Source of the current in-flight count. Defaults to the
-                live ``InFlightRequestsMiddleware`` counter; injectable for tests.
+                live ``InFlightRequestsMiddleware`` counter plus the unfinished
+                work answered requests left running; injectable for tests.
             poll_interval: Seconds between counter polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
             clock: Monotonic clock shared with the shutdown timestamp.
@@ -160,7 +210,7 @@ class GracefulShutdownManager:
         if timeout is None:
             timeout = cls.remaining(clock=clock)
         if count_fn is None:
-            count_fn = get_in_flight_requests
+            count_fn = _in_flight_requests_and_their_unfinished_work
 
         # The /health/drain HTTP request flows through InFlightRequestsMiddleware
         # and so counts itself; treat <=1 as "drained" in that case.
@@ -212,3 +262,4 @@ class GracefulShutdownManager:
         cls._is_shutting_down = False
         cls._shutdown_started_at = None
         cls._drain_performed = False
+        cls._cutting_provider_waits_short = False

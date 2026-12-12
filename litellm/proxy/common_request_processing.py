@@ -905,9 +905,9 @@ async def _settle_detached_stream(
 
 
 async def _close_stream_and_settle_cache_estimate(
-    response: object, logging_obj: LiteLLMLoggingObj | None, completed: bool
+    response: object, logging_obj: LiteLLMLoggingObj | None, completed: bool, *, refusal_closes_stream: bool = False
 ) -> None:
-    if has_attributes(response, _ClosesAsync, "aclose"):
+    if has_attributes(response, _ClosesAsync, "aclose") and not refusal_closes_stream:
         try:
             await response.aclose()
         except BaseException as e:  # noqa: BLE001
@@ -6101,6 +6101,7 @@ class ProxyBaseLLMRequestProcessing:
         proxy_logging_obj: ProxyLogging | None = None,
         *,
         release_reservation_if_unbilled: bool = False,
+        refusal_closes_stream: bool = False,
         left_before_provider_output: bool = False,
     ) -> None:
         with anyio.CancelScope(shield=True):
@@ -6174,7 +6175,9 @@ class ProxyBaseLLMRequestProcessing:
                 ):
                     await release_budget_reservation_on_cancel(user_api_key_dict.budget_reservation)
 
-            await _close_stream_and_settle_cache_estimate(response, logging_obj, stream_completed)
+            await _close_stream_and_settle_cache_estimate(
+                response, logging_obj, stream_completed, refusal_closes_stream=refusal_closes_stream
+            )
             if (
                 recorded_client_disconnect
                 and not left_before_provider_output
@@ -6391,6 +6394,7 @@ class ProxyBaseLLMRequestProcessing:
                     user_api_key_dict=user_api_key_dict,
                     proxy_logging_obj=proxy_logging_obj,
                     release_reservation_if_unbilled=left_before_provider_output,
+                    refusal_closes_stream=timing_sink is not None and timing_sink.refusal_closes_stream,
                     left_before_provider_output=left_before_provider_output,
                 )
 

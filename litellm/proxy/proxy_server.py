@@ -2322,6 +2322,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             await bill_detached_stream_drains_on_shutdown(
                 max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
             )
+            await GracefulShutdownManager.settle_work_left_running(
+                max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
+            )
             await close_shared_aiohttp_sessions()
 
             await _drain_spend_event_producer_on_shutdown()

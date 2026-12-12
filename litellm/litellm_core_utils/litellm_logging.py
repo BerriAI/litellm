@@ -16,7 +16,7 @@ import time
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime as dt_object
@@ -481,7 +481,15 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
+    {
+        "failed_attempts_billed_on_success",
+        "continued_partial_usage",
+        "continued_partial_cost",
+        "continued_partial_failure_logged_cost",
+        "continued_response_id",
+    }
+)
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -1428,7 +1436,13 @@ class Logging(LiteLLMLoggingBaseClass):
         self._sync_success_scheduled: bool = False
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
+        self._failure_log_held_for: asyncio.Future[None] | None = None
+        self._failure_priced_so_far: asyncio.Future[None] | None = None
+        self._refused_stream_billing_turn: asyncio.Lock | None = None
+        self._failure_payload_before_billing: bool = False
         self._stream_success_refused: bool = False
+        self._refusal_closes_stream: bool = False
+        self._refused_stream_relayed: tuple[bytes, ...] = ()
         self._stream_success_claimed: bool = False
         self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
@@ -3871,15 +3885,19 @@ class Logging(LiteLLMLoggingBaseClass):
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True
 
-    def record_continued_partial(self, usage: Usage, response_cost: float, response_id: str) -> None:
+    def record_continued_partial(
+        self, usage: Usage, response_cost: float, failure_logged_cost: float, response_id: str
+    ) -> None:
         """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw."""
         self.model_call_details["continued_partial_usage"] = usage
         self.model_call_details["continued_partial_cost"] = response_cost
+        self.model_call_details["continued_partial_failure_logged_cost"] = failure_logged_cost
         self.model_call_details["continued_response_id"] = response_id
 
     def _add_continued_partial_spend(self, response: object) -> Usage | None:
         partial_usage: Final = self.model_call_details.get("continued_partial_usage")
         partial_cost: Final = self.model_call_details.get("continued_partial_cost")
+        partial_failure_logged_cost: Final = self.model_call_details.get("continued_partial_failure_logged_cost")
         own_usage: Final = (
             _image_usage(response.usage) if isinstance(response, ImageResponse) else getattr(response, "usage", None)
         )
@@ -3891,7 +3909,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if not isinstance(own_cost, (int, float)):
             return combined_usage
         self.model_call_details["response_cost"] = own_cost + partial_cost
-        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
+        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
+            partial_failure_logged_cost if isinstance(partial_failure_logged_cost, float) else 0.0
+        )
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
                 total_cost=own_cost + partial_cost,
@@ -3956,14 +3976,80 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed = True
         return True
 
-    def refuse_stream_success(self) -> None:
+    def hold_failure_log_for(self, billing: "asyncio.Future[None]", *, priced_so_far: "asyncio.Future[None]") -> None:
+        """The failure hook answers the client once ``priced_so_far`` ends but logs the failure and writes its spend
+        row only once ``billing`` ends, so the row carries every token the provider charges for."""
+        self._failure_log_held_for = billing
+        self._failure_priced_so_far = priced_so_far
+        self._refused_stream_billing_turn = self._refused_stream_billing_turn or asyncio.Lock()
+
+    @property
+    def failure_log_held_for(self) -> "asyncio.Future[None] | None":
+        return self._failure_log_held_for
+
+    @property
+    def failure_priced_so_far(self) -> "asyncio.Future[None] | None":
+        return self._failure_priced_so_far
+
+    def refused_stream_billing_turn(self) -> "asyncio.Lock | nullcontext[None]":
+        """Taken by the failure hooks answering a held failure and by the pricing that runs once the refused stream's
+        provider closes, so the pricing thread never writes the billing fields while the hooks read them."""
+        return self._refused_stream_billing_turn or nullcontext()
+
+    async def build_failure_payload_before_billing(self, exception: Exception, traceback_exception: str | None) -> None:
+        """Build the failure payload from what the request has billed so far, for the hooks that answer the client
+        while the billing runs. The logging-only guardrails mask the failure log once the billing ends, so these hooks
+        get the prompt redacted when one of them would mask it. The failure log rebuilds the payload."""
+        _ = self._failure_handler_helper_fn(exception, traceback_exception, estimate_prompt_tokens=False)
+        if self._should_estimate_failed_prompt():
+            self.model_call_details[FAILED_PROMPT_TOKEN_ESTIMATE_KEY] = await self._offloaded_prompt_token_estimate()
+        built: Final = self._model_call_details_view.get("standard_logging_object")
+        if isinstance(built, Mapping) and self._logging_only_guardrail_would_mask():
+            self.model_call_details["standard_logging_object"] = redacted_standard_logging_payload(
+                _METADATA_MAPPING.validate_python(built)
+            )
+        self._failure_payload_before_billing = True
+
+    def _logging_only_guardrail_would_mask(self) -> bool:
+        return any(
+            isinstance(callback, CustomGuardrail) and self._would_run_on_logging_only(callback)
+            for callback in self._async_failure_callbacks()
+        )
+
+    def _would_run_on_logging_only(self, guardrail: CustomGuardrail) -> bool:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        try:
+            return (
+                guardrail.should_run_guardrail(
+                    data=self.model_call_details, event_type=GuardrailEventHooks.logging_only
+                )
+                is True
+            )
+        except Exception:  # noqa: BLE001  # a broken guardrail check must not drop the refused stream's failure log
+            return True
+
+    def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
-        stream bills later, at teardown, is dropped."""
+        stream bills later, at teardown, is dropped. A refusal that ``closes_stream`` closes the provider stream itself
+        and bills what the close relays."""
         self._stream_success_refused = True
+        self._refusal_closes_stream = closes_stream
 
     @property
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
+
+    @property
+    def refusal_closes_stream(self) -> bool:
+        return self._refusal_closes_stream
+
+    def record_refused_stream_relayed(self, chunks: Sequence[bytes]) -> None:
+        self._refused_stream_relayed = tuple(chunks)
+
+    @property
+    def refused_stream_relayed(self) -> tuple[bytes, ...]:
+        return self._refused_stream_relayed
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
@@ -6038,9 +6124,14 @@ class Logging(LiteLLMLoggingBaseClass):
             if self._failure_exception_ref is not None
             else self.model_call_details.get("exception")
         )
-        if previous_exception is exception and self.model_call_details.get("standard_logging_object") is not None:
+        if (
+            previous_exception is exception
+            and self.model_call_details.get("standard_logging_object") is not None
+            and not self._failure_payload_before_billing
+        ):
             self.model_call_details["exception"] = exception
             return start_time, self.model_call_details["end_time"]
+        self._failure_payload_before_billing = False
 
         self.model_call_details["log_event_type"] = "failed_api_call"
         self.model_call_details["exception"] = exception
