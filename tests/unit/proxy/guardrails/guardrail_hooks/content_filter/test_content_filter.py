@@ -330,6 +330,91 @@ class TestContentFilterGuardrail:
         assert entry["masked_entity_count"] == {"custom_regex": 1}
 
     @pytest.mark.asyncio
+    async def test_apply_guardrail_street_address_mask_keeps_text_far_from_the_address(self) -> None:
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-street-mask",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="prebuilt",
+                    pattern_name="street_address",
+                    action=ContentFilterAction.MASK,
+                ),
+            ],
+        )
+        lead: Final = "1 " * 200
+
+        outputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [lead + "Main Street"]},
+            request_data={},
+            input_type="request",
+        )
+
+        assert outputs.get("texts") == ["1 " * 168 + "[STREET_ADDRESS_REDACTED]"]
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_street_address_block_on_ordinary_address(self) -> None:
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-street-block",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="prebuilt",
+                    pattern_name="street_address",
+                    action=ContentFilterAction.BLOCK,
+                ),
+            ],
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["Please ship it to 123 Main Street"]},
+                request_data={},
+                input_type="request",
+            )
+
+        assert exc_info.value.status_code == 400
+        assert "street_address" in str(exc_info.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_street_name_beyond_the_cap_is_not_blocked_by_the_prebuilt_pattern(self) -> None:
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-street-cap",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="prebuilt", pattern_name="street_address", action=ContentFilterAction.BLOCK
+                )
+            ],
+        )
+        text: Final = "At 7 " + "word " * 33 + "Street we met"
+
+        outputs: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+        assert outputs.get("texts") == [text]
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_previous_street_expression_as_custom_pattern_still_blocks(self) -> None:
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-street-cap",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="regex",
+                    name="street_address",
+                    pattern=r"\b\d{1,6}\s+[A-Za-z0-9][A-Za-z0-9\s.'-]*\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Court|Ct|Place|Pl|Circle|Cir)\b",
+                    action=ContentFilterAction.BLOCK,
+                )
+            ],
+        )
+        text: Final = "At 7 " + "word " * 33 + "Street we met"
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == {
+            "error": "Content blocked: street_address pattern detected",
+            "pattern": "street_address",
+        }
+
+    @pytest.mark.asyncio
     async def test_apply_guardrail_blocked_word_mask(self):
         """
         Test apply_guardrail with blocked word MASK action

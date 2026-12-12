@@ -471,7 +471,7 @@
     {
       "name": "street_address",
       "display_name": "Street Address",
-      "pattern": "\\b\\d{1,6}\\s+[A-Za-z0-9][A-Za-z0-9\\s.'-]*\\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Court|Ct|Place|Pl|Circle|Cir)\\b",
+      "pattern": "\\b\\d{1,6}\\s+[A-Za-z0-9][A-Za-z0-9.'-]*(?:\\s+[A-Za-z0-9.'-]+){0,31}\\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Court|Ct|Place|Pl|Circle|Cir)\\b",
       "category": "PII Patterns",
       "description": "Detects street addresses (number + street name + street type)"
     },
