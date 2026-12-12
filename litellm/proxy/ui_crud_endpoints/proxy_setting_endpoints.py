@@ -3,7 +3,8 @@ import asyncio
 import json
 import os
 from collections import Counter
-from collections.abc import ItemsView, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, ItemsView, Mapping, MutableMapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -65,7 +66,7 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     is_ptu_cost_attribution_enabled,
 )
-from litellm.proxy.utils import CONFIG_PARAMS_TARGET, evict_config_param, invalidate_config_param
+from litellm.proxy.utils import CONFIG_PARAMS_TARGET, invalidate_config_param
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
@@ -91,6 +92,7 @@ router: Final = APIRouter()
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _ALLOWED_IPS: Final = TypeAdapter(tuple[str, ...])
+_SETTINGS_ROW: Final = TypeAdapter(dict[str, JsonValue])
 
 
 JsonSchemaItems: Final = TypedDict(
@@ -756,19 +758,42 @@ async def get_allowed_ips():
     return {"data": _allowed_ip}
 
 
+def _config_owned_allowed_ips(owned: ConfigOwnedKeyError) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": str(owned),
+            "keys": (owned.key,),
+            "section": owned.section,
+            "stored_database_value_ignored": owned.shadows_db_value,
+        },
+    )
+
+
 def _store_allowed_ips(general_settings: MutableMapping[str, object], allowed_ips: Sequence[str]) -> None:
     try:
         general_settings["allowed_ips"] = list(allowed_ips)
     except ConfigOwnedKeyError as owned:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": str(owned),
-                "keys": (owned.key,),
-                "section": owned.section,
-                "stored_database_value_ignored": owned.shadows_db_value,
-            },
-        ) from owned
+        raise _config_owned_allowed_ips(owned) from owned
+
+
+@dataclass(frozen=True, slots=True)
+class _AllowedIpRemoval:
+    row: Mapping[str, JsonValue]
+    before: tuple[str, ...]
+    after: tuple[str, ...]
+
+
+def _allowed_ip_removal(ip: str) -> Callable[[object], tuple[object, _AllowedIpRemoval]]:
+    def remove(stored: object) -> tuple[object, _AllowedIpRemoval]:
+        row: Final = _SETTINGS_ROW.validate_python(stored) if isinstance(stored, Mapping) else {}
+        before: Final = _ALLOWED_IPS.validate_python(row.get("allowed_ips") or ())
+        after: Final = tuple(address for address in before if address != ip)
+        kept: Final = {key: value for key, value in row.items() if key != "allowed_ips"}
+        saved: Final[Mapping[str, JsonValue]] = {**kept, "allowed_ips": list(after)} if after else kept
+        return (None if after == before else saved), _AllowedIpRemoval(row if after == before else saved, before, after)
+
+    return remove
 
 
 @router.post(
@@ -845,37 +870,32 @@ async def delete_allowed_ip(
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
         general_settings,
+        prisma_client,
         proxy_config,
     )
 
     _allowed_ips: Final[Sequence[str]] = general_settings.get("allowed_ips") or ()
     if ip_address.ip not in _allowed_ips:
         raise HTTPException(status_code=404, detail="IP address not found")
-    _store_allowed_ips(general_settings, tuple(ip for ip in _allowed_ips if ip != ip_address.ip))
+    if isinstance(general_settings, SettingsStore) and general_settings.owned_by_config("allowed_ips"):
+        raise _config_owned_allowed_ips(
+            ConfigOwnedKeyError(
+                "general_settings", "allowed_ips", shadows_db_value=general_settings.shadows_db_value("allowed_ips")
+            )
+        )
 
-    await evict_config_param("general_settings")
-    config: Final = await proxy_config.get_config()
-    verbose_proxy_logger.debug("Loaded config: %s", config)
-    if "general_settings" not in config:
-        config["general_settings"] = {}
-
-    before_allowed_ips: Final = _ALLOWED_IPS.validate_python(
-        _as_settings_section(config["general_settings"]).get("allowed_ips") or ()
+    removal: Final = await ConfigRepository(prisma_client, use_writer=True).edit_param(
+        "general_settings", _allowed_ip_removal(ip_address.ip)
     )
-    after_allowed_ips: Final = tuple(ip for ip in before_allowed_ips if ip != ip_address.ip)
-    if after_allowed_ips:
-        config["general_settings"]["allowed_ips"] = list(after_allowed_ips)
-    elif "allowed_ips" in config["general_settings"]:
-        del config["general_settings"]["allowed_ips"]
-
-    await proxy_config.save_config(new_config=config)
+    proxy_config.settings.apply_db_row("general_settings", removal.row)
+    await invalidate_config_param("general_settings")
 
     asyncio.create_task(
         create_config_audit_log(
             param_name="general_settings",
             action="deleted",
-            before_value={"allowed_ips": list(before_allowed_ips)},
-            after_value={"allowed_ips": list(after_allowed_ips)},
+            before_value={"allowed_ips": list(removal.before)},
+            after_value={"allowed_ips": list(removal.after)},
             user_api_key_dict=user_api_key_dict,
         )
     )
