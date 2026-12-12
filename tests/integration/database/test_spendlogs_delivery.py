@@ -1380,7 +1380,7 @@ async def test_a_flush_that_stalls_until_its_drain_lock_is_about_to_end_starts_n
 ) -> None:
     delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
     _insert(delivery_database, (_row("a"),))
-    now = [0.0]
+    now: Final[list[float]] = [0.0]  # mutable-ok: the test moves the clock to where the stalled flush resumes
     repository: Final = AccountingDeliveryRepository(
         delivery_client, drain_lock=DrainLock("pod", timedelta(seconds=60)), clock=lambda: now[0]
     )
@@ -1411,9 +1411,12 @@ async def test_a_failed_batch_whose_attempt_cannot_be_recorded_stops_holding_its
             holder.execute("""SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" FOR UPDATE""")
             assert release.wait(timeout=120)
 
+    holders: Final[list[asyncio.Task[None]]] = []  # mutable-ok: the row holder starts once the batch is claimed
+
     async def fail_once_the_rows_are_wanted_elsewhere(
         transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]
     ) -> None:
+        holders.append(asyncio.create_task(asyncio.to_thread(hold_the_delivery_rows)))
         while not delivery_database.execute(
             "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE'"
         ).fetchall():
@@ -1423,7 +1426,6 @@ async def test_a_failed_batch_whose_attempt_cannot_be_recorded_stops_holding_its
     repository: Final = AccountingDeliveryRepository(
         delivery_client, drain_lock=DrainLock("pod", timedelta(seconds=18))
     )
-    holder: Final = asyncio.create_task(asyncio.to_thread(hold_the_delivery_rows))
     started: Final = time.monotonic()
     try:
         with pytest.raises(Exception, match=r"(?i)transaction|timeout|expired|closed"):
@@ -1431,7 +1433,7 @@ async def test_a_failed_batch_whose_attempt_cannot_be_recorded_stops_holding_its
         waited: Final = time.monotonic() - started
     finally:
         release.set()
-        await holder
+        await asyncio.gather(*holders)
 
     assert_enforced_within(waited, configured=18 - 5, slack=15)
     assert delivery_database.execute(
