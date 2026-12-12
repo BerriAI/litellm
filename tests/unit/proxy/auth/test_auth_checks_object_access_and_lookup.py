@@ -5207,6 +5207,56 @@ async def test_reject_clientside_metadata_tags_enabled_with_tags(route):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_fields", "rejected"),
+    [
+        ({"tags": ["custom-tag"]}, True),
+        ({"litellm_metadata": {"tags": ["custom-tag"]}}, True),
+        ({"litellm_metadata": json.dumps({"tags": ["custom-tag"]})}, True),
+        ({"metadata": json.dumps({"tags": ["custom-tag"]})}, True),
+        ({"litellm_metadata": {"custom_field": "value"}}, False),
+        ({"tags": "not-a-tag-list"}, False),
+    ],
+    ids=[
+        "root_tags",
+        "litellm_metadata_tags",
+        "litellm_metadata_json_string_tags",
+        "metadata_json_string_tags",
+        "litellm_metadata_without_tags",
+        "root_tags_not_a_list",
+    ],
+)
+async def test_reject_clientside_metadata_tags_covers_every_field_the_spend_path_reads_tags_from(
+    client_fields: dict[str, object], rejected: bool
+):
+    from fastapi import Request
+
+    from litellm.proxy.auth.auth_checks import common_checks
+
+    async def admitted() -> bool:
+        return await common_checks(
+            request_body={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "test"}], **client_fields},
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={"reject_clientside_metadata_tags": True},
+            route="/chat/completions",
+            llm_router=None,
+            proxy_logging_obj=MagicMock(),
+            valid_token=UserAPIKeyAuth(token="test-token", models=["gpt-3.5-turbo"]),
+            request=MagicMock(spec=Request),
+        )
+
+    if not rejected:
+        assert await admitted() is True
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await admitted()
+    assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.bad_request_error, "400"), client_fields
+
+
+@pytest.mark.asyncio
 async def test_reject_clientside_metadata_tags_enabled_without_tags():
     """Test that common_checks allows request when reject_clientside_metadata_tags is True but no metadata.tags is present."""
     from fastapi import Request

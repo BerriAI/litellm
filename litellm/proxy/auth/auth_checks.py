@@ -913,17 +913,13 @@ def _reject_clientside_metadata_tags_check(
     if not general_settings.get("reject_clientside_metadata_tags", False):
         return
 
+    from litellm.proxy.litellm_pre_call_utils import client_sent_tags
+
     original_client_tags: Final = (
         getattr(request.state, "litellm_baggage_client_metadata_tags", None) if request is not None else None
     )
     has_client_tags: Final = (
-        original_client_tags
-        if isinstance(original_client_tags, bool)
-        else (
-            "metadata" in request_body
-            and isinstance(request_body["metadata"], dict)
-            and "tags" in request_body["metadata"]
-        )
+        original_client_tags if isinstance(original_client_tags, bool) else client_sent_tags(request_body)
     )
     if RouteChecks.runs_inference_checks(route=route) and has_client_tags:
         raise ProxyException(

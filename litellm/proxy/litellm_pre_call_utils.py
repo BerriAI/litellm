@@ -909,6 +909,19 @@ def _detach_auth_metadata_from_client_body(
         request_data[field] = {} if isinstance(normalized, ProxyException) else normalized  # rebind-ok: auth's copy
 
 
+def _metadata_carries_tags(value: object) -> bool:
+    metadata: Final[object] = safe_json_loads(value) if isinstance(value, str) else value
+    return isinstance(metadata, dict) and "tags" in metadata
+
+
+def client_sent_tags(request_data: Mapping[str, object], header_tags: str = "") -> bool:
+    return (
+        isinstance(request_data.get("tags"), list)
+        or any(_metadata_carries_tags(request_data.get(field)) for field in ("metadata", "litellm_metadata"))
+        or any(member.strip() for member in header_tags.split(","))
+    )
+
+
 def _metadata_string_tags(metadata_objects: Iterable[Mapping[str, object]]) -> tuple[str, ...]:
     tag_lists: Final = (metadata.get("tags") for metadata in metadata_objects)
     tags: Final = itertools.chain.from_iterable(
@@ -3297,7 +3310,6 @@ class LiteLLMProxyRequestSetup:
         if not mapped:
             return
         _detach_auth_metadata_from_client_body(request, request_data)
-        client_metadata: Final[object] = request_data.get("metadata")
         budgeted_tags: Final = tuple(tag for tag, require_budget in mapped if require_budget)
         unbudgeted_tag: Final = (
             await _unbudgeted_mapped_tag(budgeted_tags, prisma_client, user_api_key_cache) if budgeted_tags else None
@@ -3306,10 +3318,7 @@ class LiteLLMProxyRequestSetup:
             raise unbudgeted_tag
         if isinstance(unbudgeted_tag, str):
             raise mapping_rejection(f"Mapped tag {unbudgeted_tag} requires an existing tag budget")
-        client_has_tags: Final = (isinstance(client_metadata, dict) and "tags" in client_metadata) or (
-            get_metadata_variable_name_from_kwargs(request_data) == "metadata"
-            and any(member.strip() for member in request.headers.get("x-litellm-tags", "").split(","))
-        )
+        client_has_tags: Final = client_sent_tags(request_data, request.headers.get("x-litellm-tags", ""))
         mapped_tags: Final = tuple(tag for tag, _ in mapped)
         request.state.litellm_baggage_client_metadata_tags = client_has_tags  # rebind-ok: request input flag
         request.state.litellm_baggage_mapped_tags = mapped_tags  # rebind-ok: per-request immutable mapped tags
@@ -3465,9 +3474,8 @@ class LiteLLMProxyRequestSetup:
         request.state.litellm_ai_tool_budget_tags = tags  # rebind-ok: add_litellm_data_to_request re-adds these
         if tags:
             if not isinstance(getattr(request.state, "litellm_baggage_client_metadata_tags", None), bool):
-                client_metadata: Final = request_data.get("metadata")
-                request.state.litellm_baggage_client_metadata_tags = (  # rebind-ok: request input flag
-                    isinstance(client_metadata, dict) and "tags" in client_metadata
+                request.state.litellm_baggage_client_metadata_tags = client_sent_tags(  # rebind-ok: request input flag
+                    request_data
                 )
             LiteLLMProxyRequestSetup.add_ai_tool_budget_tags(
                 normalized_metadata_slot(request_data, get_metadata_variable_name_from_kwargs(request_data)), tags
