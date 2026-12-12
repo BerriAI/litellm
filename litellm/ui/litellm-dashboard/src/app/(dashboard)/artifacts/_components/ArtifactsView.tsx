@@ -136,6 +136,10 @@ function useArtifactList(scope: string, collection: ArtifactSection | "shared", 
   return useInfiniteQuery(listQuery);
 }
 
+function shouldRecommendObjectStorage(page: ArtifactListResponse | undefined, enabled: boolean, error: Error | null) {
+  return enabled && !error && page?.recommend_object_storage === true;
+}
+
 export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsViewProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useQueryState("q", parseAsString.withDefault(""));
@@ -257,6 +261,7 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
             search={search}
             onSearch={(value) => void setSearch(value || null)}
             isAdmin={isAdmin}
+            recommendObjectStorage={shouldRecommendObjectStorage(firstPage, enabled, error)}
             onRefresh={() => {
               void invalidateList();
               void queryClient.invalidateQueries({ queryKey: [ARTIFACT_PREVIEW_KEY, scope] });

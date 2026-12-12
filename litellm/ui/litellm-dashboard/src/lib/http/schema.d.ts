@@ -30092,6 +30092,11 @@ export interface components {
             has_more: boolean;
             /** Next Offset */
             next_offset?: number | null;
+            /**
+             * Recommend Object Storage
+             * @default false
+             */
+            recommend_object_storage: boolean;
         };
         /** ArtifactRecipient */
         ArtifactRecipient: {
