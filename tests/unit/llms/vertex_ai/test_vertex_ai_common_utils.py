@@ -3420,6 +3420,39 @@ def test_forced_bare_root_unions_share_one_anyof_merge_budget_across_the_declara
     assert [len(merged["anyOf"]) for merged in entries] == [8, 1, 1, 1]
 
 
+def test_forced_bare_root_unions_skip_anyof_merges_whose_enum_copies_pass_the_request_limit():
+    region: Final[JsonValue] = {"type": "string", "enum": [f"region_{i:02d}".ljust(32, "x") for i in range(61)]}
+    pinned_tool: Final[JsonValue] = {
+        "function_declarations": [
+            {
+                "name": "pick_region",
+                "parameters": {"type": "object", "properties": {"region": region, "mode": {"enum": ["v2-strict"]}}},
+            }
+        ]
+    }
+    forced_tool: Final[JsonValue] = {
+        "function_declarations": [
+            {
+                "name": "lookup",
+                "parametersJsonSchema": {
+                    "anyOf": [
+                        {"type": "object", "properties": {"field": _PARENT_FIELDS_A_SINGLE_TYPE_DROPS}},
+                        {"type": "object", "properties": {"other": {"type": "string"}}},
+                    ]
+                },
+            }
+        ]
+    }
+
+    converted: Final = with_forced_bare_root_unions_on_parameters(
+        [pinned_tool, forced_tool], {"functionCallingConfig": {"mode": "ANY"}}, False
+    )
+
+    assert enums_fit(converted)
+    assert converted[0] == pinned_tool
+    assert "parameters" in converted[1]["function_declarations"][0]
+
+
 @pytest.mark.parametrize("object_type", ["object", ["object"], ["object", "null"]], ids=str)
 def test_build_vertex_schema_moves_fields_next_to_anyof_into_each_branch(object_type: str | list[str]):
     nullable: Final = {"nullable": True} if "null" in object_type else {}

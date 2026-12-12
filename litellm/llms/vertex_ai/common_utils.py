@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial
-from itertools import accumulate, chain, islice, starmap, takewhile
+from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
@@ -1324,30 +1324,46 @@ def _declaration_for(
     return {**kept, "parameters": dict(parameters)}, budget_left
 
 
-def _tool_for(tool: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool) -> JsonValue:
+def _tool_for(
+    tool: JsonValue, function_calling_config: JsonValue, send_integer_enums: bool, merge_budget: AnyOfMergeBudget
+) -> tuple[JsonValue, AnyOfMergeBudget]:
     declarations: Final = tool.get("function_declarations") if isinstance(tool, dict) else None
     if not isinstance(tool, dict) or not isinstance(declarations, list):
-        return tool
-    converted: Final = accumulate(
-        declarations,
-        lambda done, item: _declaration_for(item, function_calling_config, send_integer_enums, done[1]),
-        initial=(tool, AnyOfMergeBudget()),
+        return tool, merge_budget
+    converted: Final = tuple(
+        accumulate(
+            declarations,
+            lambda done, item: _declaration_for(item, function_calling_config, send_integer_enums, done[1]),
+            initial=(tool, merge_budget),
+        )
     )
-    return {**tool, "function_declarations": [declaration for declaration, _ in islice(converted, 1, None)]}
+    return {**tool, "function_declarations": [declaration for declaration, _ in converted[1:]]}, converted[-1][1]
+
+
+def _with_forced_bare_root_unions_within(
+    tools: JsonValue, tool_config: JsonValue, send_integer_enums: bool, may_copy_enums: bool
+) -> tuple[JsonValue, AnyOfMergeBudget]:
+    merge_budget: Final = AnyOfMergeBudget(may_copy_enums=may_copy_enums)
+    match tool_config:
+        case {"functionCallingConfig": function_calling_config} | {
+            "function_calling_config": function_calling_config
+        } if isinstance(tools, list):
+            converted: Final = tuple(
+                accumulate(
+                    tools,
+                    lambda done, tool: _tool_for(tool, function_calling_config, send_integer_enums, done[1]),
+                    initial=(tools, merge_budget),
+                )
+            )
+            return [tool for tool, _ in converted[1:]], converted[-1][1]
+        case _:
+            return tools, merge_budget
 
 
 def with_forced_bare_root_unions_on_parameters(
     tools: JsonValue, tool_config: JsonValue, send_integer_enums: bool
 ) -> JsonValue:
-    match tool_config:
-        case {"functionCallingConfig": function_calling_config} | {"function_calling_config": function_calling_config}:
-            return (
-                [_tool_for(tool, function_calling_config, send_integer_enums) for tool in tools]
-                if isinstance(tools, list)
-                else tools
-            )
-        case _:
-            return tools
+    return with_merges_that_fit(partial(_with_forced_bare_root_unions_within, tools, tool_config, send_integer_enums))
 
 
 def parameters_json_schema_for(
