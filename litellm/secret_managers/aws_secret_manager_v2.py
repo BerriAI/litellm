@@ -54,7 +54,7 @@ class _SecretStringResponse(TypedDict):
 _SECRET_STRING_RESPONSE: Final = TypeAdapter(_SecretStringResponse)
 _AWS_SECRET_MANAGER_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 _PRIMARY_SECRET_JSON: Final = TypeAdapter(object)
-_AWS_BOOTSTRAP_ENV_VARS: Final = frozenset(
+AWS_BOOTSTRAP_ENV_VARS: Final = frozenset(
     {
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
@@ -161,9 +161,6 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         Raises:
             ValueError: If the secret is not found or an HTTP error occurs
         """
-        if secret_name in _AWS_BOOTSTRAP_ENV_VARS:
-            return os.getenv(secret_name)
-
         if primary_secret_name:
             return await self.async_read_secret_from_primary_secret(
                 secret_name=secret_name, primary_secret_name=primary_secret_name
@@ -208,7 +205,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         Done for backwards compatibility with existing codebase, since get_secret is a sync function
         """
         # self._prepare_request uses these env vars, we cannot read them from AWS Secrets Manager. If we do we'd get stuck in an infinite loop
-        if secret_name in _AWS_BOOTSTRAP_ENV_VARS:
+        if secret_name in AWS_BOOTSTRAP_ENV_VARS:
             return os.getenv(secret_name)
 
         if primary_secret_name:

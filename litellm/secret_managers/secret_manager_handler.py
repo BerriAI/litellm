@@ -135,7 +135,8 @@ def get_secret_from_manager(
 
     if manager_type == KeyManagementSystem.AZURE_KEY_VAULT.value:
         azure_client: Final = require_attributes(client, _AzureKeyVaultClient, "get_secret")
-        secret = azure_client.get_secret(secret_name).value
+        vault_name: Final = "MICROSOFT-CLIENT-SECRET" if secret_name == "MICROSOFT_CLIENT_SECRET" else secret_name
+        secret = azure_client.get_secret(vault_name).value
 
     elif manager_type == KeyManagementSystem.GOOGLE_KMS.value:
         encrypted_secret: Final = os.getenv(secret_name)
@@ -271,9 +272,11 @@ async def async_get_secret_from_manager(
     """
     manager_type: Final = resolve_secret_manager_type(client, key_manager)
     if manager_type == KeyManagementSystem.AWS_SECRET_MANAGER.value:
-        from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
+        from litellm.secret_managers.aws_secret_manager_v2 import AWS_BOOTSTRAP_ENV_VARS, AWSSecretsManagerV2
 
         if isinstance(client, AWSSecretsManagerV2):
+            if secret_name in AWS_BOOTSTRAP_ENV_VARS:
+                return client.sync_read_secret(secret_name)
             primary_secret_name: Final = (
                 key_management_settings.primary_secret_name if key_management_settings is not None else None
             )

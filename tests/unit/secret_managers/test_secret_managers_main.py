@@ -795,21 +795,30 @@ async def test_env_fallback_resolves_azure_client_with_sync_and_async_dispatch(
 ) -> None:
     from types import SimpleNamespace
 
+    def get_vault_secret(_client: object, name: str) -> SimpleNamespace:
+        if name != "MICROSOFT-CLIENT-SECRET":
+            raise ValueError("Key Vault secret is missing")
+        return SimpleNamespace(value="vault-value")
+
     azure_client_cls: Final = type(
         "SecretClient",
         (),
         {
             "__module__": "azure.keyvault.secrets._client",
-            "get_secret": lambda self, name: SimpleNamespace(value=f"azure-{name}"),
+            "get_secret": get_vault_secret,
         },
     )
     monkeypatch.setattr(litellm, "secret_manager_client", azure_client_cls())
     monkeypatch.setattr(litellm, "_key_management_system", manager)
-    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
-    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-value")
 
-    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "azure-MICROSOFT_CLIENT_SECRET"
-    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "azure-MICROSOFT_CLIENT_SECRET"
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "vault-value"
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "vault-value"
 
 
 @pytest.mark.asyncio

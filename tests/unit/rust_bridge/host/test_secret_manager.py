@@ -426,16 +426,17 @@ async def test_public_aws_primary_reads_ignore_operation_overrides(monkeypatch: 
         assert tuple(json.loads(request.raw_body) for request in server.requests) == ({"SecretId": "primary"},) * 2
 
 
-async def test_public_aws_bootstrap_names_bypass_remote_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_public_aws_bootstrap_names_only_bypass_sync_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     with recording_service() as server:
-        server.expected_requests = 0
+        server.default_response = ResponseSpec(body={"SecretString": "remote-access"})
+        server.expected_requests = 1
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "environment-access")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "environment-secret")
         monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", server.base_url)
         manager: Final = AWSSecretsManagerV2(aws_region_name="us-east-1")
         assert manager.sync_read_secret("AWS_ACCESS_KEY_ID") == "environment-access"
-        assert await manager.async_read_secret("AWS_ACCESS_KEY_ID") == "environment-access"
         assert server.requests == []
+        assert await manager.async_read_secret("AWS_ACCESS_KEY_ID") == "remote-access"
 
 
 @pytest.mark.parametrize("timeout", (0.05, httpx.Timeout(1, read=0.05)))
