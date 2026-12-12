@@ -3230,8 +3230,8 @@ ui_access_mode: Literal["admin", "all"] | dict = "all"
 proxy_budget_rescheduler_min_time = PROXY_BUDGET_RESCHEDULER_MIN_TIME
 proxy_budget_rescheduler_max_time = PROXY_BUDGET_RESCHEDULER_MAX_TIME
 proxy_batch_polling_interval = PROXY_BATCH_POLLING_INTERVAL
-proxy_batch_write_at = PROXY_BATCH_WRITE_AT
-_BATCH_WRITE_JITTER_MAX_SECONDS: Final = 5
+proxy_batch_write_at: int = PROXY_BATCH_WRITE_AT
+BATCH_WRITE_JITTER_MAX_SECONDS: Final = 5
 proxy_config_reload_interval_seconds = PROXY_CONFIG_RELOAD_INTERVAL_SECONDS
 litellm_master_key_hash = None
 disable_spend_logs = False
@@ -11510,9 +11510,9 @@ class ProxyStartupEvent:
         )
 
         # Ensure minimum interval of 30 seconds for batch writing to prevent memory issues
-        batch_writing_interval: Final = proxy_batch_write_at + random.randint(0, _BATCH_WRITE_JITTER_MAX_SECONDS)
+        batch_writing_interval: Final = proxy_batch_write_at + random.randint(0, BATCH_WRITE_JITTER_MAX_SECONDS)
         spend_counter_store.set_committed_ttl(
-            2 * (SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + _BATCH_WRITE_JITTER_MAX_SECONDS)
+            2 * (SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + BATCH_WRITE_JITTER_MAX_SECONDS)
         )
 
         ### PROXY WORKER HEARTBEAT ###

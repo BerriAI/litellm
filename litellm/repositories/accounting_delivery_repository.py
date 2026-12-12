@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from itertools import chain
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Generic, NamedTuple, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import Never, TypeAliasType
@@ -99,11 +99,16 @@ class DeliveryStorage(BaseModel):
 _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
-_TIMEOUT: Final = timedelta(seconds=60)
-_TRY_DRAIN_SLOT: Final = """SELECT 1 AS acquired WHERE CASE
-    WHEN pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1) THEN TRUE
-    ELSE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 2)
-END"""
+_TRY_DRAIN_SLOT: Final = (
+    """SELECT 1 AS acquired WHERE pg_try_advisory_xact_lock('"LiteLLM_SpendLogDelivery"'::regclass::integer, 1)"""
+)
+_HOLD_LEADERSHIP: Final = """INSERT INTO "LiteLLM_CronJob" AS lease (cronjob_id, pod_id, status, last_updated, ttl)
+VALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),
+    (NOW() AT TIME ZONE 'UTC') + make_interval(secs => $2::double precision))
+ON CONFLICT (cronjob_id) DO UPDATE
+SET pod_id = EXCLUDED.pod_id, status = EXCLUDED.status, last_updated = EXCLUDED.last_updated, ttl = EXCLUDED.ttl
+WHERE lease.pod_id = EXCLUDED.pod_id OR lease.ttl <= (NOW() AT TIME ZONE 'UTC')
+RETURNING lease.pod_id"""
 _CLAIM_RETRY: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND attempts > 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -171,6 +176,14 @@ _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _CLAIM_LOST: Final = "ClaimLost"
 _LOCK_TIMEOUT: Final = "LockTimeout"
 _DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
+
+
+class DrainLeader(NamedTuple):
+    """The holder a repository drains as, and how long it may go without draining before another holder takes over."""
+
+    holder: str
+    drain_interval: timedelta
+
 
 _Claim = TypeAliasType("_Claim", tuple[_Delivery, DeliveryProjection])
 _Claimer = TypeAliasType(
@@ -272,22 +285,42 @@ async def _apply(
 
 
 class AccountingDeliveryRepository:
-    def __init__(self, database: LedgerDatabase, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        database: LedgerDatabase,
+        clock: Callable[[], float] = time.monotonic,
+        leader: DrainLeader | None = None,
+        transaction_timeout: timedelta = timedelta(seconds=60),
+    ) -> None:
+        if transaction_timeout <= timedelta(0):
+            raise ValueError("Accounting delivery transaction timeout must be positive")
         self._database = database
         self._clock = clock
+        self._leader = leader
+        self._transaction_timeout = transaction_timeout
+
+    async def _leads(self) -> bool:
+        """Takes the drain lease when no other holder has an unexpired one and extends this holder's own. The lease
+        outlasts the longest a live leader can go between two renewals, one transaction plus the wait for its next
+        drain. It is taken in its own transaction so the lease row is never locked for as long as a drain runs."""
+        if self._leader is None:
+            return True
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            lease: Final = self._leader.drain_interval + self._transaction_timeout
+            return bool(await transaction.query_raw(_HOLD_LEADERSHIP, self._leader.holder, lease.total_seconds()))
 
     async def backlog(self) -> DeliveryBacklog:
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
     async def storage(self) -> DeliveryStorage:
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
 
     async def cleanup_applied(self, *, retention_days: int = 1, batch_size: int = 1000) -> int:
         if retention_days < 1 or batch_size < 1:
             raise ValueError("Delivery retention and cleanup batch size must be positive")
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
                 'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
@@ -342,8 +375,10 @@ class AccountingDeliveryRepository:
         apply_without_waiting: _Apply[_Applied] | None = None,
     ) -> DeliveryBatchResult[_Applied] | None:
         claimed: tuple[_Claim, ...] = ()  # rebind-ok: preserve claims for retry accounting after rollback
+        if not await self._leads():
+            return None
         try:
-            async with self._database.tx(timeout=_TIMEOUT) as transaction:
+            async with self._database.tx(timeout=self._transaction_timeout) as transaction:
                 if not await transaction.query_raw(_TRY_DRAIN_SLOT):
                     return None
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
@@ -449,7 +484,9 @@ class AccountingDeliveryRepository:
     ) -> DeliveryBatchResult[_Applied] | Exception:
         projections: Final = MappingProxyType({row.delivery_id: projection for row, projection in claims})
         try:
-            async with self._database.tx(timeout=_TIMEOUT) as transaction:
+            if not await self._leads():
+                return DeliveryBatchResult(deferred=len(claims), error=_DRAIN_SLOTS_BUSY)
+            async with self._database.tx(timeout=self._transaction_timeout) as transaction:
                 if not await transaction.query_raw(_TRY_DRAIN_SLOT):
                     return DeliveryBatchResult(deferred=len(claims), error=_DRAIN_SLOTS_BUSY)
                 rows: Final = _DELIVERIES.validate_python(
@@ -492,7 +529,7 @@ class AccountingDeliveryRepository:
             return DeliveryBatchResult(deferred=1, error=_error_label(error))
 
     async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             await transaction.execute_raw(_DEFERRED, _snapshot(row for row, _ in claimed), _error_label(error))
         return DeliveryBatchResult(deferred=len(claimed), error=_error_label(error))
 
@@ -500,7 +537,7 @@ class AccountingDeliveryRepository:
         self, claimed: tuple[_Delivery, ...], error: Exception, max_attempts: int
     ) -> DeliveryBatchResult[Never]:
         parked: Final = len(claimed) == 1 and _is_permanent_failure(error) and claimed[0].attempts + 1 >= max_attempts
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             updated: Final = _DELIVERIES.validate_python(
                 await transaction.query_raw(
                     _FAILED,

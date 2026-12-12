@@ -114,10 +114,14 @@ def _deferred_total() -> float:
     return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
 
 
-def _transaction_over(ledger: _LedgerSQL) -> MagicMock:
+def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMock:
+    """A transaction on a database where ``leader`` holds the drain lease, or nobody does yet."""
+
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if "pg_try_advisory_xact_lock" in statement:
             return ({"acquired": 1},)
+        if '"LiteLLM_CronJob"' in statement:
+            return ({"pod_id": args[0]},) if leader in (None, args[0]) else ()
         return await ledger.query(statement, *args)
 
     transaction: Final = MagicMock()
@@ -126,8 +130,8 @@ def _transaction_over(ledger: _LedgerSQL) -> MagicMock:
     return transaction
 
 
-def _database_over(ledger: _FakeLedger) -> PrismaClient:
-    transaction: Final = _transaction_over(ledger)
+def _database_over(ledger: _FakeLedger, leader: str | None = None) -> PrismaClient:
+    transaction: Final = _transaction_over(ledger, leader)
     batcher: Final = MagicMock()
     batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
     transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
@@ -1180,3 +1184,48 @@ async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_i
     assert reads_inside_a_transaction
     assert not any(reads_inside_a_transaction)
     assert destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("leader", "applied"), [("this-pod", True), ("another-pod", False)])
+async def test_a_flush_applies_deliveries_only_on_the_pod_that_holds_the_drain_lease(
+    leader: str, applied: bool
+) -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    writer.pod_lock_manager.pod_id = "this-pod"
+
+    await flush_accounting_deliveries(
+        writer, _database_over(ledger, leader), ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert (ledger.pending, ledger.spend) == ((False, 0.25) if applied else (True, 0.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transaction_timeout", "drain_interval", "lease_seconds"), [(None, 10, 75.0), ("20", 60, 85.0)]
+)
+async def test_the_drain_lease_lasts_one_transaction_plus_the_longest_wait_for_the_pods_next_flush(
+    monkeypatch: pytest.MonkeyPatch, transaction_timeout: str | None, drain_interval: int, lease_seconds: float
+) -> None:
+    from litellm.proxy import proxy_server
+
+    if transaction_timeout is None:
+        monkeypatch.delenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", transaction_timeout)
+    monkeypatch.setattr(proxy_server, "proxy_batch_write_at", drain_interval)
+    database: Final = _database_over(_Ledger(pending=True, unavailable=False))
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0), database, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    leases: Final = [call.args[2] for call in transaction.query_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
+    assert leases
+    assert set(leases) == {lease_seconds}
+    assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {
+        lease_seconds - drain_interval - 5
+    }

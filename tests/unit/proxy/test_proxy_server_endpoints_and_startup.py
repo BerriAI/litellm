@@ -1063,7 +1063,7 @@ async def test_committed_spend_twins_outlive_the_slowest_spend_write_to_the_db(
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
     from litellm.constants import SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS
-    from litellm.proxy.proxy_server import _BATCH_WRITE_JITTER_MAX_SECONDS, ProxyStartupEvent
+    from litellm.proxy.proxy_server import BATCH_WRITE_JITTER_MAX_SECONDS, ProxyStartupEvent
     from litellm.proxy.utils import ProxyLogging
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
@@ -1091,7 +1091,7 @@ async def test_committed_spend_twins_outlive_the_slowest_spend_write_to_the_db(
         scheduler.shutdown(wait=False)
 
     slowest_db_write: Final = (
-        SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + _BATCH_WRITE_JITTER_MAX_SECONDS
+        SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS + proxy_batch_write_at + BATCH_WRITE_JITTER_MAX_SECONDS
     )
     assert spend.committed_ttl is not None
     assert spend.committed_ttl >= slowest_db_write
