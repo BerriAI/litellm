@@ -344,6 +344,7 @@ impl Sent {
 #[case::store_model_in_db("store_model_in_db")]
 #[case::store_model_in_db_unread("store_model_in_db_unread")]
 #[case::ui_settings_unread("ui_settings_unread")]
+#[case::coordination_redis("coordination_redis")]
 #[case::environment_variables("environment_variables")]
 #[case::store_prompts_off("store_prompts_off")]
 #[case::store_prompts_off_beside_its_variable("store_prompts_off_beside_its_variable")]

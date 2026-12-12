@@ -249,7 +249,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// The database settings are read as the proxy reads them, and what the proxy holds in its
 /// database beyond keys is not checked here. `store_model_in_db` and `supported_db_objects` are
 /// honored, since boot layers the stored config in, and [`find_settings`] checks what it could not
-/// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
+/// load. `coordination_redis` is the Redis `redis::plan` builds the coordination client from, as
+/// the proxy does. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
@@ -312,7 +313,7 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
-        coordination_redis,
+        coordination_redis: _,
         pass_through_endpoints,
         enable_oauth2_auth,
         enable_oauth2_proxy_auth,
@@ -344,7 +345,6 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
             max_response_size_mb,
             disable_error_logs,
             plugins,
-            coordination_redis,
             enable_oauth2_auth,
             enable_oauth2_proxy_auth,
             allow_client_side_credentials,
