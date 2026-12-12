@@ -4455,3 +4455,140 @@ async def test_mcp_http_client_factory_wires_listing_session_hooks_and_retry() -
             await http_client.post("https://example.test/fail")
         assert http_client.post_failure.done()
         assert isinstance(http_client.post_failure.result(), httpx2.HTTPStatusError)
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_lease_helpers_defer_on_read_error_and_delete_when_idle() -> None:
+    import time
+    from collections.abc import Sequence
+
+    deleted: Final[list[str]] = []
+    marked_closed: Final[list[tuple[str, str, float]]] = []
+    active_closed: Final = asyncio.Event()
+
+    class _FakeCoordinator:
+        def __init__(
+            self,
+            *,
+            remaining: float | Exception,
+            closed: frozenset[tuple[str, str]] = frozenset(),
+            fail_release: bool = False,
+        ) -> None:
+            self._remaining = remaining
+            self._closed = closed
+            self._fail_release = fail_release
+
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            if self._fail_release:
+                raise RuntimeError("redis timeout")
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            if isinstance(self._remaining, Exception):
+                raise self._remaining
+            return self._remaining
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            marked_closed.append((server_url, session_id, ttl_seconds))
+            if session_id == "sid-active":
+                active_closed.set()
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset(key for key in sessions if key in self._closed)
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            sid: Final = request.headers.get("mcp-session-id", "")
+            deleted.append(sid)
+            return httpx2.Response(503 if sid == "sid-retry" else 204)
+        return httpx2.Response(200)
+
+    client: Final = MCPClient(
+        server_url="https://lease.example/mcp",
+        transport_type=MCPTransport.http,
+        upstream_transport=httpx2.MockTransport(handler),
+    )
+
+    assert MCPClient._defer_delay(None, budget=100.0, step=30.0) == 30.0
+    assert MCPClient._defer_delay(None, budget=10.0, step=30.0) == 10.0
+    assert MCPClient._defer_delay(None, budget=0.0, step=30.0) == 0.0
+    assert MCPClient._defer_delay(12.5, budget=100.0, step=30.0) == 12.5
+    assert MCPClient._defer_delay(65.0, budget=100.0, step=30.0) == 30.0
+    assert MCPClient._defer_delay(0.0, budget=100.0, step=30.0) == 0.0
+
+    failing: Final = _FakeCoordinator(remaining=RuntimeError("redis down"))
+    assert await client._remaining_listing_session_hold(failing, "sid-1") is None
+
+    from litellm.mcp_client.client import ToolListingSession, listing_session_tracker
+
+    await client._terminate_listing_session(
+        {},
+        {"Mcp-Session-Id": "sid-read-err"},
+        lease_coordinator=failing,
+        session_id="sid-read-err",
+    )
+    assert deleted == []
+    assert listing_session_tracker().is_retained_or_active(("https://lease.example/mcp", "sid-read-err"))
+    listing_session_tracker().discard(("https://lease.example/mcp", "sid-read-err"))
+
+    held: Final = _FakeCoordinator(remaining=15.0)
+    await client._terminate_listing_session(
+        {},
+        {"Mcp-Session-Id": "sid-held"},
+        lease_coordinator=held,
+        session_id="sid-held",
+    )
+    assert deleted == []
+    assert listing_session_tracker().is_retained_or_active(("https://lease.example/mcp", "sid-held"))
+    listing_session_tracker().discard(("https://lease.example/mcp", "sid-held"))
+
+    idle: Final = _FakeCoordinator(remaining=0.0)
+    reattaching: Final = ToolListingSession(session_id="sid-active", lease_coordinator=idle)
+    assert not await client._pause_listing_session_expiration(None, reattaching)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as probe_http:
+        assert await client._pause_listing_session_expiration(probe_http, reattaching)
+        assert listing_session_tracker().is_active(("https://lease.example/mcp", "sid-active"))
+        await client._terminate_listing_session(
+            {},
+            {"Mcp-Session-Id": "sid-active"},
+            lease_coordinator=idle,
+            session_id="sid-active",
+            owner_key=("owner", "https://lease.example/mcp"),
+        )
+        assert deleted == []
+        listing_session_tracker().release_active(("https://lease.example/mcp", "sid-active"))
+        idle._fail_release = True
+        await client._release_listing_session_lease(reattaching, 0.0)
+        assert reattaching.lease_token is not None
+        idle._fail_release = False
+        await client._release_listing_session_lease(reattaching, 0.0)
+        assert reattaching.lease_token is None
+        await asyncio.wait_for(active_closed.wait(), timeout=2.0)
+        assert not listing_session_tracker().is_retained_or_active(("https://lease.example/mcp", "sid-active"))
+        assert deleted == ["sid-active"]
+    deleted.clear()
+    marked_closed.clear()
+    await client._terminate_listing_session(
+        {},
+        {"Mcp-Session-Id": "sid-retry"},
+        lease_coordinator=idle,
+        session_id="sid-retry",
+        owner_key=("owner", "https://lease.example/mcp"),
+        max_defer_deadline=time.monotonic() + 60.0,
+        retry_step=30.0,
+    )
+    assert listing_session_tracker().is_retained_or_active(("https://lease.example/mcp", "sid-retry"))
+    listing_session_tracker().discard(("https://lease.example/mcp", "sid-retry"))
+    assert marked_closed == []
+
+    await client._terminate_listing_session(
+        {},
+        {"Mcp-Session-Id": "sid-1"},
+        lease_coordinator=idle,
+        session_id="sid-1",
+    )
+    assert deleted == ["sid-retry", "sid-1"]
+    assert len(marked_closed) == 1
+    assert marked_closed[0][:2] == ("https://lease.example/mcp", "sid-1")
