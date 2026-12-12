@@ -54,4 +54,16 @@ describe("TopAgents row navigation", () => {
     expect(screen.queryByRole("button", { name: "View Claude (unspecified) usage" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "View Claude Desktop usage" })).toBeInTheDocument();
   });
+
+  it("should rank the list by the selected metric", async () => {
+    const user = userEvent.setup();
+    const pricier = [rows[0], { ...rows[1], total_spend: 10 }];
+    render(<TopAgents rows={pricier} daily={[]} loading={false} totalTokens={600} />);
+    const order = () =>
+      screen.getAllByRole("listitem").map((item) => within(item).getAllByText(/^Claude/)[0].textContent);
+
+    expect(order()).toEqual(["Claude Desktop", "Claude Code"]);
+    await user.click(screen.getByRole("radio", { name: "Spend" }));
+    expect(order()).toEqual(["Claude Code", "Claude Desktop"]);
+  });
 });
