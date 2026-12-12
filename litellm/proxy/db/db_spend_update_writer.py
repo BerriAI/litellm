@@ -39,6 +39,7 @@ from litellm.constants import (
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost, require_attributes, single_log_line
+from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.litellm_logging import coerce_model_access_groups
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -224,9 +225,10 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
 
     A batch's cost is known only when a retrieve sees it finished (LIT-7048). A video's cost is
     charged at create by the built-in providers, but a custom provider may report it on the
-    status poll that sees the video completed. Only a row carrying the job's cost suffix settles
-    the job, so a poll that pays only its guardrails, under an id that client call ids cannot
-    turn into the job's, is charged like any other request.
+    status poll that sees the video completed. A pass-through background response is charged by the
+    read or poll that sees it finished, and a proxy older than its settlement claims may already
+    have charged it under the same row. Only a row carrying the job's cost suffix settles
+    the job, so a poll that pays only its guardrails is charged like any other request.
     """
     if payload.get("status") != "success":
         return False
@@ -236,7 +238,30 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
         return False
     if call_type == CallTypes.aretrieve_batch.value:
         return request_id.endswith(BATCH_COST_REQUEST_ID_SUFFIX)
+    if call_type == CallTypes.pass_through.value:
+        return request_id.endswith(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX)
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
+
+
+def _keeps_cost_receipt_without_logs(payload: Mapping[str, object]) -> bool:
+    """A batch or video job's cost row, which charges the job once even while spend logs are off.
+
+    A background response is charged once by its settlement claim, and a proxy older than that
+    claim writes no row to find while logs are off, so its cost row is not written then.
+    """
+    return _is_settle_once_cost_row(payload) and payload.get("call_type") != CallTypes.pass_through.value
+
+
+def _claims_its_cost_row(payload: SpendLogsPayload, disable_spend_logs: bool) -> bool:
+    """A $0 background response cost row is the response's final row, written like any other row.
+
+    Only a batch's or video's $0 row is a poll of a job still running, which must not claim the charge.
+    """
+    if "accounting_payload" in payload or disable_spend_logs is False:
+        return _is_settle_once_cost_row(payload) and (
+            payload["spend"] > 0 or payload["call_type"] != CallTypes.pass_through.value
+        )
+    return _keeps_cost_receipt_without_logs(payload)
 
 
 _COST_CLAIM_FIELDS: Final = frozenset({"request_id", "call_type", "spend", "startTime", "endTime", "status"})
@@ -923,8 +948,8 @@ class DBSpendUpdateWriter:
     ) -> bool:
         """Record the request's spend, answering whether its cost still needs charging.
 
-        False only for a batch or video poll whose cost row another poll already wrote,
-        so the caller leaves the key, team, and user counters alone (LIT-7048).
+        False only for a batch, video, or background response poll whose cost row another poll already
+        wrote, so the caller leaves the key, team, and user counters alone (LIT-7048).
         """
         from litellm.proxy.proxy_server import (
             accounting_window_keys,
@@ -1159,7 +1184,7 @@ class DBSpendUpdateWriter:
         disable_spend_logs: bool,
         llm_router: "Router | None" = None,
     ) -> bool:
-        if prisma_client is not None and _is_settle_once_cost_row(payload):
+        if prisma_client is not None and _claims_its_cost_row(payload, disable_spend_logs):
             return await self._claim_settle_once_cost_row(
                 payload=payload, prisma_client=prisma_client, disable_spend_logs=disable_spend_logs
             )

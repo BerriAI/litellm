@@ -960,6 +960,34 @@ async def test_failed_python_flush_replays_legacy_settlement_row(
 
 
 @pytest.mark.asyncio
+async def test_flush_with_logging_disabled_writes_no_background_response_cost_row(
+    mock_prisma_client: MagicMock,
+    make_spend_log_row: Callable[..., dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_logging_with_redis: MagicMock,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    row = make_spend_log_row(
+        request_id="resp_abc_background_cost",
+        call_type="pass_through_endpoint",
+        status="success",
+        spend=0.25,
+        messages=[{"content": "request detail"}],
+    )
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    mock_prisma_client.spend_log_transactions = [row]
+    create_many = AsyncMock()
+    mock_prisma_client.db.litellm_spendlogs.create_many = create_many
+
+    await update_spend(mock_prisma_client, None, proxy_logging_with_redis)
+
+    create_many.assert_not_awaited()
+    assert mock_prisma_client.spend_log_transactions == []
+
+
+@pytest.mark.asyncio
 async def test_update_spend_writes_rows_parked_in_redis_by_a_previous_pod(
     mock_prisma_client: Any,
     make_spend_log_row: Any,

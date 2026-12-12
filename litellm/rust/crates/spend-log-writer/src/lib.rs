@@ -355,6 +355,28 @@ mod tests {
     }
 
     #[rstest]
+    #[tokio::test]
+    async fn a_flush_with_spend_logs_disabled_writes_no_background_response_cost_row() {
+        let writer = writer(FakeStore::writing());
+        let row = python_row(
+            "resp_abc_background_cost",
+            r#", "call_type": "pass_through_endpoint""#,
+        );
+        writer.enqueue(
+            vec![QueuedSpendLog::from_python(&row).expect("valid row")],
+            false,
+        );
+
+        writer
+            .flush_with_policy(10, None, true, false)
+            .await
+            .expect("writes");
+
+        assert!(writer.flusher().store().calls().written.is_empty());
+        assert!(writer.is_empty());
+    }
+
+    #[rstest]
     #[tokio::test(start_paused = true)]
     async fn idle_waits_for_a_pass_retrying_in_the_background_to_put_its_rows_back() {
         let writer = Arc::new(writer(FakeStore::new(Box::new(|_, _| {

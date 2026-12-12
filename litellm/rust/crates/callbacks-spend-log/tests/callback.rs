@@ -851,17 +851,25 @@ async fn a_settle_once_job_row_is_claimed_through_the_ledger_store(
     #[case] accepts: Option<usize>,
     #[case] charges: usize,
     #[case] claimed: bool,
+    #[values(
+        ("aretrieve_batch", "batch_abc_batch_cost"),
+        ("pass_through_endpoint", "resp_abc_background_cost")
+    )]
+    job: (&str, &str),
 ) {
+    let (call_type, cost_row_id) = job;
     let (config, row) = golden;
     let harness = harness(Store {
         accepts,
         ..Store::default()
     });
-    let mut request = success(&config, job_row(&row));
-    request["call_type"] = json!("aretrieve_batch");
+    let mut polled_row = row.clone();
+    polled_row["call_type"] = json!(call_type);
+    let mut request = success(&config, polled_row);
+    request["call_type"] = json!(call_type);
     let mut hook = input(Hook::AttemptEnded, request, priced(0.5), None);
     hook.fields
-        .insert(Field::SpendLogId, json!({"id": "batch_abc_batch_cost"}));
+        .insert(Field::SpendLogId, json!({"id": cost_row_id}));
 
     let ran = run(&harness, hook, false).await;
 
@@ -886,7 +894,46 @@ async fn a_settle_once_job_row_is_claimed_through_the_ledger_store(
         });
     assert_eq!(
         after_write,
-        claimed.then(|| (json!(true), json!("batch_abc_batch_cost")))
+        claimed.then(|| (json!(true), json!(cost_row_id)))
+    );
+}
+
+#[rstest]
+#[case::an_unfinished_batch_poll_records_nothing("aretrieve_batch", "batch_abc_batch_cost", 0)]
+#[case::a_free_background_response_is_written_like_any_row(
+    "pass_through_endpoint",
+    "resp_abc_background_cost",
+    1
+)]
+#[tokio::test]
+async fn a_zero_cost_job_row_claims_no_charge(
+    golden: (Json, Json),
+    #[case] call_type: &str,
+    #[case] cost_row_id: &str,
+    #[case] written: usize,
+) {
+    let (config, row) = golden;
+    let harness = harness(Store {
+        accepts: Some(1),
+        ..Store::default()
+    });
+    let mut polled_row = row.clone();
+    polled_row["call_type"] = json!(call_type);
+    let mut request = success(&config, polled_row);
+    request["call_type"] = json!(call_type);
+    let mut hook = input(Hook::AttemptEnded, request, priced(0.0), None);
+    hook.fields
+        .insert(Field::SpendLogId, json!({"id": cost_row_id}));
+
+    run(&harness, hook, false).await;
+
+    assert!(harness.store.written.lock().unwrap().is_empty());
+    assert_eq!(
+        queued(&harness)
+            .iter()
+            .map(|entry| entry.request_id().to_owned())
+            .collect::<Vec<_>>(),
+        vec![cost_row_id.to_owned(); written]
     );
 }
 

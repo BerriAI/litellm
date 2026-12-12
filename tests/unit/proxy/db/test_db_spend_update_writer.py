@@ -5070,6 +5070,65 @@ async def test_update_database_charges_a_batch_only_from_the_retrieve_that_wrote
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("existing", "charged"),
+    [
+        (None, True),
+        (SimpleNamespace(call_type="pass_through_endpoint", status="success", spend=0.25), False),
+    ],
+    ids=["first_read_owns_the_row", "an_older_proxy_already_charged_it"],
+)
+async def test_update_database_charges_a_background_response_only_from_the_read_that_wrote_its_cost_row(
+    existing: object, charged: bool
+):
+    db_writer = DBSpendUpdateWriter()
+    db_writer._batch_database_updates = AsyncMock()
+    prisma = _spend_logs_prisma(1 if existing is None else 0, existing)
+    payload = {
+        **_minimal_spend_payload(),
+        "request_id": "resp_abc_background_cost",
+        "call_type": "pass_through_endpoint",
+        "status": "success",
+    }
+
+    assert await _update_database_with(db_writer, prisma, payload) is charged
+
+    assert db_writer._batch_database_updates.await_count == (1 if charged else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "request_id", "written"),
+    [
+        ("aretrieve_batch", "batch_abc_batch_cost", ()),
+        ("pass_through_endpoint", "resp_abc_background_cost", ("resp_abc_background_cost",)),
+    ],
+    ids=["unfinished_batch_poll", "free_background_response"],
+)
+async def test_update_database_through_the_ledger_writes_a_free_background_response_row(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, request_id: str, written: tuple[str, ...]
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "use_spend_logs_ledger", True)
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    finished_at = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    logged = get_logging_payload(
+        kwargs={"model": "gpt-5.4-nano", "call_type": call_type, "litellm_params": {"metadata": {}}},
+        response_obj=None,
+        start_time=finished_at,
+        end_time=finished_at,
+    )
+    prisma = _spend_logs_prisma(1, None)
+    payload = {**logged, "request_id": request_id, "call_type": call_type, "status": "success"}
+
+    await _update_database_with(DBSpendUpdateWriter(), prisma, payload, response_cost=0.0)
+
+    assert tuple(row["request_id"] for row in prisma.spend_log_transactions) == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("taken_over", "charged"),
     [(1, True), (0, False)],
     ids=["this_retrieve_takes_it_over", "another_one_got_there_first"],
@@ -5168,12 +5227,17 @@ async def test_update_database_charges_a_batch_once_even_with_spend_logs_disable
 
 
 @pytest.mark.asyncio
-async def test_update_database_writes_no_ordinary_spend_row_with_spend_logs_disabled():
+@pytest.mark.parametrize(
+    ("call_type", "request_id"),
+    [("acompletion", "batch_abc_batch_cost"), ("pass_through_endpoint", "resp_abc_background_cost")],
+    ids=["ordinary_request", "background_response_cost_row"],
+)
+async def test_update_database_writes_no_ordinary_spend_row_with_spend_logs_disabled(call_type: str, request_id: str):
     """The batch carve-out above stays a carve-out: every other row still goes unwritten."""
     db_writer = DBSpendUpdateWriter()
     db_writer._batch_database_updates = AsyncMock()
     prisma = _spend_logs_prisma(1, None)
-    payload = {**_batch_cost_payload(), "call_type": "acompletion"}
+    payload = {**_batch_cost_payload(), "call_type": call_type, "request_id": request_id}
 
     assert await _update_database_with(db_writer, prisma, payload, True) is True
 

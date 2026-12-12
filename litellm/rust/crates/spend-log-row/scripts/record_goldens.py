@@ -256,7 +256,7 @@ def spend_tracking_utils_uuid():
 
 def _constants() -> dict[str, list[str]]:
     from litellm.accounting import snapshot
-    from litellm.litellm_core_utils import batch_utils, redact_messages
+    from litellm.litellm_core_utils import batch_utils, internal_call_metadata, redact_messages
     from litellm.proxy import _types
     from litellm.proxy.spend_tracking import legacy_spend_log_rows, spend_tracking_utils
     from litellm.types import utils as types_utils
@@ -280,6 +280,9 @@ def _constants() -> dict[str, list[str]]:
         "_BATCH_TRACE_CALL_TYPES": legacy_spend_log_rows._BATCH_TRACE_CALL_TYPES,
         "BATCH_COST_REQUEST_ID_SUFFIX": {batch_utils.BATCH_COST_REQUEST_ID_SUFFIX},
         "VIDEO_COST_REQUEST_ID_SUFFIX": {video_utils.VIDEO_COST_REQUEST_ID_SUFFIX},
+        "BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX": {
+            internal_call_metadata.BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
+        },
         "VIDEO_STATUS_CALL_TYPES": video_utils.VIDEO_STATUS_CALL_TYPES,
         "_REQUEST_BODY_CREDENTIAL_MASKER": spend_tracking_utils._REQUEST_BODY_CREDENTIAL_MASKER.sensitive_patterns,
         "_TOOL_INPUT_BLOCK_TYPES": spend_tracking_utils._TOOL_INPUT_BLOCK_TYPES,

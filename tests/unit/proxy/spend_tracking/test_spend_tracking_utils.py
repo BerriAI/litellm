@@ -37,6 +37,7 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
 )
+from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -6299,6 +6300,22 @@ def test_a_background_response_billing_event_writes_a_row_apart_from_the_read_th
     )
 
     assert request_ids == ("resp_shared", "resp_shared_background_cost")
+
+
+def test_a_pass_through_upstream_id_carrying_the_background_cost_suffix_never_names_a_settlement_row():
+    upstream_response: Final = {"id": f"resp_echo{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"}
+    row_ids: Final = tuple(
+        get_spend_logs_id("pass_through_endpoint", upstream_response, {"litellm_call_id": call_id})
+        for call_id in ("call-one", "call-two")
+    )
+    settlement_id: Final = get_spend_logs_id(
+        "pass_through_endpoint",
+        {"id": "resp_echo"},
+        {"litellm_call_id": "call-bill", SETTLES_BACKGROUND_RESPONSE_KWARG: BackgroundResponseSettlement.SETTLES},
+    )
+
+    assert row_ids == ("call-one", "call-two")
+    assert settlement_id == f"resp_echo{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}"
 
 
 @pytest.mark.parametrize("call_type", ["aget_responses", "acancel_responses"])
