@@ -141,21 +141,51 @@ def _deepcopy_or_keep(value: _T) -> _T:
     return copied if copied is not None else value
 
 
-def _deepcopy_best_effort(value: object, *, _seen: frozenset[int] = frozenset()) -> object:
+def _clone_value_or_enqueue(
+    value: object,
+    memo: dict[int, object],  # mutable-ok: iterative cycle-safe clone memo
+    dict_stack: list[tuple[Mapping[str, object], dict[str, object]]],  # mutable-ok: iterative clone stack
+    list_stack: list[tuple[Sequence[object], list[object]]],  # mutable-ok: iterative clone stack
+) -> object:
     copied: Final = _try_deepcopy(value)
     if copied is not None:
         return copied
-    obj_id: Final = id(value)
-    if obj_id in _seen:
-        return value
-    next_seen: Final = _seen | {obj_id}
-    mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        return {k: _deepcopy_best_effort(v, _seen=next_seen) for k, v in mapping.items()}
-    items: Final = as_object_list(value)
-    if items is not None:
-        return [_deepcopy_best_effort(item, _seen=next_seen) for item in items]
+    val_id: Final = id(value)
+    if val_id in memo:
+        return memo[val_id]
+    val_mapping: Final = as_str_mapping(value)
+    if val_mapping is not None:
+        child_dict: Final[dict[str, object]] = {}  # mutable-ok: cloned child dict
+        memo[val_id] = child_dict
+        dict_stack.append((val_mapping, child_dict))
+        return child_dict
+    val_list: Final = as_object_list(value)
+    if val_list is not None:
+        child_list: Final[list[object]] = []  # mutable-ok: cloned child list
+        memo[val_id] = child_list
+        list_stack.append((val_list, child_list))
+        return child_list
     return value
+
+
+def _deepcopy_best_effort(root: object) -> object:
+    copied: Final = _try_deepcopy(root)
+    if copied is not None:
+        return copied
+    memo: Final[dict[int, object]] = {}  # mutable-ok: iterative cycle-safe clone memo
+    dict_stack: Final[list[tuple[Mapping[str, object], dict[str, object]]]] = []  # mutable-ok: iterative clone stack
+    list_stack: Final[list[tuple[Sequence[object], list[object]]]] = []  # mutable-ok: iterative clone stack
+    result: Final = _clone_value_or_enqueue(root, memo, dict_stack, list_stack)
+    while dict_stack or list_stack:
+        if dict_stack:
+            src_mapping, dst_dict = dict_stack.pop()
+            for key, val in src_mapping.items():
+                dst_dict[key] = _clone_value_or_enqueue(val, memo, dict_stack, list_stack)
+        if list_stack:
+            src_list, dst_list = list_stack.pop()
+            for item in src_list:
+                dst_list.append(_clone_value_or_enqueue(item, memo, dict_stack, list_stack))
+    return result
 
 
 def record_recovered_provider_errors_safely(
