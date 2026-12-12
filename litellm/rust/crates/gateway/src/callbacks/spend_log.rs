@@ -16,7 +16,7 @@ use std::{
 use litellm_callbacks::ErasedCallback;
 use litellm_callbacks_budgets::{Budgets, SpendReader};
 use litellm_callbacks_spend_log::{ChargeForm, SpendLogCallback, SpendLogParts};
-use litellm_config::{Accounting, Environment, SpendSettings};
+use litellm_config::{Accounting, Config, Environment, IsTrueFlag, SpendSettings};
 use litellm_redaction::TokenRedactor;
 use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCounters};
 use litellm_repositories::{Database, SpendLogRepository};
@@ -167,13 +167,14 @@ pub struct SpendLogs<S: LedgerStore = PgLedgerStore> {
 pub struct SpendLog {
     logs: Arc<SpendLogs>,
     callback: Arc<dyn ErasedCallback>,
+    /// The same callback for a config that turns error logs off.
+    without_error_logs: Arc<dyn ErasedCallback>,
     host: Arc<RustSpendLogHost>,
     /// The spend counters the callback charges.
     budgets: Arc<Budgets>,
     /// The rows a cold spend counter is seeded from.
     rows: Arc<Rows>,
-    /// The failed calls a buffered delivery counts for the Python writer. Only that delivery
-    /// logs a failed call's row.
+    /// The failed calls a buffered delivery counts for the Python writer.
     request_errors: Option<Arc<RequestErrors>>,
 }
 
@@ -232,19 +233,18 @@ impl SpendLog {
         );
         let budgets = Arc::new(Budgets::new(Arc::new(counters)));
         let rows = Arc::new(Rows::new(database.clone()));
-        let callback = SpendLogCallback::new(SpendLogParts {
-            writer: logs.writer.clone(),
-            budgets: budgets.clone(),
-            tokens: Arc::new(TokenRedactor::new(0, Vec::new())),
-        })
-        .charging(form);
-        let callback = match request_errors {
-            Some(_) => callback,
-            None => callback.skipping_failed_calls(),
+        let callback = || {
+            SpendLogCallback::new(SpendLogParts {
+                writer: logs.writer.clone(),
+                budgets: budgets.clone(),
+                tokens: Arc::new(TokenRedactor::new(0, Vec::new())),
+            })
+            .charging(form)
         };
         Self {
+            callback: Arc::new(callback()),
+            without_error_logs: Arc::new(callback().without_error_logs()),
             logs,
-            callback: Arc::new(callback),
             host: Arc::new(
                 RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))
                     .charging_failures(budgets.clone()),
@@ -286,18 +286,25 @@ impl SpendLog {
     }
 
     /// The callbacks as one config's callback stage runs them: the spend log, then the count of
-    /// failed calls when they are counted.
-    pub(crate) fn to_registered(&self) -> impl Iterator<Item = Registered> + use<> {
-        let counted = self
-            .request_errors
-            .clone()
-            .map(|errors| Registered::from(errors as Arc<dyn ErasedCallback>));
-        [Registered::with_host(
-            self.callback.clone(),
-            self.host.clone(),
-        )]
-        .into_iter()
-        .chain(counted)
+    /// failed calls when they are counted. With `general_settings.disable_error_logs` on, a failed
+    /// call writes no row and is not counted, and is charged only for what it billed, as Python's
+    /// `tracks_failure_spend` keeps it.
+    pub(crate) fn to_registered(
+        &self,
+        config: &Config,
+    ) -> impl Iterator<Item = Registered> + use<> {
+        let logs_errors = !config
+            .general_settings
+            .disable_error_logs
+            .is_some_and(IsTrueFlag::is_on);
+        let (callback, counted) = if logs_errors {
+            (self.callback.clone(), self.request_errors.clone())
+        } else {
+            (self.without_error_logs.clone(), None)
+        };
+        [Registered::with_host(callback, self.host.clone())]
+            .into_iter()
+            .chain(counted.map(|errors| Registered::from(errors as Arc<dyn ErasedCallback>)))
     }
 
     /// Writes what is still queued, for up to [`DRAIN_DEADLINE`], once the gateway stops serving.

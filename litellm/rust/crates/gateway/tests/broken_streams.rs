@@ -1,5 +1,6 @@
 //! A `/v1/messages` stream that ends on the provider's error event or a broken connection, after
-//! the provider started billing it, charges its failure row what it billed by then.
+//! the provider started billing it, charges what it billed by then: on its failure row, or with
+//! `general_settings.disable_error_logs` on, without one.
 
 use std::{sync::Arc, time::Duration};
 
@@ -71,16 +72,15 @@ fn provider(ending: Ending) -> Response<Body> {
         .unwrap()
 }
 
-async fn failure_spends(postgres: &MigratedPostgres) -> Vec<f64> {
+async fn spends(postgres: &MigratedPostgres, query: &'static str) -> Vec<f64> {
     #[expect(
         clippy::disallowed_methods,
         reason = "Fixture reads are outside the compile-checked query set"
     )]
-    let rows: Vec<(f64,)> =
-        sqlx::query_as(r#"SELECT spend FROM "LiteLLM_SpendLogs" WHERE status = 'failure'"#)
-            .fetch_all(postgres.pool())
-            .await
-            .unwrap();
+    let rows: Vec<(f64,)> = sqlx::query_as(query)
+        .fetch_all(postgres.pool())
+        .await
+        .unwrap();
     rows.into_iter().map(|(spend,)| spend).collect()
 }
 
@@ -88,8 +88,9 @@ async fn failure_spends(postgres: &MigratedPostgres) -> Vec<f64> {
 #[case::on_the_providers_error_event(Ending::ErrorEvent)]
 #[case::on_a_broken_connection(Ending::BrokenConnection)]
 #[tokio::test]
-async fn a_stream_that_breaks_after_billing_charges_its_failure_row_its_input_and_output(
+async fn a_stream_that_breaks_after_billing_charges_its_input_and_output_with_or_without_its_row(
     #[case] ending: Ending,
+    #[values(false, true)] error_logs_off: bool,
 ) {
     litellm_gateway::install_crypto_provider();
     let postgres = MigratedPostgres::start().await.unwrap();
@@ -108,7 +109,7 @@ async fn a_stream_that_breaks_after_billing_charges_its_failure_row_its_input_an
         .unwrap();
     });
     let config = Config::from_yaml(&format!(
-        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {api_base}\n      api_key: test-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  use_redis_transaction_buffer: true\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {api_base}\n      api_key: test-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_error_logs: {error_logs_off}\n  use_redis_transaction_buffer: true\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
         postgres.url(),
         redis.port(),
     ))
@@ -149,9 +150,28 @@ async fn a_stream_that_breaks_after_billing_charges_its_failure_row_its_input_an
     state.close().await;
     upstream.abort();
 
-    let [spend]: [f64; 1] = failure_spends(&postgres).await.try_into().unwrap();
+    let rows = spends(
+        &postgres,
+        r#"SELECT spend FROM "LiteLLM_SpendLogs" WHERE status = 'failure'"#,
+    )
+    .await;
+    let [charged]: [f64; 1] = spends(
+        &postgres,
+        r#"SELECT (accounting_payload->>'spend')::float8 FROM "LiteLLM_SpendLogDelivery""#,
+    )
+    .await
+    .try_into()
+    .unwrap();
     assert!(
-        spend > f64::from(INPUT_TOKENS) * INPUT_COST_PER_TOKEN,
-        "the failure row bills the input and the output streamed before the break, got {spend}"
+        charged > f64::from(INPUT_TOKENS) * INPUT_COST_PER_TOKEN,
+        "the charge bills the input and the output streamed before the break, got {charged}"
+    );
+    assert_eq!(
+        rows,
+        if error_logs_off {
+            vec![]
+        } else {
+            vec![charged]
+        }
     );
 }

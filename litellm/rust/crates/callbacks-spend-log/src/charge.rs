@@ -865,6 +865,14 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             .as_ref()
             .and_then(|cost| cost.cost_finalized)
             .unwrap_or(false);
+        if !self.error_logs {
+            failure.settings.disable_error_logs = true;
+            failure.track &= completed_cost
+                || failure_costs(fields)
+                    .into_iter()
+                    .flatten()
+                    .any(|cost| cost > 0.0);
+        }
         let disabled = failure.settings.disable_spend_updates;
         let resets = failure.window_resets.clone();
         if (!completed_cost || disabled) && !failure.nested_tool_call {
