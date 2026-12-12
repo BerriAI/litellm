@@ -8,7 +8,8 @@ import os
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import partial, reduce
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
@@ -89,7 +90,10 @@ from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
     gemini_fetches_url_itself,
-    gemini_media_capability,
+    gemini_rejects_part_media_resolution,
+    gemini_sizes_original_images,
+    gemini_supports_global_media_resolution,
+    gemini_supports_part_media_resolution,
     gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
@@ -165,6 +169,26 @@ def _convert_detail_to_media_resolution_enum(
     elif detail == "ultra_high":
         return {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
     return None
+
+
+def _is_image_part(part: PartType) -> bool:
+    media: Final = part.get("inline_data") or part.get("file_data")
+    mime_type: Final = media.get("mime_type") if media is not None else None
+    return mime_type is not None and mime_type.startswith("image/")
+
+
+def size_gemini_image_part(
+    part: PartType,
+    detail: str | None,
+    model: str | None,
+    custom_llm_provider: str | None,
+) -> PartType:
+    if detail == "original" and model is not None and not gemini_sizes_original_images(model, custom_llm_provider):
+        return part
+    resolution: Final = _convert_detail_to_media_resolution_enum("ultra_high" if detail == "original" else detail)
+    if resolution is None or not _is_image_part(part):
+        return part
+    return _apply_gemini_metadata(part, model, resolution, None, custom_llm_provider)
 
 
 _HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
@@ -245,17 +269,13 @@ def _get_highest_media_resolution(current: str | None, new_detail: str | None) -
 def gemini_part_media_resolution(
     model: str | None, detail: str | None, *, custom_llm_provider: str | None = None
 ) -> Mapping[str, str] | None:
-    if (
-        model is None
-        or detail is None
-        or not gemini_media_capability(model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider)
-    ):
+    if model is None or detail is None or not gemini_supports_part_media_resolution(model, custom_llm_provider):
         return None
     return _convert_detail_to_media_resolution_enum(detail)
 
 
 def _extract_max_media_resolution_from_messages(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> str | None:
     """
     Extract the highest media resolution (detail) from image content in messages.
@@ -283,6 +303,52 @@ def _extract_max_media_resolution_from_messages(
     return max_resolution
 
 
+def _assistant_image_detail(image_item: object) -> str | None:
+    image_url: Final = as_str_mapping((as_str_mapping(image_item) or {}).get("image_url"))
+    detail: Final = image_url.get("detail") if image_url is not None else None
+    return detail if isinstance(detail, str) else None
+
+
+def _messages_sent_as_contents(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> Sequence[AllMessageValues]:
+    if get_supports_system_message(model=model, custom_llm_provider=custom_llm_provider) is not True:
+        return messages
+    return tuple(message for message in messages if not is_system_message(message))
+
+
+def reject_unsupported_part_media_resolution(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    *,
+    drop_params: bool,
+) -> None:
+    if drop_params or not gemini_rejects_part_media_resolution(model, custom_llm_provider):
+        return
+    sent: Final = _messages_sent_as_contents(messages, model, custom_llm_provider)
+    assistant_images: Final = chain.from_iterable(
+        as_object_list((as_str_mapping(message) or {}).get("images")) or () for message in sent
+    )
+    requested: Final = reduce(
+        _get_highest_media_resolution,
+        map(_assistant_image_detail, assistant_images),
+        _extract_max_media_resolution_from_messages(sent),
+    )
+    if requested is None:
+        return
+    raise BadRequestError(
+        message=(
+            f"{model} takes no per-image media resolution, so detail={requested!r} cannot be sent. "
+            "Remove detail, or set drop_params=True."
+        ),
+        model=model,
+        llm_provider=custom_llm_provider,
+    )
+
+
 def _apply_gemini_metadata(
     part: PartType,
     model: str | None,
@@ -301,9 +367,7 @@ def _apply_gemini_metadata(
 
     part_dict: Final = dict(part)
 
-    if media_resolution_enum is not None and gemini_media_capability(
-        model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
-    ):
+    if media_resolution_enum is not None and gemini_supports_part_media_resolution(model, custom_llm_provider):
         part_dict["media_resolution"] = media_resolution_enum
 
     if video_metadata is not None:
@@ -731,7 +795,7 @@ def encode_gemini_media_source(
         max_download_bytes=source.max_download_bytes,
     )
     return {
-        **part,
+        **size_gemini_image_part(part, source.detail, model, custom_llm_provider),
         **encode_gemini_file_inspection_metadata(
             document_metadata=source.document_metadata,
             spreadsheet_metadata=source.spreadsheet_metadata,
@@ -1742,6 +1806,12 @@ def transform_request_body(
         model=model,
         custom_llm_provider=custom_llm_provider,
     )
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_params.get("drop_params")),
+    )
     # Checks for 'response_schema' support - if passed in
     if "response_schema" in optional_params:
         supports_response_schema = get_supports_response_schema(model=model, custom_llm_provider=custom_llm_provider)
@@ -1800,12 +1870,9 @@ def transform_request_body(
 
         generation_config: Final[GenerationConfig | None] = GenerationConfig(**filtered_params)
 
-        # For Gemini 2.x models, also add media_resolution to generation_config (global)
-        # as a fallback, since some 2.x versions may not support per-part media_resolution.
-        # Gemini 1.x does not support mediaResolution at all.
-        if "gemini-2" in model and not gemini_media_capability(
-            model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
-        ):
+        if gemini_supports_global_media_resolution(
+            model, custom_llm_provider
+        ) and not gemini_supports_part_media_resolution(model, custom_llm_provider):
             max_media_resolution: Final = _extract_max_media_resolution_from_messages(messages)
             if max_media_resolution:
                 media_resolution_value: Final = _convert_detail_to_media_resolution_enum(max_media_resolution)
@@ -1879,6 +1946,12 @@ def sync_transform_request_body(
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
     request_settings: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
@@ -2022,6 +2095,12 @@ async def async_transform_request_body(
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
     request_settings: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
