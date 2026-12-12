@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import os
+import queue
 import sys
 import threading
 import time
@@ -5191,6 +5192,514 @@ async def test_a_logging_only_guardrail_drops_the_vllm_prompt_fields_on_each_tex
     assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is not masks
     assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is not masks
     assert client_response.choices[0].model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+def _logged_contents(kwargs: Mapping[str, object]) -> tuple[object, ...]:
+    messages: Final = TypeAdapter(list[Mapping[str, object]]).validate_python(kwargs["messages"])
+    return tuple(message["content"] for message in messages)
+
+
+def _with_hash_result(
+    kwargs: Mapping[str, object], marker: str
+) -> dict[str, object]:  # mutable-ok: CustomLogger requires a dictionary return value
+    payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+    metadata: Final = TypeAdapter(dict[str, object]).validate_python(payload["metadata"])
+    return {
+        **kwargs,
+        "standard_logging_object": {
+            **payload,
+            "metadata": {**metadata, "spend_logs_metadata": {"prefix_block_hashes": marker}},
+        },
+    }
+
+
+def _spend_logs_metadata(standard_logging_object: object) -> object:
+    payload: Final = TypeAdapter(dict[str, object]).validate_python(standard_logging_object)
+    return TypeAdapter(dict[str, object]).validate_python(payload["metadata"]).get("spend_logs_metadata")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_callback_that_reads_messages_before_masking_sees_them_before_a_logging_only_guardrail_masks_them(
+    is_async: bool,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    read_before_masking: Final[asyncio.Queue[tuple[object, ...]]] = asyncio.Queue()
+    logged: Final[asyncio.Queue[tuple[object, ...]]] = asyncio.Queue()
+
+    class MaskingGuardrail(CustomGuardrail):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            for message in TypeAdapter(list[object]).validate_python(kwargs["messages"]):
+                if isinstance(message, dict):
+                    message["content"] = "<MASKED>"
+            return kwargs, result
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return self.logging_hook(kwargs, result, call_type)
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            read_before_masking.put_nowait(_logged_contents(kwargs))
+            return kwargs, result
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return self.logging_hook(kwargs, result, call_type)
+
+    class RecordingLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.put_nowait(_logged_contents(kwargs))
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.put_nowait(_logged_contents(kwargs))
+
+    callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [
+        MaskingGuardrail(guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+        ReadsBeforeMasking(),
+        RecordingLogger(),
+    ]
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "my email is jane.doe@example.com"}],
+        stream=False,
+        call_type="acompletion" if is_async else "completion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="reads-before-masking",
+        function_id="reads-before-masking",
+        dynamic_success_callbacks=None if is_async else callbacks,
+        dynamic_async_success_callbacks=callbacks if is_async else None,
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+    if is_async:
+        await logging_obj.async_success_handler(result=response)
+    else:
+        logging_obj.success_handler(result=response, cache_hit=False)
+
+    assert read_before_masking.get_nowait() == ("my email is jane.doe@example.com",)
+    assert logged.get_nowait() == ("<MASKED>",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads_before_masking", [False, True])
+async def test_sync_callbacks_of_an_async_call_still_run_when_the_async_log_stops_before_its_logging_hooks(
+    reads_before_masking: bool,
+) -> None:
+    from litellm.types.utils import LiteLLMBatch
+
+    delivered: Final[queue.Queue[object]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return reads_before_masking
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            pass
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            delivered.put_nowait(response_obj)
+
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[],
+        stream=False,
+        call_type="aretrieve_batch",
+        start_time=start,
+        litellm_call_id="ignored-batch-poll",
+        function_id="ignored-batch-poll",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"litellm_metadata": {"batch_ignore_default_logging": True}}, optional_params={}
+    )
+    poll: Final = LiteLLMBatch(
+        id="batch_poll",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="in_progress",
+    )
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=poll, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=poll, start_time=start, end_time=start)
+
+    assert await asyncio.to_thread(delivered.get, timeout=10) is poll
+
+
+@pytest.mark.asyncio
+async def test_a_held_sync_log_still_reaches_sync_callbacks_once_the_logging_executor_has_shut_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    delivered: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+    async_logs: Final[queue.Queue[tuple[str, Mapping[str, object]]]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return _with_hash_result(kwargs, "prepared"), result
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = TypeAdapter(dict[str, object]).validate_python(payload["metadata"])
+            async_logs.put_nowait((trace_id_var.get(), metadata))
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = payload["metadata"]
+            assert isinstance(metadata, dict)
+            metadata["written_by_sync_logger"] = True  # mutable-ok: a sync logger editing its payload in place
+            delivered.put_nowait(kwargs)
+
+    stopped: Final = ThreadPoolExecutor(max_workers=1)
+    stopped.shutdown()
+    monkeypatch.setattr(litellm_logging, "executor", stopped)
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="executor-shut-down",
+        function_id="executor-shut-down",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    request_trace: Final = trace_id_var.set("the-request")
+    try:
+        logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+        await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+    finally:
+        trace_id_var.reset(request_trace)
+
+    assert _spend_logs_metadata(delivered.get_nowait()["standard_logging_object"]) == {
+        "prefix_block_hashes": "prepared"
+    }
+    assert delivered.empty()
+    trace_seen_by_async_log, async_metadata = async_logs.get_nowait()
+    assert trace_seen_by_async_log == "the-request"
+    assert "written_by_sync_logger" not in async_metadata
+
+
+@pytest.mark.asyncio
+async def test_a_held_sync_log_and_the_async_log_both_arrive_when_request_metadata_cannot_be_deep_copied() -> None:
+    delivered: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+    async_logged: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return _with_hash_result(kwargs, "prepared"), result
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            async_logged.put_nowait(kwargs)
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            delivered.put_nowait(kwargs)
+
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="uncopyable-metadata",
+        function_id="uncopyable-metadata",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"acompletion": True, "metadata": {"requester_metadata": {"lock": threading.Lock()}}},
+        optional_params={},
+    )
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+
+    sync_kwargs: Final = await asyncio.to_thread(delivered.get, timeout=10)
+    assert _spend_logs_metadata(sync_kwargs["standard_logging_object"]) == {"prefix_block_hashes": "prepared"}
+    assert not async_logged.empty()
+
+
+@pytest.mark.asyncio
+async def test_a_held_sync_log_gets_the_async_hash_result_but_not_what_other_async_logging_hooks_added() -> None:
+    delivered: Final[queue.Queue[Mapping[str, object]]] = queue.Queue()
+    before_scan: Final[queue.Queue[object]] = queue.Queue()
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return _with_hash_result(kwargs, "hashed"), result
+
+    class AsyncScanner(CustomLogger):
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            before_scan.put_nowait(payload.get("guardrail_information"))
+            scanned: Final = {**payload, "guardrail_information": [{"guardrail_name": "async-scanner"}]}
+            return {**kwargs, "standard_logging_object": scanned}, result
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            delivered.put_nowait(TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"]))
+
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="held-log-after-async-hooks",
+        function_id="held-log-after-async-hooks",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[AsyncScanner(), ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+
+    logged: Final = await asyncio.to_thread(delivered.get, timeout=10)
+    assert _spend_logs_metadata(logged) == {"prefix_block_hashes": "hashed"}
+    assert logged.get("guardrail_information") == before_scan.get_nowait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outer_wrapper_logs_during_async_hooks", [False, True])
+async def test_a_held_sync_log_keeps_the_inner_call_when_an_outer_wrapper_logs_the_same_call_again(
+    outer_wrapper_logs_during_async_hooks: bool,
+) -> None:
+    delivered: Final[queue.Queue[tuple[object, object, object]]] = queue.Queue()
+    before_scan: Final[queue.Queue[object]] = queue.Queue()
+    inner_start: Final = datetime.datetime(2026, 1, 1, 0, 0, 1, tzinfo=datetime.timezone.utc)
+    inner_end: Final = inner_start + datetime.timedelta(seconds=1)
+    outer_start: Final = inner_start - datetime.timedelta(seconds=1)
+    outer_end: Final = inner_end + datetime.timedelta(seconds=1)
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    def log_from_outer_wrapper() -> None:
+        logging_obj.handle_sync_success_callbacks_for_async_calls(
+            result=response, start_time=outer_start, end_time=outer_end
+        )
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            if outer_wrapper_logs_during_async_hooks:
+                log_from_outer_wrapper()
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            before_scan.put_nowait(payload.get("guardrail_information"))
+            scanned: Final = {**payload, "guardrail_information": [{"guardrail_name": "async-scanner"}]}
+            return _with_hash_result({**kwargs, "standard_logging_object": scanned}, "hashed"), result
+
+    class SyncOnlyLogger(CustomLogger):
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(dict[str, object]).validate_python(kwargs["standard_logging_object"])
+            delivered.put_nowait((start_time, end_time, payload.get("guardrail_information")))
+
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=outer_start,
+        litellm_call_id="held-log-nested-wrappers",
+        function_id="held-log-nested-wrappers",
+        dynamic_success_callbacks=[SyncOnlyLogger()],
+        dynamic_async_success_callbacks=[ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(
+        result=response, start_time=inner_start, end_time=inner_end
+    )
+    if not outer_wrapper_logs_during_async_hooks:
+        log_from_outer_wrapper()
+    await logging_obj.async_success_handler(result=response, start_time=inner_start, end_time=inner_end)
+
+    start_time, end_time, guardrail_information = await asyncio.to_thread(delivered.get, timeout=10)
+    assert (start_time, end_time) == (inner_start, inner_end)
+    assert guardrail_information == before_scan.get_nowait()
+
+
+@pytest.mark.asyncio
+async def test_a_held_sync_log_runs_its_logging_hooks_on_the_request_before_an_async_masking_hook_rewrote_it() -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    hook_saw: Final[queue.Queue[tuple[tuple[object, ...], object]]] = queue.Queue()
+    sync_logged: Final[queue.Queue[tuple[object, ...]]] = queue.Queue()
+
+    def response_text(result: object) -> object:
+        return ModelResponse.model_validate(result).choices[0].model_dump()["message"]["content"]
+
+    class MaskingGuardrail(CustomGuardrail):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            for message in TypeAdapter(list[object]).validate_python(kwargs["messages"]):
+                if isinstance(message, dict):
+                    message["content"] = "<MASKED>"
+            if isinstance(result, ModelResponse):
+                result.choices[0].message.content = "<MASKED>"  # pyright: ignore[reportAttributeAccessIssue]  # non-streaming choice
+            return kwargs, result
+
+        async def async_logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            return self.logging_hook(kwargs, result, call_type)
+
+    class ReadsBeforeMasking(CustomLogger):
+        def reads_messages_before_masking(self, call_type: str) -> bool:
+            return True
+
+    class SyncHookLogger(CustomLogger):
+        def logging_hook(
+            self,
+            kwargs: dict[str, object],  # mutable-ok: CustomLogger passes a dictionary to this hook
+            result: object,
+            call_type: str,
+        ) -> tuple[dict[str, object], object]:  # mutable-ok: CustomLogger requires a dictionary return value
+            hook_saw.put_nowait((_logged_contents(kwargs), response_text(result)))
+            return kwargs, result
+
+        def log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            sync_logged.put_nowait(_logged_contents(kwargs))
+
+    masking: Final = MaskingGuardrail(
+        guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only
+    )
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "my email is jane.doe@example.com"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="sync-hook-before-mask",
+        function_id="sync-hook-before-mask",
+        dynamic_success_callbacks=[SyncHookLogger(), masking],
+        dynamic_async_success_callbacks=[masking, ReadsBeforeMasking()],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}]
+    )
+
+    logging_obj.handle_sync_success_callbacks_for_async_calls(result=response, start_time=start, end_time=start)
+    await logging_obj.async_success_handler(result=response, start_time=start, end_time=start)
+
+    assert await asyncio.to_thread(sync_logged.get, timeout=10) == ("<MASKED>",)
+    assert hook_saw.get_nowait() == (("my email is jane.doe@example.com",), "ok")
 
 
 def test_get_user_agent_tags():
@@ -19138,3 +19647,101 @@ def test_non_fireworks_provider_ignores_firerouter_served_model_header():
     )
     assert slp is not None
     assert slp["model"] == "gpt-4o"
+
+
+def test_guardrail_logging_content_snapshot_detects_message_or_result_change():
+    before: Final = LitellmLogging._guardrail_logging_content_snapshot(
+        {"messages": [{"role": "user", "content": "raw"}]},
+        "ok",
+    )
+    same: Final = LitellmLogging._guardrail_logging_content_snapshot(
+        {"messages": [{"role": "user", "content": "raw"}]},
+        "ok",
+    )
+    redacted: Final = LitellmLogging._guardrail_logging_content_snapshot(
+        {"messages": [{"role": "user", "content": "[REDACTED]"}]},
+        "ok",
+    )
+    assert before == same
+    assert before != redacted
+
+
+def test_recorded_guardrail_count_reads_metadata_entries_and_ignores_invalid_inputs():
+    assert LitellmLogging._recorded_guardrail_count(None) == 0
+    assert LitellmLogging._recorded_guardrail_count({"metadata": {}}) == 0
+    assert (
+        LitellmLogging._recorded_guardrail_count(
+            {
+                "metadata": {
+                    "standard_logging_guardrail_information": [
+                        {"guardrail_name": "g1"},
+                        {"guardrail_name": "g2"},
+                    ]
+                }
+            }
+        )
+        == 2
+    )
+
+
+def test_emit_guardrail_action_metrics_handles_missing_proxy_extra_and_records_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from prometheus_client import REGISTRY
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.integrations.prometheus import PrometheusLogger
+
+    for collector in list(REGISTRY._collector_to_names):  # pyright: ignore[reportPrivateUsage]
+        REGISTRY.unregister(collector)
+
+    guardrail: Final = CustomGuardrail(guardrail_name="logging-masker")
+    request_data: Final = {
+        "metadata": {"user_api_key_team_alias": "platform-eng"},
+    }
+    labels: Final = {
+        "guardrail_name": "logging-masker",
+        "action": "masked",
+        "team_alias": "platform-eng",
+        "hook_type": "logging_only",
+    }
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    LitellmLogging._emit_guardrail_action_metrics(
+        callback=guardrail,
+        hook_type="logging_only",
+        request_data=request_data,
+        recorded_before=0,
+        status="success",
+        exc=None,
+        content_modified=True,
+    )
+
+    prom_logger: Final = PrometheusLogger()
+    monkeypatch.setattr(litellm, "callbacks", [prom_logger])
+
+    with monkeypatch.context() as missing_proxy_ctx:
+        missing_proxy_ctx.setitem(sys.modules, "litellm.proxy.utils", None)
+        LitellmLogging._emit_guardrail_action_metrics(
+            callback=guardrail,
+            hook_type="logging_only",
+            request_data=request_data,
+            recorded_before=0,
+            status="success",
+            exc=None,
+            content_modified=True,
+        )
+
+    assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", labels) is None
+
+    LitellmLogging._emit_guardrail_action_metrics(
+        callback=guardrail,
+        hook_type="logging_only",
+        request_data=request_data,
+        recorded_before=0,
+        status="success",
+        exc=None,
+        content_modified=True,
+    )
+
+    assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", labels) == 1.0

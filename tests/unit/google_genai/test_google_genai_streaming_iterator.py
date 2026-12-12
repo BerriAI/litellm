@@ -418,3 +418,44 @@ async def test_a_finished_stream_counts_its_success_log_as_in_flight_until_it_is
     finally:
         recorder.released.set()
         await drain_logging_tasks()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_aclose_closes_google_genai_response_and_cleanup_once():
+    close_started: Final = asyncio.Event()
+    release_close: Final = asyncio.Event()
+    events: Final[list[str]] = []
+
+    class _SlowCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _gemini_event("Hel", "STOP").encode()
+
+        async def aclose(self) -> None:
+            events.append("response_aclose_start")
+            close_started.set()
+            await release_close.wait()
+            events.append("response_aclose_end")
+
+    async def on_aclose() -> None:
+        events.append("cleanup_aclose")
+
+    iterator: Final = AsyncGoogleGenAIGenerateContentStreamingIterator(
+        response=httpx.Response(200, stream=_SlowCloseStream()),
+        model="gemini-3.1-flash",
+        logging_obj=_logging_obj(),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+    iterator.async_stream_cleanup.set_async_stream_close_callback(on_aclose)
+
+    first: Final = asyncio.create_task(iterator.aclose())
+    await close_started.wait()
+    second: Final = asyncio.create_task(iterator.aclose())
+    await asyncio.sleep(0)
+    assert not second.done(), "concurrent aclose must wait for the in-flight close to finish"
+
+    release_close.set()
+    await asyncio.gather(first, second)
+
+    assert events == ["response_aclose_start", "response_aclose_end", "cleanup_aclose"]

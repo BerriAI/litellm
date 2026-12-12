@@ -615,7 +615,7 @@ class _SpendLedgerDatabase:
             return [{"pending_count": len(self.pending), "parked_count": 0, "oldest_pending_seconds": 0}]
         if query.startswith("SELECT (SELECT COUNT(*)"):
             return [{"batch_count": 0, "table_bytes": 0}]
-        if query.startswith("SELECT delivery_id, attempts") and args[1] is False:
+        if query.startswith("SELECT delivery_id, attempts") and "attempts <= 0" in query:
             return [
                 {"delivery_id": delivery_id, "attempts": 0, "accounting_payload": payload}
                 for delivery_id, payload in self.pending.items()

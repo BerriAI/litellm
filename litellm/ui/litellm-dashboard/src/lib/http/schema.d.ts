@@ -9018,6 +9018,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/key/fleet/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fleet Key Delete
+         * @description Delete the key with this stable ID, succeeding when it is already gone.
+         */
+        post: operations["fleet_key_delete_key_fleet_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key Info */
+        get: operations["fleet_key_info_key_fleet_info_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/key/generate": {
         parameters: {
             query?: never;
@@ -9508,6 +9545,8 @@ export interface paths {
          *     Parameters:
          *     - key: Optional[str] - The key to update. Either key or key_alias must be provided.
          *     - key_alias: Optional[str] - User-friendly key alias. If key is omitted, also identifies the key to update (must match exactly one key, same as /key/delete's key_aliases)
+         *     - fleet_key_id: str | None - Proxy-admin-only regional ID selector for fleet limit updates.
+         *       Do not combine it with key or key_alias.
          *     - user_id: Optional[str] - User ID associated with key
          *     - team_id: Optional[str] - Team ID associated with key
          *     - agent_id: Optional[str] - The agent id associated with the key.
@@ -11918,6 +11957,23 @@ export interface paths {
          * @description Edit existing model params
          */
         post: operations["update_model_model_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/model/{model_id}/fleet/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compare Fleet Model */
+        post: operations["compare_fleet_model_model__model_id__fleet_compare_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17305,7 +17361,7 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
         delete?: never;
@@ -20786,6 +20842,29 @@ export interface paths {
          *     Accepts image files (PNG, JPG, JPEG, SVG) and stores them for use in the UI.
          */
         post: operations["upload_logo_upload_logo_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/upload/ui_theme_asset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Ui Theme Asset
+         * @description Upload a logo or favicon image for the admin UI into the S3 bucket configured for logging.
+         *
+         *     Returns a reference to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+         *     Requires the enable_ui_theme_image_uploads UI setting and the s3_v2 logging callback.
+         */
+        post: operations["upload_ui_theme_asset_upload_ui_theme_asset_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -29956,6 +30035,11 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -29964,6 +30048,8 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Team Id */
@@ -30001,6 +30087,19 @@ export interface components {
             /** Share With */
             share_with?: string[] | null;
             visibility?: components["schemas"]["ArtifactVisibility"] | null;
+        };
+        /**
+         * ArtifactSource
+         * @description What was published, as written. ``format`` names the viewer that renders it.
+         */
+        ArtifactSource: {
+            /** Content */
+            content: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "html" | "markdown";
         };
         /**
          * ArtifactVisibility
@@ -31432,6 +31531,11 @@ export interface components {
             metadata?: string | null;
             /** Version */
             version?: string | null;
+        };
+        /** Body_upload_ui_theme_asset_upload_ui_theme_asset_post */
+        Body_upload_ui_theme_asset_upload_ui_theme_asset_post: {
+            /** File */
+            file: string;
         };
         /** Body_video_create_character_v1_videos_characters_post */
         Body_video_create_character_v1_videos_characters_post: {
@@ -36407,6 +36511,14 @@ export interface components {
             /** Tag */
             tag: string;
         };
+        /** DirectShare */
+        DirectShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "direct";
+        };
         /** DiscoverAgentRequest */
         DiscoverAgentRequest: {
             /**
@@ -37161,6 +37273,19 @@ export interface components {
             allowed_domains?: string[] | null;
         } & {
             [key: string]: unknown;
+        };
+        /** FleetModelConfig */
+        FleetModelConfig: {
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Model Name */
+            model_name: string;
+            /** Rpm */
+            rpm?: number | null;
+            /** Tpm */
+            tpm?: number | null;
         };
         /** FunctionCall */
         FunctionCall: {
@@ -38244,6 +38369,17 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -38264,7 +38400,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL
              */
             url: string;
             /**
@@ -43676,6 +43812,35 @@ export interface components {
             /** Timezone */
             timezone: string;
         };
+        /** ModelComparison */
+        ModelComparison: {
+            /**
+             * Differing Params
+             * @default []
+             */
+            differing_params: string[];
+            /** Exists */
+            exists: boolean;
+            /**
+             * Name Differs
+             * @default false
+             */
+            name_differs: boolean;
+            /**
+             * Ownership Matches
+             * @default false
+             */
+            ownership_matches: boolean;
+            /** Team Id */
+            team_id?: string | null;
+            team_model_info?: components["schemas"]["TeamModelRenameInfo"] | null;
+        };
+        /** ModelComparisonRequest */
+        ModelComparisonRequest: {
+            desired?: components["schemas"]["FleetModelConfig"] | null;
+            /** Ownership Marker */
+            ownership_marker?: string | null;
+        };
         /** ModelDeprecationInfo */
         ModelDeprecationInfo: {
             /**
@@ -45431,8 +45596,13 @@ export interface components {
             artifact_id: string;
             /** Can Edit */
             can_edit: boolean;
-            /** Html */
-            html: string;
+            /** Content Hash */
+            content_hash: string;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
             /** Max Audience */
             max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
             /** Organization Id */
@@ -45441,8 +45611,11 @@ export interface components {
             owner_user_email?: string | null;
             /** Owner User Id */
             owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
+            source: components["schemas"]["ArtifactSource"];
             /** Team Id */
             team_id: string | null;
             /** Title */
@@ -48173,6 +48346,27 @@ export interface components {
             tpm_limit_type?: ("guaranteed_throughput" | "best_effort_throughput" | "dynamic") | null;
             /** User Id */
             user_id?: string | null;
+        };
+        /** RegionalFleetKey */
+        RegionalFleetKey: {
+            /** Key Id */
+            key_id: string;
+            /** Max Budget */
+            max_budget?: number | null;
+            /**
+             * Models
+             * @default []
+             */
+            models: string[];
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /** RegionalFleetKeySelector */
+        RegionalFleetKeySelector: {
+            /** Key Id */
+            key_id: string;
         };
         /**
          * RegisterGuardrailRequest
@@ -53925,6 +54119,15 @@ export interface components {
             /** Team Id */
             team_id: string;
         };
+        /** TeamModelRenameInfo */
+        TeamModelRenameInfo: {
+            /** Db Model */
+            db_model: boolean;
+            /** Id */
+            id: string | null;
+            /** Member Auto Router */
+            member_auto_router: boolean;
+        };
         /** TeamPatch */
         TeamPatch: {
             /** Alias */
@@ -53933,6 +54136,18 @@ export interface components {
             budget_override?: components["schemas"]["Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
+        };
+        /** TeamShare */
+        TeamShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "team";
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
         };
         /** TeamUserSpendResponse */
         TeamUserSpendResponse: {
@@ -55256,6 +55471,12 @@ export interface components {
              * @default false
              */
             supports_similarity_threshold: boolean;
+            /**
+             * Ui Theme Image Uploads Available
+             * @description Whether UI Theme image uploads are enabled and S3 logging is configured to store them
+             * @default false
+             */
+            ui_theme_image_uploads_available: boolean;
             /** Values */
             values: {
                 [key: string]: unknown;
@@ -55270,6 +55491,18 @@ export interface components {
             kind: "text";
             /** Text */
             text: string;
+        };
+        /** UIThemeAssetUploadResponse */
+        UIThemeAssetUploadResponse: {
+            /** Media Type */
+            media_type: string;
+            /**
+             * Reference
+             * @description Value to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+             */
+            reference: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /**
          * UIThemeConfig
@@ -55297,6 +55530,11 @@ export interface components {
          * @description Response model for UI theme settings
          */
         UIThemeSettingsResponse: {
+            /**
+             * Favicon Url Via Proxy
+             * @default false
+             */
+            favicon_url_via_proxy: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -55511,6 +55749,8 @@ export interface components {
             end_user_budget_id?: string | null;
             /** Enforced Params */
             enforced_params?: string[] | null;
+            /** Fleet Key Id */
+            fleet_key_id?: string | null;
             /** Guardrails */
             guardrails?: string[] | null;
             /** Key */
@@ -60534,6 +60774,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 search?: string;
+                scope?: "accessible" | "library" | "shared" | "explore" | "manage";
             };
             header?: never;
             path?: never;
@@ -72044,6 +72285,71 @@ export interface operations {
             };
         };
     };
+    fleet_key_delete_key_fleet_delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionalFleetKeySelector"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_info_key_fleet_info_get: {
+        parameters: {
+            query?: {
+                key_alias?: string | null;
+                key_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKey"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     generate_key_fn_key_generate_post: {
         parameters: {
             query?: never;
@@ -77015,6 +77321,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_fleet_model_model__model_id__fleet_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelComparisonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelComparison"];
                 };
             };
             /** @description Validation Error */
@@ -88881,6 +89222,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_ui_theme_asset_upload_ui_theme_asset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_ui_theme_asset_upload_ui_theme_asset_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UIThemeAssetUploadResponse"];
                 };
             };
             /** @description Validation Error */

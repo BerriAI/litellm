@@ -1158,7 +1158,8 @@ class LLMCachingHandler:
                 start_time=start_time,
                 end_time=end_time,
                 cache_hit=cache_hit,
-            )
+            ),
+            on_discard=logging_obj.release_held_sync_success,
         )
 
         logging_obj.handle_sync_success_callbacks_for_async_calls(
