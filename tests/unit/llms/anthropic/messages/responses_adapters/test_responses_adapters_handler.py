@@ -1444,7 +1444,7 @@ def _search_sse_body() -> bytes:
 async def _searched_reply(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, *, stream: bool, tool: Mapping[str, object]
 ) -> tuple[tuple[str, ...], Mapping[str, object]]:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-search-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
