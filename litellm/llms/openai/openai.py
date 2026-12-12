@@ -104,6 +104,7 @@ from .common_utils import (
     model_dump_provider_response,
     rejected_resend_error,
     send_create_without_duplicates,
+    ssl_verify_from_params,
     upstream_error_response,
 )
 from .speech_usage_stream import speech_response_with_usage, with_usage_stream
@@ -539,6 +540,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         keepalive_timeout: Final = (
             normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
         )
+        ssl_verify: Final = ssl_verify_from_params(litellm_params)
         client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
             if not isinstance(max_retries, int):
@@ -558,6 +560,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
                     keepalive_timeout=keepalive_timeout,
+                    ssl_verify=ssl_verify,
                 )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
@@ -580,7 +583,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     )
                 )
             else:
-                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
+                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client(ssl_verify=ssl_verify)
                 http_client = sync_http_client
                 _new_client = (
                     OpenAI(
