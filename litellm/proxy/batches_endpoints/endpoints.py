@@ -599,7 +599,8 @@ async def create_batch(
             handle_exception_on_proxy(e, litellm_call_id),
             e,
             "batch",
-            "provider" if proxy_logging_obj.get_proxy_hook("managed_files") is None else "litellm",
+            proxy_logging_obj.get_proxy_hook("managed_files"),
+            user_api_key_dict,
         )
 
 

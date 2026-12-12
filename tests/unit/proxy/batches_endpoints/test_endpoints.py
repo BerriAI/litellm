@@ -53,7 +53,7 @@ import litellm.proxy.proxy_server as proxy_server
 from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
@@ -1649,8 +1649,27 @@ async def test_create__tells_the_caller_not_to_resend_only_a_create_the_provider
     )
 
 
+@pytest.mark.parametrize(
+    ("caller", "notice"),
+    [
+        (
+            UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list and you cannot cancel it here. "
+            "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+            "since a second send may run it twice",
+        ),
+        (
+            UserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.PROXY_ADMIN),
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list. Look for it at the provider before you send it again, "
+            "since a second send may run it twice",
+        ),
+    ],
+    ids=["internal_user", "proxy_admin"],
+)
 async def test_create__tells_a_caller_whose_batch_list_comes_from_litellm_that_the_batch_will_not_show_there(
-    harness, openai_env_creds
+    harness, openai_env_creds, caller: UserAPIKeyAuth, notice: str
 ):
     set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
     harness.logging.get_proxy_hook = MagicMock(
@@ -1662,16 +1681,10 @@ async def test_create__tells_a_caller_whose_batch_list_comes_from_litellm_that_t
     harness.litellm_acreate.side_effect = error
 
     with pytest.raises(ProxyException) as raised:
-        await call_create(harness)
+        await call_create(harness, user=caller)
 
     assert raised.value.headers.get("x-should-retry") == "false"
-    assert raised.value.message == (
-        handle_exception_on_proxy(error).message
-        + "\n\nThe provider may already have created this batch, but LiteLLM has no record of it, "
-        "so it will not show in your batch list and you cannot cancel it here. "
-        "Ask your LiteLLM admin to look for it at the provider before you send it again, "
-        "since a second send may run it twice"
-    )
+    assert raised.value.message == handle_exception_on_proxy(error).message + "\n\n" + notice
 
 
 async def test_create__tells_the_caller_not_to_resend_a_mistral_batch_whose_post_timed_out_after_it_was_sent(

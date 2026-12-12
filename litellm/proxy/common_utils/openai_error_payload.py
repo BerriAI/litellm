@@ -27,6 +27,7 @@ from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, exception_chain
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_has_admin_view
 
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
 SHOULD_RETRY_HEADER: Final = "x-should-retry"
@@ -362,42 +363,62 @@ def with_litellm_call_id(exc: ProxyException, litellm_call_id: str | None) -> Pr
     return exc
 
 
-_CREATE_MAY_EXIST_NOTICES: Final[Mapping[tuple[Literal["file", "batch"], Literal["provider", "litellm"]], str]] = (
-    MappingProxyType(
-        {
-            ("file", "provider"): (
-                "The provider may already have created this file, so check your newest files before you send it again"
-            ),
-            ("batch", "provider"): (
-                "The provider may already have created this batch, "
-                "so check your newest batches before you send it again"
-            ),
-            ("file", "litellm"): (
-                "The provider may already have created this file, but LiteLLM has no record of it, "
-                "so it will not show in your file list. Send it again to get a file id you can use, "
-                "and ask your LiteLLM admin to delete the extra copy at the provider"
-            ),
-            ("batch", "litellm"): (
-                "The provider may already have created this batch, but LiteLLM has no record of it, "
-                "so it will not show in your batch list and you cannot cancel it here. "
-                "Ask your LiteLLM admin to look for it at the provider before you send it again, "
-                "since a second send may run it twice"
-            ),
-        }
-    )
+_CREATE_MAY_EXIST_NOTICES: Final[
+    Mapping[tuple[Literal["file", "batch"], Literal["provider", "user", "admin"]], str]
+] = MappingProxyType(
+    {
+        ("file", "provider"): (
+            "The provider may already have created this file, so check your newest files before you send it again"
+        ),
+        ("batch", "provider"): (
+            "The provider may already have created this batch, so check your newest batches before you send it again"
+        ),
+        ("file", "user"): (
+            "The provider may already have created this file, but LiteLLM has no record of it, "
+            "so it will not show in your file list. Send it again to get a file id you can use, "
+            "and ask your LiteLLM admin to delete any extra copies at the provider"
+        ),
+        ("batch", "user"): (
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list and you cannot cancel it here. "
+            "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+            "since a second send may run it twice"
+        ),
+        ("file", "admin"): (
+            "The provider may already have created this file, but LiteLLM has no record of it, "
+            "so your file list here may not show it. Check the provider's own file list before you send it again"
+        ),
+        ("batch", "admin"): (
+            "The provider may already have created this batch, but LiteLLM has no record of it, "
+            "so it will not show in your batch list. Look for it at the provider before you send it again, "
+            "since a second send may run it twice"
+        ),
+    }
 )
+
+
+def _notice_reader(
+    managed_files_hook: object | None, user_api_key_dict: UserAPIKeyAuth
+) -> Literal["provider", "user", "admin"]:
+    if managed_files_hook is None:
+        return "provider"
+    if user_api_key_has_admin_view(user_api_key_dict):
+        return "admin"
+    return "user"
 
 
 def with_notice_when_the_create_may_exist(
     exc: ProxyException,
     error: BaseException,
     created: Literal["file", "batch"],
-    listed_by: Literal["provider", "litellm"],
+    managed_files_hook: object | None,
+    user_api_key_dict: UserAPIKeyAuth,
 ) -> ProxyException:
     if not create_may_already_exist(error):
         return exc
+    notice: Final = _CREATE_MAY_EXIST_NOTICES[(created, _notice_reader(managed_files_hook, user_api_key_dict))]
     return ProxyException(
-        message=f"{exc.message}\n\n{_CREATE_MAY_EXIST_NOTICES[(created, listed_by)]}",
+        message=f"{exc.message}\n\n{notice}",
         type=exc.type,
         param=exc.param,
         code=exc.code,

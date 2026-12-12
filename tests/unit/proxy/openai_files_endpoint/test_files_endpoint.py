@@ -727,8 +727,25 @@ def test_create_file_tells_the_caller_not_to_resend_only_an_upload_the_provider_
     assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + notice
 
 
+@pytest.mark.parametrize(
+    ("role", "notice"),
+    [
+        (
+            LitellmUserRoles.INTERNAL_USER,
+            "The provider may already have created this file, but LiteLLM has no record of it, "
+            "so it will not show in your file list. Send it again to get a file id you can use, "
+            "and ask your LiteLLM admin to delete any extra copies at the provider",
+        ),
+        (
+            LitellmUserRoles.PROXY_ADMIN,
+            "The provider may already have created this file, but LiteLLM has no record of it, "
+            "so your file list here may not show it. Check the provider's own file list before you send it again",
+        ),
+    ],
+    ids=["internal_user", "proxy_admin"],
+)
 def test_create_file_tells_a_caller_whose_file_list_comes_from_litellm_that_the_upload_will_not_show_there(
-    monkeypatch: pytest.MonkeyPatch, llm_router: Router
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, role: LitellmUserRoles, notice: str
 ):
     import litellm.proxy.proxy_server as ps
     from litellm.proxy.openai_files_endpoints import files_endpoints as fe
@@ -754,24 +771,20 @@ def test_create_file_tells_a_caller_whose_file_list_comes_from_litellm_that_the_
     monkeypatch.setitem(
         app.dependency_overrides,
         ps.user_api_key_auth,
-        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+        lambda: UserAPIKeyAuth(user_role=role, user_id="test-user"),
     )
 
     response: Final = client.post(
         "/v1/files",
         files={"file": ("batch.jsonl", _BATCH_INPUT_LINE, "application/jsonl")},
         data={"purpose": "batch"},
-        headers={"Authorization": "Bearer test-key"},
+        headers={"Authorization": "Bearer test-key", "x-litellm-call-id": "call-upload-timeout"},
     )
 
     assert response.status_code == 500
     assert response.headers.get("x-should-retry") == "false"
-    assert response.json()["error"]["message"] == (
-        getattr(error, "message", str(error))
-        + "\n\nThe provider may already have created this file, but LiteLLM has no record of it, "
-        "so it will not show in your file list. Send it again to get a file id you can use, "
-        "and ask your LiteLLM admin to delete the extra copy at the provider"
-    )
+    assert response.headers.get("x-litellm-call-id") == "call-upload-timeout"
+    assert response.json()["error"]["message"] == getattr(error, "message", str(error)) + "\n\n" + notice
 
 
 @pytest.mark.parametrize(
