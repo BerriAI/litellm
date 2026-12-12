@@ -246,10 +246,19 @@ class TestOutputConfigStructuredOutput:
     _NOT_JSON: Final = {"type": "object", "properties": {"size": {"enum": ("s", "m")}}}
     _WITH_MAP: Final = {
         "type": "object",
-        "properties": {"name": {"type": "string"}, "tags": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "properties": {
+            "name": {"type": "string"},
+            "tags": {"type": "object", "additionalProperties": {"type": "string"}},
+        },
     }
-    _WITH_FREE_FORM: Final = {"type": "object", "properties": {"name": {"type": "string"}, "metadata": {"type": "object"}}}
-    _OPEN_UNDER_ITEMS: Final = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object"}}}}
+    _WITH_FREE_FORM: Final = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "metadata": {"type": "object"}},
+    }
+    _OPEN_UNDER_ITEMS: Final = {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": {"type": "object"}}},
+    }
     _OPEN_UNDER_DEFS: Final = {
         "type": "object",
         "properties": {"row": {"$ref": "#/$defs/Row"}},
@@ -1459,9 +1468,7 @@ _MEDIUM_BUDGET: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_E
         pytest.param(
             _LOW_BUDGET, {"effort": "high"}, _FRESH_TURN, {"effort": "high"}, id="enabled-stronger-effort-wins"
         ),
-        pytest.param(
-            _MEDIUM_BUDGET, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="enabled-lower-effort-wins"
-        ),
+        pytest.param(_MEDIUM_BUDGET, {"effort": "low"}, _FRESH_TURN, {"effort": "low"}, id="enabled-lower-effort-wins"),
         pytest.param(
             _MEDIUM_BUDGET,
             cast(AnthropicOutputConfig, {"effort": "turbo"}),
@@ -1532,7 +1539,10 @@ def test_translate_thinking_to_reasoning_asks_for_the_summary_the_client_shows(
 ) -> None:
     _set_auto_summary(monkeypatch, auto_summary)
 
-    assert _ADAPTER.translate_thinking_to_reasoning(thinking, output_config, auto_summary_level="concise", model=_MODEL) == reasoning
+    assert (
+        _ADAPTER.translate_thinking_to_reasoning(thinking, output_config, auto_summary_level="concise", model=_MODEL)
+        == reasoning
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3144,9 +3154,7 @@ def test_web_search_keeps_its_domain_filters_and_user_location(web_search: Dict[
         pytest.param({}, {}, id="no-cap"),
     ],
 )
-def test_web_search_max_uses_caps_tool_calls_next_to_function_tools(
-    max_uses: Dict[str, int], expected: Dict[str, int]
-):
+def test_web_search_max_uses_caps_tool_calls_next_to_function_tools(max_uses: Dict[str, int], expected: Dict[str, int]):
     kwargs: Final = _translate(
         False, tools=[LOOKUP_TOOL, {"type": "web_search_20250305", "name": "web_search", **max_uses}]
     )
@@ -3166,6 +3174,51 @@ def test_drop_params_drops_a_web_search_max_uses_it_cannot_map():
     )
     assert kwargs["tools"] == [{"type": "web_search_preview"}, DOCS_MCP_TOOL]
     assert "max_tool_calls" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "web_search",
+    [
+        pytest.param({"type": "web_search_20250305", "name": "web_search", "max_uses": 8}, id="claude-code-web-search"),
+        pytest.param(
+            {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["docs.python.org"]},
+            id="domain-filtered-web-search",
+        ),
+        pytest.param({"type": "web_search_20250305", "name": "my_search"}, id="renamed-web-search"),
+    ],
+)
+def test_forcing_web_search_forces_the_hosted_search_tool_it_is_sent_as(web_search: Dict[str, object]):
+    tools: Final = [LOOKUP_TOOL, web_search]
+    forced_search: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": web_search["name"]})
+    forced_lookup: Final = _translate(False, tools=tools, tool_choice={"type": "tool", "name": "lookup"})
+    sent_search: Final = cast(List[Dict[str, object]], forced_search["tools"])[1]
+    assert sent_search["type"] in ("web_search", "web_search_preview")
+    assert forced_search["tool_choice"] == {"type": sent_search["type"]}
+    assert forced_lookup["tool_choice"] == {"type": "function", "name": "lookup"}
+
+
+def test_a_client_function_named_web_search_is_sent_and_forced_as_that_function():
+    client_search: Final = {**LOOKUP_TOOL, "name": "web_search"}
+    kwargs: Final = _translate(False, tools=[client_search], tool_choice={"type": "tool", "name": "web_search"})
+    sent_tool: Final = cast(List[Dict[str, object]], kwargs["tools"])[0]
+    assert (sent_tool["type"], sent_tool["name"]) == ("function", "web_search")
+    assert kwargs["tool_choice"] == {"type": "function", "name": "web_search"}
+
+
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        pytest.param({}, id="no-tool-choice"),
+        pytest.param({"tool_choice": {"type": "auto"}}, id="auto"),
+        pytest.param({"tool_choice": {"type": "any"}}, id="any"),
+        pytest.param({"tool_choice": {"type": "tool", "name": "lookup"}}, id="forcing-another-tool"),
+    ],
+)
+def test_an_unforced_client_function_named_web_search_goes_out_as_hosted_search(tool_choice: Dict[str, object]):
+    client_search: Final = {**LOOKUP_TOOL, "name": "web_search", "max_uses": 2}
+    kwargs: Final = _translate(False, tools=[LOOKUP_TOOL, client_search], **tool_choice)
+    assert cast(List[Dict[str, object]], kwargs["tools"])[1] == {"type": "web_search_preview"}
+    assert kwargs["max_tool_calls"] == 2
 
 
 @pytest.mark.parametrize("allowed_callers", [["code_execution_20250825"], ["direct", "code_execution_20250825"]])
@@ -3320,6 +3373,192 @@ def test_an_mcp_call_comes_back_as_the_tool_use_and_result_blocks_anthropic_retu
         {"type": "text", "text": "One topic is the Overview."},
     ]
     assert result["stop_reason"] == "end_turn"
+
+
+PYTHON_SEARCH_CALL: Final = {
+    "type": "web_search_call",
+    "id": "ws_0abc",
+    "status": "completed",
+    "action": {"type": "search", "query": "latest Python release", "queries": ["latest Python release"]},
+}
+PYTHON_PAGE_OPEN: Final = {
+    "type": "web_search_call",
+    "id": "ws_0def",
+    "status": "completed",
+    "action": {"type": "open_page", "url": "https://www.python.org/downloads/"},
+}
+
+
+@pytest.mark.parametrize(
+    ("call", "result_content"),
+    (
+        (
+            {**PYTHON_SEARCH_CALL, "action": {**cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]), "sources": []}},
+            [],
+        ),
+        (
+            {
+                **PYTHON_SEARCH_CALL,
+                "action": {
+                    **cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]),
+                    "sources": [{"type": "url", "url": "https://www.python.org/downloads/"}],
+                },
+            },
+            [
+                {
+                    "type": "web_search_result",
+                    "url": "https://www.python.org/downloads/",
+                    "title": "www.python.org",
+                    "page_age": None,
+                    "encrypted_content": "",
+                }
+            ],
+        ),
+        (
+            {
+                **PYTHON_SEARCH_CALL,
+                "action": {
+                    **cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]),
+                    "sources": [
+                        {"type": "api", "name": "oai-weather"},
+                        {"type": "url", "url": "https://www.python.org/downloads/"},
+                    ],
+                },
+            },
+            [
+                {
+                    "type": "web_search_result",
+                    "url": "https://www.python.org/downloads/",
+                    "title": "www.python.org",
+                    "page_age": None,
+                    "encrypted_content": "",
+                }
+            ],
+        ),
+        (
+            {
+                **PYTHON_SEARCH_CALL,
+                "action": {
+                    **cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]),
+                    "sources": [{"type": "url", "url": "https://[python.org/downloads/"}],
+                },
+            },
+            [
+                {
+                    "type": "web_search_result",
+                    "url": "https://[python.org/downloads/",
+                    "title": "https://[python.org/downloads/",
+                    "page_age": None,
+                    "encrypted_content": "",
+                }
+            ],
+        ),
+        ({**PYTHON_SEARCH_CALL, "status": "failed"}, {"type": "web_search_tool_result_error", "error_code": "unavailable"}),
+        (
+            {**PYTHON_SEARCH_CALL, "status": "searching"},
+            {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"},
+        ),
+    ),
+    ids=("no-results", "sources", "api-and-url-sources", "unparseable-url-source", "failed", "cut-off-by-max-uses"),
+)
+def test_each_web_search_comes_back_as_the_search_blocks_anthropic_returns(
+    call: Mapping[str, object], result_content: object
+) -> None:
+    response: Final = _make_mock_response(
+        output=[call, PYTHON_PAGE_OPEN, _make_output_message(["Python 3.15.3 is the latest."])]
+    )
+
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+
+    assert result["content"] == [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_ws_0abc",
+            "name": "web_search",
+            "input": {"query": "latest Python release"},
+        },
+        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ws_0abc", "content": result_content},
+        {"type": "text", "text": "Python 3.15.3 is the latest."},
+    ]
+    assert result["stop_reason"] == "end_turn"
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [{}, {"sources": [{"type": "api", "name": "oai-weather"}]}],
+    ids=["no_sources", "only_api_sources"],
+)
+def test_a_search_that_came_back_without_its_sources_shows_only_the_answer(sources: Mapping[str, object]) -> None:
+    search: Final = {
+        **PYTHON_SEARCH_CALL,
+        "action": {**cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]), **sources},
+    }
+    response: Final = _make_mock_response(output=[search, _make_output_message(["Python 3.15.3 is the latest."])])
+
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+
+    assert result["content"] == [{"type": "text", "text": "Python 3.15.3 is the latest."}]
+    assert "server_tool_use" not in result["usage"]
+
+
+def test_usage_counts_each_search_the_reply_shows() -> None:
+    def search(call_id: str, status: str) -> Mapping[str, object]:
+        return {
+            **PYTHON_SEARCH_CALL,
+            "id": call_id,
+            "status": status,
+            "action": {**cast(Dict[str, object], PYTHON_SEARCH_CALL["action"]), "sources": []},
+        }
+
+    response: Final = _make_mock_response(
+        output=[
+            search("ws_1", "completed"),
+            search("ws_2", "completed"),
+            search("ws_3", "failed"),
+            PYTHON_PAGE_OPEN,
+            _make_output_message(["Python 3.15.3 is the latest."]),
+        ]
+    )
+
+    shown: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+    not_shown: Final[Any] = _ADAPTER.translate_response(response)
+
+    assert [block["type"] for block in shown["content"]].count("server_tool_use") == 3
+    assert shown["usage"]["server_tool_use"] == {"web_search_requests": 2}
+    assert "server_tool_use" not in not_shown["usage"]
+
+
+@pytest.mark.parametrize(
+    "action",
+    (
+        {
+            "type": "search",
+            "query": "latest Python release",
+            "queries": ["latest Python release", "latest Node.js release", "latest Go release"],
+            "sources": [],
+        },
+        {
+            "type": "search",
+            "queries": ["latest Python release", "latest Node.js release", "latest Go release"],
+            "sources": [],
+        },
+    ),
+    ids=("deprecated-query-beside-queries", "queries-only"),
+)
+def test_a_search_that_ran_several_queries_shows_every_query(action: Mapping[str, object]) -> None:
+    response: Final = _make_mock_response(
+        output=[{**PYTHON_SEARCH_CALL, "action": action}, _make_output_message(["Python 3.15.3 is the latest."])]
+    )
+
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+
+    assert result["content"][0] == {
+        "type": "server_tool_use",
+        "id": "srvtoolu_ws_0abc",
+        "name": "web_search",
+        "input": {"query": "latest Python release; latest Node.js release; latest Go release"},
+    }
+    assert result["content"][1]["type"] == "web_search_tool_result"
 
 
 @pytest.mark.parametrize(
@@ -3544,7 +3783,9 @@ class TestNativeDeferredTools:
             return [
                 {
                     "role": "assistant",
-                    "content": [{"type": "tool_use", "id": call_id, "name": "ToolSearch", "input": {"query": "weather"}}],
+                    "content": [
+                        {"type": "tool_use", "id": call_id, "name": "ToolSearch", "input": {"query": "weather"}}
+                    ],
                 },
                 {
                     "role": "user",
@@ -3590,7 +3831,10 @@ class TestNativeDeferredTools:
     def test_a_search_result_keeps_its_text_as_quoted_tool_output_and_its_error_state(
         self, result_fields: Mapping[str, object], status: str, texts: Sequence[str]
     ):
-        result: Final = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_search", **result_fields}]}
+        result: Final = {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_search", **result_fields}],
+        }
 
         request: Final = _translated(
             [*_AFTER_LOAD[:2], result], _claude_code_tools("mcp__weather__get_forecast"), "native"
@@ -3614,7 +3858,9 @@ class TestNativeDeferredTools:
         assert after_load["input"][: len(before_load["input"])] == before_load["input"]
 
     def test_without_the_search_tool_deferred_tools_load_up_front(self):
-        tools: Final = [tool for tool in _claude_code_tools("mcp__weather__get_forecast") if tool["name"] != "ToolSearch"]
+        tools: Final = [
+            tool for tool in _claude_code_tools("mcp__weather__get_forecast") if tool["name"] != "ToolSearch"
+        ]
 
         request: Final = _translated(_FIRST_TURN, tools, "native")
 

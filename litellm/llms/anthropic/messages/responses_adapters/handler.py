@@ -20,6 +20,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
     supports_openai_prompt_cache_breakpoint,
+    targets_openai_api,
 )
 from litellm.litellm_core_utils.asyncify import (
     run_async_function,  # pyright: ignore[reportUnknownVariableType]  # untyped helper
@@ -83,7 +84,7 @@ from ..utils import (
     unset_reasoning_effort,
 )
 from .streaming_iterator import AnthropicResponsesStreamWrapper
-from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
+from .transformation import LiteLLMAnthropicToResponsesAPIAdapter, requests_web_search
 
 AnthropicRequestMessages: TypeAlias = list[AllAnthropicMessageValues] | list[dict[str, object]]
 BlockRewrite: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -280,10 +281,11 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: object) -> bool:
-    provider: Final = (
-        custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
-    )
+def _responses_provider(model: str, custom_llm_provider: object) -> str:
+    return custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
+
+
+def _provider_returns_encrypted_reasoning(model: str, provider: str) -> bool:
     provider_model: Final = local_model_name(model, provider)
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(provider, provider_model)
     return responses_config is not None and "include" in responses_config.get_supported_openai_params(provider_model)
@@ -512,6 +514,41 @@ def _unfiltered(tool: object) -> object:
     return tool if search is None else {key: value for key, value in search.items() if key != "filters"}
 
 
+def _is_web_search(tool: object) -> bool:
+    mapping: Final = as_str_mapping(tool)
+    tool_type: Final = mapping.get("type") if mapping is not None else None
+    return isinstance(tool_type, str) and tool_type.startswith("web_search")
+
+
+def _sends_web_search(responses_kwargs: Mapping[str, object]) -> bool:
+    return any(map(_is_web_search, as_object_list(responses_kwargs.get("tools")) or ()))
+
+
+_WEB_SEARCH_EFFORT_FLOOR: Final = "low"
+
+
+def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[str, object]) -> object:
+    reasoning_params: Final = as_str_mapping(reasoning)
+    if reasoning_params is None or reasoning_params.get("effort") != "minimal":
+        return reasoning
+    return (
+        {**reasoning_params, "effort": _WEB_SEARCH_EFFORT_FLOOR} if _sends_web_search(responses_kwargs) else reasoning
+    )
+
+
+def _without_effort(reasoning: object) -> Mapping[str, object] | None:
+    rest: Final = {key: value for key, value in (as_str_mapping(reasoning) or {}).items() if key != "effort"}
+    return rest or None
+
+
+def _warn_dropping_deployment_effort(model: str) -> None:
+    verbose_logger.warning(
+        "Dropping reasoning.effort='minimal' for %s, OpenAI refuses minimal with web search, "
+        "because drop_params is set",
+        model,
+    )
+
+
 def _sends_web_search_filters(responses_kwargs: Mapping[str, object]) -> bool:
     return any(_filtered_web_search(tool) is not None for tool in as_object_list(responses_kwargs.get("tools")) or ())
 
@@ -686,12 +723,13 @@ def _build_responses_kwargs(
     drop_params: Final = drops_unsupported_params(forwarded_kwargs.get("drop_params"))
     auto_summary_level: Final = auto_reasoning_summary(model, forwarded_kwargs.get("custom_llm_provider"))
     deployment_effort: Final = reasoning_effort_level(forwarded_kwargs.get("reasoning_effort"))
+    responses_provider: Final = _responses_provider(model, forwarded_kwargs.get("custom_llm_provider"))
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
-        include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
-            model, forwarded_kwargs.get("custom_llm_provider")
-        ),
+        include_encrypted_reasoning=_provider_returns_encrypted_reasoning(model, responses_provider),
         auto_summary_level=auto_summary_level,
+        include_web_search_sources=responses_provider == LlmProviders.OPENAI.value
+        and targets_openai_api(forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
         drop_params=drop_params,
         preserve_system_instructions=preserves_system_instructions(forwarded_kwargs),
         deferred_tools=usable_deferred_tools_mode(
@@ -743,8 +781,40 @@ def _build_responses_kwargs(
     withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
         anthropic_request, deployment_effort
     )
-    if target_reasoning is not None and not client_effort_dropped:
-        responses_kwargs["reasoning"] = target_reasoning
+    takes_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.takes_deployment_effort(
+        anthropic_request, deployment_effort
+    )
+    searchable_reasoning: Final = (
+        None
+        if target_reasoning is None or client_effort_dropped
+        else _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+    )
+    refuses_deployment_reasoning: Final = (
+        takes_deployment_effort and searchable_reasoning is not None and searchable_reasoning != target_reasoning
+    )
+    refuses_deployment_effort: Final = (
+        target_reasoning is None
+        and deployment_effort == "minimal"
+        and _sends_web_search(responses_kwargs)
+        and not model_excludes_effort(
+            "minimal",
+            model=model,
+            custom_llm_provider=provider,
+            deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
+        )
+    )
+    drops_deployment_effort: Final = drop_params and (refuses_deployment_reasoning or refuses_deployment_effort)
+    if drops_deployment_effort:
+        _warn_dropping_deployment_effort(model)
+    sent_reasoning: Final = (
+        _without_effort(target_reasoning)
+        if drops_deployment_effort
+        else target_reasoning
+        if refuses_deployment_reasoning
+        else searchable_reasoning
+    )
+    if sent_reasoning is not None:
+        responses_kwargs["reasoning"] = sent_reasoning
 
     if stream:
         responses_kwargs["stream"] = True
@@ -753,7 +823,11 @@ def _build_responses_kwargs(
     excluded: Final = (
         CONVERTED_STREAM_KEYS
         | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
-        | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
+        | (
+            frozenset({"reasoning_effort"})
+            if client_effort_dropped or withholds_deployment_effort or drops_deployment_effort
+            else frozenset()
+        )
     )
     for key, value in forwarded_kwargs.items():
         if key == "litellm_logging_obj" and value is not None:
@@ -969,6 +1043,7 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 safeguards_evaluator=safeguards_evaluator,
                 applied_edits=polyfill_result.applied_edits_for_response() if polyfill_result else None,
                 tool_search_name=tool_search_name,
+                web_search_requested=requests_web_search(tools),
             )
             return wrapper.async_anthropic_sse_wrapper()
 
@@ -976,7 +1051,9 @@ class LiteLLMMessagesToResponsesAPIHandler:
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
 
         served: Final = await with_safeguard_results(
-            _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result),
+            _with_applied_edits(
+                _ADAPTER.translate_response(result, tool_search_name, requests_web_search(tools)), polyfill_result
+            ),
             safeguards_evaluator,
         )
         _record_bridged_response(responses_kwargs, result)
@@ -1091,10 +1168,13 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 litellm_logging_obj=litellm_logging_obj_from_kwargs(responses_kwargs),
                 applied_edits=polyfill_result.applied_edits_for_response() if polyfill_result else None,
                 tool_search_name=tool_search_name,
+                web_search_requested=requests_web_search(tools),
             )
             return wrapper.anthropic_sse_wrapper()
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
 
-        return _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result)
+        return _with_applied_edits(
+            _ADAPTER.translate_response(result, tool_search_name, requests_web_search(tools)), polyfill_result
+        )

@@ -64,6 +64,7 @@ from typing import (
 import anyio
 import httpx
 from anyio.to_thread import run_sync
+from openai.types.responses import ResponseFunctionWebSearch
 
 import litellm
 import litellm.exceptions as litellm_exceptions
@@ -2392,6 +2393,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
+
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            self._billing_source.record_relayed_web_search_call(call)
 
     def hold_primary_partial(self) -> None:
         self._primary_partial = _held_partial(self._source_iterator)

@@ -37,7 +37,7 @@ from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
-from litellm.types.llms.anthropic import AnthropicOutputConfig
+from litellm.types.llms.anthropic import AllAnthropicToolsValues, AnthropicOutputConfig
 
 MESSAGES = [{"role": "user", "content": "hello"}]
 CLAUDE_CODE_USER_ID = json.dumps({"device_id": "d" * 64, "account_uuid": "", "session_id": "session-abc"})
@@ -529,6 +529,111 @@ def test_build_responses_kwargs_under_drop_params_keeps_a_listed_lower_tier_and_
     assert responses_kwargs.get("reasoning") == ({"effort": off_switch} if sends_off_switch else None)
 
 
+def _sent_reasoning(
+    model: str,
+    thinking: dict[str, object] | None,
+    output_config: AnthropicOutputConfig | None,
+    tools: list[AllAnthropicToolsValues | dict[str, object]] | None,
+) -> object:
+    return _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=f"openai/{model}",
+        thinking=thinking,
+        output_config=output_config,
+        tools=tools,
+        extra_kwargs={"custom_llm_provider": "openai"},
+    ).get("reasoning")
+
+
+@pytest.mark.parametrize(
+    "web_search",
+    [
+        {"type": "web_search_20250305", "name": "web_search"},
+        {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["openai.com"]},
+    ],
+    ids=["claude-code-web-search", "domain-filtered-web-search"],
+)
+@pytest.mark.parametrize(
+    "thinking, output_config",
+    [
+        pytest.param({"type": "disabled"}, None, id="thinking-disabled"),
+        pytest.param({"type": "between_tools"}, None, id="between_tools-first-turn"),
+        pytest.param(None, cast(AnthropicOutputConfig, {"effort": "minimal"}), id="bare-effort-minimal"),
+        pytest.param({"type": "adaptive"}, cast(AnthropicOutputConfig, {"effort": "minimal"}), id="adaptive-minimal"),
+    ],
+)
+@pytest.mark.parametrize("model", OFF_SWITCH_MODELS)
+def test_build_responses_kwargs_sends_low_instead_of_minimal_when_searching_the_web(
+    model: str,
+    thinking: dict[str, object] | None,
+    output_config: AnthropicOutputConfig | None,
+    web_search: dict[str, object],
+) -> None:
+    without_search: Final = _sent_reasoning(model, thinking, output_config, None)
+    expected: Final = (
+        {**without_search, "effort": "low"}
+        if isinstance(without_search, dict) and without_search.get("effort") == "minimal"
+        else without_search
+    )
+
+    assert _sent_reasoning(model, thinking, output_config, [web_search]) == expected
+    assert _sent_reasoning(model, thinking, output_config, [BASH_TOOL]) == without_search
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+@pytest.mark.parametrize(
+    "deployment_effort",
+    [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
+)
+@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-nano"])
+def test_build_responses_kwargs_drops_a_deployment_pinned_to_minimal_when_searching_only_under_drop_params(
+    model: str, deployment_effort: str | dict[str, str], drop_params: bool
+) -> None:
+    def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
+        return _build_responses_kwargs(
+            max_tokens=1024,
+            messages=MESSAGES,
+            model=f"openai/{model}",
+            tools=tools,
+            extra_kwargs={
+                "custom_llm_provider": "openai",
+                "reasoning_effort": deployment_effort,
+                "drop_params": drop_params,
+            },
+        )
+
+    searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
+    not_searching: Final = build(None)
+    sent_as_configured: Final = (None, deployment_effort)
+
+    assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (
+        (None, None) if drop_params else sent_as_configured
+    )
+    assert (not_searching.get("reasoning"), not_searching.get("reasoning_effort")) == sent_as_configured
+
+
+@pytest.mark.parametrize("model", ["gpt-5.6", "gpt-6.2-sol"])
+def test_build_responses_kwargs_leaves_a_pinned_minimal_the_model_turns_off_as_it_is_when_searching(model: str) -> None:
+    def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
+        return _build_responses_kwargs(
+            max_tokens=1024,
+            messages=MESSAGES,
+            model=f"openai/{model}",
+            tools=tools,
+            extra_kwargs={"custom_llm_provider": "openai", "reasoning_effort": "minimal", "drop_params": True},
+        )
+
+    searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
+    not_searching: Final = build(None)
+
+    assert litellm.model_cost[model].get("supports_minimal_reasoning_effort") is False
+    assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (
+        not_searching.get("reasoning"),
+        not_searching.get("reasoning_effort"),
+    )
+
+
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.1", "gpt-6-luna", "gpt-bridge-unmapped"])
 @pytest.mark.parametrize("thinking", [None, {"type": "adaptive"}], ids=["thinking-left-out", "adaptive"])
 def test_build_responses_kwargs_never_turns_on_reasoning_the_client_left_off(
@@ -666,6 +771,47 @@ def test_build_responses_kwargs_drops_a_client_none_a_reasoning_deployment_never
     )
 
     assert responses_kwargs.get("reasoning") == (None if drop_params else {"effort": "none"})
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+@pytest.mark.parametrize(
+    "thinking, messages",
+    [({"type": "adaptive"}, MESSAGES), ({"type": "between_tools"}, TOOL_RESULT_TURN)],
+    ids=["adaptive", "between_tools-after-a-tool-result"],
+)
+@pytest.mark.parametrize(
+    "deployment_effort",
+    [pytest.param("minimal", id="level"), pytest.param({"effort": "minimal", "summary": "auto"}, id="with-summary")],
+)
+def test_build_responses_kwargs_drops_a_pinned_minimal_that_thinking_takes_when_searching_only_under_drop_params(
+    drop_params: bool,
+    thinking: dict[str, object],
+    messages: list[dict[str, object]],
+    deployment_effort: str | dict[str, str],
+) -> None:
+    def build(tools: list[AllAnthropicToolsValues | dict[str, object]] | None) -> dict[str, object]:
+        return _build_responses_kwargs(
+            max_tokens=1024,
+            messages=messages,
+            model="openai/gpt-5-mini",
+            thinking=thinking,
+            tools=tools,
+            extra_kwargs={
+                "custom_llm_provider": "openai",
+                "reasoning_effort": deployment_effort,
+                "drop_params": drop_params,
+            },
+        )
+
+    without_search: Final = cast(Mapping[str, object], build(None).get("reasoning"))
+    searching: Final = build([{"type": "web_search_20250305", "name": "web_search"}])
+    without_effort: Final = {key: value for key, value in without_search.items() if key != "effort"} or None
+
+    assert without_search["effort"] == "minimal"
+    if drop_params:
+        assert (searching.get("reasoning"), searching.get("reasoning_effort")) == (without_effort, None)
+    else:
+        assert searching.get("reasoning") == without_search
 
 
 MEDIUM_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET}
@@ -925,6 +1071,61 @@ def test_build_responses_kwargs_keeps_the_deployment_include_next_to_encrypted_r
     assert responses_kwargs["include"] == ["reasoning.encrypted_content", "file_search_call.results"]
 
 
+_CLIENT_WEB_SEARCH_FUNCTION: Final = {
+    "name": "web_search",
+    "description": "Search the team's notes",
+    "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+}
+
+
+_HOSTED_WEB_SEARCH: Final = {"type": "web_search_20250305", "name": "web_search"}
+
+
+@pytest.mark.parametrize(
+    "provider, tools, tool_choice, api_base, asks_for_sources",
+    [
+        ("openai", [_HOSTED_WEB_SEARCH], None, None, True),
+        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], None, None, True),
+        ("openai", [_CLIENT_WEB_SEARCH_FUNCTION], {"type": "tool", "name": "web_search"}, None, False),
+        ("openai", None, None, None, False),
+        ("azure", [_HOSTED_WEB_SEARCH], None, None, False),
+        ("openai", [_HOSTED_WEB_SEARCH], None, "https://eu.api.openai.com/v1", True),
+        ("openai", [_HOSTED_WEB_SEARCH], None, "http://vllm.internal:8000/v1", False),
+    ],
+    ids=[
+        "hosted_search",
+        "client_function_sent_as_search",
+        "forced_client_function",
+        "no_search",
+        "azure",
+        "openai_regional_host",
+        "openai_compatible_server",
+    ],
+)
+def test_build_responses_kwargs_asks_openai_for_search_sources_only_when_it_sends_hosted_search(
+    provider: str,
+    tools: list[AllAnthropicToolsValues | dict[str, object]] | None,
+    tool_choice: dict[str, object] | None,
+    api_base: str | None,
+    asks_for_sources: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=f"{provider}/gpt-5.6-luna",
+        tools=tools,
+        tool_choice=tool_choice,
+        extra_kwargs={"custom_llm_provider": provider, "api_base": api_base},
+    )
+    include: Final = responses_kwargs.get("include")
+
+    assert isinstance(include, list) and "reasoning.encrypted_content" in include
+    assert ("web_search_call.action.sources" in include) == asks_for_sources
+
+
 def test_build_responses_kwargs_without_metadata_sets_no_prompt_cache_key():
     responses_kwargs = _build_responses_kwargs(
         max_tokens=1024,
@@ -1180,6 +1381,117 @@ async def test_bridge_response_gets_no_results_without_both_the_setting_and_the_
         assert "safeguard_results" not in _final_delta(response)
     else:
         assert isinstance(response, dict) and "safeguard_results" not in response
+
+
+SEARCH_CALL_ITEM: Final = {
+    "type": "web_search_call",
+    "id": "ws_1",
+    "status": "completed",
+    "action": {
+        "type": "search",
+        "query": "latest Python release",
+        "sources": [{"type": "url", "url": "https://www.python.org/downloads/"}],
+    },
+}
+SEARCH_ANSWER_ITEM: Final = {
+    "type": "message",
+    "id": "msg_1",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "Python 3.15.3", "annotations": []}],
+}
+SEARCH_RESPONSE: Final = {
+    **TOOL_CALL_RESPONSE,
+    "id": "resp_search",
+    "model": "gpt-5-mini",
+    "output": [SEARCH_CALL_ITEM, SEARCH_ANSWER_ITEM],
+}
+WEB_SEARCH_SERVER_TOOL: Final = {"type": "web_search_20250305", "name": "web_search"}
+CLIENT_WEB_SEARCH_FUNCTION: Final = {
+    "name": "web_search",
+    "description": "search the web",
+    "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+}
+
+
+def _search_sse_body() -> bytes:
+    events: Final = (
+        {"type": "response.created", "response": {**SEARCH_RESPONSE, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**SEARCH_CALL_ITEM, "status": "in_progress"}},
+        {"type": "response.output_item.done", "output_index": 0, "item": SEARCH_CALL_ITEM},
+        {
+            "type": "response.output_item.added",
+            "output_index": 1,
+            "item": {**SEARCH_ANSWER_ITEM, "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.output_text.delta",
+            "output_index": 1,
+            "content_index": 0,
+            "item_id": "msg_1",
+            "delta": "Python 3.15.3",
+            "logprobs": [],
+        },
+        {"type": "response.output_item.done", "output_index": 1, "item": SEARCH_ANSWER_ITEM},
+        {"type": "response.completed", "response": SEARCH_RESPONSE},
+    )
+    return b"".join(
+        f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': n})}\n\n".encode()
+        for n, event in enumerate(events)
+    )
+
+
+async def _searched_reply(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, *, stream: bool, tool: Mapping[str, object]
+) -> tuple[tuple[str, ...], Mapping[str, object]]:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses")
+    if stream:
+        upstream.respond(status_code=200, headers={"Content-Type": "text/event-stream"}, content=_search_sse_body())
+    else:
+        upstream.respond(status_code=200, json=SEARCH_RESPONSE)
+    response: Final = await LiteLLMMessagesToResponsesAPIHandler.async_anthropic_messages_handler(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-5-mini",
+        tools=[dict(tool)],
+        stream=stream,
+        custom_llm_provider="openai",
+    )
+    if not stream:
+        assert isinstance(response, dict)
+        return tuple(block["type"] for block in response["content"]), response["usage"]
+    events: Final = [json.loads(chunk.decode().split("data: ", 1)[1]) async for chunk in response]
+    return (
+        tuple(event["content_block"]["type"] for event in events if event["type"] == "content_block_start"),
+        next(event["usage"] for event in events if event["type"] == "message_delta"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_web_search_server_tool_gets_the_search_blocks_and_the_search_counted_in_usage(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    block_types, usage = await _searched_reply(respx_mock, monkeypatch, stream=stream, tool=WEB_SEARCH_SERVER_TOOL)
+
+    assert block_types == ("server_tool_use", "web_search_tool_result", "text")
+    assert usage["server_tool_use"] == {"web_search_requests": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_client_function_named_web_search_gets_the_answer_without_search_blocks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+):
+    block_types, usage = await _searched_reply(respx_mock, monkeypatch, stream=stream, tool=CLIENT_WEB_SEARCH_FUNCTION)
+
+    assert block_types == ("text",)
+    assert "server_tool_use" not in usage
 
 
 OPENAI_API: Final = {"custom_llm_provider": "openai", "api_base": "https://api.openai.com/v1"}
