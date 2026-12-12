@@ -480,7 +480,9 @@ def _chat_gate_refuses_reasoning_effort_none(model: str, custom_llm_provider: st
 
 
 def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
-    return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
+    return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(
+        model.removeprefix("vertex_ai/").removeprefix("responses/")
+    )
 
 
 def responses_api_bridge_check(
