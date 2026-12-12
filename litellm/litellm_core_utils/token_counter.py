@@ -718,17 +718,28 @@ def _bedrock_data_uri_media_scope(
             return "per_item"
 
 
-def _is_twelvelabs_embedding_model(model: str) -> bool:
-    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-
+def _embedding_provider(model: str) -> tuple[str, str] | None:
     try:
         resolved_model, provider, _, _ = litellm.get_llm_provider(model=model)
     except litellm.exceptions.BadRequestError:
-        return False
+        return None
+    return resolved_model, provider
+
+
+def _is_twelvelabs_embedding_model(model: str) -> bool:
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    resolved: Final = _embedding_provider(model)
     return (
-        provider == "bedrock"
-        and BaseAWSLLM.get_bedrock_embedding_provider(_bedrock_base_model(resolved_model)) == "twelvelabs"
+        resolved is not None
+        and resolved[1] == "bedrock"
+        and BaseAWSLLM.get_bedrock_embedding_provider(_bedrock_base_model(resolved[0])) == "twelvelabs"
     )
+
+
+def _is_voyage_embedding_model(model: str) -> bool:
+    resolved: Final = _embedding_provider(model)
+    return resolved is not None and resolved[1] == "voyage"
 
 
 def _data_uri_media_scope(
@@ -736,10 +747,10 @@ def _data_uri_media_scope(
 ) -> _DataUriMediaScope | None:
     from litellm.utils import supports_embedding_image_input
 
-    try:
-        resolved_model, provider, _, _ = litellm.get_llm_provider(model=model)
-    except litellm.exceptions.BadRequestError:
+    resolved: Final = _embedding_provider(model)
+    if resolved is None:
         return None
+    resolved_model, provider = resolved
     if media_only_in_content != (provider == "voyage"):
         return None
     if provider == "bedrock":
@@ -760,6 +771,8 @@ def count_embedding_input_tokens(
 ) -> tuple[_EmbeddingInputT, int, bool]:
     """The input left to count as text, the tokens of the media priced out of it, and whether it holds media
     no deployment prices, which stays in the text."""
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_item_count
+
     text, media_tokens, unpriced = _count_embedding_input(value, media_models, fallback_model, input_type)
     if not source_images:
         return text, media_tokens, unpriced
@@ -767,7 +780,7 @@ def count_embedding_input_tokens(
     if not models or not all(map(_is_twelvelabs_embedding_model, models)):
         return text, media_tokens, unpriced
     source_tokens: Final = sum(estimate_media_block_tokens(image, models, fallback_model) for image in source_images)
-    return text, media_tokens + source_tokens, unpriced
+    return text, media_tokens + source_tokens * embedding_item_count(value), unpriced
 
 
 def _count_embedding_input(
@@ -797,16 +810,21 @@ def _count_embedding_media(
 ) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
         embedding_input_holds_media_read_as_text,
+        embedding_media_only_in_content,
+        split_embedding_content_media_for_tpm,
         split_embedding_media_for_tpm,
     )
 
     if embedding_input_holds_media_read_as_text(value, input_type):
         return value, 0, True
-    text, media = split_embedding_media_for_tpm(value)
-    if not media:
+    projection: Final = split_embedding_media_for_tpm(value)
+    if not projection[1]:
         return value, 0, False
     models: Final = tuple(media_models())
-    if not _prices_embedding_media(value, media, models, input_type):
+    voyage_only: Final = bool(models) and all(map(_is_voyage_embedding_model, models))
+    text, media = split_embedding_content_media_for_tpm(value) if voyage_only else projection
+    in_content: Final = voyage_only or embedding_media_only_in_content(value)
+    if not media or not _prices_embedding_media(value, media, models, input_type, in_content):
         return value, 0, True
     media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
     return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
@@ -824,14 +842,14 @@ def split_embedding_input_tokens(
 
 
 def _prices_embedding_media(
-    value: object, media: Sequence[Mapping[str, object]], models: Sequence[str], input_type: str | None
+    value: object,
+    media: Sequence[Mapping[str, object]],
+    models: Sequence[str],
+    input_type: str | None,
+    in_content: bool,
 ) -> bool:
-    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
-        embedding_input_is_all_media,
-        embedding_media_only_in_content,
-    )
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_is_all_media
 
-    in_content: Final = embedding_media_only_in_content(value)
     scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type, in_content) for model in models)
     return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
 

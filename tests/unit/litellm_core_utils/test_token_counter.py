@@ -4061,6 +4061,18 @@ def test_routing_counts_a_voyage_photo_by_its_pixels_however_the_deployment_name
     assert 1405 <= counted < 1405 + 50
 
 
+def test_routing_counts_a_voyage_content_photo_by_its_pixels_beside_a_text_that_starts_with_data() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k"},
+    }
+    label: Final = "data: a label"
+    photo: Final = {"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}
+    label_only: Final = deployment_input_tokens(None, [label], (deployment,))(deployment)
+    counted: Final = deployment_input_tokens(None, [label, photo], (deployment,))(deployment)
+    assert 1405 <= counted - label_only < 1405 + 50
+
+
 @pytest.mark.parametrize(
     ("models", "fallback", "expected_model"),
     [

@@ -275,6 +275,23 @@ def split_embedding_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[
     return projection.content, projection.media
 
 
+def _tpm_embedding_content_input(value: object) -> _TPMMediaProjection:
+    return _tpm_embedding_leaf(value) if _is_content_input(value) else _TPMMediaProjection(value)
+
+
+def split_embedding_content_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
+    projection: Final = (
+        _tpm_media_list(value, _tpm_embedding_content_input)
+        if _is_json_array(value)
+        else _tpm_embedding_content_input(value)
+    )
+    return projection.content, projection.media
+
+
+def embedding_item_count(value: object) -> int:
+    return len(_embedding_items(value))
+
+
 def embedding_input_is_all_media(value: object) -> bool:
     return all(_tpm_embedding_leaf(item).media for item in _embedding_items(value))
 
@@ -303,8 +320,7 @@ def embedding_media_source_images(
         if input_type == "multi_input" and named is not None
         else ()
     )
-    images: Final = tuple(_tpm_image_part(source) for source in sources if isinstance(source, str) and source)
-    return images * len(_embedding_items(request.get("input")))
+    return tuple(_tpm_image_part(source) for source in sources if isinstance(source, str) and source)
 
 
 def anthropic_image_source_to_openai_url(image_source: Mapping[str, object]) -> str | None:

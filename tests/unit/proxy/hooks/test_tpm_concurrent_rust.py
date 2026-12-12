@@ -20,6 +20,7 @@ import copy
 import io
 import json
 import math
+import tracemalloc
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -2461,8 +2462,9 @@ def _project_limited_embedding_call(
         (("bedrock/us.twelvelabs.marengo-embed-2-7-v1:0",), "image"),
         (("bedrock/twelvelabs.marengo-embed-3-0-v1:0",), "image"),
         (("bedrock/amazon.nova-2-multimodal-embeddings-v1:0",), "pdf"),
+        (("unregistered-embedder",), "image"),
     ],
-    ids=["text", "mixed", "voyage", "oci", "marengo_2_7", "marengo_3", "nova_pdf"],
+    ids=["text", "mixed", "voyage", "oci", "marengo_2_7", "marengo_3", "nova_pdf", "unresolvable"],
 )
 async def test_project_token_limit_rejects_embedding_media_a_backend_reads_as_text(
     limit_field: str, backends: tuple[str, ...], kind: str
@@ -2583,6 +2585,7 @@ def _voyage_content(shape: str) -> object:
         "image_url_object": [{"content": [{"type": "image_url", "image_url": {"url": image}}]}],
         "image_url_remote": {"content": [{"type": "image_url", "image_url": "https://example.com/photo.png"}]},
         "image_base64": [{"content": [{"type": "image_base64", "image_base64": image}]}],
+        "data_label_and_image": ["data: a label", {"content": [{"type": "image_base64", "image_base64": image}]}],
         "text_and_image": [
             {"content": [{"type": "text", "text": _EMBEDDING_CAPTION}, {"type": "image_base64", "image_base64": image}]}
         ],
@@ -2605,6 +2608,7 @@ _VOYAGE_LARGEST_BILLED_IMAGE_TOKENS: Final = math.ceil(2_000_000 / 560)
         ("image_url_object", _VOYAGE_SQUARE_PHOTO_TOKENS),
         ("image_url_remote", _VOYAGE_LARGEST_BILLED_IMAGE_TOKENS),
         ("image_base64", _VOYAGE_SQUARE_PHOTO_TOKENS),
+        ("data_label_and_image", _VOYAGE_SQUARE_PHOTO_TOKENS),
         ("text_and_image", _VOYAGE_SQUARE_PHOTO_TOKENS),
         ("video_base64", DEFAULT_IMAGE_TOKEN_COUNT),
     ],
@@ -2763,6 +2767,28 @@ async def test_project_token_limit_ignores_media_sources_on_a_backend_that_is_no
             call_type="aembedding",
         )
     assert error.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_project_token_limit_memory_stays_linear_when_many_input_texts_share_many_media_sources() -> None:
+    count: Final = 4_000
+    handler, cache, auth, request = _project_limited_embedding_call(
+        "model_tpm_limit", (_EMBEDDING_MODEL,), limit=10_000_000
+    )
+    data: Final = {
+        **request,
+        "input": [_EMBEDDING_CAPTION] * count,
+        "inputType": "multi_input",
+        "media_sources": {f"view-{index}": _encoded_image("s3_uri") for index in range(count)},
+    }
+
+    tracemalloc.start()
+    try:
+        await handler.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aembedding")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 32 * 1024 * 1024
 
 
 def _malformed_embedding_uri(shape: str) -> str:
