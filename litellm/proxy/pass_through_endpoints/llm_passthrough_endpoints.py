@@ -19,6 +19,7 @@ import re
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial, reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
@@ -487,6 +488,7 @@ def get_passthrough_router_request_metadata(
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
     verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())
     existing_tags: Final = metadata.get("tags")
+    received_at: Final[object] = getattr(getattr(request, "state", None), "litellm_received_at", None)
     return {
         **metadata,
         **(
@@ -499,6 +501,7 @@ def get_passthrough_router_request_metadata(
             if verified_tags
             else {}
         ),
+        **({"litellm_received_at": received_at} if isinstance(received_at, datetime) else {}),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
     }
 

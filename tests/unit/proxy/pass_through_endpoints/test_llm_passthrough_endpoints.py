@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Final
 from uuid import uuid4
 
@@ -775,6 +776,20 @@ def test_router_model_passthrough_metadata_carries_the_verified_ai_tool_budget_t
     metadata: Final = get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key"), request)
 
     assert metadata["tags"] == ["usecase:a", "LITELLM_AI_TOOL:claude-code:team:platform"]
+
+
+def test_router_model_passthrough_spend_is_charged_to_the_schedule_period_that_admitted_the_request() -> None:
+    from litellm.models.budget_schedule import request_admitted_at
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    received_at: Final = datetime(2026, 11, 25, 11, 59, 59, tzinfo=timezone.utc)
+    request: Final = Request({"type": "http", "method": "POST", "path": "/bedrock/model/m/invoke", "headers": []})
+    request.state.litellm_received_at = received_at
+
+    metadata: Final = get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key"), request)
+
+    assert request_admitted_at({"litellm_params": {"litellm_metadata": metadata}}) == received_at
 
 
 _VERTEX_DEPLOYMENT_PATH: Final = (
