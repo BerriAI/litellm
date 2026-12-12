@@ -5,6 +5,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually
+from integration._support.database import write_rows
 from integration._support.mail import smtp_sink
 from integration._support.process import owned_proxy
 
@@ -19,7 +20,8 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
     path: Final = tmp_path / "organization-emails.yaml"
     path.write_text(yaml.safe_dump(config))
     refusals: Final = {
-        address: Event() for address in ("removed@example.com", "retained@example.com", "cap@example.com")
+        address: Event()
+        for address in ("removed@example.com", "retained@example.com", "cap@example.com", "pending@example.com")
     }
 
     def accept_recipient(recipient: str) -> bool:
@@ -50,7 +52,8 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
                 },
             )
             other: Final = scenario.organization(
-                max_budget=0.12, metadata={"max_budget_alert_emails": {"50": ["other@example.com"]}}
+                max_budget=0.12,
+                metadata={"max_budget_alert_emails": {"50": ["other@example.com", "pending@example.com"]}},
             )
             owner: Final = scenario.user(user_email="owner@example.com")
             first, second, unrelated = (
@@ -61,6 +64,13 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             proxy.chat(model, key=unrelated, text="Independent organization")
             early: Final = eventually(inbox.deliveries, lambda mail: bool(mail), seconds=70)
             assert [item.recipients for item in early] == [("other@example.com",)]
+            assert refusals["pending@example.com"].wait(timeout=70)
+            # Simulate a legacy writer storing metadata that the API would reject.
+            write_rows(
+                'UPDATE "LiteLLM_OrganizationTable" SET metadata = %s::jsonb WHERE organization_id = %s',
+                ('{"max_budget_alert_emails": {"50": []}}', other),
+                database_url=proxy.database_url,
+            )
 
             proxy.chat(model, key=second, text="Research reaches half its budget")
             half: Final = eventually(inbox.deliveries, lambda mail: len(mail) >= 2, seconds=70)[1]
@@ -102,10 +112,11 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             assert reset.status_code == 200, reset.text
             eventually(
                 lambda: proxy.rows(
-                    'SELECT pending FROM "LiteLLM_OrganizationBudgetEmail" WHERE organization_id=%s ORDER BY percentage',
-                    (org,),
+                    'SELECT pending FROM "LiteLLM_OrganizationBudgetEmail" '
+                    'WHERE organization_id IN (%s, %s) AND next_attempt_at IS NULL',
+                    (org, other),
                 ),
-                lambda rows: rows == [{"pending": []}] * 3,
+                lambda rows: rows == [{"pending": []}] * 4,
                 seconds=90,
             )
             capped: Final = inbox.deliveries()

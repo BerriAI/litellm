@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from itertools import chain
 from typing import TYPE_CHECKING, Final
 
@@ -31,12 +31,16 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import BudgetAlertEmailer, PrismaClient, ProxyLogging
 
 
-def _crossings(org: ChargedOrganization, charge: float) -> Iterator[BudgetCrossing]:
+def _configured_recipients(organization_id: str, raw: object) -> Mapping[str, Sequence[str]]:
     try:
-        recipients: Final = parse_threshold_emails(org.recipients)
+        return parse_threshold_emails(raw)
     except ValueError:
-        verbose_proxy_logger.warning("Invalid budget email configuration for organization %s", org.organization_id)
-        return
+        verbose_proxy_logger.warning("Invalid budget email configuration for organization %s", organization_id)
+        return {}
+
+
+def _crossings(org: ChargedOrganization, charge: float) -> Iterator[BudgetCrossing]:
+    recipients: Final = _configured_recipients(org.organization_id, org.recipients)
     for pct, emails in recipients.items():
         if _crossed_threshold(org.spend, charge, org.max_budget * (int(pct) / 100.0)):
             yield BudgetCrossing(
@@ -129,7 +133,7 @@ def _pending_email(event: ReservedCrossing, digest: str, org: "LiteLLM_Organizat
     if org is None:
         return None
     metadata: Final = as_str_mapping(org.metadata) or {}
-    recipients: Final = parse_threshold_emails(metadata.get(MAX_BUDGET_ALERT_EMAILS))
+    recipients: Final = _configured_recipients(org.organization_id, metadata.get(MAX_BUDGET_ALERT_EMAILS))
     recipient: Final = next(
         (email for email in recipients.get(event.percentage, ()) if recipient_digest(email) == digest), None
     )
