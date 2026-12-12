@@ -1,6 +1,10 @@
 DO $$
 BEGIN
-    IF NOT EXISTS (
+    IF EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = current_schema()
+            AND indexname = 'LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key'
+    ) AND NOT EXISTS (
         SELECT 1 FROM pg_indexes
         WHERE schemaname = current_schema() AND indexname = 'LiteLLM_DailyTeamSpend_dimensions_key'
     ) THEN
@@ -35,13 +39,8 @@ BEGIN
         MIN("created_at") AS "created_at",
         MAX("updated_at") AS "updated_at"
     FROM "LiteLLM_DailyTeamSpend"
-    JOIN (
-        SELECT DISTINCT
-            "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
-        FROM "LiteLLM_DailyTeamSpend"
-        WHERE "user_id" <> '' OR "ai_tool" <> ''
-    ) AS "split_candidates"
-    USING ("team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint")
+    WHERE "team_id" IS NOT NULL AND "model" IS NOT NULL AND "custom_llm_provider" IS NOT NULL
+        AND "mcp_namespaced_tool_name" IS NOT NULL AND "endpoint" IS NOT NULL
     GROUP BY "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"
     HAVING COUNT(*) > 1;
 

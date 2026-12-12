@@ -140,3 +140,41 @@ def test_a_database_that_never_had_the_nine_column_key_keeps_its_rows(
 
     assert connection.execute('SELECT "id" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [("only",)]
     assert _unique_indexes(connection) == {"LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"}
+
+
+def test_rows_left_split_with_no_key_after_a_schema_push_are_merged_and_the_key_is_restored(
+    connection: psycopg.Connection[tuple[object, ...]],
+):
+    for position, (row_id, team_id, user_id, ai_tool) in enumerate(_ROWS, start=1):
+        connection.execute(
+            _INSERT,
+            (row_id, team_id, user_id, ai_tool, *(position * (offset + 1) for offset in range(len(_SUMMED)))),
+        )
+    connection.execute('ALTER TABLE "LiteLLM_DailyTeamSpend" DROP COLUMN "user_id", DROP COLUMN "ai_tool"')
+    totals_before: Final = connection.execute(_TOTALS).fetchone()
+
+    _run_migration(connection)
+    _run_migration(connection)
+
+    assert connection.execute(_TOTALS).fetchone() == totals_before
+    assert connection.execute(
+        'SELECT "team_id", COUNT(*) FROM "LiteLLM_DailyTeamSpend" GROUP BY "team_id" ORDER BY "team_id"'
+    ).fetchall() == [("team-plain", 1), ("team-split", 1), ("team-user", 1)]
+    assert _unique_indexes(connection) == {"LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"}
+
+
+def test_rows_with_a_null_key_column_are_not_merged_since_the_seven_column_key_allows_them(
+    connection: psycopg.Connection[tuple[object, ...]],
+):
+    for row_id in ("null-team-1", "null-team-2"):
+        connection.execute(_INSERT, (row_id, None, "", "", *(1 for _ in _SUMMED)))
+    totals_before: Final = connection.execute(_TOTALS).fetchone()
+
+    _run_migration(connection)
+
+    assert connection.execute(_TOTALS).fetchone() == totals_before
+    assert connection.execute('SELECT "id" FROM "LiteLLM_DailyTeamSpend" ORDER BY "id"').fetchall() == [
+        ("null-team-1",),
+        ("null-team-2",),
+    ]
+    assert _unique_indexes(connection) == {"LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"}
