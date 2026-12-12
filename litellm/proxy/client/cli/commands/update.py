@@ -310,7 +310,9 @@ def key_helper_hook() -> None:
 
 
 if __name__ == "__main__":
-    from litellm.cli.main import trust_system_certificates
+    from litellm_cli.main import (
+        trust_system_certificates,  # pyright: ignore[reportUnknownVariableType]  # install-time alias of litellm/cli
+    )
 
     trust_system_certificates()
     background_update(state_path=update_state_path(), prefix=Path(sys.prefix), auto_update=auto_update_enabled())

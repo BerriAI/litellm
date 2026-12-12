@@ -265,6 +265,33 @@ def test_the_background_updater_only_asks_pypi_for_the_latest_release(
     assert contacted_hosts == ["pypi.org"]
 
 
+WHEEL_LAYOUT_SITECUSTOMIZE: Final = """
+import importlib.abc
+import sys
+
+
+class WheelLayout(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "litellm.cli" or fullname.startswith("litellm.cli."):
+            raise ModuleNotFoundError(fullname)
+        return None
+
+
+sys.meta_path.insert(0, WheelLayout())
+"""
+
+
+def test_the_background_updater_starts_in_a_released_install_which_ships_litellm_cli_instead_of_litellm_dot_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contacted_hosts: list[str]
+):
+    site: Final = tmp_path / "wheel_layout"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(WHEEL_LAYOUT_SITECUSTOMIZE)
+    monkeypatch.setenv("PYTHONPATH", str(site))
+    assert _spawn_from(tmp_path, tmp_path, monkeypatch) == 0
+    assert contacted_hosts == ["pypi.org"]
+
+
 def _name(common_name: str) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
 
