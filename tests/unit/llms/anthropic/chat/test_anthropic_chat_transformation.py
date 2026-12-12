@@ -2124,9 +2124,7 @@ def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", modify_params)
     config: Final = AnthropicConfig()
-    optional_params: Final = config.map_openai_params(
-        {"reasoning_effort": "none"}, {}, model, False
-    )
+    optional_params: Final = config.map_openai_params({"reasoning_effort": "none"}, {}, model, False)
     result: Final = config.transform_request(
         model=model,
         messages=[
@@ -10142,6 +10140,254 @@ def test_calculate_usage_sums_compaction_and_message_iterations():
     assert usage.iterations[0]["type"] == "compaction"
 
 
+def test_advisor_iterations_are_billed_at_the_advisor_model_rates_not_the_executor_rates():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = "claude-opus-5-5"
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 300,
+            "output_tokens": 70,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 40,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 40},
+                {
+                    "type": "advisor_message",
+                    "model": advisor,
+                    "input_tokens": 1000,
+                    "output_tokens": 500,
+                    "cache_read_input_tokens": 2000,
+                },
+                {"type": "message", "input_tokens": 200, "output_tokens": 50},
+            ],
+        },
+        reasoning_content=None,
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.cache_read_input_tokens) == (340, 70, 40)
+    assert usage.iterations is not None
+    assert [iteration["type"] for iteration in usage.iterations] == ["message", "advisor_message", "message"]
+
+    executor_rates: Final = litellm.get_model_info(executor, custom_llm_provider="anthropic")
+    advisor_rates: Final = litellm.get_model_info(advisor, custom_llm_provider="anthropic")
+    assert advisor_rates["input_cost_per_token"] != executor_rates["input_cost_per_token"]
+    expected_cost: Final = (
+        300 * executor_rates["input_cost_per_token"]
+        + 40 * executor_rates["cache_read_input_token_cost"]
+        + 70 * executor_rates["output_cost_per_token"]
+        + 1000 * advisor_rates["input_cost_per_token"]
+        + 2000 * advisor_rates["cache_read_input_token_cost"]
+        + 500 * advisor_rates["output_cost_per_token"]
+    )
+    assert litellm.completion_cost(
+        ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+    ) == pytest.approx(expected_cost)
+
+
+def _advisor_call_cost(advisor_iteration: dict[str, object], inference_geo: str | None = None) -> float:
+    executor: Final = "claude-sonnet-5-5"
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "inference_geo": inference_geo,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                {"input_tokens": 1000, "output_tokens": 500, **advisor_iteration},
+            ],
+        },
+        reasoning_content=None,
+    )
+    return litellm.completion_cost(
+        ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+    )
+
+
+@pytest.mark.parametrize(
+    "unpriced_advisor_iteration",
+    [
+        pytest.param({"type": "advisor_message"}, id="names no model"),
+        pytest.param({"type": "advisor_message", "model": "claude-model-the-cost-map-lacks"}, id="unpriced model"),
+        pytest.param({"type": "advisor_message", "model": "claude-nope-9"}, id="model known only by a fallback rule"),
+    ],
+)
+def test_advisor_iteration_without_a_priced_model_is_billed_at_the_executor_rates(
+    unpriced_advisor_iteration: dict[str, object],
+):
+    assert _advisor_call_cost(unpriced_advisor_iteration) == pytest.approx(_advisor_call_cost({"type": "message"}))
+
+
+def test_advisor_iteration_is_billed_at_the_rates_a_deployment_sets_for_itself():
+    executor: Final = "claude-sonnet-5-5"
+
+    def cost(iteration_type: str, rate: float) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                    {"type": iteration_type, "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500},
+                ],
+            },
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+            custom_cost_per_token={"input_cost_per_token": rate, "output_cost_per_token": rate},
+        )
+
+    assert cost("advisor_message", 0.0) == 0
+    assert cost("advisor_message", 1e-6) == pytest.approx(cost("message", 1e-6))
+
+
+def test_advisor_iteration_on_a_regional_vertex_endpoint_pays_the_regional_uplift(monkeypatch: pytest.MonkeyPatch):
+    executor: Final = "lit-advisor-vertex-executor"
+    advisor: Final = "lit-advisor-vertex-advisor"
+    uplift: Final = 1.5
+    for model, rate in ((executor, 1e-6), (advisor, 4e-6)):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"vertex_ai/{model}",
+            {
+                "litellm_provider": "vertex_ai-anthropic_models",
+                "mode": "chat",
+                "input_cost_per_token": rate,
+                "output_cost_per_token": rate,
+                "regional_endpoint_uplift_multiplier": uplift,
+            },
+        )
+
+    def cost(vertex_location: str) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                    {"type": "advisor_message", "model": advisor, "input_tokens": 1000, "output_tokens": 500},
+                ],
+            },
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="vertex_ai",
+            vertex_location=vertex_location,
+        )
+
+    assert cost("global") == pytest.approx(120 * 1e-6 + 1500 * 4e-6)
+    assert cost("us-east5") == pytest.approx(uplift * cost("global"))
+
+
+@pytest.mark.parametrize("rate_set_on", ["the call", "the deployment"])
+def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration(
+    monkeypatch: pytest.MonkeyPatch, rate_set_on: str
+):
+    executor: Final = "lit-advisor-billed-by-duration"
+    seconds: Final = 2.0
+    rate: Final = 0.01
+    monkeypatch.setitem(
+        litellm.model_cost,
+        executor,
+        {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            **({"input_cost_per_second": rate} if rate_set_on == "the deployment" else {}),
+        },
+    )
+
+    def cost(*iterations: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+            custom_cost_per_second=rate if rate_set_on == "the call" else None,
+            custom_pricing=rate_set_on == "the deployment",
+            total_time=seconds * 1000,
+        )
+
+    message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
+
+    assert cost(message, advisor) == cost(message) == pytest.approx(seconds * rate)
+
+
+def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_reporting_integers():
+    advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
+
+    assert _advisor_call_cost({**advisor_iteration, "input_tokens": "1000", "output_tokens": "500"}) == pytest.approx(
+        _advisor_call_cost(advisor_iteration)
+    )
+
+
+def test_advisor_iteration_with_an_unreadable_count_does_not_change_what_a_readable_one_is_billed():
+    executor: Final = "claude-sonnet-5-5"
+    readable: Final = {
+        "type": "advisor_message",
+        "model": "claude-opus-5-5",
+        "input_tokens": 1000,
+        "output_tokens": 500,
+    }
+    unreadable: Final = {**readable, "input_tokens": -1000}
+
+    def cost(*iterations: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+        )
+
+    assert cost(readable, unreadable) == pytest.approx(cost(readable) + cost({**unreadable, "type": "message"}))
+
+
+@pytest.mark.parametrize("unreadable_count", [-1000, "many", float("inf")])
+def test_advisor_iteration_with_an_unreadable_count_leaves_the_executor_token_totals_alone(unreadable_count: object):
+    message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor: Final = {
+        "type": "advisor_message",
+        "model": "claude-opus-5-5",
+        "input_tokens": unreadable_count,
+        "output_tokens": unreadable_count,
+    }
+
+    def usage(*iterations: dict[str, object]) -> litellm.Usage:
+        return AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+
+    with_unreadable: Final = usage(message, advisor)
+    alone: Final = usage(message)
+
+    assert (with_unreadable.prompt_tokens, with_unreadable.completion_tokens) == (
+        alone.prompt_tokens,
+        alone.completion_tokens,
+    )
+
+
+def test_advisor_iteration_carries_the_regional_uplift_of_the_request():
+    advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
+    rows: Final = [
+        litellm.get_model_info(model, custom_llm_provider="anthropic")["provider_specific_entry"]
+        for model in ("claude-sonnet-5-5", "claude-opus-5-5")
+    ]
+    assert rows[0]["us"] == rows[1]["us"] != 1
+
+    assert _advisor_call_cost(advisor_iteration, inference_geo="us") == pytest.approx(
+        _advisor_call_cost(advisor_iteration) * rows[0]["us"]
+    )
+
+
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():
     usage: Final = AnthropicConfig().calculate_usage(
         usage_object={
@@ -10945,6 +11191,98 @@ def test_json_mode_keeps_the_thinking_that_preceded_the_json_tool_call():
     assert [block["signature"] for block in message.thinking_blocks] == [thinking_block["signature"]]
 
 
+def test_json_mode_preserves_nonblank_text_before_json_tool_call():
+    preamble: Final = "Let me calculate the usable items. "
+    body: Final = _json_mode_message_body("tool_use", None)
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": preamble}, *body["content"]]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": "Hello"}'
+    assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
+
+
+def test_json_mode_does_not_store_prefix_prompt_as_preamble():
+    body: Final = _json_mode_message_body("tool_use", None)
+    result_without_model_text: Final = AnthropicConfig().transform_parsed_response(
+        completion_response=body,
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt="Prefill from caller: ",
+    )
+
+    message_without_model_text: Final = result_without_model_text.choices[0].message
+    assert message_without_model_text.content == '{"answer": "Hello"}'
+    assert "json_mode_preamble_text" not in (message_without_model_text.provider_specific_fields or {})
+
+    model_preamble: Final = "Let me calculate the usable items. "
+    result_with_model_text: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={**body, "content": [{"type": "text", "text": model_preamble}, *body["content"]]},
+        raw_response=httpx.Response(200, headers={}),
+        model_response=litellm.ModelResponse(),
+        json_mode=True,
+        prefix_prompt="Prefill from caller: ",
+    )
+
+    message_with_model_text: Final = result_with_model_text.choices[0].message
+    assert message_with_model_text.content == '{"answer": "Hello"}'
+    assert message_with_model_text.provider_specific_fields["json_mode_preamble_text"] == model_preamble
+
+
+def test_json_mode_preamble_preserves_refusal_provider_fields():
+    preamble: Final = "Let me explain the result. "
+    stop_details: Final = ANTHROPIC_DOCS_REFUSAL_MESSAGE["stop_details"]
+    body: Final = _json_mode_message_body("refusal", stop_details)
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": preamble}, *body["content"]]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": "Hello"}'
+    assert message.provider_specific_fields == {
+        "stop_reason": "refusal",
+        "stop_details": stop_details,
+        "json_mode_preamble_text": preamble,
+    }
+    assert message.refusal == stop_details["explanation"]
+
+
+def test_json_mode_text_without_tool_call_is_unchanged():
+    body: Final = _json_mode_message_body("tool_use", None)
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": "A plain response."}]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == "A plain response."
+    assert message.tool_calls is None
+    assert "json_mode_preamble_text" not in (message.provider_specific_fields or {})
+
+
+def test_json_mode_with_a_real_tool_keeps_mixed_response_behavior():
+    preamble: Final = "I will look up the details. "
+    body: Final = _json_mode_message_body("tool_use", None)
+    user_tool_call: Final = {
+        "type": "tool_use",
+        "id": "toolu_user",
+        "name": "get_weather",
+        "input": {"location": "San Francisco"},
+    }
+    result: Final = _transform_json_mode_body(
+        {**body, "content": [{"type": "text", "text": preamble}, *body["content"], user_tool_call]}
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == f'{preamble}{{"answer": "Hello"}}'
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].function.name == "get_weather"
+    assert message.tool_calls[0].function.arguments == '{"location": "San Francisco"}'
+    assert "json_mode_preamble_text" not in (message.provider_specific_fields or {})
+
+
 def test_non_dict_upstream_body_still_transforms_without_refusal_fields() -> None:
     result = AnthropicConfig().transform_parsed_response(
         completion_response=MagicMock(),
@@ -11033,6 +11371,232 @@ def test_transform_request_tool_config_point_without_tools_drops_the_key():
     assert "cache_control_injection_points" not in data
     assert "tools" not in data
     assert litellm_params["metadata"] == {}
+
+
+CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}
+CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+
+
+def _edits_for(keeps_thinking: bool) -> list[dict[str, str]]:
+    return [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_thinking else [CLEAR_TOOL_USES_EDIT]
+
+
+@pytest.mark.parametrize(
+    ("model", "params", "keeps_thinking"),
+    [
+        pytest.param(
+            "claude-haiku-4-5",
+            {"thinking": {"type": "adaptive"}, "max_tokens": 1000},
+            False,
+            id="adaptive-unfit-dropped",
+        ),
+        pytest.param(
+            "claude-haiku-4-5", {"thinking": {"type": "adaptive"}, "max_tokens": 8192}, True, id="adaptive-translated"
+        ),
+        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "none"}, False, id="reasoning-effort-none"),
+        pytest.param(
+            "claude-sonnet-4-5", {"reasoning_effort": {"effort": "none"}}, False, id="reasoning-effort-dict-none"
+        ),
+        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "high"}, True, id="reasoning-effort-high"),
+    ],
+)
+@pytest.mark.parametrize("context_management_first", [True, False])
+def test_map_openai_params_drops_clear_thinking_edit_exactly_when_thinking_is(
+    model: str, params: dict[str, object], keeps_thinking: bool, context_management_first: bool
+) -> None:
+    context_management: Final = {"context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}}
+    rest: Final = {"max_tokens": 8192, **params}
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={**context_management, **rest}
+        if context_management_first
+        else {**rest, **context_management},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+
+    assert ("thinking" in result) is keeps_thinking
+    assert result["context_management"] == {"edits": _edits_for(keeps_thinking)}
+
+
+@pytest.mark.parametrize(
+    ("params", "keeps_edit"),
+    [
+        pytest.param({"thinking": {"type": "adaptive"}, "max_tokens": 1000}, False, id="litellm-drops-unfit-thinking"),
+        pytest.param({"reasoning_effort": "none"}, True, id="client-reasoning-effort-none"),
+        pytest.param({"reasoning_effort": {"effort": "none"}}, True, id="client-reasoning-effort-dict-none"),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 2048}, "reasoning_effort": "none"},
+            False,
+            id="effort-none-overrides-enabled-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "adaptive"}, "reasoning_effort": "none"},
+            False,
+            id="effort-none-overrides-adaptive-thinking",
+        ),
+    ],
+)
+def test_map_openai_params_without_drop_params_keeps_the_edit_when_the_client_turned_thinking_off(
+    params: dict[str, object], keeps_edit: bool
+) -> None:
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            "max_tokens": 8192,
+            **params,
+        },
+        optional_params={},
+        model="claude-haiku-4-5",
+        drop_params=False,
+    )
+
+    assert "thinking" not in result
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning_effort"),
+    [
+        pytest.param("claude-fable-5", "none", id="always-on-model"),
+        pytest.param("claude-sonnet-4-5", {"summary": "concise"}, id="effort-less-dict"),
+    ],
+)
+def test_map_openai_params_keeps_clear_thinking_edit_when_thinking_was_not_dropped(
+    model: str, reasoning_effort: str | dict[str, str]
+) -> None:
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "context_management": {"edits": [CLEAR_THINKING_EDIT]},
+            "max_tokens": 8192,
+            "reasoning_effort": reasoning_effort,
+        },
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+
+    assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT]}
+
+
+@pytest.mark.parametrize(
+    ("thinking", "drop_params", "keeps_edit"),
+    [
+        pytest.param(None, True, False, id="reasoning-effort-none-with-drop-params"),
+        pytest.param(None, False, True, id="reasoning-effort-none-without-drop-params"),
+        pytest.param({"type": "disabled"}, True, True, id="caller-disabled-thinking-left-to-transform-request"),
+    ],
+)
+def test_map_openai_params_drops_clear_thinking_edit_for_reasoning_effort_none_only_with_drop_params(
+    thinking: dict[str, str] | None, drop_params: bool, keeps_edit: bool
+) -> None:
+    thinking_or_effort: Final = {"reasoning_effort": "none"} if thinking is None else {"thinking": thinking}
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            "max_tokens": 8192,
+            **thinking_or_effort,
+        },
+        optional_params={},
+        model="claude-sonnet-5",
+        drop_params=drop_params,
+    )
+
+    assert result["thinking"] == {"type": "disabled"}
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+
+@pytest.mark.parametrize(
+    ("model", "modify_params", "keeps_thinking", "keeps_edit"),
+    [
+        pytest.param("claude-sonnet-4-5", True, False, False, id="dropped"),
+        pytest.param("claude-sonnet-4-5", False, True, True, id="modify-params-off"),
+        pytest.param("claude-fable-5", True, False, True, id="always-on-keeps-edit"),
+    ],
+)
+def test_transform_request_drops_clear_thinking_edit_with_thinking_for_tool_turn_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, model: str, modify_params: bool, keeps_thinking: bool, keeps_edit: bool
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Look it up"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "found"},
+        ],
+        optional_params={
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    assert ("thinking" in result) is keeps_thinking
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_map_openai_params_drops_clear_thinking_edit_when_reasoning_effort_none_maps_to_between_tools(
+    drop_params: bool,
+) -> None:
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            "max_tokens": 8192,
+            "reasoning_effort": "none",
+        },
+        optional_params={},
+        model="claude-sonnet-5-5",
+        drop_params=drop_params,
+    )
+
+    assert result["thinking"] == {"type": "between_tools"}
+    assert result["context_management"] == {"edits": _edits_for(not drop_params)}
+
+
+@pytest.mark.parametrize(
+    ("model", "drop_params", "thinking", "keeps_edit"),
+    [
+        pytest.param(
+            "claude-sonnet-5-5", True, {"type": "between_tools"}, False, id="disabled-mapped-to-between-tools"
+        ),
+        pytest.param(
+            "claude-sonnet-5-5",
+            False,
+            {"type": "between_tools"},
+            True,
+            id="disabled-mapped-to-between-tools-without-drop-params",
+        ),
+        pytest.param("claude-fable-5", True, None, True, id="disabled-dropped-on-always-on-model"),
+        pytest.param("claude-haiku-4-5", True, {"type": "disabled"}, False, id="client-disabled-thinking"),
+        pytest.param(
+            "claude-haiku-4-5", False, {"type": "disabled"}, True, id="client-disabled-thinking-without-drop-params"
+        ),
+    ],
+)
+def test_transform_request_drops_clear_thinking_edit_for_disabled_thinking_only_with_drop_params(
+    model: str, drop_params: bool, thinking: dict[str, str] | None, keeps_edit: bool
+) -> None:
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params={
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
+
+    assert result.get("thinking") == thinking
+    assert result["context_management"] == {"edits": _edits_for(keeps_edit)}
 
 
 def test_a_renamed_tool_leaves_tool_results_without_tool_references_as_claude_sent_them():
@@ -12103,7 +12667,10 @@ def test_chat_transform_request_keeps_the_generic_400_when_thinking_blocks_are_n
 
 
 _REMOTE_IMAGE: Final = {"type": "image_url", "image_url": {"url": "http://images.test/large.png"}}
-_REMOTE_FILE_DATA: Final = {"type": "file", "file": {"file_data": "http://files.test/report.pdf", "format": "application/pdf"}}
+_REMOTE_FILE_DATA: Final = {
+    "type": "file",
+    "file": {"file_data": "http://files.test/report.pdf", "format": "application/pdf"},
+}
 _FETCHED_IMAGE: Final = "data:image/png;base64,ZmV0Y2hlZA=="
 _REMOTE_MEDIA_PARAMS: Final = (
     pytest.param(_REMOTE_IMAGE, id="image_url"),
@@ -12123,9 +12690,12 @@ def _turns_with_remote_media(media: Mapping[str, object], thinking_blocks: objec
 def test_chat_transform_request_fetches_no_media_for_a_request_it_rejects(
     local_model_cost_map, media: Mapping[str, object]
 ):
-    with patch(
-        "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
-    ) as fetch, pytest.raises(AnthropicError, match=r"messages\[1\]\.thinking_blocks"):
+    with (
+        patch(
+            "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
+        ) as fetch,
+        pytest.raises(AnthropicError, match=r"messages\[1\]\.thinking_blocks"),
+    ):
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, _turns_with_remote_media(media, "abc"))
 
     fetch.assert_not_called()
@@ -12168,9 +12738,12 @@ def test_chat_transform_request_fetches_once_when_another_field_is_the_real_caus
         {"role": "user", "content": "Go on"},
     ]
 
-    with patch(
-        "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
-    ) as fetch, pytest.raises(AnthropicError) as raised:
+    with (
+        patch(
+            "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
+        ) as fetch,
+        pytest.raises(AnthropicError) as raised,
+    ):
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, messages)
 
     assert fetch.call_count == 1
@@ -12199,7 +12772,9 @@ def test_chat_transform_request_names_a_thinking_block_whose_type_is_not_a_strin
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, messages)
 
     assert raised.value.status_code == 400
-    assert raised.value.message == f"Invalid type for 'messages[1].thinking_blocks[0].type': expected a string, got {got}"
+    assert (
+        raised.value.message == f"Invalid type for 'messages[1].thinking_blocks[0].type': expected a string, got {got}"
+    )
 
     dropped: Final = AnthropicConfig().transform_request(
         model=UNFLAGGED_CLAUDE,
@@ -12650,3 +13225,22 @@ def test_transform_request_leaves_the_callers_extra_body_for_a_repeat_call() -> 
 
     assert [request.get("top_k") for request in requests] == [5, 5]
     assert all("extra_body" not in request for request in requests)
+
+
+def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_carries():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
+    nested: Final = {"type": "message", "input_tokens": 1, "output_tokens": 1}
+
+    def cost(iteration: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": [iteration]},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+        )
+
+    assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0

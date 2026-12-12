@@ -4,6 +4,17 @@ import { keyEditFormSchema, toKeyEditFormValues, toSubmittedValues } from "./key
 
 const parse = (values: Record<string, unknown>) => keyEditFormSchema.safeParse(values);
 
+it("loads the stored IP allowlist and clears it only when edited", () => {
+  const values = toKeyEditFormValues({ allowed_ips: ["192.0.2.1", "2001:db8::/32"] } as KeyResponse);
+  const gates = { canViewPolicies: true, canViewPrompts: true };
+  expect(values.allowed_ips).toBe("192.0.2.1, 2001:db8::/32");
+  expect(toSubmittedValues(values, gates)).not.toHaveProperty("allowed_ips");
+  expect(toSubmittedValues({ ...values, allowed_ips: "" }, { ...gates, allowedIpsChanged: true })).toHaveProperty(
+    "allowed_ips",
+    [],
+  );
+});
+
 describe("tpd_limit round trip", () => {
   const keyData = { token: "tok", models: [], rpm_limit: 5, tpd_limit: 250000 } as unknown as KeyResponse;
 

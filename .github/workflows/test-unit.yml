@@ -40,14 +40,6 @@ jobs:
         timeout-minutes: 2
         uses: ./.github/actions/detect-changes
 
-      - name: Detect a cost-map-only change
-        id: cost-map-only
-        if: steps.changes.outputs.decision != 'skip' && github.event_name == 'pull_request'
-        timeout-minutes: 2
-        uses: ./.github/actions/detect-changes
-        with:
-          category: cost-map-only
-
       - name: Build or restore the Rust bridge
         id: bridge
         if: steps.changes.outputs.decision != 'skip'
@@ -56,7 +48,6 @@ jobs:
         with:
           gateway: "true"
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-          stale-cost-map: ${{ steps.cost-map-only.outputs.decision == 'run' }}
   plan:
     name: plan
     permissions:
@@ -410,6 +401,7 @@ jobs:
               tests/unit/llms/searchapi
               tests/unit/llms/searxng
               tests/unit/llms/serper
+              tests/unit/llms/seltz
               tests/unit/llms/snowflake
               tests/unit/llms/soniox
               tests/unit/llms/stability
@@ -521,6 +513,7 @@ jobs:
               tests/unit/a2a_protocol
               tests/unit/anthropic_interface
               tests/unit/batches
+              tests/unit/chat
               tests/unit/chat_completions
               tests/unit/completion_extras
               tests/unit/containers
@@ -640,6 +633,7 @@ jobs:
               tests/unit/proxy/alerting_endpoints
               tests/unit/proxy/decisions_endpoints
               tests/unit/proxy/memory
+              tests/unit/proxy/artifacts
               tests/unit/proxy/agent_endpoints
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints

@@ -5400,12 +5400,46 @@ def _fal_settling_passthrough_logging(
     )
 
 
+SHARED_GATEWAY: Final = "https://my-resource.openai.azure.com"
+
+
+def _shared_gateway_passthrough_logging(
+    rows: _DispatchedSpendRows,
+    settlements: _SettlementTable,
+    creators: _CreatorTable,
+    openai_fetch: _ScriptedFetch,
+    fal_fetch: _ScriptedFetch,
+    polls: bool,
+    now: datetime = CREATOR_RECORDED_AT + timedelta(seconds=1),
+    schedule: PollSchedule = FAST_POLLS,
+) -> PassThroughEndpointLogging:
+    return PassThroughEndpointLogging(
+        log_dispatch=rows,
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            table=lambda: settlements, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_poller=BackgroundResponsePoller(
+            fetch=openai_fetch, schedule=schedule, database_configured=lambda: polls, now=lambda: now
+        ),
+        fal_ai_job_poller_=BackgroundResponsePoller(
+            fetch=fal_fetch, schedule=schedule, database_configured=lambda: polls, now=lambda: now
+        ),
+    )
+
+
+async def _resumed_fal_poll_headers(api_base: str) -> Mapping[str, str]:
+    return {"authorization": "Key resumed-fal-key"}
+
+
 def _fal_unit_rate() -> float:
     return float(litellm.model_cost[f"fal_ai/{FAL_MODEL}"]["output_cost_per_billable_unit"])
 
 
-async def _fal_submit(passthrough_logging: PassThroughEndpointLogging) -> None:
-    url: Final = f"https://queue.fal.run/{FAL_MODEL}"
+async def _fal_submit(
+    passthrough_logging: PassThroughEndpointLogging, queue_base: str = "https://queue.fal.run"
+) -> None:
+    url: Final = f"{queue_base}/{FAL_MODEL}"
     request_body: Final = {"prompt": "a small wooden chair"}
     await _passed_through(
         passthrough_logging,
@@ -5520,3 +5554,57 @@ class TestFalAIJobSettlement:
         (billed,) = rows.billed()
         assert billed.spend_row["team_id"] == CREATOR_METADATA["user_api_key_team_id"]
         assert billed.spend_row["spend"] == pytest.approx(FAL_UNITS * _fal_unit_rate())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fal_sweeps_first", [True, False])
+    async def test_openai_and_fal_behind_one_gateway_host_each_resume_only_their_own_jobs_after_a_restart(
+        self, local_model_cost_map, monkeypatch: pytest.MonkeyPatch, fal_sweeps_first: bool
+    ):
+        openai_base: Final = f"{SHARED_GATEWAY}/openai/v1"
+        fal_base: Final = f"{SHARED_GATEWAY}/fal"
+        monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", fal_base)
+        rows: Final = _DispatchedSpendRows()
+        settlements: Final = _SettlementTable()
+        creators: Final = _CreatorTable()
+        before_restart: Final = _shared_gateway_passthrough_logging(
+            rows, settlements, creators, _ScriptedFetch(), _ScriptedFetch(), polls=False
+        )
+        await _background_create(before_restart, f"{openai_base}/responses")
+        await _fal_submit(before_restart, fal_base)
+        openai_fetch: Final = _ScriptedFetch()
+        fal_fetch: Final = _ScriptedFetch()
+        after_restart: Final = _shared_gateway_passthrough_logging(
+            rows,
+            settlements,
+            creators,
+            openai_fetch,
+            fal_fetch,
+            polls=True,
+            now=LEASE_LAPSED_AT,
+            schedule=RESUMED_POLLS,
+        )
+
+        async def sweep_fal() -> tuple["asyncio.Task[None]", ...]:
+            return await after_restart.sweep_fal_ai_jobs(api_base=fal_base, poll_headers=_resumed_fal_poll_headers)
+
+        async def sweep_openai() -> tuple["asyncio.Task[None]", ...]:
+            return await after_restart.sweep_background_response_polls(
+                api_base=openai_base, poll_headers=_resumed_poll_headers
+            )
+
+        first, second = (sweep_fal, sweep_openai) if fal_sweeps_first else (sweep_openai, sweep_fal)
+        polls: Final = (*await first(), *await second())
+        openai_fetch.outcomes.put_nowait(Fetched(body=_stored_response("completed", True, RESPONSES_USAGE)))
+        fal_fetch.outcomes.put_nowait(Fetched(body={"status": "COMPLETED", "x-fal-billable-units": str(FAL_UNITS)}))
+        await asyncio.wait_for(asyncio.gather(*polls), timeout=5)
+
+        assert [str(request.url) for request in openai_fetch.requests] == [
+            f"{openai_base}/responses/{STORED_RESPONSE_ID}"
+        ]
+        assert [str(request.url) for request in fal_fetch.requests] == [
+            f"{fal_base}/tripo3d/h3.1/requests/{FAL_JOB_ID}"
+        ]
+        assert sorted(row.spend_row["model"] for row in rows.billed()) == sorted(
+            [FAL_MODEL, rows.spend_rows()[0]["model"]]
+        )
+        assert creators.rows == {}

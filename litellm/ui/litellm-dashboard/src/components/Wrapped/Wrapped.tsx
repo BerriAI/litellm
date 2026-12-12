@@ -9,9 +9,10 @@ import { useHealthReadinessDetails } from "@/app/(dashboard)/hooks/healthReadine
 import { useLatestReleaseInfo } from "@/app/(dashboard)/hooks/latestRelease/useLatestReleaseInfo";
 import { markAnnouncementRead, useAnnouncementRead } from "@/app/(dashboard)/hooks/useAnnouncementRead";
 import { getProxyBaseUrl } from "@/components/networking";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { useWorker } from "@/hooks/useWorker";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import monogram from "../../../public/assets/logos/litellm_monogram.svg";
@@ -26,14 +27,32 @@ export function useWrappedAnnouncement() {
   return useContext(WrappedContext);
 }
 
-export function WrappedButton() {
+export function WrappedHomeCard() {
   const announcement = useWrappedAnnouncement();
   const { t } = useTranslation();
   if (!announcement) return null;
   return (
-    <Button variant="outline" onClick={announcement.open}>
-      {t("usage.wrapped.open")}
-    </Button>
+    <section aria-labelledby="home-wrapped-title">
+      <Card size="sm" className="flex-col gap-4 px-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-md bg-muted">
+            <Image src={monogram} alt="" width={24} height={24} unoptimized />
+          </span>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="home-wrapped-title" className="text-base font-semibold">
+                {t("usage.wrapped.open")}
+              </h2>
+              <Badge>{t("usage.wrapped.homeBadge")}</Badge>
+            </div>
+            <p className="text-sm text-muted-foreground">{t("usage.wrapped.banner.description")}</p>
+          </div>
+        </div>
+        <Button variant="outline" className="shrink-0 self-start sm:self-auto" onClick={announcement.open}>
+          {t("usage.wrapped.banner.open")}
+        </Button>
+      </Card>
+    </section>
   );
 }
 
@@ -104,7 +123,6 @@ function useWrappedAdmin(accessToken: string | null) {
     scope,
     storageKey: `litellm:wrapped:${scope}`,
     version,
-    handle: admin.user_email?.split("@")[0] || admin.user_id,
     releaseUrl: release?.version === version ? release.release_url : undefined,
   };
 }
@@ -146,7 +164,6 @@ export function WrappedProvider({ accessToken, children }: { accessToken: string
   if (dialog.key !== dialogKey) setDialog({ key: dialogKey, open: false });
   const open = admin !== null && dialog.key === dialogKey && dialog.open;
   const { data, isError } = useWrappedSummary(admin?.scope ?? null, year, open);
-  const { selectedWorker } = useWorker();
   const onOpenChange = (next: boolean) => setDialog({ key: dialogKey, open: next });
   const announcement: WrappedAnnouncement | null = admin
     ? {
@@ -169,8 +186,6 @@ export function WrappedProvider({ accessToken, children }: { accessToken: string
           onOpenChange={onOpenChange}
           summary={data}
           version={admin.version}
-          handle={admin.handle}
-          gateway={selectedWorker?.name}
           releaseUrl={admin.releaseUrl}
         />
       ) : (

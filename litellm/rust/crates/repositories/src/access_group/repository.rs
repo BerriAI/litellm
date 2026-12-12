@@ -4,6 +4,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, AccessGroup};
+use crate::database::DefaultSchema;
 
 use crate::{Database, Side};
 
@@ -30,9 +31,11 @@ impl AccessGroupRepository {
         side: Side,
     ) -> Result<Option<AccessGroup>, litellm_db::Error> {
         self.database
-            .run(FIND_ACCESS_GROUP, || async {
-                let mut session = self.database.open_session(side).await?;
-                queries::find_access_group(session.executor(), access_group_id).await
+            .run(FIND_ACCESS_GROUP, || {
+                self.database
+                    .query(side, DefaultSchema::Public, async |db| {
+                        queries::find_access_group(db, access_group_id).await
+                    })
             })
             .await
     }

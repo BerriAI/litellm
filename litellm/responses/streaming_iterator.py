@@ -12,6 +12,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Itera
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from itertools import chain
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -40,7 +41,11 @@ from litellm.constants import (
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
 )
-from litellm.exceptions import MidStreamFallbackError, RateLimitError, ServiceUnavailableError
+from litellm.exceptions import (
+    MidStreamFallbackError,
+    MissingResponsesMessageRoleError,
+    RateLimitError,
+)
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -68,10 +73,18 @@ from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_r
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
-from litellm.litellm_core_utils.socket_logging import track_socket_logging
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.socket_logging import (
+    forget_turn_give_backs,
+    give_back_turn_reservations,
+    keep_turn_reservations,
+    track_socket_logging,
+)
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
@@ -80,6 +93,7 @@ from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
     ErrorEventError,
+    OutputTokensDetails,
     ResponseAPIUsage,
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
@@ -88,6 +102,11 @@ from litellm.types.llms.openai import (
     replayable_responses_input,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
+from litellm.types.responses.streaming_websocket import (
+    ResponsesWebSocketRequestDefaults,
+    ResponsesWsTurnHistory,
+    ResponsesWsTurnTokenReserver,
+)
 from litellm.types.utils import CallTypes, ModelResponse
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
@@ -98,7 +117,6 @@ if TYPE_CHECKING:
         PresidioGuardrailCallback,
         ResponsesBackendWebSocket,
         ResponsesClientWebSocket,
-        ResponsesWebSocketRequestDefaults,
         ResponsesWsQuotaRefund,
     )
     from litellm.types.router import LiteLLM_Params
@@ -464,6 +482,8 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._generated_reasoning_parts: Final[list[str]] = []  # mutable-ok: append-only reasoning buffer
+        self._generated_reasoning_chars = 0
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -581,6 +601,10 @@ class BaseResponsesAPIStreamingIterator:
                     _args_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
                     if isinstance(_args_delta, str):
                         self._generated_tool_arguments += _args_delta
+                elif _event_type in _REASONING_DELTA_EVENTS:
+                    _reasoning_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
+                    if isinstance(_reasoning_delta, str):
+                        self.record_relayed_reasoning(_reasoning_delta)
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
                 _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
@@ -649,6 +673,7 @@ class BaseResponsesAPIStreamingIterator:
                                     self.request_data.get("input"),
                                     self.request_data,
                                     self._generated_content + self._generated_tool_arguments,
+                                    generated_reasoning=self._generated_reasoning,
                                     use_default_image_token_count=False,
                                 )
                                 if _estimate_wanted
@@ -1084,9 +1109,8 @@ class BaseResponsesAPIStreamingIterator:
             pass
 
     def _record_partial_usage_for_failure(self) -> None:
-        generated_text: Final = self._generated_content + self._generated_tool_arguments
         if (
-            not generated_text
+            not self._relayed_billable_output
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1098,7 +1122,8 @@ class BaseResponsesAPIStreamingIterator:
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated_text,
+            self._generated_content + self._generated_tool_arguments,
+            generated_reasoning=self._generated_reasoning,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1190,6 +1215,21 @@ class BaseResponsesAPIStreamingIterator:
         """Whether the stream began a tool call, which a text continuation could never finish."""
         return self._started_tool_call
 
+    @property
+    def _relayed_billable_output(self) -> bool:
+        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning_chars)
+
+    @property
+    def _generated_reasoning(self) -> str:
+        return "".join(self._generated_reasoning_parts)
+
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        kept: Final = reasoning[: _MAX_BUFFERED_REASONING_CHARS - self._generated_reasoning_chars]
+        if self._replays_stored_stream or not kept:
+            return
+        self._generated_reasoning_parts.append(kept)
+        self._generated_reasoning_chars += len(kept)
+
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
@@ -1208,16 +1248,16 @@ class BaseResponsesAPIStreamingIterator:
         created: Final = self._created_response
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
-        generated: Final = self._generated_content + self._generated_tool_arguments
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not generated:
+        if reported is None and not self._relayed_billable_output:
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated,
-            use_default_image_token_count=False,
+            self._generated_content + self._generated_tool_arguments,
+            generated_reasoning=self._generated_reasoning,
+            use_default_image_token_count=not (self._generated_content or self._generated_tool_arguments),
         )
         if usage is None:
             return None
@@ -1230,6 +1270,17 @@ class BaseResponsesAPIStreamingIterator:
         )
         stamp_responses_usage_cost(partial, self.logging_obj)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
+
+    @property
+    def relayed_no_billable_output(self) -> bool:
+        """Whether a consumer leaving now leaves nothing to bill: no text, tool arguments, or reasoning were relayed, and
+        no terminal event or failure log billed the stream."""
+        return not (
+            self._replays_stored_stream
+            or self._billed_without_disconnect()
+            or self._usage_of_the_response_failed_while_read_on() is not None
+            or self._relayed_billable_output
+        )
 
     def _billed_without_disconnect(self) -> bool:
         if self._failed_while_read_on():
@@ -1346,6 +1397,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             request_data,
             call_type,
         )
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
         self._replays_stored_stream = replays_stored_stream
         self.stream_iterator = SSEDecoder().aiter_bytes(response.aiter_bytes())
         self._outlives_its_consumer = False
@@ -1357,11 +1409,15 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return self
 
     async def __anext__(self) -> ResponsesAPIStreamingResponse:
-        try:
-            return await self._next_event()
-        except Exception:
-            await self._await_pending_logging()
-            raise
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            try:
+                return await self._next_event()
+            except Exception:
+                await self._await_pending_logging()
+                raise
+
+    def close(self) -> None:
+        close_async_stream(self.aclose)
 
     async def aclose(self) -> None:
         if not self._outlives_its_consumer or self._settled_after_consumer_left or self._reached_its_end():
@@ -1421,7 +1477,10 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         pending: Final = self._pending_upstream_read
         if pending is not None and not pending.cancel() and not pending.cancelled():
             pending.exception()
-        await self.response.aclose()
+        try:
+            await self.response.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
 
     async def _read_upstream_event(self) -> ServerSentEvent | None:
         if not self._outlives_its_consumer:
@@ -1519,15 +1578,26 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             call_type,
         )
         self._replays_stored_stream = replays_stored_stream
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self.stream_iterator = SSEDecoder().iter_bytes(response.iter_bytes())
 
     def __iter__(self):
         return self
 
     def close(self) -> None:
-        self.response.close()
+        try:
+            self.response.close()
+        finally:
+            self.sync_stream_cleanup.close()
 
-    def __next__(self):
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1602,6 +1672,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         transformed: Final = responses_api_provider_config.transform_response_api_response(
             model=model,
             raw_response=response,
@@ -1659,7 +1730,14 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __iter__(self):
         return self
 
+    def close(self) -> None:
+        self.sync_stream_cleanup.close()
+
     def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         if self._idx >= len(self._events):
             raise StopIteration
         evt: Final = self._events[self._idx]
@@ -1693,6 +1771,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             request_data=request_data,
             call_type=call_type,
         )
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         self._completed_response_cache_hit = True
         self._persist_completed_response_before_logging = False
         self._events: list[ResponsesAPIStreamingResponse] = []
@@ -1732,7 +1811,14 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def __iter__(self):
         return self
 
+    def close(self) -> None:
+        self.sync_stream_cleanup.close()
+
     def __next__(self) -> ResponsesAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_chunk()
+
+    def _next_chunk(self) -> ResponsesAPIStreamingResponse:
         if self._idx >= len(self._events):
             raise StopIteration
         evt: Final = self._events[self._idx]
@@ -2063,6 +2149,10 @@ _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS: Final = frozenset(
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS | {
     ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA
 }
+_MAX_BUFFERED_REASONING_CHARS: Final = 1_000_000
+_REASONING_DELTA_EVENTS: Final = frozenset(
+    {ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA.value, "response.reasoning_text.delta"}
+)
 _STRING_TOOL_INPUT_FIELD_BY_EVENT: Final[Mapping[str, str]] = MappingProxyType(
     {
         ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value: "delta",
@@ -2087,12 +2177,19 @@ def _string_tool_input_fix(chunk: Mapping[str, object]) -> Mapping[str, str]:
     return {field_name: "" if value is None else json.dumps(value, ensure_ascii=False)}
 
 
+def _response_token_count(model: str, text: str) -> int:
+    return litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
+        model=model, text=text, count_response_tokens=True
+    )
+
+
 def _estimate_usage_from_text(
     model: str,
     request_input: object,
     responses_api_request: Mapping[str, object],
     generated_text: str,
     *,
+    generated_reasoning: str = "",
     use_default_image_token_count: bool = False,
 ) -> ResponseAPIUsage:
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
@@ -2103,12 +2200,12 @@ def _estimate_usage_from_text(
     input_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, messages=messages, use_default_image_token_count=use_default_image_token_count
     )
-    output_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
-        model=model, text=generated_text, count_response_tokens=True
-    )
+    reasoning_tokens: Final = _response_token_count(model, generated_reasoning) if generated_reasoning else 0
+    output_tokens: Final = reasoning_tokens + _response_token_count(model, generated_text)
     return ResponseAPIUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=reasoning_tokens) if reasoning_tokens else None,
         total_tokens=input_tokens + output_tokens,
     )
 
@@ -2119,14 +2216,18 @@ def _estimate_usage_safely(
     responses_api_request: Mapping[str, object],
     generated_text: str,
     *,
+    generated_reasoning: str = "",
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
+    if litellm.disable_token_counter is True:
+        return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
     try:
         return _estimate_usage_from_text(
             model=model,
             request_input=request_input,
             responses_api_request=responses_api_request,
             generated_text=generated_text,
+            generated_reasoning=generated_reasoning,
             use_default_image_token_count=use_default_image_token_count,
         )
     except Exception as e:
@@ -2476,37 +2577,137 @@ class _RefusedTurn:
 ResponsesWsTurnAdmission: TypeAlias = Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]]
 
 
+@dataclass(frozen=True, slots=True)
+class ResponsesWsTokenLimits:
+    callbacks: tuple[TokenLimitCallback, ...]
+    user_api_key_dict: UserAPIKeyAuth
+    requested_model: str | None
+
+
+def responses_ws_token_limits(
+    callbacks: Sequence[TokenLimitCallback], user_api_key_dict: UserAPIKeyAuth | None, requested_model: str | None
+) -> ResponsesWsTokenLimits | None:
+    if not callbacks or user_api_key_dict is None:
+        return None
+    return ResponsesWsTokenLimits(tuple(callbacks), user_api_key_dict, requested_model)
+
+
+def _with_served_history(
+    served: Mapping[str, ResponsesWsTurnHistory], terminal_event: object
+) -> Mapping[str, ResponsesWsTurnHistory]:
+    response: Final = terminal_event.get("response") if _is_json_object(terminal_event) else None
+    if not _is_json_object(response):
+        return served
+    response_id: Final = response.get("id")
+    usage: Final = response.get("usage")
+    input_tokens: Final = usage.get("input_tokens") if _is_json_object(usage) else None
+    output_tokens: Final = usage.get("output_tokens") if _is_json_object(usage) else None
+    if not isinstance(response_id, str) or not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+        return served
+    input_details: Final = usage.get("input_tokens_details") if _is_json_object(usage) else None
+    cached_tokens: Final = input_details.get("cached_tokens") if _is_json_object(input_details) else None
+    uncarried_instruction_tokens: Final = (
+        len(instruction_text(response.get("instructions"))) // _FRAME_CHARS_PER_TOKEN_ESTIMATE
+    )
+    tokens_with_cached: Final = input_tokens + output_tokens - uncarried_instruction_tokens
+    cached_input_tokens: Final = cached_tokens if isinstance(cached_tokens, int) else 0
+    carried_cached_tokens: Final = max(cached_input_tokens - uncarried_instruction_tokens, 0)
+    return MappingProxyType(
+        {
+            **served,
+            _original_response_id(response_id): ResponsesWsTurnHistory(
+                uncached_tokens=max(tokens_with_cached - carried_cached_tokens, 0),
+                tokens_with_cached=max(tokens_with_cached, 0),
+            ),
+        }
+    )
+
+
+def _chained_history(
+    served: Mapping[str, ResponsesWsTurnHistory], turn_params: Mapping[str, object]
+) -> ResponsesWsTurnHistory:
+    previous_response_id: Final = turn_params.get("previous_response_id")
+    if not isinstance(previous_response_id, str):
+        return ResponsesWsTurnHistory()
+    return served.get(_original_response_id(previous_response_id), ResponsesWsTurnHistory())
+
+
+def _original_response_id(response_id: str) -> str:
+    return ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(response_id)
+
+
 def with_token_limit_checks(
     turn_admission: ResponsesWsTurnAdmission | None,
-    token_limit_callbacks: Sequence[TokenLimitCallback],
-    user_api_key_dict: UserAPIKeyAuth | None,
-    requested_model: str | None,
+    token_limits: ResponsesWsTokenLimits | None,
+    history: ResponsesWsTurnHistory,
+    request_defaults: ResponsesWebSocketRequestDefaults | None = None,
 ) -> ResponsesWsTurnAdmission | None:
-    if not token_limit_callbacks or user_api_key_dict is None:
+    if token_limits is None:
         return turn_admission
 
     async def admit(turn_params: Mapping[str, object]) -> Mapping[str, object]:
-        for callback in token_limit_callbacks:
-            await callback.enforce_token_limits_for_frame(
-                user_api_key_dict=user_api_key_dict, requested_model=requested_model
+        sent_params: Final = turn_params if request_defaults is None else request_defaults.merged_into(turn_params)
+        async with contextlib.AsyncExitStack() as held:
+            reserved: Final = tuple(
+                [
+                    await _hold_turn_token_reservation(held, callback, token_limits, sent_params, history)
+                    for callback in token_limits.callbacks
+                ]
             )
-        return MappingProxyType({}) if turn_admission is None else await turn_admission(turn_params)
+            admitted: Final[Mapping[str, object]] = (
+                EMPTY_MAPPING if turn_admission is None else await turn_admission(turn_params)
+            )
+            _ = held.pop_all()
+        return MappingProxyType({**admitted, **dict(chain.from_iterable(metadata.items() for metadata in reserved))})
 
     return admit
 
 
+async def _hold_turn_token_reservation(
+    held: contextlib.AsyncExitStack,
+    callback: TokenLimitCallback,
+    token_limits: ResponsesWsTokenLimits,
+    turn_params: Mapping[str, object],
+    history: ResponsesWsTurnHistory,
+) -> Mapping[str, object]:
+    if not isinstance(callback, ResponsesWsTurnTokenReserver):
+        await callback.enforce_token_limits_for_frame(
+            user_api_key_dict=token_limits.user_api_key_dict, requested_model=token_limits.requested_model
+        )
+        return EMPTY_MAPPING
+    reservation: Final = await callback.reserve_token_limits_for_turn(
+        user_api_key_dict=token_limits.user_api_key_dict,
+        requested_model=token_limits.requested_model,
+        turn=turn_params,
+        history=history,
+    )
+    if reservation is None:
+        return EMPTY_MAPPING
+    _ = held.push_async_callback(_refund_frame_quota, (reservation.refund,))
+    return reservation.metadata
+
+
 async def _admit_frame_turn(
-    turn_admission: ResponsesWsTurnAdmission | None, raw_message: str
+    turn_admission: ResponsesWsTurnAdmission | None,
+    token_limits: ResponsesWsTokenLimits | None,
+    served_histories: Mapping[str, ResponsesWsTurnHistory],
+    raw_message: str,
+    request_defaults: ResponsesWebSocketRequestDefaults | None = None,
 ) -> _AdmittedTurn | _RefusedTurn:
     frame: Final = _json_object_or_none(raw_message)
-    if turn_admission is None or frame is None or frame.get("type") != "response.create":
+    if frame is None or frame.get("type") != "response.create":
+        return _AdmittedTurn()
+    turn_params: Final = _response_create_params(frame)
+    admission: Final = with_token_limit_checks(
+        turn_admission, token_limits, _chained_history(served_histories, turn_params), request_defaults
+    )
+    if admission is None:
         return _AdmittedTurn()
     try:
-        return _AdmittedTurn(await turn_admission(_response_create_params(frame)))
-    except RateLimitError as refusal:
-        return _RefusedTurn(refusal)
+        return _AdmittedTurn(await admission(turn_params))
     except Exception as e:
-        verbose_logger.exception("Responses WS turn admission failed: %s", e)
+        if error_status_code(e, 500) >= 500:
+            verbose_logger.exception("Responses WS turn admission failed: %s", e)
         return _RefusedTurn(e)
 
 
@@ -2516,6 +2717,7 @@ def responses_ws_error_frame(
     message: str,
     provider_specific_fields: Mapping[str, object] | None = None,
     openai_fields: Mapping[str, str] = MappingProxyType({}),
+    headers: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     return json.dumps(
         {
@@ -2527,6 +2729,7 @@ def responses_ws_error_frame(
                 **openai_fields,
                 **({"provider_specific_fields": dict(provider_specific_fields)} if provider_specific_fields else {}),
             },
+            **({"headers": dict(headers)} if headers else {}),
         },
         default=str,
     )
@@ -2548,6 +2751,12 @@ def _openai_error_fields(failure: Exception) -> Mapping[str, str]:
     )
 
 
+def _as_the_client_sent(failure: Exception, client_input: object) -> Exception:
+    if not isinstance(failure, MissingResponsesMessageRoleError) or failure.model is None:
+        return failure
+    return missing_message_role(client_input, failure.model, failure.llm_provider) or failure
+
+
 def _turn_failure_frame(failure: Exception) -> str:
     status: Final = error_status_code(failure, 500)
     return responses_ws_error_frame(
@@ -2555,22 +2764,25 @@ def _turn_failure_frame(failure: Exception) -> str:
     )
 
 
+def _client_error_message(failure: Exception) -> str:
+    match attribute_or_none(failure, "detail"):
+        case {"error": str() as message}:
+            return message
+        case _:
+            return str(failure)
+
+
 def turn_refusal_frame(refusal: RateLimitError) -> str:
-    return responses_ws_error_frame(429, "rate_limit_exceeded", str(refusal))
-
-
-def _turn_admission_error_frame(failure: Exception, status: int) -> str:
-    return responses_ws_error_frame(status, "server_error", str(failure))
+    return responses_ws_error_frame(
+        429, "rate_limit_exceeded", _client_error_message(refusal), headers=refusal.headers or {}
+    )
 
 
 def _turn_rejection_frame(rejection: Exception) -> str:
-    match rejection:
-        case RateLimitError():
-            return turn_refusal_frame(rejection)
-        case ServiceUnavailableError():
-            return _turn_admission_error_frame(rejection, rejection.status_code)
-        case _:
-            return _turn_admission_error_frame(rejection, 500)
+    if isinstance(rejection, RateLimitError):
+        return turn_refusal_frame(rejection)
+    status: Final = error_status_code(rejection, 500)
+    return responses_ws_error_frame(status, responses_ws_error_type(status), _client_error_message(rejection))
 
 
 RESPONSES_WS_LOGGED_EVENT_TYPES: Final = [
@@ -2771,9 +2983,12 @@ class _ResponsesWsTurn:
 
     logging_obj: LiteLLMLoggingObj
     events: tuple[Mapping[str, object], ...] = ()
+    reservation: Mapping[str, object] = field(default_factory=lambda: _NO_IO_TOKEN_RESERVATION)
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
-        return _ResponsesWsTurn(logging_obj=self.logging_obj, events=(*self.events, event))
+        return _ResponsesWsTurn(
+            logging_obj=self.logging_obj, events=(*self.events, event), reservation=self.reservation
+        )
 
     def failure(
         self, model: str, custom_llm_provider: str, connection_logging_obj: LiteLLMLoggingObj
@@ -2872,6 +3087,7 @@ class ResponsesWebSocketStreaming:
         turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = None,
         frame_guard: ResponsesWsFrameGuard | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        token_limits: ResponsesWsTokenLimits | None = None,
     ):
         self.websocket = websocket
         self.backend_ws = backend_ws
@@ -2895,6 +3111,8 @@ class ResponsesWebSocketStreaming:
         self.request_defaults: ResponsesWebSocketRequestDefaults | None = request_defaults
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
         self.turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = turn_usage_recorder
+        self.token_limits: ResponsesWsTokenLimits | None = token_limits
+        self._served_histories: Mapping[str, ResponsesWsTurnHistory] = MappingProxyType({})
 
     def _start_turn(
         self,
@@ -2911,7 +3129,10 @@ class ResponsesWebSocketStreaming:
         _set_turn_io_token_reservation(turn_logging_obj, io_token_reservation)
         turn_logging_obj.update_messages(list(_logged_input_items(client_frame)))
         turn_logging_obj.pre_call(input=client_frame, api_key="")
-        self._open_turns = (*self._open_turns, _ResponsesWsTurn(logging_obj=turn_logging_obj))
+        self._open_turns = (
+            *self._open_turns,
+            _ResponsesWsTurn(logging_obj=turn_logging_obj, reservation=io_token_reservation),
+        )
 
     def _detach_budget_reservation(self) -> None:
         """Only the first turn settles the connection's admission reservation; later turns charge their cost directly."""
@@ -2970,7 +3191,11 @@ class ResponsesWebSocketStreaming:
             self._remember_pii_tokens(guarded.pii_tokens)
         masked: Final = await self._mask_response_create(guarded.frame)
         self._record_client_frame(masked, guarded.guardrail_information, admitted.reservation)
-        await self.backend_ws.send(masked)
+        try:
+            await self.backend_ws.send(masked)
+        except Exception:
+            await give_back_turn_reservations(admitted.reservation.values())
+            raise
 
     def _remember_pii_tokens(self, pii_tokens: Mapping[str, str]) -> None:
         metadata: Final = self.request_data.get("metadata")
@@ -2991,6 +3216,7 @@ class ResponsesWebSocketStreaming:
         if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
         if event_obj.get("type") in _HISTORY_TERMINAL_EVENT_TYPES:
+            self._served_histories = _with_served_history(self._served_histories, event_obj)
             await self._record_turn_usage(turn)
         self._open_turns = self._open_turns[1:]
         self._log_turn(turn)
@@ -3017,6 +3243,7 @@ class ResponsesWebSocketStreaming:
         if open_turns and self.on_unfinished_turn is not None:
             self.on_unfinished_turn()
         for turn in open_turns:
+            keep_turn_reservations(turn.reservation.values())
             if turn.events:
                 self._log_turn(turn)
 
@@ -3403,7 +3630,9 @@ class ResponsesWebSocketStreaming:
         turn_admission: ResponsesWsTurnAdmission | None,
         quota_refunds: Sequence[ResponsesWsQuotaRefund],
     ) -> _AdmittedTurn | None:
-        verdict: Final = await _admit_frame_turn(turn_admission, message)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_histories, message, self.request_defaults
+        )
         match verdict:
             case _AdmittedTurn():
                 return verdict
@@ -3422,8 +3651,11 @@ class ResponsesWebSocketStreaming:
     async def client_to_backend(self) -> None:
         """Forward response.create events from client to backend."""
         try:
-            if self.first_message is not None and await self._enforce_or_reject_frame(self.first_message) is not None:
-                await self._forward_guarded_frame(self.first_message)
+            if (
+                self.first_message is not None
+                and (first_quota_refunds := await self._enforce_or_reject_frame(self.first_message)) is not None
+            ):
+                await self._forward_guarded_frame(self.first_message, quota_refunds=first_quota_refunds)
 
             while True:
                 message = await self.websocket.receive_text()
@@ -3510,6 +3742,7 @@ class ManagedResponsesWebSocketHandler:
         frame_guard: ResponsesWsFrameGuard | None = None,
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        token_limits: ResponsesWsTokenLimits | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -3533,9 +3766,21 @@ class ManagedResponsesWebSocketHandler:
         self.first_message = first_message
         self.quota_callbacks: tuple[ProjectQuotaCallback, ...] = tuple(quota_callbacks) if quota_callbacks else ()
         self.turn_admission: ResponsesWsTurnAdmission | None = turn_admission
+        self.token_limits: ResponsesWsTokenLimits | None = token_limits
+        self._served_histories: Mapping[str, ResponsesWsTurnHistory] = MappingProxyType({})
         self._failure: Exception | None = None
         # Carry through safe pass-through kwargs (e.g. extra_headers)
         self.extra_kwargs: dict[str, object] = {k: v for k, v in kwargs.items() if k not in _MANAGED_WS_SKIP_KWARGS}
+        deployment_extra_body: Final = self.extra_kwargs.get("extra_body")
+        self.deployment_request_params: ResponsesWebSocketRequestDefaults = ResponsesWebSocketRequestDefaults(
+            fill_missing=MappingProxyType({}),
+            overrides=MappingProxyType(
+                {
+                    **ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(self.extra_kwargs)),
+                    **(deployment_extra_body if _is_json_object(deployment_extra_body) else {}),
+                }
+            ),
+        )
         # In-memory session history: response_id → full accumulated message list.
         # Keyed by the DECODED (pre-encoding) response ID from response.completed.
         # This avoids the async DB-write race condition where spend logs haven't
@@ -3875,7 +4120,9 @@ class ManagedResponsesWebSocketHandler:
         set_item(call_kwargs["litellm_metadata"], "proxy_server_request", forwarded_request)
         call_kwargs["proxy_server_request"] = forwarded_request
 
-    async def _stream_and_forward(self, model: str, call_kwargs: dict[str, object]) -> object:
+    async def _stream_and_forward(
+        self, model: str, call_kwargs: dict[str, object], reservation: Mapping[str, object]
+    ) -> object:
         """
         Stream ``litellm.aresponses`` and forward every chunk over the WebSocket.
 
@@ -3903,15 +4150,18 @@ class ManagedResponsesWebSocketHandler:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:
                     verbose_logger.debug("ManagedResponsesWS: error sending chunk to client: %s", send_exc)
-                    self._report_unfinished_turn(terminal_event)
+                    self._report_unfinished_turn(terminal_event, reservation)
                     return terminal_event  # Client disconnected
         except asyncio.CancelledError:
-            self._report_unfinished_turn(terminal_event)
+            self._report_unfinished_turn(terminal_event, reservation)
             raise
         return terminal_event
 
-    def _report_unfinished_turn(self, terminal_event: object) -> None:
-        if terminal_event is None and self.on_unfinished_turn is not None:
+    def _report_unfinished_turn(self, terminal_event: object, reservation: Mapping[str, object]) -> None:
+        if terminal_event is not None:
+            return
+        forget_turn_give_backs(reservation.values())
+        if self.on_unfinished_turn is not None:
             self.on_unfinished_turn()
 
     def _unmask_for_client(self, serialized: str) -> str:
@@ -4000,15 +4250,6 @@ class ManagedResponsesWebSocketHandler:
         guarded: Final = await self._guard_frame(raw_message)
         if guarded is None:
             return
-        verdict: Final = await _admit_frame_turn(turn_admission, raw_message)
-        if isinstance(verdict, _RefusedTurn):
-            if self._failure is None:
-                self._failure = verdict.rejection
-            await _reject_guarded_turn(self.websocket, guarded, verdict.rejection, quota_refunds)
-            return
-        if guarded.pii_tokens:
-            self._pii_tokens = {**self._pii_tokens, **guarded.pii_tokens}
-
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
@@ -4029,6 +4270,7 @@ class ManagedResponsesWebSocketHandler:
             self._get_history_messages(previous_response_id, current_messages) if previous_response_id else []
         )
 
+        client_input: Final = call_kwargs.get("input")
         self._apply_history(call_kwargs, previous_response_id, current_messages, prior_history)
         self._inject_credentials(call_kwargs, model=model)
         if guarded.guardrail_information:
@@ -4037,6 +4279,16 @@ class ManagedResponsesWebSocketHandler:
             )
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(self.extra_kwargs)
+        verdict: Final = await _admit_frame_turn(
+            turn_admission, self.token_limits, self._served_histories, raw_message, self.deployment_request_params
+        )
+        if isinstance(verdict, _RefusedTurn):
+            if self._failure is None:
+                self._failure = verdict.rejection
+            await _reject_guarded_turn(self.websocket, guarded, verdict.rejection, quota_refunds)
+            return
+        if guarded.pii_tokens:
+            self._pii_tokens = {**self._pii_tokens, **guarded.pii_tokens}
         turn_litellm_metadata: Final = call_kwargs.get("litellm_metadata")
         call_kwargs["litellm_metadata"] = {
             **(turn_litellm_metadata if _is_json_object(turn_litellm_metadata) else {}),
@@ -4045,12 +4297,18 @@ class ManagedResponsesWebSocketHandler:
         }
 
         try:
-            terminal_event: Final = await self._stream_and_forward(model, call_kwargs)
+            terminal_event: Final = await self._stream_and_forward(model, call_kwargs, verdict.reservation)
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: error processing response.create: %s", exc)
-            await self._send_frame(_turn_failure_frame(exc))
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                give_back_turn_reservations(verdict.reservation.values()),
+                task_name="Responses WebSocket failed turn reservation give-back",
+            )
+            await self._send_frame(_turn_failure_frame(_as_the_client_sent(exc, client_input)))
             return
 
+        self._served_histories = _with_served_history(self._served_histories, terminal_event)
         self._save_turn_history(terminal_event, prior_history, current_messages)
 
     # ------------------------------------------------------------------

@@ -1,11 +1,13 @@
 """What Codex recorded in a thread's rollout file, `CODEX_HOME/sessions/**/rollout-*-<thread id>.jsonl`.
 
-`codex exec --json` prints no event for a compaction or for a sub-agent's own turn, so the rollout is the only place
-they show. Each line is `{"timestamp", "type", "payload"}` (`codex-rs/history/src/rollout_payload.rs`).
+`codex exec --json` prints no event for a compaction, for a sub-agent's own turn or for the model a turn ran on,
+so the rollout is the only place they show. Each line is `{"timestamp", "type", "payload"}`
+(`codex-rs/history/src/rollout_payload.rs`).
 A remote compaction is one whose replacement history carries the provider's `compaction` item, while a local one
 replaces the history with a summary Codex wrote itself. A sub-agent gets a rollout of its own whose `session_meta`
 names the thread that spawned it, and carries `forked_from_id` when it inherited that thread's conversation. Each turn
-it finishes ends in a `task_complete` event with its last message.
+it finishes ends in a `task_complete` event with its last message. Each turn starts with a `turn_context` line naming
+the model it ran on.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from pydantic import BaseModel, ConfigDict
 _COMPACTED: Final = "compacted"
 _SESSION_META: Final = "session_meta"
 _EVENT: Final = "event_msg"
+_TURN_CONTEXT: Final = "turn_context"
 _PROVIDER_COMPACTION_ITEM: Final = "compaction"
 
 
@@ -43,6 +46,10 @@ class _SessionMeta(_Frozen):
     forked_from_id: str | None = None
 
 
+class _TurnContext(_Frozen):
+    model: str
+
+
 class _Event(_Frozen):
     type: str
 
@@ -65,6 +72,12 @@ class Subagent:
 
 def rollout_compactions(rollout: str) -> tuple[Compaction, ...]:
     return tuple(_compaction(line.payload) for line in _lines(rollout) if line.type == _COMPACTED)
+
+
+def rollout_turn_models(rollout: str) -> tuple[str, ...]:
+    return tuple(
+        _TurnContext.model_validate(line.payload).model for line in _lines(rollout) if line.type == _TURN_CONTEXT
+    )
 
 
 def rollout_parent_thread(rollout: str) -> str | None:

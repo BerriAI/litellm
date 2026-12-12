@@ -20,6 +20,74 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 client = TestClient(app)
 
 
+def _ui_settings_prisma() -> MagicMock:
+    prisma: Final = MagicMock()
+    prisma.tx.return_value.__aenter__.return_value = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    return prisma
+
+
+@pytest.mark.asyncio
+async def test_unrelated_settings_patch_keeps_the_admins_latest_privacy_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    writer: Final = prisma.db
+    replica: Final = MagicMock()
+    prisma.db = replica
+    writer.litellm_uisettings.find_unique = AsyncMock(
+        return_value=SimpleNamespace(ui_settings={"allow_lens_self_opt_out": False})
+    )
+    replica.litellm_uisettings.find_unique = AsyncMock(
+        return_value=SimpleNamespace(ui_settings={"allow_lens_self_opt_out": True})
+    )
+    writer.litellm_uisettings.upsert = AsyncMock()
+    replica.litellm_uisettings.upsert = writer.litellm_uisettings.upsert
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    response: Final = await update_ui_settings({"disable_aria": True}, actor)
+    assert response["settings"] == {"allow_lens_self_opt_out": False, "disable_aria": True}
+
+
+@pytest.mark.asyncio
+async def test_admin_can_enable_artifacts_without_storing_models_in_the_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.artifacts.service import load_artifact_settings
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    settings: Final = SettingsStore("general_settings")
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    with pytest.raises(HTTPException) as denied:
+        await update_ui_settings({"artifacts_enabled": True}, UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER))
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException):
+        await update_ui_settings({"artifacts_enabled": True, "disable_aria": True}, admin)
+    assert load_artifact_settings(settings) is None
+
+    await update_ui_settings({"artifacts_enabled": True}, admin)
+
+    stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert stored == {"artifacts_enabled": True}
+    assert load_artifact_settings(settings) is not None
+
+
 @pytest.mark.asyncio
 async def test_sso_settings_without_prisma_reports_database_not_connected(monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
@@ -104,7 +172,7 @@ async def test_model_creation_policy_patch_applies_after_successful_persistence(
     monkeypatch: pytest.MonkeyPatch, disabled: bool,
 ) -> None:
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
@@ -113,7 +181,7 @@ async def test_model_creation_policy_patch_applies_after_successful_persistence(
 
     setting: Final = "disable_model_add_for_internal_users"
     apply_runtime_general_settings_flags({setting: not disabled})
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings={setting: not disabled}))
     prisma.db.litellm_uisettings.upsert = AsyncMock(side_effect=[RuntimeError("write failed"), None])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
@@ -1553,6 +1621,33 @@ class TestProxySettingEndpoints:
         assert values["logo_url"] == "https://cdn.example.com/logo.png"
         assert values["favicon_url"] == "https://cdn.example.com/favicon.ico"
 
+    def test_get_ui_theme_settings_serves_uploaded_images_set_only_in_process_env(
+        self, mock_proxy_config, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UIThemeSettingsResponse
+
+        references: Final = {
+            env_var: f"litellm-ui-asset://{str(index) * 64}"
+            for index, env_var in enumerate(("UI_LOGO_PATH", "UI_LOGO_PATH_DARK", "LITELLM_FAVICON_URL"), start=1)
+        }
+        for env_var, reference in references.items():
+            monkeypatch.setenv(env_var, reference)
+
+        response: Final = client.get("/get/ui_theme_settings")
+
+        assert response.status_code == 200
+        result: Final = UIThemeSettingsResponse.model_validate(response.json())
+        assert (
+            result.values["logo_url"],
+            result.values["logo_url_dark"],
+            result.values["favicon_url"],
+        ) == tuple(references.values())
+        assert (result.logo_url_via_proxy, result.logo_url_dark_via_proxy, result.favicon_url_via_proxy) == (
+            True,
+            True,
+            True,
+        )
+
     @pytest.mark.parametrize("env_logo", [
         "https://env.example.com/logo.png", "/mnt/secret/internal/logo.png",
     ])
@@ -1678,7 +1773,8 @@ class TestProxySettingEndpoints:
             where={"id": "ui_settings"}
         )
 
-    def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("stored_opt_out", [None, False, True])
+    def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch, stored_opt_out: bool | None) -> None:
         from unittest.mock import AsyncMock, MagicMock
 
         from litellm.proxy import proxy_server
@@ -1689,6 +1785,7 @@ class TestProxySettingEndpoints:
         mock_db_record.ui_settings = {
             "disable_model_add_for_internal_users": True,
             "require_auth_for_public_ai_hub": True,
+            **({"allow_lens_self_opt_out": stored_opt_out} if stored_opt_out is not None else {}),
         }
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(
             return_value=mock_db_record
@@ -1700,6 +1797,7 @@ class TestProxySettingEndpoints:
             {
                 "disable_model_add_for_internal_users": False,
                 "forward_client_headers_to_llm_api": True,
+                "allow_lens_self_opt_out": not stored_opt_out,
             }
         )
         store.apply_db_row(
@@ -1719,6 +1817,8 @@ class TestProxySettingEndpoints:
         assert data["source"]["disable_model_add_for_internal_users"] == "config"
         assert data["source"]["forward_client_headers_to_llm_api"] == "config"
         assert data["source"]["require_auth_for_public_ai_hub"] == "db"
+        assert data["values"]["allow_lens_self_opt_out"] is bool(stored_opt_out)
+        assert data["source"]["allow_lens_self_opt_out"] == ("default" if stored_opt_out is None else "db")
 
     def test_get_ui_settings_schema_description_preserved_with_extensions(
         self, mock_auth, monkeypatch
@@ -1830,7 +1930,7 @@ class TestProxySettingEndpoints:
 
     def test_update_ui_settings_allowlisted_value(self, mock_auth, monkeypatch):
         """Test updating UI settings with an allowlisted field"""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1843,7 +1943,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1872,7 +1972,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """Test non-allowlisted UI settings are ignored on update"""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1885,7 +1985,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1917,7 +2017,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """Public AI Hub auth is an existing UI setting and must remain writable."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1929,7 +2029,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1954,7 +2054,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """BYOK flag must be allowlisted and persisted to litellm_uisettings."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1966,7 +2066,7 @@ class TestProxySettingEndpoints:
         app.dependency_overrides[user_api_key_auth] = lambda: mock_user_auth
 
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -1993,7 +2093,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """BYOK flag must be synced into general_settings dict so the request path sees it."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2012,7 +2112,7 @@ class TestProxySettingEndpoints:
             "litellm.proxy.proxy_server.general_settings", general_settings
         )
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -2031,7 +2131,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """Public readiness details flag must be synced so the health route sees it."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2049,7 +2149,7 @@ class TestProxySettingEndpoints:
             "litellm.proxy.proxy_server.general_settings", general_settings
         )
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -2068,7 +2168,7 @@ class TestProxySettingEndpoints:
         self, mock_auth, monkeypatch
     ):
         """disable_key_generate_for_org_admin must be allowlisted, persisted, and synced to general_settings."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -2086,7 +2186,7 @@ class TestProxySettingEndpoints:
             "litellm.proxy.proxy_server.general_settings", general_settings
         )
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -3244,7 +3344,7 @@ def test_update_ui_theme_settings_writes_audit_log(mock_proxy_config, monkeypatc
 
 def test_update_ui_settings_writes_audit_log(monkeypatch):
     """Updating UI settings must be audited under the UI settings table."""
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
     import litellm
     import litellm.proxy.proxy_server as proxy_server_module
@@ -3252,7 +3352,7 @@ def test_update_ui_settings_writes_audit_log(monkeypatch):
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     audit_create = AsyncMock()
-    fake_prisma = MagicMock()
+    fake_prisma = _ui_settings_prisma()
     fake_prisma.db.litellm_auditlog.create = audit_create
     fake_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
     fake_prisma.db.litellm_uisettings.upsert = AsyncMock()
@@ -4042,7 +4142,7 @@ class TestPtuCostAttributionUISetting:
     def _mock_prisma(monkeypatch, stored=None):
         from unittest.mock import AsyncMock, MagicMock
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_record = None
         if stored is not None:
             mock_record = MagicMock()
@@ -4231,6 +4331,24 @@ class TestEnableChatUISetting:
         assert response.json()["values"]["enable_chat_ui"] is False
 
 
+class TestEnableNewChatUISetting:
+    def test_new_chat_is_off_when_nothing_is_stored(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_new_chat_ui"] is False
+
+    def test_admin_can_opt_into_the_new_chat(self, mock_auth, monkeypatch):
+        TestPtuCostAttributionUISetting._mock_prisma(monkeypatch, stored={"enable_new_chat_ui": True})
+
+        response = client.get("/get/ui_settings")
+
+        assert response.status_code == 200
+        assert response.json()["values"]["enable_new_chat_ui"] is True
+
+
 class TestEnableMoyaiUISetting:
     def test_moyai_ui_is_on_when_nothing_is_stored(self, mock_auth, monkeypatch):
         TestPtuCostAttributionUISetting._mock_prisma(monkeypatch)
@@ -4306,7 +4424,7 @@ class TestApplyUserBudgetToTeamKeysUISetting:
     def _mock_prisma(monkeypatch, stored=None):
         from unittest.mock import AsyncMock, MagicMock
 
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_record = None
         if stored is not None:
             mock_record = MagicMock()
@@ -4382,7 +4500,7 @@ class TestTeamAdminEditableTeamFieldsSetting:
     """team_admin_editable_team_fields: the proxy-wide allow-list update_team applies to team admins."""
 
     def _as_proxy_admin(self, monkeypatch):
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -4392,7 +4510,7 @@ class TestTeamAdminEditableTeamFieldsSetting:
             user_role=LitellmUserRoles.PROXY_ADMIN,
         )
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = MagicMock()
+        mock_prisma = _ui_settings_prisma()
         mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -4793,12 +4911,12 @@ class TestMoyaiUrlSetting:
     @pytest.mark.asyncio
     async def test_moyai_url_patch_sets_and_clears(self, monkeypatch):
         from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock
         from litellm.proxy import proxy_server
         from litellm.proxy._types import UserAPIKeyAuth
         from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
 
-        prisma = MagicMock()
+        prisma = _ui_settings_prisma()
         prisma.db.litellm_uisettings.find_unique = AsyncMock(
             return_value=SimpleNamespace(ui_settings={"moyai_url": "https://old.example.com"})
         )
@@ -4838,13 +4956,13 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
     initial_value: str | bool | None, submitted: str | bool, default: str | bool,
 ) -> None:
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.config_resolvers import SettingsStore
 
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(
         ui_settings={"disable_custom_api_keys": True, **({} if initial_value is None else {setting: initial_value})},
     ))
@@ -4879,12 +4997,12 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
     prisma.db.litellm_uisettings.upsert = AsyncMock()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
@@ -4904,12 +5022,12 @@ def test_ui_setting_rejects_invalid_values_without_writing(
 def test_ui_setting_cannot_be_changed_by_non_admins(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, setting: str, value: str | bool,
 ) -> None:
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    prisma: Final = MagicMock()
+    prisma: Final = _ui_settings_prisma()
     prisma.db.litellm_uisettings.upsert = AsyncMock()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
@@ -5060,3 +5178,215 @@ def test_background_chat_settings_failed_save_does_not_enable_runtime(background
     assert client.get("/get/background_chat_settings").json()["enabled"] is False
     assert proxy_server.polling_via_cache_enabled is False
     audit.assert_not_awaited()
+
+
+_THEME_PNG: Final = b"\x89PNG\r\n\x1a\n" + b"logo-pixels"
+_THEME_ICO: Final = b"\x00\x00\x01\x00" + b"favicon-pixels"
+
+
+class _ThemeAssetBucket:
+    def __init__(self, accepts_writes: bool = True, allows_reads: bool = True) -> None:
+        self.objects: Final[dict[str, object]] = {}
+        self.accepts_writes: Final = accepts_writes
+        self.allows_reads: Final = allows_reads
+
+    async def put(self, key: str, body: str) -> bool:
+        if self.accepts_writes:
+            self.objects[key] = json.loads(body)
+        return self.accepts_writes
+
+    async def get(self, key: str) -> object:
+        return self.objects.get(key) if self.allows_reads else None
+
+
+class _UiSettingsTable:
+    def __init__(self, ui_settings: dict[str, object] | None) -> None:
+        self.ui_settings: Final = ui_settings
+
+    async def find_unique(self, where: dict[str, object]) -> object:
+        from types import SimpleNamespace
+
+        return None if self.ui_settings is None else SimpleNamespace(ui_settings=self.ui_settings)
+
+
+def _prisma_with_ui_settings(ui_settings: dict[str, object] | None) -> object:
+    from types import SimpleNamespace
+
+    table: Final = _UiSettingsTable(ui_settings)
+    return SimpleNamespace(
+        db=SimpleNamespace(litellm_uisettings=table), writer_db=SimpleNamespace(litellm_uisettings=table)
+    )
+
+
+@pytest.fixture
+def theme_asset_upload(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., _ThemeAssetBucket | None]]:
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.ui_theme_asset_store import ThemeAssetStore, theme_asset_store
+
+    def arrange(
+        *,
+        role: LitellmUserRoles = LitellmUserRoles.PROXY_ADMIN,
+        stored_setting: bool | None = True,
+        s3_logging: bool = True,
+        bucket_accepts_writes: bool = True,
+        bucket_allows_reads: bool = True,
+    ) -> _ThemeAssetBucket | None:
+        bucket: Final = _ThemeAssetBucket(bucket_accepts_writes, bucket_allows_reads) if s3_logging else None
+        store: Final = None if bucket is None else ThemeAssetStore(bucket=bucket, cache=InMemoryCache())
+        monkeypatch.setattr(
+            proxy_server,
+            "prisma_client",
+            _prisma_with_ui_settings(
+                None if stored_setting is None else {"enable_ui_theme_image_uploads": stored_setting}
+            ),
+        )
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="actor", user_role=role)
+        app.dependency_overrides[theme_asset_store] = lambda: store
+        return bucket
+
+    yield arrange
+    app.dependency_overrides.pop(user_api_key_auth, None)
+    app.dependency_overrides.pop(theme_asset_store, None)
+
+
+def _upload_theme_asset(content: bytes, filename: str = "logo.png"):
+    return client.post("/upload/ui_theme_asset", files={"file": (filename, content, "application/octet-stream")})
+
+
+def test_an_admin_uploads_theme_images_and_saves_them_as_the_logo_and_favicon(
+    theme_asset_upload, mock_proxy_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test_salt_key")
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    bucket: Final = theme_asset_upload()
+    logo_reference: Final = f"litellm-ui-asset://{hashlib.sha256(_THEME_PNG).hexdigest()}"
+    favicon_reference: Final = f"litellm-ui-asset://{hashlib.sha256(_THEME_ICO).hexdigest()}"
+
+    logo: Final = _upload_theme_asset(_THEME_PNG)
+    favicon: Final = _upload_theme_asset(_THEME_ICO, "favicon.ico")
+
+    assert (logo.status_code, favicon.status_code) == (200, 200)
+    assert logo.json() == {"reference": logo_reference, "media_type": "image/png", "size_bytes": len(_THEME_PNG)}
+    assert favicon.json() == {
+        "reference": favicon_reference,
+        "media_type": "image/x-icon",
+        "size_bytes": len(_THEME_ICO),
+    }
+    assert bucket is not None
+    assert sorted(bucket.objects) == sorted(
+        f"ui_theme_assets/{hashlib.sha256(content).hexdigest()}.json" for content in (_THEME_PNG, _THEME_ICO)
+    )
+
+    saved: Final = client.patch(
+        "/update/ui_theme_settings", json={"logo_url": logo_reference, "favicon_url": favicon_reference}
+    )
+
+    assert saved.status_code == 200
+    assert mock_proxy_config["env_updates"]() == [
+        {"UI_LOGO_PATH": logo_reference, "UI_LOGO_PATH_DARK": None, "LITELLM_FAVICON_URL": favicon_reference}
+    ]
+    theme: Final = client.get("/get/ui_theme_settings").json()
+    assert (theme["values"]["logo_url"], theme["values"]["favicon_url"]) == (logo_reference, favicon_reference)
+    assert (theme["logo_url_via_proxy"], theme["logo_url_dark_via_proxy"], theme["favicon_url_via_proxy"]) == (
+        True,
+        False,
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arrangement", "content", "expected_status", "expected_error"),
+    [
+        ({"role": LitellmUserRoles.INTERNAL_USER}, _THEME_PNG, 403, "Only proxy admins"),
+        ({"role": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY}, _THEME_PNG, 403, "Only proxy admins"),
+        ({"stored_setting": False}, _THEME_PNG, 403, "enable_ui_theme_image_uploads"),
+        ({"stored_setting": None}, _THEME_PNG, 403, "enable_ui_theme_image_uploads"),
+        ({"s3_logging": False}, _THEME_PNG, 400, "S3 logging is not configured"),
+        ({}, b"<svg xmlns='http://www.w3.org/2000/svg'></svg>", 400, "not a supported image"),
+        ({}, _THEME_PNG + b"\x00" * (1024 * 1024), 400, "too large"),
+        ({"bucket_accepts_writes": False}, _THEME_PNG, 502, "Could not store the image"),
+        ({"bucket_allows_reads": False}, _THEME_PNG, 502, "could not be read back"),
+    ],
+    ids=[
+        "internal user",
+        "view-only admin",
+        "opt-in turned off",
+        "opt-in never set",
+        "no S3 logging",
+        "not an image",
+        "over the size limit",
+        "bucket write fails",
+        "bucket cannot be read back",
+    ],
+)
+def test_a_theme_image_upload_is_refused_with_the_reason_and_nothing_is_applied(
+    theme_asset_upload,
+    arrangement: dict[str, object],
+    content: bytes,
+    expected_status: int,
+    expected_error: str,
+) -> None:
+    bucket: Final = theme_asset_upload(**arrangement)
+
+    response: Final = _upload_theme_asset(content)
+
+    assert response.status_code == expected_status
+    assert expected_error in response.text
+    assert "reference" not in response.json()
+    wrote_an_object: Final = bucket is not None and bucket.objects != {}
+    assert wrote_an_object is (arrangement == {"bucket_allows_reads": False})
+
+
+@pytest.mark.parametrize(("config_value", "expected_status"), [(True, 200), (False, 403)])
+def test_the_config_file_value_of_the_upload_opt_in_outranks_the_stored_one(
+    theme_asset_upload, config_value: bool, expected_status: int
+) -> None:
+    from litellm.proxy import proxy_server
+
+    theme_asset_upload(stored_setting=not config_value)
+    proxy_server.proxy_config.settings.load_yaml({"enable_ui_theme_image_uploads": config_value})
+
+    assert _upload_theme_asset(_THEME_PNG).status_code == expected_status
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "litellm-ui-asset:///etc/passwd",
+        f"litellm-ui-asset://{'a' * 63}",
+        f"litellm-ui-asset://{'a' * 64}/../../etc/passwd",
+        f"file://litellm-ui-asset://{'a' * 64}",
+    ],
+)
+def test_a_malformed_theme_image_reference_is_not_accepted_as_a_theme_value(
+    mock_proxy_config, mock_auth, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "test_salt_key")
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+
+    response: Final = client.patch("/update/ui_theme_settings", json={"favicon_url": value})
+
+    assert response.status_code == 400
+    assert "favicon_url" in response.text
+    assert mock_proxy_config["save_call_count"]() == 0
+
+
+@pytest.mark.parametrize(
+    ("stored_setting", "s3_logging", "available"),
+    [(True, True, True), (True, False, False), (False, True, False), (None, True, False)],
+)
+def test_ui_settings_report_theme_image_uploads_as_available_only_when_opted_in_with_s3_logging(
+    theme_asset_upload, stored_setting: bool | None, s3_logging: bool, available: bool
+) -> None:
+    theme_asset_upload(stored_setting=stored_setting, s3_logging=s3_logging)
+
+    response: Final = client.get("/get/ui_settings")
+
+    assert response.status_code == 200
+    assert response.json()["ui_theme_image_uploads_available"] is available
+    assert response.json()["values"]["enable_ui_theme_image_uploads"] is bool(stored_setting)

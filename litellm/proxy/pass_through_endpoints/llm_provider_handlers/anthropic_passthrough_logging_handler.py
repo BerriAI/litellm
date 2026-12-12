@@ -460,7 +460,7 @@ class AnthropicPassthroughLoggingHandler:
             else model
         )
         custom_pricing: Final = use_custom_pricing_for_model(
-            litellm_params=(logging_obj.litellm_params if hasattr(logging_obj, "litellm_params") else None)
+            litellm_params=getattr(logging_obj, "litellm_params", None)
         )
         reported_cost: Final = (
             response_cost_in_hidden_params(litellm_model_response)

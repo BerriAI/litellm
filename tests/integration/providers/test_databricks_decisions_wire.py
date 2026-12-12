@@ -276,7 +276,7 @@ def test_an_openai_format_request_at_v1_decisions_reaches_the_serving_endpoint_a
         )
         assert response.status_code == 200, response.text
         assert response.json() == {
-            "model": _ENDPOINT,
+            "model": deployment,
             "answers": [
                 {
                     "type": "choice",
@@ -342,7 +342,7 @@ def test_an_openai_format_request_at_v1_decisions_reaches_the_ai_decide_route_wi
         )
         assert response.status_code == 200, response.text
         assert response.json() == {
-            "model": f"databricks/{_MODEL}",
+            "model": deployment,
             "answers": [
                 {
                     "type": "choice",
@@ -409,7 +409,7 @@ def test_a_wildcard_deployment_sends_each_request_to_the_named_endpoint_and_bill
         responses: Final = tuple(_decide(gateway, model) for _ in range(2))
         for response in responses:
             assert response.status_code == 200, response.text
-            assert response.json() == _ANSWER_BODY, response.text
+            assert response.json() == {**_ANSWER_BODY, "model": model}, response.text
             assert response.headers["x-litellm-model-group"] == model, dict(response.headers)
             assert response.headers["x-litellm-model-name"] == f"databricks/{_ENDPOINT}", dict(response.headers)
         call_ids: Final = tuple(response.headers["x-litellm-call-id"] for response in responses)
@@ -447,7 +447,7 @@ def test_a_wildcard_deployment_sends_each_ai_decide_request_to_the_route_and_log
         responses: Final = tuple(_decide(gateway, model) for _ in range(2))
         for response in responses:
             assert response.status_code == 200, response.text
-            assert response.json() == _SYSTEM_ONE_BODY, response.text
+            assert response.json() == {**_SYSTEM_ONE_BODY, "model": model}, response.text
             assert response.headers["x-litellm-model-group"] == model, dict(response.headers)
             assert response.headers["x-litellm-model-name"] == f"databricks/{_MODEL}", dict(response.headers)
         call_ids: Final = tuple(response.headers["x-litellm-call-id"] for response in responses)
@@ -562,9 +562,9 @@ def test_the_environment_key_and_base_serve_a_deployment_a_classifier_and_a_team
             with_base: Final = scenario.model(model=f"databricks/{_MODEL}", api_base=handle.api_base(), api_key=None)
             bare: Final = scenario.model(model=f"databricks/{_MODEL}", api_base=None, api_key=None)
             decided: Final = tuple(_decide(candidate, model) for model in (with_base, bare))
-            for response in decided:
+            for response, model in zip(decided, (with_base, bare), strict=True):
                 assert response.status_code == 200, response.text
-                assert response.json() == _SYSTEM_ONE_BODY, response.text
+                assert response.json() == {**_SYSTEM_ONE_BODY, "model": model}, response.text
             assert [(call["path"], call["authorization"]) for call in _upstream_calls(candidate, handle)] == [
                 (f"/{handle.scenario_id}{_ROUTE}", f"Bearer {_ENV_KEY}"),
                 (environment_path, f"Bearer {_ENV_KEY}"),
@@ -652,7 +652,7 @@ def test_the_environment_token_serves_a_deployment_and_a_classifier_when_no_envi
             bare: Final = scenario.model(model=f"databricks/{_MODEL}", api_base=None, api_key=None)
             decided: Final = _decide(candidate, bare)
             assert decided.status_code == 200, decided.text
-            assert decided.json() == _SYSTEM_ONE_BODY, decided.text
+            assert decided.json() == {**_SYSTEM_ONE_BODY, "model": bare}, decided.text
             (decision_call,) = _upstream_calls(candidate, handle)
             assert (decision_call["path"], decision_call["authorization"]) == (environment_path, f"Bearer {_ENV_TOKEN}")
             assert _spend_row(decided.headers["x-litellm-call-id"])["status"] == "success"

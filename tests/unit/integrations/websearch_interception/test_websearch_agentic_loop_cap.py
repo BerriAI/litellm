@@ -14,9 +14,10 @@ config.yaml through to the settings the loop actually reads.
 import asyncio
 import json
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Final, TypedDict
 from unittest.mock import MagicMock, patch
@@ -61,6 +62,7 @@ from litellm.types.integrations.custom_logger import (
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, ModelResponse
 
 from .conftest import (
+    ANTHROPIC_MESSAGES_URL,
     FINAL_ANSWER,
     OPENAI_CHAT_URL,
     SEARCH_LIMIT_ERROR_CODE,
@@ -1398,6 +1400,7 @@ class TestACappedTurnEndsWithTheModelAnswer:
 OPENAI_COMPATIBLE_API_BASE: Final = "https://openai-compatible.example/v1"
 SEARCHES_THE_MODEL_ASKS_FOR: Final = DEFAULT_MAX_AGENTIC_LOOPS + 2
 WORLD_CUP_ANSWER: Final = "Argentina won the 2022 World Cup."
+ANTHROPIC_FALLBACK: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-ant-test"}
 
 
 def _model_calls_in_a_turn_that_reaches_the_cap(loops_allowed: int) -> int:
@@ -1873,10 +1876,28 @@ def _every_round_input_tokens(loops_allowed: int) -> int:
     )
 
 
+_ASKS_FOR_A_WEB_SEARCH: Final = pytest.mark.parametrize(
+    "search_ask",
+    [
+        {"tools": [{"type": "web_search"}]},
+        {"web_search_options": {}, "allowed_openai_params": ["web_search_options"]},
+    ],
+    ids=["web_search tool", "web_search_options"],
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loops_allowed", [1, 2])
+@pytest.mark.parametrize(
+    "sdk_fallbacks",
+    [{}, {"fallbacks": []}, {"fallbacks": [ANTHROPIC_FALLBACK]}],
+    ids=["no fallbacks", "empty sdk fallbacks", "sdk fallbacks"],
+)
+@_ASKS_FOR_A_WEB_SEARCH
 async def test_responses_pinned_openai_chat_completion_bills_every_search_round_it_served(
     loops_allowed: int,
+    sdk_fallbacks: dict[str, object],
+    search_ask: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     perplexity_search: respx.Route,
@@ -1893,23 +1914,27 @@ async def test_responses_pinned_openai_chat_completion_bills_every_search_round_
     await litellm.acompletion(
         model="openai/responses/gpt-5.6",
         messages=[{"role": "user", "content": "Who won the last World Cup?"}],
-        tools=[{"type": "web_search"}],
         api_key="sk-test",
         api_base=OPENAI_COMPATIBLE_API_BASE,
         max_agentic_loops=loops_allowed,
+        **search_ask,
+        **sdk_fallbacks,
     )
     with suppress(asyncio.TimeoutError):
         await asyncio.wait_for(recorder.all_rows_logged.wait(), timeout=5)
     await GLOBAL_LOGGING_WORKER.flush()
 
+    assert perplexity_search.call_count == loops_allowed
     assert responses_route.call_count == _model_calls_in_a_turn_that_reaches_the_cap(loops_allowed)
     assert sum(recorder.prompt_tokens) == _every_round_input_tokens(loops_allowed)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loops_allowed", [1, 2])
+@_ASKS_FOR_A_WEB_SEARCH
 async def test_streamed_responses_pinned_openai_chat_completion_bills_every_search_round_once(
     loops_allowed: int,
+    search_ask: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     perplexity_search: respx.Route,
@@ -1926,17 +1951,18 @@ async def test_streamed_responses_pinned_openai_chat_completion_bills_every_sear
     stream: Final = await litellm.acompletion(
         model="openai/responses/gpt-5.6",
         messages=[{"role": "user", "content": "Who won the last World Cup?"}],
-        tools=[{"type": "web_search"}],
         api_key="sk-test",
         api_base=OPENAI_COMPATIBLE_API_BASE,
         max_agentic_loops=loops_allowed,
         stream=True,
+        **search_ask,
     )
     assert isinstance(stream, litellm.CustomStreamWrapper)
     _ = [chunk async for chunk in stream]
     await asyncio.wait_for(recorder.streamed_reply_logged.wait(), timeout=5)
     await GLOBAL_LOGGING_WORKER.flush()
 
+    assert perplexity_search.call_count == loops_allowed
     assert sum(recorder.prompt_tokens) == _every_round_input_tokens(loops_allowed)
 
 
@@ -2401,3 +2427,449 @@ async def test_responses_pinned_openai_chat_completion_runs_the_search_its_web_s
 
     assert perplexity_search.call_count == 1
     assert await _answer_text(response) == "Argentina won the 2022 World Cup."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("set_globally", [False, True], ids=["per-call fallbacks", "litellm.model_fallbacks"])
+async def test_sdk_fallback_to_a_provider_without_interception_is_never_offered_the_internal_search_tool(
+    set_globally: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    if set_globally:
+        monkeypatch.setattr(litellm, "model_fallbacks", [ANTHROPIC_FALLBACK])
+    per_call_fallbacks: Final = {} if set_globally else {"fallbacks": [ANTHROPIC_FALLBACK]}
+    respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "Incorrect API key", "code": "invalid_api_key"}})
+    )
+    fallback_route: Final = respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_fallback",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": WORLD_CUP_ANSWER}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+    )
+
+    await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        api_key="sk-test",
+        api_base=OPENAI_COMPATIBLE_API_BASE,
+        **per_call_fallbacks,
+    )
+
+    assert INTERNAL_TOOL_NAME not in offered_tool_names(json.loads(fallback_route.calls[0].request.content))
+
+
+@pytest.mark.asyncio
+async def test_context_window_fallback_to_a_provider_without_interception_is_never_offered_the_internal_search_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "This model's maximum context length is 400000 tokens.",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+    )
+    fallback_route: Final = respx_mock.post(ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_fallback",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": WORLD_CUP_ANSWER}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+    )
+
+    await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        api_key="sk-test",
+        context_window_fallback_dict={"openai/responses/gpt-5.6": "anthropic/claude-sonnet-5-5"},
+    )
+
+    assert INTERNAL_TOOL_NAME not in offered_tool_names(json.loads(fallback_route.calls[0].request.content))
+
+
+@pytest.mark.asyncio
+async def test_responses_pinned_chat_completion_with_web_search_options_and_a_web_search_tool_sends_one_search_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    responses_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        side_effect=_responses_reply_asking_for_searches_until(1)
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        tools=[{"type": "web_search"}],
+        api_key="sk-test",
+        api_base=OPENAI_COMPATIBLE_API_BASE,
+    )
+
+    first_round_tools: Final = json.loads(responses_route.calls[0].request.content)["tools"]
+    assert [tool.get("name", tool.get("type")) for tool in first_round_tools] == [INTERNAL_TOOL_NAME]
+    assert perplexity_search.call_count == 1
+    assert await _answer_text(response) == "Argentina won the 2022 World Cup."
+
+
+@pytest.mark.asyncio
+async def test_responses_pinned_chat_completion_with_web_search_options_still_answers_400_when_nothing_allows_them(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    responses_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        side_effect=_responses_reply_asking_for_searches_until(1)
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(
+            model="openai/responses/gpt-5.6",
+            messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+            web_search_options={},
+            api_key="sk-test",
+            api_base=OPENAI_COMPATIBLE_API_BASE,
+        )
+
+    assert responses_route.call_count == 0
+    assert perplexity_search.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drop_settings",
+    [
+        {"drop_params": True},
+        {"allowed_openai_params": ["web_search_options"], "additional_drop_params": ["web_search_options"]},
+        {"allowed_openai_params": ["web_search_options"], "additional_drop_params": ("web_search_options",)},
+    ],
+    ids=["drop_params", "additional_drop_params", "additional_drop_params tuple"],
+)
+async def test_responses_pinned_chat_completion_drops_web_search_options_the_deployment_drops_without_searching(
+    drop_settings: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    responses_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        side_effect=_responses_reply_asking_for_searches_until(0)
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        api_key="sk-test",
+        api_base=OPENAI_COMPATIBLE_API_BASE,
+        **drop_settings,
+    )
+
+    assert await _answer_text(response) == "Argentina won the 2022 World Cup."
+    assert json.loads(responses_route.calls[0].request.content).get("tools") in (None, [])
+    assert perplexity_search.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_bridged_for_a_reasoning_summary_bills_every_web_search_options_round(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    recorder: Final = _ModelSpendRowRecorder(rows_expected=_model_calls_in_a_turn_that_reaches_the_cap(1))
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        side_effect=_responses_reply_asking_for_another_search_until_enough_results
+    )
+
+    await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        reasoning_effort="low",
+        reasoning_summary="auto",
+        max_agentic_loops=1,
+        api_key="sk-test",
+        api_base=OPENAI_COMPATIBLE_API_BASE,
+    )
+    with suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(recorder.all_rows_logged.wait(), timeout=5)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert perplexity_search.call_count == 1
+    assert sum(recorder.prompt_tokens) == _every_round_input_tokens(1)
+
+
+AZURE_AND_CHATGPT_RESPONSES_DEPLOYMENTS: Final = pytest.mark.parametrize(
+    ("model", "responses_url", "credentials"),
+    [
+        (
+            "azure/responses/gpt-5.6",
+            "https://litellm-qa.openai.azure.com/",
+            {"api_base": "https://litellm-qa.openai.azure.com", "api_key": "fake-key"},
+        ),
+        ("chatgpt/gpt-5.6", "https://chatgpt.com/backend-api/codex/responses", {}),
+    ],
+    ids=["azure", "chatgpt"],
+)
+
+
+def _responses_route_for_a_signed_in_deployment(
+    model: str, responses_url: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> respx.Route:
+    for chatgpt_env in ("CHATGPT_AUTH_FILE", "CHATGPT_API_BASE", "OPENAI_CHATGPT_API_BASE"):
+        monkeypatch.delenv(chatgpt_env, raising=False)
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "token", "account_id": "acct", "expires_at": 4102444800})
+    )
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=[model.split("/", 1)[0]])]
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(url__startswith=responses_url).mock(
+        side_effect=_responses_reply_asking_for_another_search_until_enough_results
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
+@AZURE_AND_CHATGPT_RESPONSES_DEPLOYMENTS
+async def test_web_search_options_turn_on_azure_and_chatgpt_answers_at_the_agentic_loop_cap(
+    model: str,
+    responses_url: str,
+    credentials: dict[str, str],
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+    tmp_path: Path,
+):
+    responses_route: Final = _responses_route_for_a_signed_in_deployment(
+        model, responses_url, monkeypatch, respx_mock, tmp_path
+    )
+
+    response: Final = await litellm.acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        allowed_openai_params=["web_search_options"],
+        max_agentic_loops=1,
+        stream=stream,
+        **credentials,
+    )
+
+    assert await _answer_text(response) == WORLD_CUP_ANSWER
+    assert perplexity_search.call_count == 1
+    assert len(responses_route.calls) == _model_calls_in_a_turn_that_reaches_the_cap(1)
+
+
+@pytest.mark.asyncio
+@AZURE_AND_CHATGPT_RESPONSES_DEPLOYMENTS
+async def test_azure_and_chatgpt_responses_api_web_search_makes_no_unbilled_last_call_at_the_cap(
+    model: str,
+    responses_url: str,
+    credentials: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+    tmp_path: Path,
+):
+    responses_route: Final = _responses_route_for_a_signed_in_deployment(
+        model, responses_url, monkeypatch, respx_mock, tmp_path
+    )
+
+    await litellm.aresponses(
+        model=model,
+        input=[{"role": "user", "content": "Who won the last World Cup?"}],
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+        **credentials,
+    )
+
+    assert perplexity_search.call_count == 1
+    assert len(responses_route.calls) == _model_calls_in_a_turn_that_reaches_the_cap(1) - 1
+
+
+def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
+    return [tool["function"]["name"] if "function" in tool else tool.get("type") for tool in tools]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "deployment", "routes_all_openai_chat_to_responses"),
+    [
+        ("azure", {"model": "azure/responses/gpt-5.6"}, False),
+        ("chatgpt", {"model": "chatgpt/gpt-5.6"}, False),
+        ("openai", {"model": "openai/gpt-5.6", "model_info": {"mode": "responses"}}, False),
+        ("openai", {"model": "openai/gpt-5.6"}, True),
+    ],
+    ids=["azure responses model", "chatgpt", "deployment pinned to mode responses", "route_all_chat_openai_to_responses"],
+)
+async def test_chat_completion_ending_in_a_responses_api_turns_web_search_options_into_the_search_tool(
+    provider: str,
+    deployment: dict[str, object],
+    routes_all_openai_chat_to_responses: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", routes_all_openai_chat_to_responses)
+
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=[provider]).async_pre_call_deployment_hook(
+        {
+            **deployment,
+            "custom_llm_provider": provider,
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is not None
+    assert "web_search_options" not in converted
+    assert _tool_names(converted["tools"]) == [INTERNAL_TOOL_NAME]
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_that_stays_on_chat_keeps_its_web_search_options():
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["openai"]).async_pre_call_deployment_hook(
+        {
+            "model": "openai/gpt-5.6",
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None
+
+
+LOOKUP_FUNCTION_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning", "ends_in_responses"),
+    [
+        ({"reasoning_effort": "high", "drop_params": True, "model_info": {"reasoning_effort_levels": ["none"]}}, False),
+        (
+            {
+                "thinking": {"type": "enabled", "budget_tokens": 4000},
+                "model_info": {"reasoning_effort_levels": ["low", "high"]},
+            },
+            True,
+        ),
+        (
+            {
+                "thinking": {"type": "enabled", "budget_tokens": "lots"},
+                "drop_params": True,
+                "model_info": {"reasoning_effort_levels": ["low", "high"]},
+            },
+            False,
+        ),
+    ],
+    ids=[
+        "effort the deployment drops",
+        "thinking budget the deployment sends as effort",
+        "malformed thinking budget the deployment drops",
+    ],
+)
+async def test_web_search_options_follow_the_reasoning_effort_the_deployment_is_sent(
+    reasoning: dict[str, object], ends_in_responses: bool
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["openai"]).async_pre_call_deployment_hook(
+        {
+            "model": "openai/gpt-5.4",
+            "custom_llm_provider": "openai",
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "tools": [LOOKUP_FUNCTION_TOOL],
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+            **reasoning,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert (converted is not None) == ends_in_responses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("bedrock_mantle", "bedrock_mantle/openai.gpt-5.4"),
+        ("bedrock", "bedrock/in.openai.gpt-5.6-luna"),
+        ("databricks", "databricks/databricks-gpt-5-5"),
+        ("github_copilot", "github_copilot/gpt-5.3-codex"),
+        ("xai", "xai/grok-4.20-multi-agent"),
+        ("opencode_go", "opencode_go/gpt-5.6-luna"),
+        ("hosted_vllm", "hosted_vllm/responses/gpt-oss-120b"),
+        ("gemini", "gemini/responses/gemini-3.8-flash"),
+        ("vertex_ai", "vertex_ai/responses/gemini-3.8-flash"),
+        ("anthropic", "anthropic/responses/claude-sonnet-5-5"),
+        ("azure_ai", "azure_ai/responses/gpt-5.6"),
+    ],
+)
+async def test_chat_completion_on_a_provider_not_verified_to_search_through_web_search_options_keeps_them(
+    provider: str, model: str
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=[provider]).async_pre_call_deployment_hook(
+        {
+            "model": model,
+            "custom_llm_provider": provider,
+            "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
+            "web_search_options": {},
+            "allowed_openai_params": ["web_search_options"],
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None

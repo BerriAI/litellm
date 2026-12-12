@@ -20,9 +20,10 @@ import random
 import sys
 import time
 import traceback
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -36,6 +37,7 @@ from litellm._uuid import uuid
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
+import anyio
 import dotenv
 import httpx
 import openai
@@ -49,6 +51,7 @@ import litellm
 
 # client must be imported from litellm as it's a decorator used at function definition time
 from litellm import client
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCloser, SupportsAclose, SupportsClose
 from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
@@ -63,6 +66,7 @@ from litellm.utils import (
 )
 
 if TYPE_CHECKING:
+    from litellm.llms.base_llm.base_utils import BaseTokenCounter
     from litellm.router import Router
     from litellm.types.utils import TokenCountResponse
 
@@ -122,7 +126,12 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    recorded_model_prefix,
+    set_hidden_param,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -133,6 +142,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response as get_content_from_model_response,  # noqa: PLC0414  # public re-export
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    message_has_gemini_slices,
+    message_without_gemini_slices,
     messages_have_pdf_file_part,
     messages_without_pdf_file_parts,
 )
@@ -147,7 +158,7 @@ from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
 from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
-from litellm.litellm_core_utils.tool_fields import raise_if_a_forced_hosted_tool_stays
+from litellm.litellm_core_utils.tool_fields import drop_policy, raise_if_a_forced_hosted_tool_stays
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm import BaseConfig, BaseImageGenerationConfig
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
@@ -161,7 +172,9 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_price_region,
     bedrock_route_for_request,
+    bedrock_served_endpoint,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
@@ -203,6 +216,7 @@ from litellm.types.utils import (
     AgenticLoopParams,
     BaseUrlRoutingHint,
     DynamicPromptManagementParamLiteral,
+    ModelInfo,
     ModelResponseStream,
     ProviderRoutingHints,
     RawRequestTypedDict,
@@ -301,6 +315,7 @@ from .llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
 from .llms.azure.common_utils import (
     default_azure_api_version,
     has_explicit_azure_entra_credentials,
+    resolve_azure_api_key,
     uses_azure_entra_id_auth,
 )
 from .llms.azure.completion.handler import AzureTextCompletion
@@ -610,6 +625,22 @@ def _messages_without_empty_last_user_turns(
     return kept_messages
 
 
+def _messages_without_gemini_slices(
+    messages: Sequence[AllMessageValues],
+    model: str,
+    custom_llm_provider: str,
+    route_params: Mapping[str, object],
+    drop_params: bool,
+) -> tuple[AllMessageValues, ...] | None:
+    if not drop_params or not any(map(message_has_gemini_slices, messages)):
+        return None
+    from litellm.responses.bridge_check import target_reads_gemini_slices
+
+    if target_reads_gemini_slices(model, custom_llm_provider, route_params):
+        return None
+    return tuple(map(message_without_gemini_slices, messages))
+
+
 def _messages_readable_by_model(
     messages: Sequence[AllMessageValues],
     model: str,
@@ -631,21 +662,21 @@ def _messages_readable_by_model(
         drop_params=drop_params,
     )
     sent_messages: Final = messages if pdf_free_messages is None else pdf_free_messages
+    route_params: Final = MappingProxyType({"model_info": model_info, "base_model": base_model, "api_base": api_base})
+    slice_free_messages: Final = _messages_without_gemini_slices(
+        sent_messages, model, custom_llm_provider, route_params, drop_params
+    )
+    kept_messages: Final = sent_messages if slice_free_messages is None else slice_free_messages
     alternating_messages: Final = (
-        _messages_without_empty_last_user_turns(
-            sent_messages,
-            model,
-            custom_llm_provider,
-            {"model_info": model_info, "base_model": base_model, "api_base": api_base},
-        )
+        _messages_without_empty_last_user_turns(kept_messages, model, custom_llm_provider, route_params)
         if ensure_alternating_roles
         else None
     )
-    if pdf_free_messages is None and alternating_messages is None:
+    if pdf_free_messages is None and slice_free_messages is None and alternating_messages is None:
         return None
     return tuple(
         get_completion_messages(
-            messages=list(sent_messages if alternating_messages is None else alternating_messages),
+            messages=list(kept_messages if alternating_messages is None else alternating_messages),
             ensure_alternating_roles=ensure_alternating_roles or False,
             user_continue_message=user_continue_message,
             assistant_continue_message=assistant_continue_message,
@@ -1145,24 +1176,149 @@ async def _awaited_stream(pending: Awaitable[object]) -> object:
     return await pending
 
 
-async def _async_streaming(
+class _AsyncTextCompletionStream:
+    def __init__(
+        self,
+        response: object,
+        model: object,
+        custom_llm_provider: object,
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        self._response: object | None = response
+        self._startup_task: asyncio.Task[object] | None = None
+        self._resolved: object | None = None
+        self._iterator: AsyncIterator[object] | None = None
+        self._model: Final = model
+        self._custom_llm_provider: Final = custom_llm_provider
+        self._litellm_params: Final = litellm_params
+        self._closer: Final = AsyncStreamCloser()
+        self._closed = False
+
+    def __aiter__(self) -> "_AsyncTextCompletionStream":
+        return self
+
+    async def _resolve_source(self, source: object) -> object:
+        if not asyncio.iscoroutine(source):
+            return source
+        startup: Final[asyncio.Task[object]] = asyncio.create_task(_awaited_stream(source))
+        self._startup_task = startup
+        resolved: Final[object] = await startup
+        if self._startup_task is startup:
+            self._startup_task = None
+        return resolved
+
+    @staticmethod
+    async def _cancel_startup(startup: asyncio.Task[object] | None) -> object | None:
+        if startup is None:
+            return None
+        startup.cancel()
+        with suppress(BaseException):
+            return await startup
+        return None
+
+    @staticmethod
+    def _is_task_cancelling(task: asyncio.Task[object] | None) -> bool:
+        if task is None:
+            return False
+        cancelling: Final[object] = getattr(task, "cancelling", None)
+        return callable(cancelling) and bool(cancelling())
+
+    async def __anext__(self) -> object:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            if self._iterator is None:
+                source: Final = self._response
+                self._response = None
+                print_verbose(f"received response in _async_streaming: {source}")
+                resolved: Final = await self._resolve_source(source)
+                if self._closed:
+                    raise StopAsyncIteration
+                self._resolved = resolved
+                iterator: Final[AsyncIterator[object]] = aiter(
+                    cast("AsyncIterable[object]", resolved)  # cast-ok: untyped provider stream
+                )
+                self._iterator = iterator
+            active_iterator: Final = self._iterator
+            assert active_iterator is not None
+            line: Final[object] = await anext(active_iterator)
+            print_verbose(f"line in async streaming: {line}")
+            return line
+        except StopAsyncIteration:
+            with suppress(Exception):
+                await self.aclose()
+            raise
+        except Exception as e:
+            with suppress(Exception):
+                await self.aclose()
+            raise mapped_stream_exception(
+                e,
+                self._model if isinstance(self._model, str) else "",
+                (
+                    self._custom_llm_provider
+                    if isinstance(self._custom_llm_provider, str) and self._custom_llm_provider
+                    else "openai"
+                ),
+                self._litellm_params,
+            )
+        except asyncio.CancelledError:
+            if self._closed and not self._is_task_cancelling(asyncio.current_task()):
+                raise StopAsyncIteration from None
+            with anyio.CancelScope(shield=True), suppress(BaseException):
+                await self.aclose()
+            raise
+        except BaseException:
+            with anyio.CancelScope(shield=True), suppress(BaseException):
+                await self.aclose()
+            raise
+
+    @staticmethod
+    async def _close_target(target: object) -> None:
+        if target is None:
+            return
+        if isinstance(target, SupportsAclose):
+            await target.aclose()
+            return
+        if isinstance(target, SupportsClose):
+            result: Final[object] = target.close()
+            if inspect.isawaitable(result):
+                await result
+
+    async def aclose(self) -> None:
+        await self._closer.aclose(self._close_targets)
+
+    async def _close_targets(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        startup: Final = self._startup_task
+        self._startup_task = None
+        startup_resolved: Final = await self._cancel_startup(startup)
+        iterator: Final = self._iterator
+        resolved: Final = self._resolved
+        pending: Final = self._response
+        self._iterator = None
+        self._resolved = None
+        self._response = None
+        try:
+            if iterator is not None and iterator is not resolved:
+                await self._close_target(iterator)
+        finally:
+            try:
+                await self._close_target(resolved)
+            finally:
+                try:
+                    if startup_resolved is not None and startup_resolved is not resolved:
+                        await self._close_target(startup_resolved)
+                finally:
+                    if pending is not None and pending is not resolved:
+                        await self._close_target(pending)
+
+
+def _async_streaming(
     response: object, model: object, custom_llm_provider: object, litellm_params: Mapping[str, object]
 ) -> AsyncIterator[object]:
-    try:
-        print_verbose(f"received response in _async_streaming: {response}")
-        resolved: Final = await _awaited_stream(response) if asyncio.iscoroutine(response) else response
-        async for line in (  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # untyped stream
-            resolved
-        ):
-            print_verbose(f"line in async streaming: {line}")
-            yield line
-    except Exception as e:
-        raise mapped_stream_exception(
-            e,
-            model if isinstance(model, str) else "",
-            custom_llm_provider if isinstance(custom_llm_provider, str) and custom_llm_provider else "openai",
-            litellm_params,
-        )
+    return _AsyncTextCompletionStream(response, model, custom_llm_provider, litellm_params)
 
 
 def _handle_mock_potential_exceptions(
@@ -1561,6 +1717,7 @@ def _replayed_stream(
         model=response.model,
         logging_obj=logging_obj,
         stream_options=stream_options,
+        recorded_model_prefix=recorded_model_prefix(response) or "",
         _response_headers=(
             _RESPONSE_HEADERS_ADAPTER.validate_python(provider_headers)
             if isinstance(provider_headers, Mapping)
@@ -1841,17 +1998,13 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
 
     api_version = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-    api_key = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
+    request_azure_ad_token: Final = OPTIONAL_STR.validate_python(
+        optional_params.get("extra_body", {}).pop("azure_ad_token", None)
     )
+    azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-    azure_ad_token: Final = optional_params.get("extra_body", {}).pop("azure_ad_token", None) or get_secret_str(
-        "AZURE_AD_TOKEN"
-    )
+    if not api_key and not (request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params)):
+        api_key = resolve_azure_api_key(api_key)
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
     azure_ad_token_provider: Final = azure_ad_token_provider_value if callable(azure_ad_token_provider_value) else None
@@ -3547,8 +3700,12 @@ def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
     messages: Final = ctx.messages
     model = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
     provider_config: Final = ctx.provider_config
+    optional_params: Final = (
+        provider_config.with_extra_body_strict_tools(ctx.optional_params)
+        if isinstance(provider_config, litellm.CohereV2ChatConfig)
+        else ctx.optional_params
+    )
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -4273,13 +4430,18 @@ def _complete_vertex_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     model_route: Final = get_vertex_ai_model_route(model=model, litellm_params=litellm_params)
 
     if model_route == VertexAIModelRoute.PARTNER_MODELS:
+        additional_drop_params: Final = _requested_additional_drop_params(ctx)
         model_response = vertex_partner_models_chat_completion.completion(
             model=model,
             messages=messages,
             model_response=model_response,
             print_verbose=print_verbose,
             optional_params=new_params,
-            litellm_params=litellm_params,
+            litellm_params=(
+                litellm_params
+                if additional_drop_params is None
+                else {**litellm_params, "additional_drop_params": additional_drop_params}
+            ),
             logger_fn=logger_fn,
             encoding=_get_encoding(),
             api_base=api_base,
@@ -4654,6 +4816,12 @@ def _complete_sagemaker(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
 
 
 _ADDITIONAL_DROP_PARAMS_ADAPTER: Final = TypeAdapter(list[str])
+
+
+def _requested_additional_drop_params(ctx: CompletionDispatchContext) -> object:
+    return _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs).get("additional_drop_params")
+
+
 _OPTIONAL_PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _OLLAMA_EMBEDDING_HEADERS_ADAPTER: Final = TypeAdapter(dict[str, str])
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -4792,6 +4960,21 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    requested_drop_params: Final = _requested_additional_drop_params(ctx)
+    additional_drop_params: Final = (
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(requested_drop_params)
+        if requested_drop_params is not None
+        else None
+    )
+    bedrock_route: Final = bedrock_route_for_request(
+        model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
+    )
+    price_region: Final = bedrock_price_region(
+        bedrock_route, model, bedrock_served_endpoint(bedrock_route, api_base, ctx.optional_params), ctx.optional_params
+    )
+    logging.set_price_region(price_region)
+    if price_region is not None:
+        set_hidden_param(model_response, "region_name", price_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
@@ -4810,12 +4993,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
-    additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
-        else None
-    )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
@@ -4890,6 +5067,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if converse_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
         response = call_with_unresolved_arn_thinking_hint(
             converse_model, litellm_params.get("base_model"), converse_call
@@ -4955,6 +5133,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 if invoke_uses_native_output
                 else None
             ),
+            logging_obj=logging,
         )
 
     return response
@@ -5858,7 +6037,6 @@ def _bridge_params_without_unretrievable_background_run(
         unretrievable_background_run,
         without_background,
     )
-    from litellm.litellm_core_utils.tool_fields import drop_policy
     from litellm.responses.main import native_responses_dispatch
 
     if not requests_background_run(optional_params):
@@ -5878,11 +6056,30 @@ def _bridge_params_without_unretrievable_background_run(
     return optional_params
 
 
+def _bridge_params_without_dropped_reasoning_fields(
+    optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    routing_kwargs: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    from litellm.responses.utils import without_dropped_reasoning_fields
+
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None:
+        return optional_params
+    dropped: Final = drop_policy(routing_kwargs).additional_drop_params
+    kept: Final = without_dropped_reasoning_fields(
+        without_dropped_reasoning_fields(extra_body, dropped), dropped, key="reasoning_effort"
+    )
+    if kept is extra_body:
+        return optional_params
+    return {**optional_params, "extra_body": dict(kept)}
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
+    tool_choice: str | Mapping[str, object] | None,
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
@@ -5893,8 +6090,25 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
+    mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
+    chat_choice: Final = as_str_mapping(tool_choice) or {}
+    chat_name: Final = (as_str_mapping(chat_choice.get("function")) or {}).get("name")
+    keeps_named_bedrock_choice: Final = (
+        custom_llm_provider == "bedrock"
+        and isinstance(mapped_tool.get("name"), str)
+        and chat_choice.get("type") == "function"
+        and isinstance(chat_name, str)
+        and bool(chat_name)
+        and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
+    )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        mapped_params,
+        _bridge_params_without_dropped_reasoning_fields(
+            {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
+            if keeps_named_bedrock_choice
+            else mapped_params,
+            routing_kwargs,
+        ),
         streams_upstream=streams_upstream,
         routing_kwargs=routing_kwargs,
         model=model,
@@ -6588,7 +6802,7 @@ def completion(
             )
 
         validated_model_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, dict) else None
+            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(
@@ -6612,10 +6826,14 @@ def completion(
         )
         streams: Final = stream is True
 
-        def timeout_for_optional_params(attempt_params: Mapping[str, object]) -> float | httpx.Timeout:
+        def timeout_for_optional_params(
+            attempt_params: Mapping[str, object], *, transport: bool = False
+        ) -> float | httpx.Timeout:
             if not streams:
-                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED)
-            return resolve_timeout(stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE)
+                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED, transport=transport)
+            return resolve_timeout(
+                stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE, transport=transport
+            )
 
         timeout = timeout_for_optional_params(optional_params)
         logging.record_applied_timeout(timeout)
@@ -6709,6 +6927,7 @@ def completion(
             azure_scope=kwargs.get("azure_scope"),
             max_retries=max_retries,
             timeout=timeout,
+            keepalive_timeout=kwargs.get("keepalive_timeout"),
             litellm_request_debug=kwargs.get("litellm_request_debug", False),
             tpm=kwargs.get("tpm"),
             rpm=kwargs.get("rpm"),
@@ -6864,6 +7083,7 @@ def completion(
                 optional_params,
                 rs_val,
                 resolved_reasoning_effort,
+                tool_choice=tool_choice,
                 streams_upstream=dispatch_stream,
                 routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,
@@ -6874,7 +7094,9 @@ def completion(
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
             )
-            reasoning_drop_warnings.log_unless_dropped_effort_sent(bridge_optional_params)
+            reasoning_drop_warnings.log_unless_effort_sent(
+                responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
+            )
             bridged: Final = responses_api_bridge.completion(
                 model=model,
                 messages=messages,
@@ -6949,7 +7171,7 @@ def completion(
             stream=dispatch_stream,
             temperature=temperature,
             text_completion=text_completion,
-            timeout=timeout,
+            timeout=timeout_for_optional_params(optional_params, transport=True),
             timeout_for_optional_params=timeout_for_optional_params,
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
@@ -7623,9 +7845,19 @@ def embedding(
                 or default_azure_api_version(api_base, get_secret_str("AZURE_API_VERSION"))
             )
 
-            azure_ad_token: Final = optional_params.pop("azure_ad_token", None) or get_secret_str("AZURE_AD_TOKEN")
+            request_azure_ad_token: Final = OPTIONAL_STR.validate_python(optional_params.pop("azure_ad_token", None))
+            azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-            api_key = api_key or litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY")
+            api_key = (
+                api_key
+                if (
+                    api_key
+                    or request_azure_ad_token
+                    or azure_ad_token_provider is not None
+                    or has_explicit_azure_entra_credentials(litellm_params_dict)
+                )
+                else (litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY"))
+            )
 
             if api_base is None:
                 raise ValueError("No API Base provided for Azure OpenAI LLM provider. Set 'AZURE_API_BASE' in .env")
@@ -8306,8 +8538,11 @@ def embedding(
             # set API KEY
             api_key = (
                 api_key
-                or litellm.api_key  # for deepinfra/perplexity/anyscale/friendliai we check in get_llm_provider and pass in the api key from there
-                or get_secret_str("AZURE_AI_API_KEY")
+                or (
+                    None
+                    if has_explicit_azure_entra_credentials(litellm_params_dict)
+                    else (litellm.api_key or get_secret_str("AZURE_AI_API_KEY"))
+                )
                 or get_azure_ai_entra_token(litellm_params=litellm_params_dict)
             )
 
@@ -9310,9 +9545,16 @@ def transcription(
 
         azure_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-        azure_ad_token: Final = kwargs.pop("azure_ad_token", None) or get_secret_str("AZURE_AD_TOKEN")
+        request_azure_ad_token: Final = OPTIONAL_STR.validate_python(kwargs.pop("azure_ad_token", None))
+        azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
 
-        api_key = api_key or litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY")
+        api_key = (
+            api_key
+            if (
+                api_key or request_azure_ad_token or has_explicit_azure_entra_credentials(litellm_params_dict)  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+            )
+            else (litellm.api_key or litellm.azure_key or get_secret_str("AZURE_API_KEY"))
+        )
 
         optional_params["extra_headers"] = extra_headers
 
@@ -9774,13 +10016,22 @@ def speech(
                 request_kwargs, os.environ, litellm.enable_azure_ad_token_refresh is True
             )
 
+            has_explicit_entra: Final = request_azure_ad_token is not None or has_explicit_azure_entra_credentials(
+                request_kwargs
+            )
             api_key = (
                 api_key
                 or (None if uses_entra_id else provider_api_key)
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret("AZURE_OPENAI_API_KEY")
-                or get_secret("AZURE_API_KEY")
+                or (
+                    None
+                    if has_explicit_entra
+                    else (
+                        litellm.api_key
+                        or litellm.azure_key
+                        or get_secret("AZURE_OPENAI_API_KEY")
+                        or get_secret("AZURE_API_KEY")
+                    )
+                )
             )
 
             azure_ad_token: Final[str | None] = request_azure_ad_token or get_secret("AZURE_AD_TOKEN")
@@ -9854,7 +10105,7 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
@@ -9877,7 +10128,7 @@ def speech(
                 stream=stream_audio,
             )
         except BaseLLMException as exc:
-            if custom_llm_provider != "gnani":
+            if custom_llm_provider == "gradium":
                 raise
             raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":
@@ -10256,6 +10507,34 @@ from litellm.litellm_core_utils.streaming_chunk_builder_utils import (  # noqa: 
 ########## Token Counting API ##########
 
 
+def _hidden_chat_prompt_tokens(model_info: ModelInfo, tools: Sequence[Mapping[str, object]] | None) -> int | None:
+    from litellm.litellm_core_utils.token_counter import sends_function_tools
+
+    tool_framing: Final = model_info.get("token_count_tool_framing") if sends_function_tools(tools) else None
+    return tool_framing if tool_framing is not None else model_info.get("token_count_framing")
+
+
+def _cost_map_hidden_chat_prompt_tokens(model: str, tools: Sequence[Mapping[str, object]] | None) -> int | None:
+    try:
+        return _hidden_chat_prompt_tokens(litellm.get_model_info(model), tools)
+    except Exception:  # noqa: BLE001  # get_model_info raises bare exceptions for unknown models
+        return None
+
+
+def _provider_token_counter(model: str, custom_llm_provider: str) -> "BaseTokenCounter | None":
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+            model=model, provider=LlmProviders(custom_llm_provider)
+        )
+        return None if provider_model_info is None else provider_model_info.get_token_counter()
+    except Exception as e:  # noqa: BLE001  # a provider config that cannot load counts with the local estimate
+        verbose_logger.debug("No provider token counter for model=%s: %s", model, e)
+        return None
+
+
 async def acount_tokens(
     model: str,
     messages: list[dict[str, object]] | None = None,
@@ -10282,8 +10561,7 @@ async def acount_tokens(
         TokenCountResponse with total_tokens and metadata
     """
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-    from litellm.types.utils import LlmProviders, TokenCountResponse
-    from litellm.utils import ProviderConfigManager
+    from litellm.types.utils import TokenCountResponse
 
     # Determine provider from model string
     (
@@ -10312,28 +10590,30 @@ async def acount_tokens(
         }
     }
 
-    # Try to get provider-specific token counter
+    token_counter_instance: Final = _provider_token_counter(model, custom_llm_provider)
+    added_framing: Final = (
+        0
+        if token_counter_instance is None or token_counter_instance.includes_framing
+        else _cost_map_hidden_chat_prompt_tokens(model, tools)
+    )
     try:
-        llm_provider_enum: Final = LlmProviders(custom_llm_provider)
-        provider_model_info = ProviderConfigManager.get_provider_model_info(model=model, provider=llm_provider_enum)
-
-        if provider_model_info is not None:
-            token_counter_instance: Final = provider_model_info.get_token_counter()
-            if token_counter_instance is not None and token_counter_instance.should_use_token_counting_api(
-                custom_llm_provider
-            ):
-                result: Final = await token_counter_instance.count_tokens(
-                    model_to_use=resolved_model,
-                    messages=messages,
-                    contents=None,
-                    deployment=deployment,
-                    request_model=model,
-                    tools=tools,
-                    system=system,
-                    messages_format="openai",
-                )
-                if result is not None and not result.error:
-                    return result
+        if (
+            token_counter_instance is not None
+            and added_framing is not None
+            and token_counter_instance.should_use_token_counting_api(custom_llm_provider)
+        ):
+            result: Final = await token_counter_instance.count_tokens(
+                model_to_use=resolved_model,
+                messages=messages,
+                contents=None,
+                deployment=deployment,
+                request_model=model,
+                tools=tools,
+                system=system,
+                messages_format="openai",
+            )
+            if result is not None and not result.error:
+                return result.model_copy(update={"total_tokens": result.total_tokens + added_framing})
     except Exception as e:
         verbose_logger.debug("Provider token counting failed for model=%s, falling back to local: %s", model, e)
 
@@ -10348,7 +10628,7 @@ async def acount_tokens(
     )
 
     return TokenCountResponse(
-        total_tokens=local_count,
+        total_tokens=local_count + (added_framing or 0),
         request_model=model,
         model_used=resolved_model,
         tokenizer_type="local_tokenizer",

@@ -1110,6 +1110,60 @@ export interface paths {
         patch: operations["anthropic_proxy_route_anthropic__endpoint__patch"];
         trace?: never;
     };
+    "/antigravity/code-assist/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Status */
+        get: operations["status_antigravity_code_assist_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/antigravity/code-assist/v1internal/operations/{operation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Code Assist Operation */
+        get: operations["code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/antigravity/code-assist/v1internal:{method}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Code Assist Method
+         * @description Forward a Google Code Assist method using the caller's Google subscription.
+         */
+        post: operations["code_assist_method_antigravity_code_assist_v1internal__method__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/event_logging/batch": {
         parameters: {
             query?: never;
@@ -1207,6 +1261,146 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/artifact/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifacts
+         * @description A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
+         *     ``next_offset`` is the ``offset`` to ask for it with.
+         */
+        get: operations["list_artifacts_artifact_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/effective": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Effective Sharing Limit
+         * @description The limit that applies to one artifact, or to a page ``user_id`` would publish with a key of ``team_id``,
+         *     and the level it comes from. Proxy admins only.
+         */
+        get: operations["effective_sharing_limit_artifact_sharing_limit_effective_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/gateway": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Gateway Sharing Limit
+         * @description Set the widest audience artifact pages may be shared with on this gateway. Proxy admins only.
+         */
+        put: operations["set_gateway_sharing_limit_artifact_sharing_limit_gateway_put"];
+        post?: never;
+        /**
+         * Clear Gateway Sharing Limit
+         * @description Remove the gateway's sharing limit. Proxy admins only.
+         */
+        delete: operations["clear_gateway_sharing_limit_artifact_sharing_limit_gateway_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Sharing Limits
+         * @description A page of the sharing limits admins set, the most recently changed first. Proxy admins only.
+         */
+        get: operations["list_sharing_limits_artifact_sharing_limit_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/sharing_limit/{level}/{target_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Sharing Limit
+         * @description Set an exception to the inherited sharing limit for one organization, team, user, or artifact. It can
+         *     widen or narrow what that scope would inherit. Proxy admins only.
+         */
+        put: operations["set_sharing_limit_artifact_sharing_limit__level___target_id__put"];
+        post?: never;
+        /**
+         * Clear Sharing Limit
+         * @description Remove an exception, so the organization, team, user, or artifact inherits its limit again. Proxy admins
+         *     only.
+         */
+        delete: operations["clear_sharing_limit_artifact_sharing_limit__level___target_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Open Artifact
+         * @description An artifact with its page. One that does not exist and one the caller may not open answer the same 404.
+         */
+        get: operations["open_artifact_artifact__artifact_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Artifact
+         * @description Delete an artifact and its page. Only its owner or a proxy admin may.
+         */
+        delete: operations["delete_artifact_artifact__artifact_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Share Artifact
+         * @description Change who can open an artifact. Only its owner or a proxy admin may.
+         */
+        patch: operations["share_artifact_artifact__artifact_id__patch"];
         trace?: never;
     };
     "/assemblyai/{endpoint}": {
@@ -8824,6 +9018,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/key/fleet/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fleet Key Delete
+         * @description Delete the key with this stable ID, succeeding when it is already gone.
+         */
+        post: operations["fleet_key_delete_key_fleet_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/info": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key Info */
+        get: operations["fleet_key_info_key_fleet_info_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/key/fleet/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key List */
+        get: operations["fleet_key_list_key_fleet_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/key/generate": {
         parameters: {
             query?: never;
@@ -8885,6 +9133,8 @@ export interface paths {
          *     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
          *     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
+         *     - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+         *       Restricted non-admin callers inherit their list unless they request a narrower one.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
          *     - allowed_passthrough_routes: Optional[list] - List of allowed pass through endpoints for the key. Store the actual endpoint or store a wildcard pattern for a set of endpoints. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through endpoints the key can access, without specifying the routes. If allowed_routes is specified, allowed_pass_through_endpoints is ignored.
          *     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -9104,6 +9354,8 @@ export interface paths {
          *         - key: Optional[str] - The key to regenerate.
          *         - new_master_key: Optional[str] - The new master key to use, if key is the master key.
          *         - new_key: Optional[str] - The new key to use, if key is not the master key. Must start with 'sk-' and be at least 16 characters long. If both set, new_master_key will be used.
+         *         - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+         *           The regenerated key must stay within a restricted non-admin caller's list.
          *         - key_alias: Optional[str] - User-friendly key alias
          *         - user_id: Optional[str] - User ID associated with key
          *         - team_id: Optional[str] - Team ID associated with key
@@ -9205,6 +9457,8 @@ export interface paths {
          *     - soft_budget: Optional[float] - Specify soft budget for a given key. Will trigger a slack alert when this soft budget is reached.
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
+         *     - allowed_ips: Optional[list[str]] - IPv4 or IPv6 addresses and CIDRs.
+         *       Restricted non-admin callers inherit their list unless they request a narrower one.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
          *     - object_permission: Optional[LiteLLM_ObjectPermissionBase] - key-specific object permission. Example - {"vector_stores": ["vector_store_1", "vector_store_2"], "agents": ["agent_1", "agent_2"], "agent_access_groups": ["dev_group"]}. IF null or {} then no object permission.
          *     Examples:
@@ -9308,6 +9562,8 @@ export interface paths {
          *     Parameters:
          *     - key: Optional[str] - The key to update. Either key or key_alias must be provided.
          *     - key_alias: Optional[str] - User-friendly key alias. If key is omitted, also identifies the key to update (must match exactly one key, same as /key/delete's key_aliases)
+         *     - fleet_key_id: str | None - Proxy-admin-only regional ID selector for fleet limit updates.
+         *       Do not combine it with key or key_alias.
          *     - user_id: Optional[str] - User ID associated with key
          *     - team_id: Optional[str] - Team ID associated with key
          *     - agent_id: Optional[str] - The agent id associated with the key.
@@ -9353,6 +9609,8 @@ export interface paths {
          *     - config: Optional[dict] - [DEPRECATED PARAM] Key-specific config.
          *     - temp_budget_increase: Optional[float] - Temporary budget increase for the key (Enterprise only).
          *     - temp_budget_expiry: Optional[str] - Expiry time for the temporary budget increase (Enterprise only).
+         *     - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+         *       Restricted non-admin callers may set a list within their own.
          *     - allowed_routes: Optional[list] - List of allowed routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/chat/completions", "/embeddings", "/keys/*"]
          *     - allowed_passthrough_routes: Optional[list] - List of allowed pass through routes for the key. Store the actual route or store a wildcard pattern for a set of routes. Example - ["/my-custom-endpoint"]. Use this instead of allowed_routes, if you just want to specify which pass through routes the key can access, without specifying the routes. If allowed_routes is specified, allowed_passthrough_routes is ignored.
          *     - denied_passthrough_routes: Optional[list] - List of pass through routes the key may not call, even if allowed by `allowed_passthrough_routes` or `allowed_routes`. Matches exact paths, path prefixes, and trailing `*` wildcards. Applies together with the team's `denied_passthrough_routes`. Example - ["/my-custom-endpoint/admin"].
@@ -9404,6 +9662,8 @@ export interface paths {
          *         - key: Optional[str] - The key to regenerate.
          *         - new_master_key: Optional[str] - The new master key to use, if key is the master key.
          *         - new_key: Optional[str] - The new key to use, if key is not the master key. Must start with 'sk-' and be at least 16 characters long. If both set, new_master_key will be used.
+         *         - allowed_ips: Optional[list[str]] - Omit or pass null to keep the list. Only proxy admins may clear it.
+         *           The regenerated key must stay within a restricted non-admin caller's list.
          *         - key_alias: Optional[str] - User-friendly key alias
          *         - user_id: Optional[str] - User ID associated with key
          *         - team_id: Optional[str] - Team ID associated with key
@@ -9590,6 +9850,157 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lens/admin/privacy/exclusions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Lens Exclusions
+         * @description List user IDs excluded from Lens by a proxy admin, ordered by user ID.
+         */
+        get: operations["list_lens_exclusions_lens_admin_privacy_exclusions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/admin/privacy/exclusions/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Add Lens Exclusion
+         * @description Exclude a user from future gateway Lens collection regardless of their key settings.
+         */
+        put: operations["add_lens_exclusion_lens_admin_privacy_exclusions__user_id__put"];
+        post?: never;
+        /**
+         * Remove Lens Exclusion
+         * @description Remove an admin exclusion without changing the user's own Lens preference.
+         */
+        delete: operations["remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Collection
+         * @description The gateway's Lens collection default and whether message text is captured.
+         */
+        get: operations["read_collection_lens_collection_get"];
+        /**
+         * Set Collection
+         * @description Choose who is collected by default: everyone, only the scopes turned on, or nobody.
+         */
+        put: operations["set_collection_lens_collection_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Message Content
+         * @description Turn the capture of prompts and responses on or off for everything the gateway collects.
+         */
+        put: operations["set_message_content_lens_collection_content_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * My Collection
+         * @description Whether the signed-in dashboard user's own requests are collected, which setting decides it, and whether they
+         *     may change the Lens switch on a key or team. Once a default is saved only an administrator may.
+         */
+        get: operations["my_collection_lens_collection_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Collection Rules
+         * @description An administrator sees every key, team, user, and organization that has its own setting, narrowed to one kind
+         *     when asked, or one of them by kind and id. Anyone else sees their own virtual keys, or one of them by id.
+         */
+        get: operations["collection_rules_lens_collection_rules_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules/{kind}/{entity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Collection Rule
+         * @description Turn collection on or off for one user or organization. A null value removes the rule. A key or team is
+         *     switched with lens_enabled on the key or team itself.
+         */
+        put: operations["set_collection_rule_lens_collection_rules__kind___entity_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lens/login": {
         parameters: {
             query?: never;
@@ -9622,6 +10033,30 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/lens/privacy/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Lens Privacy
+         * @description Get the signed-in dashboard user's Lens collection preference and admin exclusion status.
+         */
+        get: operations["get_lens_privacy_lens_privacy_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Lens Privacy
+         * @description Change the signed-in dashboard user's Lens preference if self-service is enabled.
+         */
+        patch: operations["update_lens_privacy_lens_privacy_me_patch"];
         trace?: never;
     };
     "/lens/service": {
@@ -9694,24 +10129,6 @@ export interface paths {
         head?: never;
         /** Lens Request */
         patch: operations["lens_request_lens__path__patch"];
-        trace?: never;
-    };
-    "/liteadmin/slack/connect/{token}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Connect Page */
-        get: operations["connect_page_liteadmin_slack_connect__token__get"];
-        put?: never;
-        /** Connect Account */
-        post: operations["connect_account_liteadmin_slack_connect__token__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/litellm/.well-known/litellm-ui-config": {
@@ -11545,6 +11962,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/model/{model_id}/fleet/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compare Fleet Model */
+        post: operations["compare_fleet_model_model__model_id__fleet_compare_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/model/{model_id}/kubernetes_pods": {
         parameters: {
             query?: never;
@@ -11609,6 +12043,7 @@ export interface paths {
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
          *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
          *
          *
          *
@@ -13208,7 +13643,13 @@ export interface paths {
          *     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
          *     - model_max_budget: *Optional[dict]* - Max budget for a specific model
          *     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-         *     - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+         *     - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+         *       `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+         *       when combined organization spend reaches each percentage of a positive max_budget.
+         *       Enable `email` in `general_settings.alerting` and configure an email provider.
+         *       LiteLLM queues one alert per recipient and threshold in each organization budget period.
+         *       Removing an address from a threshold cancels pending retries for that address.
+         *       New recipients only receive alerts for future crossings.
          *     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
          *     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -14262,7 +14703,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location --request DELETE 'http://0.0.0.0:4000/project/delete' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_ids": ["project-123", "project-456"]
@@ -14292,7 +14733,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/info?project_id=project-123' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     --header 'Authorization: Bearer sk-1234'
          *     ```
          */
         get: operations["project_info_project_info_get"];
@@ -14318,7 +14759,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/list' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     --header 'Authorization: Bearer sk-1234'
          *     ```
          */
         get: operations["list_projects_project_list_get"];
@@ -14371,7 +14812,7 @@ export interface paths {
          *
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/new' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_alias": "flight-search-assistant",
@@ -14398,7 +14839,7 @@ export interface paths {
          *
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/new' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_alias": "hotel-recommendations",
@@ -14452,7 +14893,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/update' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_id": "project-123",
@@ -14911,6 +15352,27 @@ export interface paths {
          *     lifetime of the server process.
          */
         get: operations["get_agent_fields_public_agents_fields_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/public/artifact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Open Public Artifact
+         * @description An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
+         *     artifact, and for all of them unless the admin set ``allow_public_links``.
+         */
+        get: operations["open_public_artifact_public_artifact_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -16904,9 +17366,29 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/skill-hub/skills/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scan Draft Skill
+         * @description Scan one ZIP or public import before publishing. Returns a private report without creating a submission.
+         */
+        post: operations["scan_draft_skill_skill_hub_skills_scan_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17035,6 +17517,26 @@ export interface paths {
          * @description Make a skill public using the existing Hub publication policy.
          */
         post: operations["publish_skill_skill_hub_skills__name__publish_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/skill-hub/skills/{name}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Skill
+         * @description Re-fetch a cached skill from its stored remote Git source and publish a new version when changed.
+         */
+        post: operations["refresh_skill_skill_hub_skills__name__refresh_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -18655,11 +19157,9 @@ export interface paths {
         };
         /**
          * Get Team Daily Activity Aggregated
-         * @description Aggregated daily activity for teams without pagination, including per-team breakdown.
+         * @description Aggregated daily activity for teams, including per-team breakdown.
          *
-         *     One SQL GROUPING SETS pass returns every day in the range regardless of row
-         *     volume, so callers never reassemble pages. Same response shape as the
-         *     paginated endpoint with page metadata pinned to a single page.
+         *     Pass page to paginate by calendar day. Totals and top API key ranking cover the whole date range.
          *
          *     Args:
          *         team_ids (Optional[str]): Comma-separated list of team IDs to filter by. If not provided, returns data for all teams.
@@ -18670,7 +19170,7 @@ export interface paths {
          *         exclude_team_ids (Optional[str]): Comma-separated list of team IDs to exclude.
          *         timezone (Optional[int]): Timezone offset in minutes from UTC, matching JavaScript's Date.getTimezoneOffset() convention.
          *     Returns:
-         *         SpendAnalyticsPaginatedResponse: Response containing all daily activity data for the range.
+         *         SpendAnalyticsPaginatedResponse: Daily activity for the requested page or date range.
          */
         get: operations["get_team_daily_activity_aggregated_team_daily_activity_aggregated_get"];
         put?: never;
@@ -20373,6 +20873,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/upload/ui_theme_asset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Ui Theme Asset
+         * @description Upload a logo or favicon image for the admin UI into the S3 bucket configured for logging.
+         *
+         *     Returns a reference to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+         *     Requires the enable_ui_theme_image_uploads UI setting and the s3_v2 logging callback.
+         */
+        post: operations["upload_ui_theme_asset_upload_ui_theme_asset_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/upstream_proxies": {
         parameters: {
             query?: never;
@@ -20568,8 +21091,8 @@ export interface paths {
         };
         /**
          * Get User Daily Activity Aggregated
-         * @description Aggregated analytics for a user's daily activity without pagination.
-         *     Returns the same response shape as the paginated endpoint with page metadata set to single-page.
+         * @description Aggregated analytics for a user's daily activity. Pass page to paginate by calendar day.
+         *     Totals and top API key ranking cover the whole date range.
          *
          *     Reads daily spend records that only ever accumulate and are never affected by budget
          *     resets. Their total can legitimately exceed the `spend` field returned by
@@ -21371,6 +21894,23 @@ export interface paths {
         };
         /** Get Agent Identity Providers */
         get: operations["get_agent_identity_providers_v1_agents_identity_providers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/agents/identity/providers/okta": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Okta Agent Identity Providers */
+        get: operations["get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -22672,6 +23212,100 @@ export interface paths {
          *     ```
          */
         post: operations["index_create_v1_indexes_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/litellm-chat/a2a-agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Chat Agents */
+        get: operations["list_chat_agents_v1_litellm_chat_a2a_agents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/litellm-chat/conversations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Chats */
+        get: operations["list_chats_v1_litellm_chat_conversations_get"];
+        put?: never;
+        /**
+         * Create
+         * @description Create a conversation bound to a model or A2A agent.
+         */
+        post: operations["create_v1_litellm_chat_conversations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/litellm-chat/conversations/{chat_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get */
+        get: operations["get_v1_litellm_chat_conversations__chat_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete */
+        delete: operations["delete_v1_litellm_chat_conversations__chat_id__delete"];
+        options?: never;
+        head?: never;
+        /** Patch */
+        patch: operations["patch_v1_litellm_chat_conversations__chat_id__patch"];
+        trace?: never;
+    };
+    "/v1/litellm-chat/mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Chat Mcp Servers */
+        get: operations["list_chat_mcp_servers_v1_litellm_chat_mcp_servers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/litellm-chat/vercel-ai/chat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send
+         * @description Stream a turn using the Vercel AI SDK data stream protocol.
+         */
+        post: operations["send_v1_litellm_chat_vercel_ai_chat_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -27924,6 +28558,148 @@ export interface components {
             /** Tools */
             tools: string[];
         };
+        /** AdminNewMCPServerRequest */
+        AdminNewMCPServerRequest: {
+            /** Alias */
+            alias?: string | null;
+            /**
+             * Allow All Keys
+             * @default false
+             */
+            allow_all_keys: boolean;
+            /** Allowed Tools */
+            allowed_tools?: string[] | null;
+            /**
+             * Approval Status
+             * @description Server-managed: set by the endpoint; caller values are overridden.
+             */
+            approval_status?: string | null;
+            /** Args */
+            args?: string[];
+            /** Audience */
+            audience?: string | null;
+            /** Auth Type */
+            auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
+            /** Authorization Url */
+            authorization_url?: string | null;
+            /**
+             * Available On Public Internet
+             * @default true
+             */
+            available_on_public_internet: boolean;
+            /** Byok Api Key Help Url */
+            byok_api_key_help_url?: string | null;
+            /** Byok Description */
+            byok_description?: string[];
+            /** Command */
+            command?: string | null;
+            credentials?: components["schemas"]["MCPCredentials"] | null;
+            /** Dcr Bridge */
+            dcr_bridge?: boolean | null;
+            /**
+             * Delegate Auth To Upstream
+             * @default false
+             */
+            delegate_auth_to_upstream: boolean;
+            /** Description */
+            description?: string | null;
+            /** Env */
+            env?: {
+                [key: string]: string;
+            };
+            /** Env Vars */
+            env_vars?: components["schemas"]["MCPEnvVar"][] | null;
+            events?: components["schemas"]["MCPServerEventsConfig"] | null;
+            /** Extra Headers */
+            extra_headers?: string[] | null;
+            /**
+             * Forward Client Meta
+             * @default false
+             */
+            forward_client_meta: boolean;
+            /** Instructions */
+            instructions?: string | null;
+            /**
+             * Is Byok
+             * @default false
+             */
+            is_byok: boolean;
+            /** Issuer */
+            issuer?: string | null;
+            /** Max Concurrent Requests */
+            max_concurrent_requests?: number | null;
+            /** Mcp Access Groups */
+            mcp_access_groups?: string[];
+            /** Mcp Info */
+            mcp_info?: {
+                [key: string]: unknown;
+            } | null;
+            /** Oauth2 Flow */
+            oauth2_flow?: ("client_credentials" | "authorization_code") | null;
+            oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
+            /**
+             * Oauth Passthrough
+             * @default false
+             */
+            oauth_passthrough: boolean;
+            /**
+             * Per Server Oauth Discovery
+             * @default false
+             */
+            per_server_oauth_discovery: boolean;
+            /** Registration Url */
+            registration_url?: string | null;
+            /** Rpm */
+            rpm?: number | null;
+            /** Server Id */
+            server_id?: string | null;
+            /** Server Name */
+            server_name?: string | null;
+            /** Source Url */
+            source_url?: string | null;
+            /** Spec Path */
+            spec_path?: string | null;
+            /** Static Headers */
+            static_headers?: {
+                [key: string]: string;
+            } | null;
+            /** Subject Token Type */
+            subject_token_type?: string | null;
+            /**
+             * Submitted At
+             * @description Server-managed: set by the endpoint; caller values are overridden.
+             */
+            submitted_at?: string | null;
+            /**
+             * Submitted By
+             * @description Server-managed: set by the endpoint; caller values are overridden.
+             */
+            submitted_by?: string | null;
+            /** Timeout */
+            timeout?: number | null;
+            /** Token Exchange Endpoint */
+            token_exchange_endpoint?: string | null;
+            /** Token Exchange Profile */
+            token_exchange_profile?: string | null;
+            /** Token Url */
+            token_url?: string | null;
+            /** Tool Name To Description */
+            tool_name_to_description?: {
+                [key: string]: string;
+            } | null;
+            /** Tool Name To Display Name */
+            tool_name_to_display_name?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Transport
+             * @default sse
+             * @enum {string}
+             */
+            transport: "sse" | "http" | "stdio";
+            /** Url */
+            url?: string | null;
+        };
         /**
          * AgentCapabilities
          * @description Defines optional capabilities supported by an agent.
@@ -28140,6 +28916,8 @@ export interface components {
             service_principal_id?: string | null;
             /** Tenant Id */
             tenant_id: string;
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /**
          * AgentInterface
@@ -29310,6 +30088,93 @@ export interface components {
              */
             type: "apply_patch";
         };
+        /**
+         * Artifact
+         * @description ``team_id``, ``shared_with``, ``max_audience`` and ``organization_id`` are filled only for someone who may
+         *     change the sharing. ``max_audience`` is the widest audience an admin's limit allows this artifact, and None
+         *     where no admin set one. ``organization_id`` is the organization an ``org`` share would reach.
+         */
+        Artifact: {
+            /** Artifact Id */
+            artifact_id: string;
+            /** Can Edit */
+            can_edit: boolean;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
+            /** Max Audience */
+            max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
+            /** Organization Id */
+            organization_id?: string | null;
+            /** Owner User Email */
+            owner_user_email?: string | null;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
+            /** Shared With */
+            shared_with: components["schemas"]["ArtifactRecipient"][];
+            /** Team Id */
+            team_id: string | null;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string | null;
+            visibility: components["schemas"]["ArtifactVisibility"];
+        };
+        /** ArtifactListResponse */
+        ArtifactListResponse: {
+            /** Allow Public Links */
+            allow_public_links: boolean;
+            /** Allow Sharing With Everyone */
+            allow_sharing_with_everyone: boolean;
+            /** Artifacts */
+            artifacts: components["schemas"]["Artifact"][];
+            /** Has More */
+            has_more: boolean;
+            /** Next Offset */
+            next_offset?: number | null;
+            /**
+             * Recommend Object Storage
+             * @default false
+             */
+            recommend_object_storage: boolean;
+        };
+        /** ArtifactRecipient */
+        ArtifactRecipient: {
+            /** User Email */
+            user_email: string | null;
+            /** User Id */
+            user_id: string;
+        };
+        /** ArtifactSharingUpdate */
+        ArtifactSharingUpdate: {
+            /** Expected Updated At */
+            expected_updated_at?: string | null;
+            /** Share With */
+            share_with?: string[] | null;
+            visibility?: components["schemas"]["ArtifactVisibility"] | null;
+        };
+        /**
+         * ArtifactSource
+         * @description What was published, as written. ``format`` names the viewer that renders it.
+         */
+        ArtifactSource: {
+            /** Content */
+            content: string;
+            /**
+             * Format
+             * @enum {string}
+             */
+            format: "html" | "markdown";
+        };
+        /**
+         * ArtifactVisibility
+         * @enum {string}
+         */
+        ArtifactVisibility: "private" | "team" | "org" | "everyone" | "public";
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -30610,6 +31475,19 @@ export interface components {
             /** Token */
             token: string;
         };
+        /** Body_scan_draft_skill_skill_hub_skills_scan_post */
+        Body_scan_draft_skill_skill_hub_skills_scan_post: {
+            /**
+             * File
+             * @description Unpublished Agent Skill ZIP
+             */
+            file?: string | null;
+            /**
+             * Source
+             * @description Public skill import selection as JSON
+             */
+            source?: string | null;
+        };
         /** Body_test_model_connection_health_test_connection_post */
         Body_test_model_connection_health_test_connection_post: {
             /**
@@ -30722,6 +31600,11 @@ export interface components {
             metadata?: string | null;
             /** Version */
             version?: string | null;
+        };
+        /** Body_upload_ui_theme_asset_upload_ui_theme_asset_post */
+        Body_upload_ui_theme_asset_upload_ui_theme_asset_post: {
+            /** File */
+            file: string;
         };
         /** Body_video_create_character_v1_videos_characters_post */
         Body_video_create_character_v1_videos_characters_post: {
@@ -32118,6 +33001,10 @@ export interface components {
         };
         /** ChatCompletionAudioObject */
         ChatCompletionAudioObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
             input_audio: components["schemas"]["ChatCompletionInputAudio"];
             /**
@@ -32242,6 +33129,10 @@ export interface components {
         };
         /** ChatCompletionImageUrlObject */
         ChatCompletionImageUrlObject: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Detail */
             detail?: string;
             /** Format */
@@ -32255,6 +33146,10 @@ export interface components {
         };
         /** ChatCompletionInputAudio */
         ChatCompletionInputAudio: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
             /** Data */
             data: string;
             /** Format */
@@ -32283,6 +33178,8 @@ export interface components {
          * @description Represents an OpenAI Responses API reasoning item for round-tripping in conversation history.
          */
         ChatCompletionReasoningItem: {
+            /** Content */
+            content?: components["schemas"]["ChatCompletionReasoningTextBlock"][];
             /** Encrypted Content */
             encrypted_content?: string | null;
             /** Id */
@@ -32309,6 +33206,18 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionReasoningTextBlock */
+        ChatCompletionReasoningTextBlock: {
+            /** Text */
+            text?: string;
+            /**
+             * Type
+             * @constant
+             */
+            type: "reasoning_text";
+        } & {
+            [key: string]: unknown;
+        };
         /** ChatCompletionRedactedThinkingBlock */
         ChatCompletionRedactedThinkingBlock: {
             /** Cache Control */
@@ -32327,6 +33236,13 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** ChatCompletionSpeechMetadata */
+        ChatCompletionSpeechMetadata: {
+            /** Speaker */
+            speaker?: string;
+            /** Style */
+            style?: string;
+        };
         /** ChatCompletionSystemMessage */
         ChatCompletionSystemMessage: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
@@ -32343,6 +33259,7 @@ export interface components {
         /** ChatCompletionTextObject */
         ChatCompletionTextObject: {
             cache_control?: components["schemas"]["ChatCompletionCachedContent"];
+            speech_metadata?: components["schemas"]["ChatCompletionSpeechMetadata"];
             /** Text */
             text: string;
             /**
@@ -32490,6 +33407,17 @@ export interface components {
             detail?: string;
             /** Url */
             url: string;
+        };
+        /** ChatPatch */
+        ChatPatch: {
+            /** Archived */
+            archived?: boolean | null;
+            /** Default Model */
+            default_model?: string | null;
+            /** Pinned */
+            pinned?: boolean | null;
+            /** Title */
+            title?: string | null;
         };
         /** ChoiceAnswer */
         ChoiceAnswer: {
@@ -33260,7 +34188,7 @@ export interface components {
             blocked_file_extensions?: string[] | null;
             /**
              * Cancel On Disconnect
-             * @description cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure
+             * @description cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure. A streamed chat completion whose client disconnects while the proxy is still waiting for the upstream call is cancelled whatever this setting says
              */
             cancel_on_disconnect?: boolean | null;
             /**
@@ -33816,6 +34744,12 @@ export interface components {
              */
             responses_websocket_session_limit_seconds: number;
             /**
+             * Return Raw Model Name
+             * @description Preserve the upstream response model instead of replacing it with the requested model alias. Applies to streaming and non-streaming responses. The per-request raw-model opt-out remains supported.
+             * @default false
+             */
+            return_raw_model_name: boolean;
+            /**
              * Return Wildcard Routes
              * @description When true, `/v1/models` lists wildcard routes like `openai/*` unless the request passes `return_wildcard_routes=false`.
              */
@@ -34176,6 +35110,11 @@ export interface components {
             type: "reasoning_text";
         } & {
             [key: string]: unknown;
+        };
+        /** ContentChange */
+        ContentChange: {
+            /** Enabled */
+            enabled: boolean;
         };
         /**
          * ContentFilterAction
@@ -35661,6 +36600,14 @@ export interface components {
             /** Tag */
             tag: string;
         };
+        /** DirectShare */
+        DirectShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "direct";
+        };
         /** DiscoverAgentRequest */
         DiscoverAgentRequest: {
             /**
@@ -35852,11 +36799,38 @@ export interface components {
              */
             type?: "message";
         };
+        /** EffectiveCollection */
+        EffectiveCollection: {
+            /** Enabled */
+            enabled: boolean;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
+        };
+        /**
+         * EffectiveLimit
+         * @description The widest audience a page may be shared with and the level whose limit decided it, None where no admin
+         *     set one. ``limits`` are the ones set for the page, most specific first, of which the first applies.
+         */
+        EffectiveLimit: {
+            /** Level */
+            level: ("gateway" | "organization" | "team" | "user" | "artifact") | null;
+            /** Limits */
+            limits: components["schemas"]["StoredLimit"][];
+            /**
+             * Max Audience
+             * @enum {string}
+             */
+            max_audience: "none" | "users" | "team" | "org" | "everyone" | "public";
+            /** Organization Id */
+            organization_id: string | null;
+            /** Target Id */
+            target_id: string | null;
+        };
         /**
          * EmailEvent
          * @enum {string}
          */
-        EmailEvent: "Model Deprecations" | "Performance Alerts" | "Virtual Key Created" | "New User Invitation" | "Virtual Key Rotated" | "Virtual Key Expiring" | "Soft Budget Crossed" | "Max Budget Alert";
+        EmailEvent: "Virtual Key Created" | "New User Invitation" | "Virtual Key Rotated" | "Soft Budget Crossed" | "Max Budget Alert";
         /** EmailEventSettings */
         EmailEventSettings: {
             /** Enabled */
@@ -35971,6 +36945,21 @@ export interface components {
             };
             /** Template Id */
             template_id: string;
+        };
+        /** EntityRule */
+        EntityRule: {
+            effective: components["schemas"]["EffectiveCollection"];
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "key" | "user" | "team" | "organization";
+            /** Name */
+            name: string;
+            /** Setting */
+            setting: boolean | null;
         };
         /** EntraIdentityConfig */
         EntraIdentityConfig: {
@@ -36374,6 +37363,19 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** FleetModelConfig */
+        FleetModelConfig: {
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Model Name */
+            model_name: string;
+            /** Rpm */
+            rpm?: number | null;
+            /** Tpm */
+            tpm?: number | null;
+        };
         /** FunctionCall */
         FunctionCall: {
             /** Arguments */
@@ -36520,6 +37522,15 @@ export interface components {
          * @enum {string}
          */
         GUARDRAIL_DEFINITION_LOCATION: "db" | "config";
+        /** GatewayCollection */
+        GatewayCollection: {
+            /** Content Locked */
+            content_locked: boolean;
+            /** Message Content */
+            message_content: boolean;
+            /** Mode */
+            mode: ("selected" | "everyone" | "paused") | null;
+        };
         /**
          * GatewayRequestActivityResponse
          * @description Response for GET /gateway/daily/activity.
@@ -36646,6 +37657,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -36816,6 +37832,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -37437,6 +38458,17 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -37457,7 +38489,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL
              */
             url: string;
             /**
@@ -38093,6 +39125,34 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** LensExclusion */
+        LensExclusion: {
+            /** Excluded */
+            excluded: boolean;
+            /** User Id */
+            user_id: string;
+        };
+        /** LensExclusionPage */
+        LensExclusionPage: {
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** User Ids */
+            user_ids: string[];
+        };
+        /** LensPrivacyPreference */
+        LensPrivacyPreference: {
+            /** Opted Out */
+            opted_out: boolean;
+        };
+        /** LensPrivacyStatus */
+        LensPrivacyStatus: {
+            /** Allow Lens Self Opt Out */
+            allow_lens_self_opt_out: boolean;
+            /** Excluded */
+            excluded: boolean;
+            /** Opted Out */
+            opted_out: boolean;
+        };
         /** ListAccessGroupsResponse */
         ListAccessGroupsResponse: {
             /** Access Groups */
@@ -38524,6 +39584,8 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /** Allowed Ips */
+            allowed_ips?: string[] | null;
             /**
              * Allowed Routes
              * @default []
@@ -38811,6 +39873,7 @@ export interface components {
             } | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
+            oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
             /**
              * Oauth Passthrough
              * @default false
@@ -39054,8 +40117,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: ("keyword" | "embedding") | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /** Models */
@@ -39107,8 +40174,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: string | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /**
@@ -39457,6 +40528,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -39602,6 +40675,8 @@ export interface components {
             itpm?: number | null;
             /** Keepalive Seconds */
             keepalive_seconds?: number | null;
+            /** Keepalive Timeout */
+            keepalive_timeout?: number | null;
             /** Litellm Credential Name */
             litellm_credential_name?: string | null;
             /** Litellm Trace Id */
@@ -39811,6 +40886,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -39845,6 +40922,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Upstream Proxy */
             upstream_proxy?: string | null;
             /** Use Chat Completions Api */
@@ -40471,6 +41550,8 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /** Allowed Ips */
+            allowed_ips?: string[] | null;
             /**
              * Allowed Routes
              * @default []
@@ -41969,6 +43050,47 @@ export interface components {
             worker_pid: number;
         };
         /**
+         * MCPOAuthIdentityBinding
+         * @description Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
+         *
+         *     When enabled for an interactive oauth2 server, the token relay validates the upstream OIDC
+         *     ``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its
+         *     principal claim to the LiteLLM caller's trusted identity before the token is returned, stored,
+         *     or cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with
+         *     403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which
+         *     would otherwise bypass validation with an arbitrary opaque token.
+         */
+        MCPOAuthIdentityBinding: {
+            /** Audiences */
+            audiences: string[];
+            /**
+             * Caller Field
+             * @default user_email
+             * @enum {string}
+             */
+            caller_field: "user_email" | "user_id";
+            /** Issuer */
+            issuer: string;
+            /** Jwks Url */
+            jwks_url?: string | null;
+            /**
+             * Mode
+             * @default disabled
+             * @enum {string}
+             */
+            mode: "disabled" | "audit" | "enforce";
+            /**
+             * Principal Claim
+             * @default email
+             */
+            principal_claim: string;
+            /**
+             * Require Email Verified
+             * @default true
+             */
+            require_email_verified: boolean;
+        };
+        /**
          * MCPOAuthUserCredentialRequest
          * @description Stores a user's OAuth2 token for an OpenAPI MCP server.
          */
@@ -42756,6 +43878,14 @@ export interface components {
                 [key: string]: string | string[];
             };
         };
+        /** ModeChange */
+        ModeChange: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "selected" | "everyone" | "paused";
+        };
         /** ModelAccessWindow */
         ModelAccessWindow: {
             /**
@@ -42772,6 +43902,35 @@ export interface components {
             team_ids: string[];
             /** Timezone */
             timezone: string;
+        };
+        /** ModelComparison */
+        ModelComparison: {
+            /**
+             * Differing Params
+             * @default []
+             */
+            differing_params: string[];
+            /** Exists */
+            exists: boolean;
+            /**
+             * Name Differs
+             * @default false
+             */
+            name_differs: boolean;
+            /**
+             * Ownership Matches
+             * @default false
+             */
+            ownership_matches: boolean;
+            /** Team Id */
+            team_id?: string | null;
+            team_model_info?: components["schemas"]["TeamModelRenameInfo"] | null;
+        };
+        /** ModelComparisonRequest */
+        ModelComparisonRequest: {
+            desired?: components["schemas"]["FleetModelConfig"] | null;
+            /** Ownership Marker */
+            ownership_marker?: string | null;
         };
         /** ModelDeprecationInfo */
         ModelDeprecationInfo: {
@@ -43173,6 +44332,17 @@ export interface components {
              * @constant
              */
             type: "mutualTLS";
+        };
+        /** MyCollection */
+        MyCollection: {
+            /** Can Change Switches */
+            can_change_switches: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Gateway Default */
+            gateway_default: ("selected" | "everyone" | "paused") | null;
+            /** Source */
+            source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
         };
         /**
          * NamespaceTool
@@ -44019,6 +45189,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -44270,6 +45445,8 @@ export interface components {
              * @default []
              */
             required_scopes: string[];
+            /** Workload Principal Id */
+            workload_principal_id?: string | null;
         };
         /** OpenAIBoxAnswer */
         OpenAIBoxAnswer: {
@@ -44493,6 +45670,50 @@ export interface components {
              * @default 3000
              */
             timeout_ms: number;
+        };
+        /** OpenedArtifact */
+        OpenedArtifact: {
+            /**
+             * Allow Public Links
+             * @default false
+             */
+            allow_public_links: boolean;
+            /**
+             * Allow Sharing With Everyone
+             * @default false
+             */
+            allow_sharing_with_everyone: boolean;
+            /** Artifact Id */
+            artifact_id: string;
+            /** Can Edit */
+            can_edit: boolean;
+            /** Content Hash */
+            content_hash: string;
+            /**
+             * In Explore
+             * @default false
+             */
+            in_explore: boolean;
+            /** Max Audience */
+            max_audience?: ("none" | "users" | "team" | "org" | "everyone" | "public") | null;
+            /** Organization Id */
+            organization_id?: string | null;
+            /** Owner User Email */
+            owner_user_email?: string | null;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Shared Via */
+            shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
+            /** Shared With */
+            shared_with: components["schemas"]["ArtifactRecipient"][];
+            source: components["schemas"]["ArtifactSource"];
+            /** Team Id */
+            team_id: string | null;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string | null;
+            visibility: components["schemas"]["ArtifactVisibility"];
         };
         /**
          * OperationCreateFile
@@ -47042,6 +48263,35 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** RefreshSkillRequest */
+        RefreshSkillRequest: {
+            /**
+             * Access Token
+             * Format: password
+             * @description Optional read-only access token used only for this refresh download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.
+             */
+            access_token?: string | null;
+            /**
+             * Expected Updated At
+             * @description Published updated_at read by the caller. A stale value returns 409
+             */
+            expected_updated_at?: string | null;
+            /**
+             * Git Host
+             * @description Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, useful for legacy GitHub Enterprise imports that did not store git_host
+             */
+            git_host?: ("github" | "gitlab") | null;
+            /**
+             * Ref
+             * @description Optional git commit, tag, or branch override for this refresh
+             */
+            ref?: string | null;
+            /**
+             * Version
+             * @description Explicit higher SemVer, or omit/null for an automatic patch bump
+             */
+            version?: string | null;
+        };
         /** RegenerateKeyRequest */
         RegenerateKeyRequest: {
             /** Access Group Ids */
@@ -47060,6 +48310,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -47211,6 +48466,41 @@ export interface components {
             tpm_limit_type?: ("guaranteed_throughput" | "best_effort_throughput" | "dynamic") | null;
             /** User Id */
             user_id?: string | null;
+        };
+        /** RegionalFleetKey */
+        RegionalFleetKey: {
+            /** Key Id */
+            key_id: string;
+            /** Max Budget */
+            max_budget?: number | null;
+            /**
+             * Models
+             * @default []
+             */
+            models: string[];
+            /** Rpm Limit */
+            rpm_limit?: number | null;
+            /** Tpm Limit */
+            tpm_limit?: number | null;
+        };
+        /** RegionalFleetKeyPage */
+        RegionalFleetKeyPage: {
+            /** Keys */
+            keys: components["schemas"]["RegionalFleetKeyRef"][];
+            /** Next After */
+            next_after: string | null;
+        };
+        /** RegionalFleetKeyRef */
+        RegionalFleetKeyRef: {
+            /** Key Alias */
+            key_alias: string | null;
+            /** Key Id */
+            key_id: string;
+        };
+        /** RegionalFleetKeySelector */
+        RegionalFleetKeySelector: {
+            /** Key Id */
+            key_id: string;
         };
         /**
          * RegisterGuardrailRequest
@@ -49566,6 +50856,11 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** RuleChange */
+        RuleChange: {
+            /** Enabled */
+            enabled: boolean | null;
+        };
         /**
          * Run
          * @description Represents a run from the OpenAI Evals API
@@ -50697,6 +51992,21 @@ export interface components {
             /** Turn Count */
             turn_count: number;
         };
+        /** SharingLimitList */
+        SharingLimitList: {
+            /** Has More */
+            has_more: boolean;
+            /** Limits */
+            limits: components["schemas"]["StoredLimit"][];
+        };
+        /** SharingLimitUpdate */
+        SharingLimitUpdate: {
+            /**
+             * Max Audience
+             * @enum {string}
+             */
+            max_audience: "none" | "users" | "team" | "org" | "everyone" | "public";
+        };
         /**
          * ShellCall
          * @description A tool representing a request to execute one or more shell commands.
@@ -50796,6 +52106,7 @@ export interface components {
             description: string;
             /** Digest */
             digest: string;
+            import_source?: components["schemas"]["SkillImportSource"] | null;
             /** Name */
             name: string;
             /** Origin */
@@ -50963,6 +52274,7 @@ export interface components {
             homepage?: string | null;
             /** Id */
             id: string;
+            import_source?: components["schemas"]["SkillImportSource"] | null;
             /** Keywords */
             keywords?: string[] | null;
             /** Name */
@@ -51220,6 +52532,35 @@ export interface components {
             next_offset: number | null;
             /** Versions */
             versions: components["schemas"]["SkillHubVersion"][];
+        };
+        /** SkillImportSource */
+        SkillImportSource: {
+            /**
+             * Git Host
+             * @description Archive API for a self-hosted Git host ('github' or 'gitlab'), if specified
+             */
+            git_host?: ("github" | "gitlab") | null;
+            /**
+             * Path
+             * @description Repository-relative skill directory, if specified
+             */
+            path?: string | null;
+            /**
+             * Ref
+             * @description Git commit, tag, or branch used to import this skill
+             * @default HEAD
+             */
+            ref: string;
+            /**
+             * Skill
+             * @description Selected skill name in a multi-skill repository, if specified
+             */
+            skill?: string | null;
+            /**
+             * Url
+             * @description Original HTTPS repository or skills.sh URL used to import this skill
+             */
+            url: string;
         };
         /** SkillReference */
         SkillReference: {
@@ -51975,6 +53316,25 @@ export interface components {
              * @default []
              */
             user_ids: string[];
+        };
+        /**
+         * StoredLimit
+         * @description One limit an admin set. ``target_id`` is None for the gateway's own.
+         */
+        StoredLimit: {
+            /**
+             * Level
+             * @enum {string}
+             */
+            level: "gateway" | "organization" | "team" | "user" | "artifact";
+            /** Max Audience */
+            max_audience: string;
+            /** Target Id */
+            target_id: string | null;
+            /** Updated At */
+            updated_at: string | null;
+            /** Updated By */
+            updated_by: string | null;
         };
         /**
          * StoredProfileGrantError
@@ -52924,6 +54284,15 @@ export interface components {
             /** Team Id */
             team_id: string;
         };
+        /** TeamModelRenameInfo */
+        TeamModelRenameInfo: {
+            /** Db Model */
+            db_model: boolean;
+            /** Id */
+            id: string | null;
+            /** Member Auto Router */
+            member_auto_router: boolean;
+        };
         /** TeamPatch */
         TeamPatch: {
             /** Alias */
@@ -52932,6 +54301,18 @@ export interface components {
             budget_override?: components["schemas"]["Budget"] | null;
             /** Budget Override Expires At */
             budget_override_expires_at?: string | null;
+        };
+        /** TeamShare */
+        TeamShare: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "team";
+            /** Team Alias */
+            team_alias: string | null;
+            /** Team Id */
+            team_id: string;
         };
         /** TeamUserSpendResponse */
         TeamUserSpendResponse: {
@@ -53310,6 +54691,9 @@ export interface components {
             contents?: {
                 [key: string]: unknown;
             }[] | null;
+            /** Drop Params */
+            drop_params?: boolean | null;
+            instructions?: components["schemas"]["JsonValue"];
             /** Messages */
             messages?: {
                 [key: string]: unknown;
@@ -54252,6 +55636,12 @@ export interface components {
              * @default false
              */
             supports_similarity_threshold: boolean;
+            /**
+             * Ui Theme Image Uploads Available
+             * @description Whether UI Theme image uploads are enabled and S3 logging is configured to store them
+             * @default false
+             */
+            ui_theme_image_uploads_available: boolean;
             /** Values */
             values: {
                 [key: string]: unknown;
@@ -54266,6 +55656,18 @@ export interface components {
             kind: "text";
             /** Text */
             text: string;
+        };
+        /** UIThemeAssetUploadResponse */
+        UIThemeAssetUploadResponse: {
+            /** Media Type */
+            media_type: string;
+            /**
+             * Reference
+             * @description Value to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+             */
+            reference: string;
+            /** Size Bytes */
+            size_bytes: number;
         };
         /**
          * UIThemeConfig
@@ -54293,6 +55695,11 @@ export interface components {
          * @description Response model for UI theme settings
          */
         UIThemeSettingsResponse: {
+            /**
+             * Favicon Url Via Proxy
+             * @default false
+             */
+            favicon_url_via_proxy: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -54454,6 +55861,11 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /**
+             * Allowed Ips
+             * @description Client IP addresses and CIDR ranges allowed to use this key. An empty list removes the restriction.
+             */
+            allowed_ips?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /**
@@ -54502,6 +55914,8 @@ export interface components {
             end_user_budget_id?: string | null;
             /** Enforced Params */
             enforced_params?: string[] | null;
+            /** Fleet Key Id */
+            fleet_key_id?: string | null;
             /** Guardrails */
             guardrails?: string[] | null;
             /** Key */
@@ -54671,6 +56085,7 @@ export interface components {
             } | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
+            oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
             /**
              * Oauth Passthrough
              * @default false
@@ -55660,6 +57075,8 @@ export interface components {
         UserAPIKeyAuth: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /** Agent Binding Revision */
+            agent_binding_revision?: string | null;
             /** Agent Id */
             agent_id?: string | null;
             /**
@@ -55674,6 +57091,8 @@ export interface components {
              * @default []
              */
             allowed_cache_controls: unknown[] | null;
+            /** Allowed Ips */
+            allowed_ips?: string[] | null;
             /** Allowed Model Region */
             allowed_model_region?: ("eu" | "us") | null;
             /**
@@ -56663,6 +58082,26 @@ export interface components {
             /** Requests */
             requests: number;
         };
+        /** WrappedGrowth */
+        WrappedGrowth: {
+            /** First Month */
+            first_month: number;
+            /** Last Month */
+            last_month: number;
+            /** Multiple */
+            multiple: number;
+        };
+        /** WrappedInsights */
+        WrappedInsights: {
+            /** Breakout Multiple */
+            breakout_multiple: number | null;
+            growth: components["schemas"]["WrappedGrowth"] | null;
+            /** Longest Streak Days */
+            longest_streak_days: number;
+            top_ai_tool: components["schemas"]["WrappedRank"] | null;
+            /** Top Model Share */
+            top_model_share: number | null;
+        };
         /** WrappedProvider */
         WrappedProvider: {
             /** Name */
@@ -56698,6 +58137,7 @@ export interface components {
              * @enum {string}
              */
             gateway_level: "active" | "single_model" | "multi_model" | "multi_provider";
+            insights?: components["schemas"]["WrappedInsights"] | null;
             /** Models Used */
             models_used: number;
             /** Monthly Requests */
@@ -56713,6 +58153,11 @@ export interface components {
             top_clients: components["schemas"]["WrappedRank"][];
             /** Top Model */
             top_model: string | null;
+            /**
+             * Top Models
+             * @default []
+             */
+            top_models: components["schemas"]["WrappedRank"][];
             /** Total Requests */
             total_requests: number;
             /** Total Spend */
@@ -56739,6 +58184,71 @@ export interface components {
             result?: unknown | null;
         } & {
             [key: string]: unknown;
+        };
+        /** _ChatMCPServer */
+        _ChatMCPServer: {
+            /** Id */
+            id: string;
+            /** Logo Url */
+            logo_url?: string | null;
+            /** Name */
+            name: string;
+        };
+        /** _IncomingMessage */
+        _IncomingMessage: {
+            /** Id */
+            id: string;
+            /** Metadata */
+            metadata?: unknown;
+            /** Parts */
+            parts: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Role
+             * @constant
+             */
+            role: "user";
+        };
+        /** _NewChat */
+        _NewChat: {
+            /** A2A Agent Id */
+            a2a_agent_id?: string | null;
+            /** Default Model */
+            default_model?: string | null;
+            /**
+             * Title
+             * @default New chat
+             */
+            title: string;
+        };
+        /** _Send */
+        _Send: {
+            /** Id */
+            id: string;
+            /** Mcp Server Ids */
+            mcp_server_ids?: string[] | null;
+            message?: components["schemas"]["_IncomingMessage"] | null;
+            /** Messageid */
+            messageId?: string | null;
+            /**
+             * Messages
+             * @default []
+             */
+            messages: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Model
+             * @description Required for model-backed turns. Omit for A2A turns.
+             */
+            model?: string | null;
+            /**
+             * Trigger
+             * @default submit-message
+             * @enum {string}
+             */
+            trigger: "submit-message" | "regenerate-message";
         };
         /** ModelInfo */
         litellm__proxy___types__ModelInfo: {
@@ -57211,6 +58721,8 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /** Check Provider Endpoint */
+            check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
             citation_cost_per_token?: number | null;
             /** Client Id */
@@ -57356,6 +58868,8 @@ export interface components {
             itpm?: number | null;
             /** Keepalive Seconds */
             keepalive_seconds?: number | null;
+            /** Keepalive Timeout */
+            keepalive_timeout?: number | null;
             /** Litellm Credential Name */
             litellm_credential_name?: string | null;
             /** Litellm Trace Id */
@@ -57565,6 +59079,8 @@ export interface components {
             stream_timeout_by_service_tier?: {
                 [key: string]: number;
             } | null;
+            /** Stream Ttft Timeout */
+            stream_ttft_timeout?: number | string | null;
             /** Switchyard Router Config */
             switchyard_router_config?: {
                 [key: string]: unknown;
@@ -57599,6 +59115,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Upstream Proxy */
             upstream_proxy?: string | null;
             /** Use Chat Completions Api */
@@ -58602,6 +60120,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 agent_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -59262,6 +60784,95 @@ export interface operations {
             };
         };
     };
+    status_antigravity_code_assist_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                operation: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    code_assist_method_antigravity_code_assist_v1internal__method__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                method: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     event_logging_batch_api_event_logging_batch_post: {
         parameters: {
             query?: never;
@@ -59359,6 +60970,327 @@ export interface operations {
                     "application/json": components["schemas"]["ApplyGuardrailResponse"] | {
                         [key: string]: components["schemas"]["JsonValue"];
                     } | components["schemas"]["JsonValue"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifacts_artifact_list_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                search?: string;
+                scope?: "accessible" | "library" | "shared" | "explore" | "manage";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    effective_sharing_limit_artifact_sharing_limit_effective_get: {
+        parameters: {
+            query?: {
+                artifact_id?: string | null;
+                user_id?: string | null;
+                team_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EffectiveLimit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_gateway_sharing_limit_artifact_sharing_limit_gateway_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharingLimitUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredLimit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_gateway_sharing_limit_artifact_sharing_limit_gateway_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+        };
+    };
+    list_sharing_limits_artifact_sharing_limit_list_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharingLimitList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_sharing_limit_artifact_sharing_limit__level___target_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                level: "organization" | "team" | "user" | "artifact";
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharingLimitUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredLimit"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_sharing_limit_artifact_sharing_limit__level___target_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                level: "organization" | "team" | "user" | "artifact";
+                target_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_artifact_artifact__artifact_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenedArtifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_artifact__artifact_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    share_artifact_artifact__artifact_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactSharingUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Artifact"];
                 };
             };
             /** @description Validation Error */
@@ -64622,6 +66554,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 end_user_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -65730,6 +67666,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 end_user_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -70559,6 +72499,102 @@ export interface operations {
             };
         };
     };
+    fleet_key_delete_key_fleet_delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionalFleetKeySelector"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_info_key_fleet_info_get: {
+        parameters: {
+            query?: {
+                key_alias?: string | null;
+                key_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKey"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_list_key_fleet_list_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKeyPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     generate_key_fn_key_generate_post: {
         parameters: {
             query?: never;
@@ -71373,6 +73409,276 @@ export interface operations {
             };
         };
     };
+    list_lens_exclusions_lens_admin_privacy_exclusions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusionPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_lens_exclusion_lens_admin_privacy_exclusions__user_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_lens_exclusion_lens_admin_privacy_exclusions__user_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_collection_lens_collection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+        };
+    };
+    set_collection_lens_collection_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModeChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_message_content_lens_collection_content_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContentChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    my_collection_lens_collection_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyCollection"];
+                };
+            };
+        };
+    };
+    collection_rules_lens_collection_rules_get: {
+        parameters: {
+            query?: {
+                kind?: ("key" | "user" | "team" | "organization") | null;
+                entity_id?: string | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_collection_rule_lens_collection_rules__kind___entity_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "user" | "organization";
+                entity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuleChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     lens_login_lens_login_get: {
         parameters: {
             query?: never;
@@ -71409,6 +73715,59 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_lens_privacy_lens_privacy_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensPrivacyStatus"];
+                };
+            };
+        };
+    };
+    update_lens_privacy_lens_privacy_me_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LensPrivacyPreference"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LensPrivacyStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -71626,68 +73985,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    connect_page_liteadmin_slack_connect__token__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                token: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    connect_account_liteadmin_slack_connect__token__post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                token: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
                 };
             };
             /** @description Validation Error */
@@ -75220,6 +77517,41 @@ export interface operations {
             };
         };
     };
+    compare_fleet_model_model__model_id__fleet_compare_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelComparisonRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelComparison"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_kubernetes_pods_model__model_id__kubernetes_pods_get: {
         parameters: {
             query?: never;
@@ -75290,6 +77622,7 @@ export interface operations {
         parameters: {
             query?: {
                 model_group?: string | null;
+                team_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -77471,6 +79804,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 organization_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -79617,6 +81954,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentCreateInfo"][];
+                };
+            };
+        };
+    };
+    open_public_artifact_public_artifact_get: {
+        parameters: {
+            query: {
+                artifact_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenedArtifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -81939,6 +84307,39 @@ export interface operations {
             };
         };
     };
+    scan_draft_skill_skill_hub_skills_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_scan_draft_skill_skill_hub_skills_scan_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillScanReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     upload_skill_skill_hub_skills_upload_post: {
         parameters: {
             query?: never;
@@ -82184,6 +84585,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillHubSkill"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_skill_skill_hub_skills__name__refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefreshSkillRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubSkill"] | components["schemas"]["SkillHubPendingSkill"];
                 };
             };
             /** @description Validation Error */
@@ -84135,6 +86571,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 start_date?: string | null;
                 end_date?: string | null;
                 model?: string | null;
@@ -84829,6 +87269,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 team_ids?: string | null;
                 start_date?: string | null;
                 end_date?: string | null;
@@ -87009,6 +89453,39 @@ export interface operations {
             };
         };
     };
+    upload_ui_theme_asset_upload_ui_theme_asset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_ui_theme_asset_upload_ui_theme_asset_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UIThemeAssetUploadResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_upstream_proxies_upstream_proxies_get: {
         parameters: {
             query?: never;
@@ -87258,6 +89735,10 @@ export interface operations {
                 api_key_limit?: number;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
+                /** @description Newest-first date page. Omit to return the entire range. */
+                page?: number | null;
+                /** @description Number of calendar days per page. */
+                page_size?: number;
                 /** @description Start date in YYYY-MM-DD format */
                 start_date?: string | null;
                 /** @description End date in YYYY-MM-DD format */
@@ -88437,6 +90918,26 @@ export interface operations {
         };
     };
     get_agent_identity_providers_v1_agents_identity_providers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string[];
+                };
+            };
+        };
+    };
+    get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -90831,6 +93332,249 @@ export interface operations {
             };
         };
     };
+    list_chat_agents_v1_litellm_chat_a2a_agents_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    }[];
+                };
+            };
+        };
+    };
+    list_chats_v1_litellm_chat_conversations_get: {
+        parameters: {
+            query?: {
+                cursor?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_v1_litellm_chat_conversations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["_NewChat"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_v1_litellm_chat_conversations__chat_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chat_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_v1_litellm_chat_conversations__chat_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chat_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_v1_litellm_chat_conversations__chat_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chat_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_chat_mcp_servers_v1_litellm_chat_mcp_servers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["_ChatMCPServer"][];
+                };
+            };
+        };
+    };
+    send_v1_litellm_chat_vercel_ai_chat_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["_Send"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     websocket_live_sessions_websocket_endpoint_get_2: {
         parameters: {
             query?: never;
@@ -91100,7 +93844,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["NewMCPServerRequest"];
+                "application/json": components["schemas"]["AdminNewMCPServerRequest"];
             };
         };
         responses: {

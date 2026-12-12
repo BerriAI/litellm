@@ -4,17 +4,17 @@
      Drop every section you have nothing to put in, heading included: a bare "## Relevant issues" or
      "## Affected release" with nothing under it must not appear in the final description -->
 
-## Handwritten 1-3 sentence description
+## Description
 
-<!-- The author writes this in their own words, and it can be left empty. AI agents never write here and leave the
-     placeholder line below as is, and when updating an existing PR they keep whatever the author wrote. Keep this heading
-     Say what the PR does for users and why, then anything that keeps it working over time (a sync job, a config someone owns)
+<!-- AI agents may write this section. In 1-3 sentences of plain English, explain what the PR does for users and why,
+     as if explaining the change to a teammate. When updating an existing PR, keep whatever the author wrote. Keep this heading
      No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
-     One exception for agents: when the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
-     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
-     after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
+     When the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
+     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, then on the next line one sentence starting "Compatibility plan:"
+     naming the opt-out setting that keeps the old behavior, a link to migration docs, or the maintainer who reviewed the break (an @ mention), and put `!`
+     after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add any of these to a PR that does not meet that bar. The advisory "Breaking change advisory" check warns when a `!` title lacks either line -->
 
-[insert handwritten description here]
+[insert 1-3 sentence description here]
 
 ## Caveats
 
@@ -26,7 +26,7 @@
        such as downtime, destructive data changes or a supported workflow requiring migration.
        A changed value or auth implementation alone is not such a hazard. For compatibility breaks,
        name the previously valid request/config, before/after behavior and required migration, and
-       still add the `!` title and "Breaking change:" sentence, which this caveat does not replace.
+       still add the `!` title and the "Breaking change:" and "Compatibility plan:" sentences, which this caveat does not replace.
        Provider price refreshes and fixes restoring intended behavior are not breaking by themselves.
        Keep billing and security risks assessed separately (2026-11-03, price correction false positive)
      - High: an unintended hole: a correctness, security, data-loss, or backward-compatibility bug,
@@ -37,7 +37,7 @@
      human reader
      If you assumed something instead of testing it, e.g. "only reproduces with X on" or "no
      user-observable behavior difference", list it here too with what breaks if it is wrong
-     Keep this section here, top-level and right below the handwritten description, never inside the Details block
+     Keep this section here, top-level and right below the Description section, never inside the Details block
      Drop this section if there are none -->
 
 <details>
@@ -47,7 +47,7 @@
 
 <!-- Fill in the bullets below and keep each one short and concrete: one line per bullet, roughly 10 words max
      If the PR intentionally changes what existing users see or how a screen behaves, add a line under the bullets that starts "Intentional product change:" describing what changes, why, and what users lose. Reviewers must never have to infer a deliberate UX change from the diff
-     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" sentence described in the handwritten section -->
+     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" and "Compatibility plan:" sentences specified in the Description section -->
 
 Problem this solves:
 
@@ -104,6 +104,7 @@ After: the same request comes back with real token counts, so the dashboard show
 
 **Please complete all items before asking a LiteLLM maintainer to review your PR**
 
+- [ ] For LLM translation changes, I recorded the live before/after proof for each affected endpoint, SDK-only path, and provider route prior to marking this PR ready or asking for review
 - [ ] I have added meaningful tests
 - [ ] The handful of test files covering my change pass locally, e.g. `uv run pytest tests/unit/<your_test_file>.py -v`. Leave the suites (`make test-unit-*`, `make test-unit`) to CI: it finishes in ~15 minutes where a laptop takes an hour or more
 - [ ] My PR passes all required CI/CD checks (e.g., lint, schema.d.ts sync check, etc.)
@@ -119,12 +120,13 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
 <!-- Include screenshots, screen recordings, or command (e.g., curl) + output demonstrating that your changes work as expected
      Simple PR exception (2026-10-28, #49030). A mechanical change fully proven by focused checks may skip before/after e2e. Follow AGENTS.md's eligibility rule, trace callers, and verify bug-fix regression sensitivity. Record E2E exception at <tip SHA>, scope, rationale, commands and results here. Tests/static checks suffice only for this exception. Keep CI and bot gates, reassess changed diffs, and honor explicit e2e requests. Omit the Before/After scaffold for an exception
      Otherwise proof must be fully e2e, no mocks, with real provider calls where applicable. Pytest alone is insufficient. The following format applies to live proof
-     LLM translation PRs always need this live proof, per AGENTS.md. Before runs at the merge base and After at the latest product commit, each run names its commit hash,
-     every command shows its actual output, and every endpoint the translation reaches gets its own case, with streaming and tool calls when affected
-     For shared translation code, show each affected provider route in both legs and report blocked routes or models as required by AGENTS.md
-     Show only the latest proof. Before uses the merge base and After the tested tip. Rerun affected QA after behavior changes. Verified neutral diffs may carry proof with the tested SHA, current tip, equivalence reason and focused checks, following AGENTS.md and /qa
+     For LLM translation, verify access to each affected provider/model and capture the baseline before editing code, per AGENTS.md
+     Before runs at the merge base and After at the latest product commit. Use a live proxy for the affected endpoints and the affected LiteLLM SDK entry point for SDK-only paths. Give each affected path and provider route its own case even for shared translation code. Include streaming and tool calls where applicable
+     If a required case is blocked, keep the PR in draft and record the endpoint or SDK entry point, provider/model, exact blocker, and next step here. Leave the translation QA box unchecked
+     Remove the translation QA checkbox only if the PR does not change LLM translation
+     Show just the latest proof. Before uses the merge base. After uses the tested tip or (for LLM translation) the latest product commit as per the above. Rerun the affected QA after the behavior has changed. Verified neutral diffs can carry proof with the tested SHA, current tip, equivalence reason, and focused checks as per AGENTS.md and /qa
      Use matching Before/After case headings with numbered commands and observed output. Put shared setup above them. For one case, omit case headings
-     A reviewer must be able to rerun every case from the body alone, so the shared setup gives the proxy start command, the config.yaml, env var names (never values) and the client code or curl used, all exactly as run. Wrap any block longer than about 20 lines in a collapsed <details> with a one-line summary
+     A reviewer must be able to rerun every case from the body alone. Give the env var names (never the values) and the client code or curl exactly as it was run. For proxy cases you must also give the proxy start command and the config.yaml. Wrap any block longer than about 20 lines in a collapsed <details> with a one-line summary
 
 ### Before (<hash>)
 
@@ -153,6 +155,27 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
      If the change applies to all three LLM endpoints (/v1/responses, /v1/chat/completions, /v1/messages), make each endpoint its own case, not just one
      For UI changes: before/after screenshots under the same headings
      If the main use case runs through a coding tool like Claude Code or Codex, drive that tool interactively the way the user does (never `claude -p`, `codex exec`, or curl on its own) and embed before/after screenshots of its pane under the same headings; curl replays and headless runs can follow as extra cases, never as the only proof -->
+
+## Validation Suite
+
+This section is for internal LiteLLM contributors only. If you're an external contributor, remove this section from your PR and share your test results under Screenshots / Proof of Fix
+
+<!-- Keep one checkbox per skill. Replace the row when a new run finishes.
+     Example: - [x] /qa PASSED on <full tested SHA>
+     Put each finished skill's proof immediately below its checkbox in a
+     plain <details> block with GitHub's default Details label.
+     Use the commit the run tested. A passing pre-merge run must cover the latest
+     production-code-changing commit or later. Leave the box unchecked until the skill passes.
+     Comment @litellm-stampbot when Bugbot reports Low Risk at the current commit
+     or when the Validation Suite and the Bugbot and Veria reviews pass.
+     Stampbot reads Bugbot and Veria results from GitHub and comments if approval is blocked.
+     The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
+
+- [ ] /live-pr-risk Pending
+- [ ] /qa Pending
+- [ ] /caveats Pending
+- [ ] /audit Pending after merge
+- [ ] /gauntlet Pending nightly review
 
 ## Type
 
