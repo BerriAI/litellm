@@ -104,6 +104,7 @@ from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_NAME,
     LITELLM_MCP_SERVER_VERSION,
     asgi_scope_fields,
+    mcp_headers_without_upstream_credentials,
     merge_mcp_headers,
     string_field,
 )
@@ -371,7 +372,10 @@ def _otel_reset_mcp_trace_carrier(token: object) -> None:
         return
 
 
-def _otel_publish_transport_span_on_scope(scope: Scope) -> None:
+def _otel_publish_transport_span_on_scope(
+    scope: Scope,
+    raw_headers: Mapping[str, str] | None = None,
+) -> None:
     """Record this request's tracing span on its own ASGI scope.
 
     Resolved on the ASGI request task, where the proxy's server span is anchored,
@@ -392,6 +396,7 @@ def _otel_publish_transport_span_on_scope(scope: Scope) -> None:
     an optional dependency; a no-op when otel_v2 is unavailable or no request span is
     anchored."""
     try:
+        from litellm.integrations.otel.logger import stamp_caller_trace_controls_on_request_span
         from litellm.integrations.otel.plumbing.context import (
             request_root_span,
         )
@@ -399,6 +404,7 @@ def _otel_publish_transport_span_on_scope(scope: Scope) -> None:
         span: Final = request_root_span()
     except ImportError:
         return
+    stamp_caller_trace_controls_on_request_span(mcp_headers_without_upstream_credentials(raw_headers))
     if span is not None:
         scope[_MCP_TRANSPORT_SPAN_SCOPE_KEY] = span
 
@@ -2936,7 +2942,7 @@ if MCP_AVAILABLE:
                 _increment_active_request_session(initialized_session_id)
 
             async def _dispatch() -> None:
-                _otel_publish_transport_span_on_scope(scope)
+                _otel_publish_transport_span_on_scope(scope, raw_headers)
                 _otel_publish_request_destinations_on_scope(scope)
                 auth_user: Final = _set_or_update_auth_context(
                     user_api_key_auth=user_api_key_auth,

@@ -45,6 +45,7 @@ from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
     auth_metadata,
+    caller_session_id,
     metadata_from_request_data,
     model_from_request_data,
 )
@@ -60,6 +61,7 @@ from litellm.integrations.otel.model.payloads import (
 )
 from litellm.integrations.otel.model.semconv import Error
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
+from litellm.integrations.otel.model.trace_controls import caller_trace_controls
 from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
@@ -500,8 +502,12 @@ class OpenTelemetryV2(CustomLogger):
         if not raw_payload or not is_mcp_tool_call(cast(Mapping[str, object], raw_payload)):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
+        trace: Final = caller_trace_controls(kwargs)
         data: Final = MCPToolCallSpanData.from_standard_logging_payload(
-            payload, capture_content=self._capture_span_content()
+            payload,
+            capture_content=self._capture_span_content(),
+            trace=trace,
+            caller_session_id=caller_session_id(kwargs, trace),
         )
         # A stray LLM carrier from a ``pre_call`` that mis-fired for this id would
         # otherwise linger until evicted; drop it so it's neither leaked nor closed
@@ -545,8 +551,11 @@ class OpenTelemetryV2(CustomLogger):
         if not raw_payload or not is_mcp_list_tools(cast(Mapping[str, object], raw_payload)):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
+        trace: Final = caller_trace_controls(kwargs)
         data: Final = MCPListToolsSpanData.from_standard_logging_payload(
-            payload, capture_content=self._capture_span_content()
+            payload,
+            capture_content=self._capture_span_content(),
+            trace=trace if trace.session_id else replace(trace, session_id=caller_session_id(kwargs, trace)),
         )
         if data.identity.call_id:
             self._release_carrier(self._open_llm_calls.pop(data.identity.call_id, None))
@@ -1003,6 +1012,9 @@ class OpenTelemetryV2(CustomLogger):
         set_request_root_span(span)
         return span
 
+    def stamp_request_trace_controls_from_headers(self, headers: Mapping[str, str] | None) -> None:
+        return None
+
 
 def select_global_otel_v2_logger(
     in_memory_loggers: Sequence[object],
@@ -1139,6 +1151,12 @@ def seed_request_identity(user_api_key_dict: object, model: str | None = None, r
         logger.seed_request_identity(
             user_api_key_dict, model=model, request_metadata=metadata_from_request_data(request_data)
         )
+
+
+def stamp_caller_trace_controls_on_request_span(headers: Mapping[str, str] | None) -> None:
+    logger: Final = _registered_v2_logger()
+    if logger is not None:
+        logger.stamp_request_trace_controls_from_headers(headers)
 
 
 def fan_out_provider() -> ApiTracerProvider:
