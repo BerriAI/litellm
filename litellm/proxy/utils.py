@@ -6539,7 +6539,7 @@ class ProxyLogging:
         _ = await asyncio.wait((waiting,))
         if waiting.cancelled():
             _ = closing.cancel()
-        elif (close_error := closing.exception()) is not None:
+        elif (close_error := waiting.exception()) is not None:
             verbose_proxy_logger.warning(
                 "Closing a refused /v1/messages stream failed: %s(%s)", type(close_error).__name__, close_error
             )

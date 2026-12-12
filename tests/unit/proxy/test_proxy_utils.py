@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
@@ -5078,6 +5079,7 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     request_messages: list[dict[str, str]] | None = None,
     price_read_messages_stream: Callable[..., None] | None = None,
     failure_hook_runs: Callable[[], Awaitable[None]] | None = None,
+    close_error: Exception | None = None,
 ) -> _BridgedMessagesStreamRefusal:
     from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -5195,6 +5197,8 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
             except asyncio.CancelledError:
                 provider_closes_cut_short.append(provider_finished.is_set())
                 raise
+            if close_error is not None:
+                raise close_error
 
     relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
         response=ProviderStreamClosedOnceItFinishes(),
@@ -5473,6 +5477,47 @@ async def test_refused_bedrock_messages_stream_still_billing_at_shutdown_bills_w
     assert rows_before_the_spend_flush == [(False, 1)]
     assert [row[:3] for row in logged] == [("failure", 30, 1)]
     assert refused.provider_closes_cut_short == [False]
+
+
+@pytest.mark.asyncio
+async def test_refused_bedrock_messages_stream_whose_provider_close_fails_still_bills_it_and_leaves_no_unread_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    GracefulShutdownManager.reset()
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    provider_finished: Final = asyncio.Event()
+    refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
+        monkeypatch,
+        BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+        relays_before_refusing=True,
+        provider_finished=provider_finished,
+        custom_llm_provider="bedrock",
+        model=_BEDROCK_SONNET,
+        close_error=ConnectionResetError("provider reset while closing"),
+    )
+    loop: Final = asyncio.get_running_loop()
+    previous_handler: Final = loop.get_exception_handler()
+    unhandled_reports: Final[list[object]] = []
+    loop.set_exception_handler(lambda _, context: unhandled_reports.append(context.get("exception")))
+    try:
+        relayed: Final = [chunk async for chunk in refused.relayed]
+        provider_finished.set()
+        await GracefulShutdownManager.wait_for_drain(timeout=10, poll_interval=0.01)
+        await worker.flush()
+        logged: Final = list(refused.spend_rows.rows)
+        await worker.stop()
+        GracefulShutdownManager.reset()
+        _ = gc.collect()
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+    assert "pii-output" in str(relayed[-1])
+    assert [row[:3] for row in logged] == [("failure", 30, 20)]
+    assert unhandled_reports == []
 
 
 async def _refused_bedrock_messages_stream_billed_across_shutdown(
