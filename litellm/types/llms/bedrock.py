@@ -1062,6 +1062,11 @@ class BedrockTag(TypedDict):
     value: str
 
 
+class BedrockVpcConfig(TypedDict):
+    subnetIds: ReadOnly[Sequence[str]]
+    securityGroupIds: ReadOnly[Sequence[str]]
+
+
 class AwsSessionTag(TypedDict):
     Key: str  # writable-ok: boto3's STS stubs type assume_role Tags as writable TagTypeDef, which rejects ReadOnly
     Value: str  # writable-ok: boto3's STS stubs type assume_role Tags as writable TagTypeDef, which rejects ReadOnly
@@ -1102,6 +1107,7 @@ class BedrockCreateBatchRequest(TypedDict, total=False):
     timeoutDurationInHours: int | None
     clientRequestToken: str | None
     tags: list[BedrockTag] | None
+    vpcConfig: BedrockVpcConfig  # writable-ok: set after construction, like tags
 
 
 BedrockBatchJobStatus = Literal["Submitted", "InProgress", "Completed", "Failed", "Stopping", "Stopped"]

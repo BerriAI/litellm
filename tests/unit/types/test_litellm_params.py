@@ -115,6 +115,7 @@ CONNECTION_NAMES: Final = (
     "s3_secret_access_key",
     "s3_encryption_key_id",
     "bedrock_tags",
+    "bedrock_vpc_config",
     "anthropic_federation_rule_id",
     "anthropic_organization_id",
     "anthropic_service_account_id",
@@ -320,6 +321,7 @@ BEDROCK_BATCH_NAMES: Final = (
     "s3_secret_access_key",
     "s3_encryption_key_id",
     "bedrock_tags",
+    "bedrock_vpc_config",
 )
 
 ARTIFACT_NAMES: Final = ("self", "use_client", "model_config", "rust")
@@ -736,6 +738,7 @@ NAMES_SHARED_WITH_TYPED_MODELS: Final[Mapping[str, tuple[str, ...]]] = MappingPr
             "azure_scope",
             "azure_username",
             "bedrock_tags",
+            "bedrock_vpc_config",
             "client_id",
             "client_secret",
             "token_exchange_audience",
