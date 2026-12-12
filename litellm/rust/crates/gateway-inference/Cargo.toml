@@ -57,6 +57,7 @@ veil.workspace = true
 
 [dev-dependencies]
 litellm-cost = { workspace = true, features = ["test-support"] }
+litellm-inference-messages = { workspace = true, features = ["test-support"] }
 litellm-redis-client.workspace = true
 litellm-redis-testing.workspace = true
 litellm-callbacks.workspace = true
@@ -64,6 +65,7 @@ litellm-gateway.workspace = true
 litellm-cache-memory.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 rstest.workspace = true
+rstest_reuse.workspace = true
 tokio-tungstenite.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 wiremock.workspace = true
