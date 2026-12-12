@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.env_utils import get_env_float_in_range
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.secret_managers.main import (
     read_fresh_secret_from_manager,
+    secret_is_listed_in_hosted_keys,
     secret_manager_would_be_consulted,
 )
 
@@ -573,6 +574,33 @@ def resolve_secret_references(params: Mapping[str, object], kept_references: fro
     }
 
 
+_FIRST_RESOLUTIONS: Final[dict[str, object]] = {}  # mutable-ok: what each kept reference first resolved to
+
+
+def remember_kept_reference(reference: object, value: object) -> None:
+    """Record what a reference password refresh keeps resolved to when the config loaded, so the clients built from
+    it connect to that endpoint without reading the secret again."""
+    name: Final = _reference_name(reference)
+    if name is not None and value is not None:
+        _ = _FIRST_RESOLUTIONS.setdefault(name, value)
+
+
+def _first_resolution(name: str) -> object:
+    """What the reference to `name` first resolved to, read until a read finds a value."""
+    if name in _FIRST_RESOLUTIONS:
+        return _FIRST_RESOLUTIONS[name]
+    value: Final = get_secret(name)
+    if value is not None:
+        _FIRST_RESOLUTIONS[name] = value
+    return value
+
+
+def _default_password_is_named() -> bool:
+    """Whether REDIS_PASSWORD is listed in `hosted_keys` or set in the environment, even when reading it found no
+    value."""
+    return secret_is_listed_in_hosted_keys(_DEFAULT_PASSWORD_SECRET) or bool(os.environ.get(_DEFAULT_PASSWORD_SECRET))
+
+
 def _read_refreshed_password(secret_name: str) -> str | None:
     if not secret_manager_would_be_consulted(secret_name):
         return os.environ.get(secret_name)
@@ -638,9 +666,10 @@ def _url_credentials(merged: Mapping[str, object]) -> tuple[str | None, str | No
 
 
 def _first_query_value(query: Mapping[str, Sequence[str]], name: str) -> str | None:
-    """The first value of a query setting the url repeats, the one redis-py connects with."""
+    """The first value of a query setting the url repeats, decoded once more the way redis-py decodes it before it
+    connects."""
     values: Final = query.get(name)
-    return values[0] if values else None
+    return unquote(values[0]) if values else None
 
 
 def _url_without_query_credentials(url: str) -> str:
@@ -668,9 +697,19 @@ def _with_provider(
     }
 
 
+def _password_can_appear_later(configured_password: object) -> bool:
+    """Whether a password that read nothing at startup can still be created later: one the config names by reference,
+    or the default REDIS_PASSWORD when hosted_keys or the environment names it."""
+    if _reference_name(configured_password) is not None:
+        return True
+    return configured_password is None and _default_password_is_named()
+
+
 def _with_refreshing_password(
     merged: Mapping[str, object], configured_password: object, configured_url: object
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | None:
+    """`merged` with its password taken over by a refreshing password reader, or None when password refresh cannot
+    re-read this client's password."""
     password: Final = _setting_text(merged, "password")
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
@@ -678,19 +717,19 @@ def _with_refreshing_password(
     if has_url and url_password:
         url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
         if url_secret is None:
-            return merged
+            return None
         url_provider: Final = _refreshing_password_provider(
             url_secret, url_username or _setting_text(merged, "username"), holds_a_url=True
         )
         url_provider.seed(url_password)
         return _with_provider(merged, url_provider)
     if has_url and not merged.get("startup_nodes"):
-        return merged
-    if password is None and _reference_name(configured_password) is None:
-        return merged
+        return None
+    if password is None and not _password_can_appear_later(configured_password):
+        return None
     secret_name: Final = _refreshed_secret_name(configured_password, _DEFAULT_PASSWORD_SECRET, "password")
     if secret_name is None:
-        return merged
+        return None
     provider: Final = _refreshing_password_provider(secret_name, username)
     if password is not None:
         provider.seed(password)
@@ -700,8 +739,26 @@ def _with_refreshing_password(
 def merge_redis_kwargs(
     env_overrides: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: _get_redis_client_logic swaps settings for client objects in place
+    if not password_refresh_enabled(env_overrides.get(_PASSWORD_REFRESH_SETTING)):
+        return _merged_redis_settings(env_overrides, frozenset())[0]
+    remembered, refreshable = _merged_redis_settings(env_overrides, refreshed_reference_keys(env_overrides))
+    refreshed: Final = (
+        _with_refreshing_password(remembered, env_overrides.get("password"), env_overrides.get("url"))
+        if refreshable
+        else None
+    )
+    return remembered if refreshed is None else dict(refreshed)
+
+
+def _merged_redis_settings(
+    env_overrides: Mapping[str, object], first_resolved: frozenset[str]
+) -> tuple[dict[str, object], bool]:  # mutable-ok: merge_redis_kwargs hands the settings to its caller
+    """The caller's settings over the REDIS_* environment, and whether password refresh may take over their password.
+    The `os.environ/` references of `first_resolved` resolve to what they first resolved to, without another read."""
     overrides: Final = {
-        k: get_secret(v.replace("os.environ/", "")) if isinstance(v, str) and v.startswith("os.environ/") else v
+        k: (_first_resolution if k in first_resolved else get_secret)(v.replace("os.environ/", ""))
+        if isinstance(v, str) and v.startswith("os.environ/")
+        else v
         for k, v in env_overrides.items()
         if k != _PASSWORD_REFRESH_SETTING
     }
@@ -730,7 +787,7 @@ def merge_redis_kwargs(
         return {
             **{k: v for k, v in layered.items() if k != "username"},
             **{k: v for k, v in targets if v is not None},
-        }
+        }, False
 
     identities: Final = dict(
         (
@@ -758,9 +815,7 @@ def merge_redis_kwargs(
     filled: Final = (*targets, *identities.items(), *azure, *aws)
     merged: Final = {**layered, **{k: v for k, v in filled if v is not None}}
     iam_enabled: Final = gcp_enabled or azure_enabled or _coerces_to_true(layered.get("aws_iam_auth"))
-    if iam_enabled or not password_refresh_enabled(env_overrides.get(_PASSWORD_REFRESH_SETTING)):
-        return merged
-    return dict(_with_refreshing_password(merged, env_overrides.get("password"), env_overrides.get("url")))
+    return merged, not iam_enabled
 
 
 def _get_redis_client_logic(**env_overrides: object) -> dict[str, object]:
