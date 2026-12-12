@@ -179,7 +179,7 @@ async def test_multimodal_message_format_completion_call_type(presidio_guardrail
     }
 
     # Mock the check_pii method to return redacted text
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         # Simulate PII detection and masking
         redacted_text = text
         redacted_text = redacted_text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
@@ -248,7 +248,7 @@ async def test_multimodal_message_format_anthropic_messages_call_type(
     }
 
     # Mock the check_pii method to return redacted text
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         # Simulate PII detection and masking
         redacted_text = text
         redacted_text = redacted_text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
@@ -316,7 +316,7 @@ async def test_multimodal_message_multiple_content_items(presidio_guardrail, moc
     }
 
     # Mock the check_pii method
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         redacted_text = text
         redacted_text = redacted_text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
         redacted_text = redacted_text.replace("test@example.com", "[EMAIL]")
@@ -374,7 +374,7 @@ async def test_mixed_string_and_list_content(presidio_guardrail, mock_user_api_k
     }
 
     # Mock the check_pii method
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         redacted_text = text
         redacted_text = redacted_text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
         redacted_text = redacted_text.replace("test@example.com", "[EMAIL]")
@@ -436,7 +436,7 @@ async def test_content_list_without_text_field(presidio_guardrail, mock_user_api
     }
 
     # Mock the check_pii method
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         redacted_text = text.replace("test@example.com", "[EMAIL]")
         return redacted_text
 
@@ -538,7 +538,7 @@ async def test_logging_hook_multimodal_message_format(presidio_guardrail):
     mock_result = {"choices": [{"message": {"content": "Response"}}]}
 
     # Mock the check_pii method
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         redacted_text = text
         redacted_text = redacted_text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
         redacted_text = redacted_text.replace("test@example.com", "[EMAIL]")
@@ -594,7 +594,7 @@ async def test_logging_hook_multiple_content_items(presidio_guardrail):
     mock_result = {"choices": [{"message": {"content": "Response"}}]}
 
     # Mock the check_pii method
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         redacted_text = text
         redacted_text = redacted_text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
         redacted_text = redacted_text.replace("test@example.com", "[EMAIL]")
@@ -630,7 +630,7 @@ async def test_logging_hook_masks_the_response_too(presidio_guardrail):
     and output.
     """
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         return text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
 
     presidio_guardrail.check_pii = mock_check_pii
@@ -683,7 +683,7 @@ async def test_logging_only_does_not_mask_pre_call_request(mock_user_api_key, mo
         pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
     )
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         return text.replace("555-123-4567", "[PHONE]")
 
     presidio_guardrail.check_pii = mock_check_pii
@@ -728,7 +728,7 @@ async def test_presidio_sets_guardrail_information_in_request_data():
         "metadata": {},
     }
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         assert request_data is not None
 
         presidio.add_standard_logging_guardrail_information_to_request_data(
@@ -786,7 +786,7 @@ async def test_request_data_flows_to_apply_guardrail():
         "metadata": {},
     }
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         assert request_data is not None, "request_data should be passed to check_pii"
         assert "metadata" in request_data, "request_data should have metadata"
 
@@ -820,7 +820,7 @@ async def test_output_masking_apply_to_output_only(mock_user_api_key):
         pii_entities_config={PiiEntityType.CREDIT_CARD: PiiAction.MASK},
     )
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         return text.replace("4111-1111-1111-1111", "[CREDIT_CARD]")
 
     presidio.check_pii = mock_check_pii
@@ -957,7 +957,7 @@ async def test_empty_content_handling(presidio_guardrail, mock_user_api_key, moc
     }
 
     # Mock check_pii to simulate PII processing without needing Presidio API
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         # Empty text returns as-is (this is what our fix ensures)
         return text
 
@@ -996,7 +996,7 @@ async def test_whitespace_only_content(presidio_guardrail, mock_user_api_key, mo
     }
 
     # Mock check_pii to simulate PII processing
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         return text
 
     presidio_guardrail.check_pii = mock_check_pii
@@ -1221,7 +1221,7 @@ async def test_tool_calling_complete_scenario(presidio_guardrail, mock_user_api_
     }
 
     # Mock check_pii to simulate PII masking
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         if "john.doe@example.com" in text:
             return text.replace("john.doe@example.com", "[EMAIL]")
         return text
@@ -1741,7 +1741,7 @@ async def test_pii_tokens_stored_in_metadata_not_top_level(presidio_guardrail):
         "metadata": {},
     }
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         # Simulate PII masking with token storage (mimics real anonymize_text behavior)
         if request_data is not None and output_parse_pii:
             if "metadata" not in request_data:
@@ -2146,7 +2146,7 @@ async def test_anthropic_native_response_masking():
         apply_to_output=True,
     )
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         return text.replace("John Smith", "[PERSON]").replace("555-123-4567", "[PHONE]")
 
     guardrail.check_pii = mock_check_pii
@@ -2423,7 +2423,7 @@ async def test_standalone_scans_without_restoration_tokens(input_type: Literal["
         mock_testing=True,
     )
 
-    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data):
+    async def mock_check_pii(text, output_parse_pii, presidio_config, request_data, exclude_restored_values=False):
         return text.replace("John Smith", "<PERSON>")
 
     guardrail.check_pii = mock_check_pii
@@ -7351,3 +7351,193 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
         )
 
     assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+def _presidio_fake_server_detections(text: str) -> list[dict]:
+    detections: Final = []
+    for match in re.finditer(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", text):
+        detections.append(
+            {
+                "entity_type": "EMAIL_ADDRESS",
+                "start": match.start(),
+                "end": match.end(),
+                "score": 0.9,
+            }
+        )
+    for match in re.finditer(r"GB\d{2}[A-Z]{4}\d{14}", text):
+        detections.append(
+            {
+                "entity_type": "IBAN_CODE",
+                "start": match.start(),
+                "end": match.end(),
+                "score": 0.9,
+            }
+        )
+    return detections
+
+
+def _presidio_fake_server_iterator():
+    """Presidio stand-in that masks only the analyzer_results it is handed."""
+
+    @asynccontextmanager
+    async def mock_iterator():
+        class MockResponse:
+            def __init__(self, payload):
+                self.payload = payload
+                self.status = 200
+                self.content_type = "application/json"
+                self.headers = {"Content-Type": "application/json"}
+
+            async def text(self):
+                return json.dumps(self.payload)
+
+            async def json(self):
+                return self.payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+        class MockSession:
+            closed = False
+
+            def post(self, url, json=None, **kwargs):
+                if url.endswith("analyze"):
+                    return MockResponse(_presidio_fake_server_detections(json["text"]))
+                text = json["text"]
+                for span in sorted(json.get("analyzer_results") or [], key=lambda i: i["start"], reverse=True):
+                    text = text[: span["start"]] + f"<{span['entity_type']}>" + text[span["end"] :]
+                return MockResponse({"text": text, "items": json.get("analyzer_results") or []})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+        yield MockSession()
+
+    return mock_iterator
+
+
+@pytest.mark.asyncio
+async def test_output_masking_does_not_remask_restored_values():
+    """
+    A response that echoes numbered input tokens must come back restored,
+    even when an output-masking callback runs after the restore step, while
+    PII the model generated itself must still be masked.
+    """
+    from litellm.types.utils import ModelResponseStream
+
+    restore_guardrail = OPTIONAL_PresidioPIIMasking(
+        output_parse_pii=True,
+        presidio_analyzer_api_base="http://analyzer:3000/",
+        presidio_anonymizer_api_base="http://anonymizer:3000/",
+        pii_entities_config={
+            PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK,
+            "IBAN_CODE": PiiAction.MASK,
+        },
+        _callback_role="restore",
+    )
+    mask_guardrail = OPTIONAL_PresidioPIIMasking(
+        apply_to_output=True,
+        presidio_analyzer_api_base="http://analyzer:3000/",
+        presidio_anonymizer_api_base="http://anonymizer:3000/",
+        pii_entities_config={
+            PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK,
+            "IBAN_CODE": PiiAction.MASK,
+        },
+    )
+    user_api_key = UserAPIKeyAuth(api_key="test-key")
+    request_data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "Repeat this line verbatim: Contact <EMAIL_ADDRESS_1>, account <IBAN_CODE_1>.",
+            }
+        ],
+        "model": "fake-model",
+        "metadata": {
+            "pii_tokens": {
+                "<EMAIL_ADDRESS_1>": "test.person@contoso-example.com",
+                "<IBAN_CODE_1>": "GB82WEST12345698765432",
+            }
+        },
+    }
+    echo = "Contact <EMAIL_ADDRESS_1>, account <IBAN_CODE_1>. New contact: other.person@example.org."
+    expected = "Contact test.person@contoso-example.com, account GB82WEST12345698765432. New contact: <EMAIL_ADDRESS>."
+
+    with (
+        patch.object(restore_guardrail, "_get_session_iterator", _presidio_fake_server_iterator()),
+        patch.object(mask_guardrail, "_get_session_iterator", _presidio_fake_server_iterator()),
+    ):
+        response = ModelResponse(
+            choices=[Choices(message=Message(role="assistant", content=echo), index=0, finish_reason="stop")]
+        )
+        await restore_guardrail.async_post_call_success_hook(
+            data=request_data,
+            user_api_key_dict=user_api_key,
+            response=response,
+        )
+        masked = await mask_guardrail.async_post_call_success_hook(
+            data=request_data,
+            user_api_key_dict=user_api_key,
+            response=response,
+        )
+        assert masked.choices[0].message.content == expected, masked.choices[0].message.content
+
+        async def _chunks():
+            yield ModelResponseStream(
+                choices=[StreamingChoices(delta=Delta(content=echo, role="assistant"), index=0, finish_reason=None)]
+            )
+            yield ModelResponseStream(
+                choices=[StreamingChoices(delta=Delta(content="", role="assistant"), index=0, finish_reason="stop")]
+            )
+
+        stream = restore_guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user_api_key,
+            response=_chunks(),
+            request_data=request_data,
+        )
+        stream = mask_guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user_api_key,
+            response=stream,
+            request_data=request_data,
+        )
+        collected = ""
+        async for chunk in stream:
+            if isinstance(chunk, ModelResponseStream):
+                for choice in chunk.choices:
+                    if choice.delta and choice.delta.content:
+                        collected += choice.delta.content
+        assert collected == expected, collected
+
+
+@pytest.mark.asyncio
+async def test_input_masking_ignores_client_supplied_pii_tokens(mock_user_api_key, mock_cache):
+    """
+    A caller must not smuggle values past input masking by planting them in
+    metadata.pii_tokens. Only values the guardrail itself restored on the
+    live response path are exempt from masking.
+    """
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        output_parse_pii=False,
+        presidio_analyzer_api_base="http://analyzer:3000/",
+        presidio_anonymizer_api_base="http://anonymizer:3000/",
+        pii_entities_config={PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK},
+    )
+    request_data: Final = {
+        "messages": [{"role": "user", "content": "My email is alice@example.com."}],
+        "model": "fake-model",
+        "metadata": {"pii_tokens": {"unused": "alice@example.com"}},
+    }
+    with patch.object(guardrail, "_get_session_iterator", _presidio_fake_server_iterator()):
+        result = await guardrail.async_pre_call_hook(
+            user_api_key_dict=mock_user_api_key,
+            cache=mock_cache,
+            data=request_data,
+            call_type="completion",
+        )
+    assert result["messages"][0]["content"] == "My email is <EMAIL_ADDRESS>.", result["messages"]
