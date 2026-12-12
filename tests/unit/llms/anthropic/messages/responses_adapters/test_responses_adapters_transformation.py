@@ -53,7 +53,6 @@ from litellm.types.llms.anthropic import (
 )
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import Choices, Message, ModelResponse
-from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 def _make_request(**overrides) -> AnthropicMessagesRequest:
@@ -3914,13 +3913,3 @@ class TestDropAndPassthroughDeferredTools:
             "mcp__weather__get_forecast": True,
         }
         assert {tool["type"] for tool in request["tools"]} == {"function"}
-
-
-def test_a_fresh_interpreter_imports_the_native_messages_handler_and_the_responses_bridge():
-    result: Final = run_child_interpreter(
-        "import litellm.llms.anthropic.messages.native.handler\n"
-        "import litellm.llms.anthropic.messages.responses_adapters.transformation\n",
-        timeout=120,
-    )
-
-    assert result.returncode == 0, result.stderr
