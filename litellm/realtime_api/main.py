@@ -1359,6 +1359,7 @@ def _is_transcription_only_realtime_model(model: str, custom_llm_provider: str) 
 _REALTIME_SERVED_ENDPOINTS: Final = ("/v1/realtime", "/v1/audio/transcriptions", "/v1/live")
 _GATEWAY_FIRST_EVENT_WAIT_SECONDS: Final = 3.0
 _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS: Final = 10.0
+_ZOOM_SESSION_REPLY_WAIT_SECONDS: Final = 10.0
 
 
 def _cost_map_lists_outside_realtime(model: str) -> bool:
@@ -1416,6 +1417,7 @@ async def realtime_health_check(
     model_params: Mapping[str, object] | None = None,
     gateway_first_event_wait_seconds: float = _GATEWAY_FIRST_EVENT_WAIT_SECONDS,
     vertex_setup_reply_wait_seconds: float = _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS,
+    zoom_session_reply_wait_seconds: float = _ZOOM_SESSION_REPLY_WAIT_SECONDS,
 ) -> bool:
     """
     Health check for realtime API - tries connection to the realtime API websocket
@@ -1516,7 +1518,9 @@ async def realtime_health_check(
         )
     elif custom_llm_provider == "zoom_ai":
         return await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, resolved_params)).health_check(
-            api_base=resolved_api_base, api_key=health_check_api_key
+            api_base=resolved_api_base,
+            api_key=health_check_api_key,
+            session_reply_wait_seconds=zoom_session_reply_wait_seconds,
         )
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):

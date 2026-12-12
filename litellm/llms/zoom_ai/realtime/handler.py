@@ -1,5 +1,6 @@
 """Zoom AI Voice Agent on the `/v1/realtime` endpoint. This requires websockets and runs only on the LiteLLM Proxy."""
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Final
 
@@ -48,7 +49,9 @@ class ZoomAIRealtime(OpenAIRealtime):
     def _wrap_backend(self, backend: "ClientConnection", *, drop_params: bool) -> RealtimeBackend:
         return ZoomAIVoiceAgentBackend(backend, think_provider=self._think_provider, drop_params=drop_params)
 
-    async def health_check(self, api_base: str | None, api_key: str | None) -> bool:
+    async def health_check(
+        self, api_base: str | None, api_key: str | None, *, session_reply_wait_seconds: float
+    ) -> bool:
         import websockets
 
         url: Final = self._construct_url(api_base or self._get_default_api_base(), {})
@@ -61,15 +64,24 @@ class ZoomAIRealtime(OpenAIRealtime):
         ) as zoom:
             if self._think_provider is None:
                 return True
-            return await _zoom_accepts_think_provider(self._wrap_backend(zoom, drop_params=False))
+            return await _zoom_accepts_think_provider(
+                self._wrap_backend(zoom, drop_params=False), session_reply_wait_seconds
+            )
 
 
 def _refusal_reason(error_event: Mapping[str, object]) -> object:
     return (as_str_mapping(error_event.get("error")) or {}).get("message") or "Zoom gave no reason"
 
 
-async def _zoom_accepts_think_provider(zoom: RealtimeBackend) -> bool:
+async def _zoom_accepts_think_provider(zoom: RealtimeBackend, reply_wait_seconds: float) -> bool:
     await zoom.send(_TEXT_ONLY_SESSION_UPDATE)
+    try:
+        return await asyncio.wait_for(_zoom_answer_to_session_update(zoom), reply_wait_seconds)
+    except asyncio.TimeoutError:
+        raise ValueError(f"Zoom did not answer the deployment's byol_* LLM within {reply_wait_seconds}s") from None
+
+
+async def _zoom_answer_to_session_update(zoom: RealtimeBackend) -> bool:
     while True:
         match as_str_mapping(loads_json_object(await zoom.recv())) or {}:
             case {"type": "session.updated"}:
