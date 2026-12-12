@@ -367,7 +367,7 @@ class BodyParamShape:
 
 
 _OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
-_STRING: Final = BodyParamShape(accepted=(str,), description="a string")
+_STRING: Final = BodyParamShape(accepted=(str,), description="a string", null_allowed=False)
 _ITEM_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False)
 _ARRAY_OF_OBJECTS: Final = BodyParamShape(accepted=(list,), description="an array", items=_ITEM_OBJECT)
 _REQUIRED_ARRAY_OF_OBJECTS: Final = BodyParamShape(

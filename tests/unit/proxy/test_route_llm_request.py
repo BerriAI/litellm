@@ -1724,6 +1724,12 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             "/responses: Invalid type for 'tools[1].type': expected a string, but got an array instead.",
         ),
         (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "tools": [{"type": None, "function": {"name": "f"}}]},
+            "tools[0].type",
+            "/chat/completions: Invalid type for 'tools[0].type': expected a string, but got null instead.",
+        ),
+        (
             "anthropic_messages",
             {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16, "tools": [None]},
             "tools[0]",

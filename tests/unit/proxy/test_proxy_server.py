@@ -853,6 +853,12 @@ def client_side_credentials_client(
             "tools[0].type",
             id="tool-type",
         ),
+        pytest.param(
+            "/v1/responses",
+            {"input": "hi", "tools": [{"type": None, "name": "f"}]},
+            "tools[0].type",
+            id="responses-tool-type-null",
+        ),
     ],
 )
 def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_call(
