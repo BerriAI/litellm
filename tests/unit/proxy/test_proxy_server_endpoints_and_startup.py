@@ -14256,6 +14256,39 @@ async def test_startup_applies_coordination_redis_saved_in_database():
 
 
 @pytest.mark.asyncio
+async def test_startup_attaches_the_saved_coordination_redis_over_the_file_block():
+    """A consumer keeps the first Redis it is given, so startup resolves the file
+    block without attaching it and the block saved in the database is the one the
+    spend counter and config caches end up on."""
+    fresh_spend_cache = DualCache()
+    fresh_config_cache = types.SimpleNamespace(redis_cache=None)
+
+    with (
+        _patched_coordination_redis_module_state(spend_cache=fresh_spend_cache, config_cache=fresh_config_cache),
+        patch.object(
+            proxy_server_module,
+            "get_persisted_coordination_redis_settings",
+            AsyncMock(return_value={"host": "db-host", "port": 6381}),
+        ),
+    ):
+        from_file = proxy_server_module.ProxyConfig()._init_coordination_redis(
+            config={"general_settings": {"coordination_redis": {"host": "file-host", "port": 6380}}},
+            attach=False,
+        )
+        attached_before_saved_block = fresh_spend_cache.redis_cache
+        saved = await proxy_server_module.ProxyStartupEvent._init_coordination_redis_from_db(
+            litellm_settings={},
+            llm_router=None,
+        )
+
+    assert from_file.init_kwargs["host"] == "file-host"
+    assert attached_before_saved_block is None
+    assert saved.init_kwargs["host"] == "db-host"
+    assert fresh_spend_cache.redis_cache is saved
+    assert fresh_config_cache.redis_cache is saved
+
+
+@pytest.mark.asyncio
 async def test_startup_ignores_database_coordination_redis_without_connection_target():
     """A persisted block with no host/url/cluster/sentinel must be ignored rather
     than crashing startup or building a client that cannot connect."""
