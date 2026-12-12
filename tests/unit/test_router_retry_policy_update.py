@@ -551,3 +551,31 @@ def test_update_settings_keeps_global_encrypted_content_affinity_listed_for_anot
     assert any(
         check.enable_global_affinity for check in _encrypted_content_affinity_checks(global_router.optional_callbacks)
     )
+
+
+def test_update_settings_drops_the_unowned_global_encrypted_content_affinity_check_once_no_router_needs_it():
+    per_group_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    global_router: Final = _build_router()
+    global_router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+
+    per_group_router.update_settings(optional_pre_call_checks=[])
+    global_router.update_settings(optional_pre_call_checks=[])
+    per_group_router.update_settings(optional_pre_call_checks=[])
+
+    (owned,) = _encrypted_content_affinity_checks(per_group_router.optional_callbacks)
+    (listed,) = _encrypted_content_affinity_checks(litellm.callbacks)
+    assert listed is owned
+    assert owned.enable_global_affinity is False

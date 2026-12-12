@@ -408,9 +408,14 @@ class OptionalChecks:
         return EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
 
     def _turn_off_global_encrypted_content_affinity(self) -> None:
-        for callback in self.optional_callbacks or ():
-            if isinstance(callback, EncryptedContentAffinityCheck):
-                callback.enable_global_affinity = False
+        owned: Final = tuple(
+            cb for cb in self.optional_callbacks or () if isinstance(cb, EncryptedContentAffinityCheck)
+        )
+        for callback in owned:
+            callback.enable_global_affinity = False
+        for listed in tuple(_callbacks(self._host)):
+            if isinstance(listed, EncryptedContentAffinityCheck) and not any(listed is cb for cb in owned):
+                self._host.callbacks.remove_callback_from_all_lists(listed)
 
     def _another_live_router_owns(self, callback_cls: type[CustomLogger]) -> bool:
         others: Final = tuple(
