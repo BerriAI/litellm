@@ -62,6 +62,29 @@ def shared_key_signature(request: Request) -> str:
     return f"SharedKey {ACCOUNT}:{base64.b64encode(digest).decode()}"
 
 
+def _download_reply(request: Request, content: bytes, stamp: Mapping[str, str]) -> Reply:
+    """A blob download the way the service answers it: the SDK asks for a byte range and needs `Content-Range` to
+    learn the file size, while a plain GET gets the whole body."""
+    asked: Final = next((value for name, value in request.headers.items() if name.lower() == "x-ms-range"), "")
+    if not asked:
+        return Reply(headers=stamp, body=content)
+    first, _, last = asked.removeprefix("bytes=").partition("-")
+    start: Final = int(first)
+    end: Final = min(int(last), len(content) - 1) if last else len(content) - 1
+    if start >= len(content):
+        return Reply(
+            status=416,
+            headers={**stamp, "x-ms-error-code": "InvalidRange", "content-range": f"bytes */{len(content)}"},
+            body=b"",
+            content_type="text/plain",
+        )
+    return Reply(
+        status=206,
+        headers={**stamp, "content-range": f"bytes {start}-{end}/{len(content)}", "x-ms-blob-type": "BlockBlob"},
+        body=content[start : end + 1],
+    )
+
+
 @dataclass(slots=True)
 class RecordingDataLakeSink:
     """Speaks enough of the Azure Data Lake Gen2 REST surface for the SDK's account-key upload: filesystem
@@ -79,6 +102,7 @@ class RecordingDataLakeSink:
     unauthenticated: list[str] = field(
         default_factory=list
     )  # mutable-ok: targets whose SharedKey signature did not verify
+    downloads: list[str] = field(default_factory=list)  # mutable-ok: file paths a reader asked for, hit or miss
     in_flight: int = 0
     peak: int = 0
     attempt_count: int = 0
@@ -129,9 +153,10 @@ class RecordingDataLakeSink:
                 return Reply(headers=stamp, body=b"", content_type=empty)
             return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
         if request.method == "GET":
-            if path in self.files:
-                return Reply(headers=stamp, body=self.files[path])
-            return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
+            self.downloads.append(path)
+            if path not in self.files:
+                return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
+            return _download_reply(request, self.files[path], stamp)
         if request.method == "PUT":
             if query.get("resource") == "directory":
                 self.directories.add(path)
@@ -162,6 +187,10 @@ class RecordingDataLakeSink:
         with self.lock:
             return tuple(self.unauthenticated)
 
+    def downloaded(self) -> tuple[str, ...]:
+        with self.lock:
+            return tuple(self.downloads)
+
     def duplicated(self) -> tuple[str, ...]:
         with self.lock:
             return tuple(path for path, count in self.flush_count.items() if count > 1)
@@ -175,10 +204,15 @@ class RecordingDataLakeSink:
 
 
 def azure_storage_config(
-    path: Path, settings: Mapping[str, JsonValue] | None = None, *, callback_setting: str = "callbacks"
+    path: Path,
+    settings: Mapping[str, JsonValue] | None = None,
+    *,
+    callback_setting: str = "callbacks",
+    general_settings: Mapping[str, JsonValue] | None = None,
 ) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config["litellm_settings"].update({callback_setting: ["azure_storage"], **(settings or {})})
+    config["general_settings"] = {**(config.get("general_settings") or {}), **(general_settings or {})}
     target: Final = path / "azure_storage.yaml"
     target.write_text(yaml.safe_dump(config))
     return target

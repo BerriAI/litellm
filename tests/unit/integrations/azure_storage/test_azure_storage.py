@@ -4,11 +4,15 @@ import json
 import re
 import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import time_machine
 
 from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.azure_storage import azure_storage as azure_storage_module
@@ -17,6 +21,7 @@ from litellm.integrations.azure_storage.azure_storage import (
     _cached_credential_chain_token_provider,
     adls_safe_file_name,
 )
+from litellm.secret_managers.get_azure_ad_token_provider import single_flight_bearer_token_provider
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
@@ -27,6 +32,10 @@ from litellm.types.utils import (
     StandardAuditLogPayload,
     StandardLoggingPayload,
 )
+
+
+if TYPE_CHECKING:
+    from azure.core.credentials import AccessTokenInfo
 
 
 @pytest.fixture
@@ -825,3 +834,545 @@ async def test_background_cost_event_keeps_its_own_file_beside_the_create_with_a
     assert uploaded == {f"{today}/{name}": payload for name, payload in _expected_files(events).items()}, (
         "the create, its background cost event and every other event must each keep their own file"
     )
+
+
+class _MissingFile(Exception):
+    status_code: Final = 404
+
+
+class _StorageUnavailable(Exception):
+    status_code: Final = 503
+
+
+class _FakeDataLake:
+    """An account-key file system kept in memory: every upload and every download attempt is recorded by path."""
+
+    def __init__(self, download_error: type[Exception] = _MissingFile) -> None:
+        self.files: Final[dict[str, bytes]] = {}
+        self.download_attempts: Final[list[str]] = []
+        self.download_error: Final = download_error
+        self.clients: Final[list[MagicMock]] = []
+
+    def file_client_for(self, file_path: str) -> MagicMock:
+        file_client: Final = MagicMock()
+        file_client.create_file = AsyncMock()
+        file_client.flush_data = AsyncMock()
+
+        async def append_data(data: bytes, offset: int, length: int) -> None:
+            self.files[file_path] = data
+
+        async def download_file() -> MagicMock:
+            self.download_attempts.append(file_path)
+            if file_path not in self.files:
+                raise self.download_error(file_path)
+            return MagicMock(readall=AsyncMock(return_value=self.files[file_path]))
+
+        file_client.append_data = append_data
+        file_client.download_file = download_file
+        return file_client
+
+    def _new_client(self, **_account: str) -> MagicMock:
+        file_system_client: Final = MagicMock()
+        file_system_client.get_file_client = MagicMock(side_effect=self.file_client_for)
+        closed: Final = asyncio.Event()
+
+        async def close() -> None:
+            closed.set()
+
+        service_client: Final = MagicMock(close=AsyncMock(side_effect=close), closed=closed)
+        service_client.get_file_system_client = MagicMock(return_value=file_system_client)
+        self.clients.append(service_client)
+        return service_client
+
+    def aio_module(self) -> MagicMock:
+        return MagicMock(DataLakeServiceClient=MagicMock(side_effect=self._new_client))
+
+
+@pytest.fixture
+def proxy_in_utc_minus_7(monkeypatch):
+    monkeypatch.setenv("TZ", "Etc/GMT+7")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+_STARTED_AT: Final = datetime(2026, 9, 30, 3, 5, 9, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_id",
+    ["chatcmpl-plain", "resp_YWJj/ZA==", "svc/req-1", "../other-day/req-1", "resp_abc_background_cost"],
+)
+async def test_account_key_reader_finds_the_file_the_writer_made_for_the_same_id(
+    mock_env_vars, monkeypatch, proxy_in_utc_minus_7, request_id
+):
+    """The writer files a log under the proxy's local date, here the evening before the request's UTC date, and
+    under an id made safe for the Data Lake. The reader has only the row's request id and UTC start time."""
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    lake: Final = _FakeDataLake()
+    payload: Final = {"id": request_id, "messages": [{"role": "user", "content": "hi"}], "response": {"ok": True}}
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
+        await logger.async_upload_payload_to_azure_blob_storage(payload)
+        found = await logger.get_request_response_payload(request_id, _STARTED_AT, None)
+
+    assert found == payload
+    assert lake.download_attempts == [f"2026-09-29/{adls_safe_file_name(request_id)}"], "found on the first try"
+
+
+@pytest.mark.asyncio
+async def test_account_key_reader_tries_the_start_day_then_the_day_after_then_the_day_before(
+    mock_env_vars, monkeypatch, proxy_in_utc_minus_7
+):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+    lake.files["2026-09-28/req-1.json"] = b'{"id": "req-1"}'
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
+        found = await logger.get_request_response_payload("req-1", _STARTED_AT, None)
+        missing = await logger.get_request_response_payload("req-2", _STARTED_AT, None)
+
+    assert found == {"id": "req-1"}
+    assert missing is None
+    assert lake.download_attempts == [
+        "2026-09-29/req-1.json",
+        "2026-09-30/req-1.json",
+        "2026-09-28/req-1.json",
+        "2026-09-29/req-2.json",
+        "2026-09-30/req-2.json",
+        "2026-09-28/req-2.json",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_account_key_reader_stops_at_the_first_storage_error(mock_env_vars, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake(download_error=_StorageUnavailable)
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
+        found = await logger.get_request_response_payload("req-1", _STARTED_AT, None)
+
+    assert found is None
+    assert len(lake.download_attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_account_key_reader_without_a_start_time_reads_nothing(mock_env_vars, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
+        found = await logger.get_request_response_payload("req-1", None, None)
+
+    assert found is None
+    assert lake.download_attempts == []
+
+
+@pytest.mark.asyncio
+async def test_reader_gives_up_when_storage_does_not_answer_in_time(mock_env_vars, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    monkeypatch.setattr(azure_storage_module, "AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS", 0.05)
+    never_answers: Final = asyncio.Event()
+    lake: Final = _FakeDataLake()
+
+    async def hang() -> None:
+        lake.download_attempts.append("hung")
+        await never_answers.wait()
+
+    monkeypatch.setattr(lake, "file_client_for", lambda _file_path: MagicMock(download_file=hang))
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        found = await AzureBlobStorageLogger().get_request_response_payload("req-1", _STARTED_AT, None)
+
+    assert (found, lake.download_attempts) == (None, ["hung"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [b"[1, 2]", b'"text"', b"not json"])
+async def test_reader_returns_nothing_for_a_file_that_is_not_a_json_object(mock_env_vars, monkeypatch, stored):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+    lake.files[f"{_STARTED_AT.astimezone().strftime('%Y-%m-%d')}/req-1.json"] = stored
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
+        assert await logger.get_request_response_payload("req-1", _STARTED_AT, None) is None
+
+
+class _FakeEntraStore:
+    """The REST calls the Entra ID path makes, kept by URL: PUT create, PATCH append and flush, GET download."""
+
+    def __init__(self, get_status: int = 404) -> None:
+        self.files: Final[dict[str, str]] = {}
+        self.gets: Final[list[tuple[str, dict[str, str]]]] = []
+        self.get_status: Final = get_status
+
+    def client(self) -> AsyncMock:
+        http_client: Final = AsyncMock()
+        http_client.put.return_value = MagicMock()
+
+        async def patch_file(url: str, headers: dict[str, str], data: str | None = None) -> MagicMock:
+            if data is not None:
+                self.files[url.split("?", 1)[0]] = data
+            return MagicMock()
+
+        async def get_file(url: str, headers: dict[str, str]) -> MagicMock:
+            self.gets.append((url, headers))
+            if url in self.files:
+                return MagicMock(status_code=200, content=self.files[url].encode())
+            response: Final = MagicMock(status_code=self.get_status)
+            response.raise_for_status.side_effect = _StorageUnavailable(url)
+            return response
+
+        http_client.patch = patch_file
+        http_client.get = get_file
+        return http_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id", ["chatcmpl-plain", "resp_YWJj/ZA==", "svc/req-1"])
+async def test_entra_reader_finds_the_undated_file_the_writer_made_for_the_same_id(mock_env_vars, request_id):
+    """With Entra ID the writer files a log at the root of the file system, so the reader needs no start time."""
+    store: Final = _FakeEntraStore()
+    payload: Final = {"id": request_id, "messages": [{"role": "user", "content": "hi"}]}
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage(payload)
+        found = await logger.get_request_response_payload(request_id, None, None)
+
+    assert found == payload
+    url, headers = store.gets[0]
+    assert url == f"https://test-account.dfs.core.windows.net/test-container/{adls_safe_file_name(request_id)}"
+    assert headers["Authorization"] == "Bearer sp-token" and headers["x-ms-version"]
+    assert len(store.gets) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookalike_id", ["resp_YWJj/ZA===", "resp_YWJj_ZA", "resp_YWJj/ZA"])
+async def test_entra_reader_never_returns_a_file_that_records_another_id(mock_env_vars, lookalike_id):
+    """The file name drops `=` and maps `/` to `_` for a `resp_` id, so these ids all name the file of
+    `resp_YWJj/ZA==`. Only the id the file records may read it."""
+    store: Final = _FakeEntraStore()
+    with (
+        patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+            "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+        ),
+        patch.object(azure_storage_module.verbose_logger, "warning") as warning,
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage({"id": "resp_YWJj/ZA==", "messages": "another's"})
+        found = await logger.get_request_response_payload(lookalike_id, None, None)
+
+    assert adls_safe_file_name(lookalike_id) == adls_safe_file_name("resp_YWJj/ZA==")
+    assert found is None
+    assert "another's" not in str(warning.call_args_list) and warning.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_entra_reader_returns_the_file_of_a_background_cost_row(mock_env_vars):
+    """A background response's cost row carries a suffix that the file's own id does not."""
+    store: Final = _FakeEntraStore()
+    payload: Final = {"id": "resp_YWJjZA", "messages": "settled in the background"}
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage(
+            payload, file_name=adls_safe_file_name("resp_YWJjZA_background_cost")
+        )
+        found = await logger.get_request_response_payload("resp_YWJjZA_background_cost", None, None)
+
+    assert found == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["#", "?"])
+async def test_entra_reader_never_reads_the_file_of_the_id_in_front_of_a_url_separator(mock_env_vars, separator):
+    """An id like `other-id.json#x` must not open `other-id.json`, which is another request's file."""
+    store: Final = _FakeEntraStore()
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage({"id": "other-id", "messages": "another tenant's"})
+        found = await logger.get_request_response_payload(f"other-id.json{separator}suffix", None, None)
+
+    assert found is None
+    requested: Final = httpx.URL(store.gets[0][0])
+    assert requested.path == f"/test-container/other-id.json{separator}suffix.json"
+    assert requested.query == b"" and requested.fragment == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("get_status", "warnings"), [(404, 0), (403, 1), (503, 1)])
+async def test_entra_reader_returns_nothing_when_the_file_cannot_be_read(mock_env_vars, get_status, warnings):
+    """A row with no file is an ordinary answer. Only a refused or failed read is worth a warning."""
+    store: Final = _FakeEntraStore(get_status=get_status)
+    with (
+        patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+            "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+        ),
+        patch.object(azure_storage_module.verbose_logger, "warning") as warning,
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        assert await logger.get_request_response_payload("req-1", _STARTED_AT, None) is None
+    assert len(store.gets) == 1
+    assert warning.call_count == warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [b'{"messages": "prompt-text-kept-out-of-logs"', b'"prompt-text-kept-out-of-logs"'])
+async def test_reader_warning_for_an_unreadable_file_never_quotes_the_file(mock_env_vars, monkeypatch, stored):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+    lake.files[f"{_STARTED_AT.astimezone().strftime('%Y-%m-%d')}/req-1.json"] = stored
+
+    with (
+        patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}),
+        patch.object(azure_storage_module.verbose_logger, "warning") as warning,
+    ):
+        logger = AzureBlobStorageLogger()
+        assert await logger.get_request_response_payload("req-1", _STARTED_AT, None) is None
+
+    logged: Final = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert len(logged) == 1 and "req-1" in logged[0]
+    assert "prompt-text-kept-out-of-logs" not in logged[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [True, False])
+async def test_account_key_reader_uses_and_closes_its_own_client_and_leaves_the_uploaders_open(
+    mock_env_vars, monkeypatch, stored
+):
+    """The uploader closes and replaces its Data Lake client once it is old. A read that shared that client could
+    have it closed mid-download, or close it under an upload, so each read opens one client and closes it."""
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}):
+        logger = AzureBlobStorageLogger()
+        await logger.async_upload_payload_to_azure_blob_storage({"id": "req-1"})
+        found = await logger.get_request_response_payload(
+            "req-1" if stored else "req-missing", datetime.now(timezone.utc), None
+        )
+
+        uploader_client, reader_client = lake.clients
+        await asyncio.wait_for(reader_client.closed.wait(), timeout=5)
+
+    assert found == ({"id": "req-1"} if stored else None)
+    uploader_client.close.assert_not_awaited()
+    reader_client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_service_principal_token_request_does_not_hold_the_event_loop(mock_env_vars, monkeypatch):
+    """Opening a log can be the call that finds the token expired, so a slow token endpoint must not stall every
+    other request the proxy is serving."""
+    token_requested: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def slow_token_request(**_credentials: str | None) -> str:
+        token_requested.set()
+        assert release.wait(timeout=5), "the event loop never ran while the token was being requested"
+        return "fresh-token"
+
+    logger = AzureBlobStorageLogger()
+    monkeypatch.setattr(logger, "get_azure_ad_token_from_azure_storage", slow_token_request)
+    refresh: Final = asyncio.create_task(logger.set_valid_azure_ad_token())
+    await asyncio.to_thread(token_requested.wait, 5)
+    release.set()
+    await refresh
+
+    assert logger.azure_auth_token == "fresh-token"
+
+
+@pytest.mark.asyncio
+async def test_account_key_reader_returns_the_log_without_waiting_for_its_client_to_close(mock_env_vars, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+    today: Final = _STARTED_AT
+    lake.files[f"{today.astimezone().strftime('%Y-%m-%d')}/req-1.json"] = b'{"id": "req-1"}'
+    aio_module: Final = lake.aio_module()
+    make_client: Final = aio_module.DataLakeServiceClient.side_effect
+
+    close_started: Final = asyncio.Event()
+    let_close_finish: Final = asyncio.Event()
+
+    async def slow_failing_close() -> None:
+        close_started.set()
+        await let_close_finish.wait()
+        raise RuntimeError("session already closed")
+
+    def client_that_fails_to_close(**account: str) -> MagicMock:
+        client: Final = make_client(**account)
+        client.close = AsyncMock(side_effect=slow_failing_close)
+        return client
+
+    aio_module.DataLakeServiceClient.side_effect = client_that_fails_to_close
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": aio_module}):
+        found = await AzureBlobStorageLogger().get_request_response_payload("req-1", today, None)
+        await asyncio.wait_for(close_started.wait(), timeout=5)
+        let_close_finish.set()
+
+    assert found == {"id": "req-1"}, "the read returns before the close finishes, whatever the close does"
+
+
+async def _threads_held_while_tokens_are_requested(logger: AzureBlobStorageLogger, release: threading.Event) -> None:
+    """Runs 8 token requests on a 3 thread default executor, then proves a thread is still free for other work"""
+    loop: Final = asyncio.get_running_loop()
+    executor: Final = ThreadPoolExecutor(max_workers=3)
+    loop.set_default_executor(executor)
+    try:
+        waiting: Final = [asyncio.create_task(logger.set_valid_azure_ad_token()) for _ in range(8)]
+        gave_up: Final = asyncio.create_task(asyncio.wait_for(logger.set_valid_azure_ad_token(), timeout=0.05))
+        with pytest.raises(asyncio.TimeoutError):
+            await gave_up
+        assert (
+            await asyncio.wait_for(asyncio.to_thread(lambda: "unrelated work ran"), timeout=2) == "unrelated work ran"
+        )
+        release.set()
+        await asyncio.gather(*waiting)
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+
+_TOKEN_CLOCK: Final = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+_TOKEN_CLOCK_EPOCH: Final = int(_TOKEN_CLOCK.timestamp())
+
+
+class _SlowChainCredential:
+    """Hands out a token that azure-core wants refreshed and is still valid, then holds every later request"""
+
+    def __init__(self, first_token_lifetime_seconds: int | None) -> None:
+        self.first_token_lifetime_seconds: Final = first_token_lifetime_seconds
+        self.tokens_requested = 0
+        self.slow_request_started: Final = threading.Event()
+        self.release: Final = threading.Event()
+
+    def get_token_info(self, *scopes: str, options: object = None) -> "AccessTokenInfo":
+        from azure.core.credentials import AccessTokenInfo
+
+        self.tokens_requested += 1
+        if self.tokens_requested == 1 and self.first_token_lifetime_seconds is not None:
+            return AccessTokenInfo("held-token", _TOKEN_CLOCK_EPOCH + self.first_token_lifetime_seconds)
+        self.slow_request_started.set()
+        self.release.wait(timeout=30)
+        return AccessTokenInfo("chain-token", _TOKEN_CLOCK_EPOCH + 3600)
+
+
+def _logger_on_the_real_chain_provider(credential: _SlowChainCredential) -> AzureBlobStorageLogger:
+    provider: Final = single_flight_bearer_token_provider(credential, "https://storage.azure.com/.default")
+    return AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: provider)
+
+
+@pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
+async def test_waiting_chain_token_readers_hold_two_worker_threads_at_most(workload_identity_env_vars):
+    credential: Final = _SlowChainCredential(first_token_lifetime_seconds=None)
+    logger: Final = _logger_on_the_real_chain_provider(credential)
+
+    await _threads_held_while_tokens_are_requested(logger, credential.release)
+
+    assert credential.tokens_requested == 1
+    assert logger.azure_auth_token == "chain-token"
+
+
+@pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
+async def test_storage_callers_keep_the_held_token_while_one_of_them_refreshes(workload_identity_env_vars):
+    credential: Final = _SlowChainCredential(first_token_lifetime_seconds=120)
+    logger: Final = _logger_on_the_real_chain_provider(credential)
+    await logger.set_valid_azure_ad_token()
+    assert logger.azure_auth_token == "held-token"
+
+    refresher: Final = asyncio.create_task(logger.set_valid_azure_ad_token())
+    assert await asyncio.to_thread(credential.slow_request_started.wait, 5)
+    others: Final = [asyncio.create_task(logger.set_valid_azure_ad_token()) for _ in range(5)]
+    try:
+        _, still_waiting = await asyncio.wait(others, timeout=2)
+        assert logger.azure_auth_token == "held-token"
+    finally:
+        credential.release.set()
+    await asyncio.gather(refresher, *others)
+
+    assert len(still_waiting) == 0, "callers that arrive during a refresh get the valid token the provider holds"
+    assert logger.azure_auth_token == "chain-token"
+
+
+@pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
+async def test_waiting_service_principal_token_requests_share_one_worker_thread(mock_env_vars, monkeypatch):
+    from azure.core.credentials import AccessToken
+
+    release: Final = threading.Event()
+    calls: Final[list[tuple[str, ...]]] = []
+
+    class SlowClientSecretCredential:
+        def __init__(self, *service_principal: str) -> None:
+            pass
+
+        def get_token(self, *scopes: str, **_options: object) -> AccessToken:
+            calls.append(scopes)
+            release.wait(timeout=30)
+            return AccessToken("service-principal-token", _TOKEN_CLOCK_EPOCH + 3600)
+
+    monkeypatch.setenv("AZURE_STORAGE_TENANT_ID", "tenant-with-a-slow-token-endpoint")
+    with patch("azure.identity.ClientSecretCredential", SlowClientSecretCredential):
+        logger: Final = AzureBlobStorageLogger()
+        await _threads_held_while_tokens_are_requested(logger, release)
+
+    assert calls == [("https://storage.azure.com/.default",)]
+    assert logger.azure_auth_token == "service-principal-token"
+
+
+@pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
+async def test_failed_service_principal_token_request_fails_every_waiter_and_the_next_caller_asks_again(
+    mock_env_vars, monkeypatch
+):
+    from azure.core.credentials import AccessToken
+
+    answers: Final = iter(
+        [RuntimeError("no identity"), AccessToken("service-principal-token", _TOKEN_CLOCK_EPOCH + 3600)]
+    )
+
+    class FailsOnceClientSecretCredential:
+        def __init__(self, *service_principal: str) -> None:
+            pass
+
+        def get_token(self, *scopes: str, **_options: object) -> AccessToken:
+            answer: Final = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setenv("AZURE_STORAGE_TENANT_ID", "tenant-whose-first-token-request-fails")
+    with patch("azure.identity.ClientSecretCredential", FailsOnceClientSecretCredential):
+        logger: Final = AzureBlobStorageLogger()
+        failed: Final = await asyncio.gather(
+            *(logger.set_valid_azure_ad_token() for _ in range(3)), return_exceptions=True
+        )
+        await logger.set_valid_azure_ad_token()
+
+    assert [str(error) for error in failed] == ["no identity"] * 3
+    assert logger.azure_auth_token == "service-principal-token"
