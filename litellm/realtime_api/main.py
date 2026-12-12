@@ -92,7 +92,11 @@ from ..llms.vertex_ai.realtime.transformation import (
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
 from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
-from ..llms.zoom_ai.realtime.transformation import ZOOM_AI_GA_ONLY_MESSAGE, zoom_ai_think_provider
+from ..llms.zoom_ai.realtime.transformation import (
+    ZOOM_AI_GA_ONLY_MESSAGE,
+    ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE,
+    zoom_ai_think_provider,
+)
 from ..utils import client as wrapper_client
 
 if TYPE_CHECKING:
@@ -1010,6 +1014,16 @@ async def _zoom_ai_realtime(
             BadRequestError(message=ZOOM_AI_GA_ONLY_MESSAGE, model=model, llm_provider="zoom_ai"),
             error_type="invalid_request_error",
             fallback_reason="Zoom AI Voice Agent supports only the GA realtime protocol",
+        )
+        return
+    if (query_params or {}).get("intent") == "transcription":
+        await _refuse_session(
+            websocket,
+            logging_obj,
+            ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE,
+            BadRequestError(message=ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE, model=model, llm_provider="zoom_ai"),
+            error_type="invalid_request_error",
+            fallback_reason="Zoom AI Voice Agent does not support intent=transcription",
         )
         return
     think_provider: Final = zoom_ai_think_provider(model, deployment_params)

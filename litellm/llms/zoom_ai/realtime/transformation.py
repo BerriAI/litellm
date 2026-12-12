@@ -29,6 +29,12 @@ ZOOM_AI_VOICE_AGENT_BYOL_MODEL: Final = "voice-agent-byol"
 ZOOM_AI_GA_ONLY_MESSAGE: Final = (
     "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header"
 )
+ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE: Final = (
+    "Zoom AI Voice Agent does not support intent=transcription. Connect without the intent query parameter"
+)
+ZOOM_AI_AUTO_RESPONSE_KEPT_MESSAGE: Final = (
+    "Zoom AI Voice Agent kept answering speech on its own, so the realtime_input_transcription guardrail cannot run"
+)
 
 _GA_TO_ZOOM_THINK_FIELDS: Final = MappingProxyType(
     {
@@ -396,7 +402,8 @@ class ZoomAIVoiceAgentBackend:
     Until Zoom accepts a session its errors name no item, so an error then is read as the update's answer.
     Zoom takes listen and reasoning settings only in the first update it accepts, so LiteLLM's guardrail update
     rides in every update until then rather than taking that place itself, and follows on its own when Zoom
-    accepts an update sent before it arrived.
+    accepts an update sent before it arrived. Once the guardrail asks, client events reach Zoom only after Zoom's
+    session.updated shows create_response false, and the session ends when Zoom keeps answering on its own.
     """
 
     def __init__(
@@ -413,7 +420,10 @@ class ZoomAIVoiceAgentBackend:
         self._forward_lock: Final = asyncio.Lock()
         self._held: tuple[_HeldMessage, ...] = ()
         self._guardrail_gate: _HonoredSessionUpdate | None = None
+        self._guardrail_requested = False
+        self._auto_response_off_confirmed = False
         self._sent_update_carries_gate = False
+        self._sent_update_turns_auto_response_off = False
         self._session_accepted = False
         self._accepted_settings = _DEFAULT_SESSION_SETTINGS
         self._sent_settings = _DEFAULT_SESSION_SETTINGS
@@ -444,7 +454,9 @@ class ZoomAIVoiceAgentBackend:
             await self._hold(_ClientMessage(message, event))
             return
         session: Final = zoom_honored_session(as_str_mapping(event.get("session")) or {}, drop_params=self._drop_params)
-        if _is_litellm_guardrail_gate(event, session) and not self._session_accepted:
+        is_guardrail_gate: Final = _is_litellm_guardrail_gate(event, session)
+        self._guardrail_requested = self._guardrail_requested or is_guardrail_gate
+        if is_guardrail_gate and not self._session_accepted:
             self._guardrail_gate = _HonoredSessionUpdate(_BARE_SESSION_UPDATE, session)
             return
         await self._hold(_HonoredSessionUpdate(event, session))
@@ -465,7 +477,12 @@ class ZoomAIVoiceAgentBackend:
 
     def _must_wait(self, message: _HeldMessage) -> bool:
         update_unsettled: Final = self._awaiting_answer or self._fence is not None
-        return update_unsettled and (not self._session_accepted or isinstance(message, _HonoredSessionUpdate))
+        if isinstance(message, _HonoredSessionUpdate):
+            return update_unsettled
+        return (update_unsettled and not self._session_accepted) or self._guardrail_unconfirmed()
+
+    def _guardrail_unconfirmed(self) -> bool:
+        return self._session_accepted and self._guardrail_requested and not self._auto_response_off_confirmed
 
     def _needs_default_session(self, message: _HeldMessage) -> bool:
         return (
@@ -499,19 +516,19 @@ class ZoomAIVoiceAgentBackend:
         think_provider: Final = (
             None if self._session_accepted or self._think_provider is None else self._think_provider.session_field()
         )
-        zoom_event: Final = {
-            **event,
-            "session": zoom_session(
-                gated, input_format=settings.input_format, text_only=settings.text_only, think_provider=think_provider
-            ),
-        }
+        zoom_update: Final = zoom_session(
+            gated, input_format=settings.input_format, text_only=settings.text_only, think_provider=think_provider
+        )
         self._sent_settings = settings
         self._sent_update_carries_gate = gate is not None
+        self._sent_update_turns_auto_response_off = (
+            _setting(zoom_update, ("listen", "turn_detection", "create_response")) is False
+        )
         self._awaiting_answer = True
         self._awaiting_default_answer = default
         self._answer_may_follow_other_errors = self._forwarded_since_last_update
         self._forwarded_since_last_update = False
-        await self._backend.send(_json(zoom_event))
+        await self._backend.send(_json({**event, "session": zoom_update}))
 
     async def _send_fence(self) -> None:
         async with self._forward_lock:
@@ -529,6 +546,17 @@ class ZoomAIVoiceAgentBackend:
     def _zoom_refused_the_update(self) -> None:
         self._zoom_refused_default_session = self._zoom_refused_default_session or self._awaiting_default_answer
         self._awaiting_answer = False
+        if self._guardrail_unconfirmed() and self._sent_update_turns_auto_response_off:
+            raise RealtimeTranscriptionProtocolError(ZOOM_AI_AUTO_RESPONSE_KEPT_MESSAGE)
+
+    def _settle_auto_response(self, accepted_session: Mapping[str, object]) -> None:
+        if _setting(accepted_session, (*_TURN_DETECTION, "create_response")) is False:
+            self._auto_response_off_confirmed = True
+            return
+        if self._guardrail_requested and (
+            self._sent_update_turns_auto_response_off or self._auto_response_off_confirmed
+        ):
+            raise RealtimeTranscriptionProtocolError(ZOOM_AI_AUTO_RESPONSE_KEPT_MESSAGE)
 
     def _speech_at_ga_rate(self, zoom_delta: str) -> str:
         import audioop
@@ -559,6 +587,7 @@ class ZoomAIVoiceAgentBackend:
                 self._session_accepted = True
                 self._accepted_settings = self._sent_settings
                 self._awaiting_answer = False
+                self._settle_auto_response(as_str_mapping(ga_event.get("session")) or {})
                 self._hold_gate_zoom_has_not_seen()
                 await self._forward_held()
             case {"type": "error", "error": {"message": str(text)}} if self._fence is not None and self._fence in text:

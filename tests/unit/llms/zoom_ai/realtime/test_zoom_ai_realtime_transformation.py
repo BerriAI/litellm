@@ -45,6 +45,9 @@ _GUARDRAIL_UPDATE: Final = {
     "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}}},
 }
 _GATED_TURNS: Final = {"create_response": False, "interrupt_response": True}
+_GATED_SESSION_UPDATED: Final = json.dumps(
+    {"type": "session.updated", "session": {"id": "sess_1", "listen": {"turn_detection": _GATED_TURNS}}}
+)
 _ITEM: Final = {
     "type": "conversation.item.create",
     "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
@@ -485,7 +488,7 @@ async def test_with_a_spoken_input_guardrail_the_clients_first_update_still_sets
 
 @pytest.mark.asyncio
 async def test_a_guardrail_update_ahead_of_audio_goes_in_the_session_zoom_opens_with() -> None:
-    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    zoom: Final = _FakeZoomSocket(_GATED_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom)
 
     await _send_all(backend, _GUARDRAIL_UPDATE, _APPEND)
@@ -501,26 +504,65 @@ async def test_a_guardrail_update_ahead_of_audio_goes_in_the_session_zoom_opens_
 
 
 @pytest.mark.asyncio
-async def test_a_guardrail_update_behind_the_session_zoom_opens_with_follows_once_zoom_accepts_it() -> None:
-    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+async def test_a_guardrail_update_behind_the_opening_session_holds_audio_until_zoom_accepts_it() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, _GATED_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    opening_update: Final = {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {}}}
+    gate_update: Final = {
+        "type": "session.update",
+        "session": {"listen": {**_LISTEN_24K, "turn_detection": _GATED_TURNS}, "think": {}, "speak": {}},
+    }
 
     await _send_all(backend, _APPEND, _GUARDRAIL_UPDATE)
     await backend.recv()
+    sent_before_zoom_accepts_the_gate: Final = zoom.sent_events()
+    await backend.recv()
 
-    assert zoom.sent_events() == [
-        {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {}, "speak": {}}},
-        {
-            "type": "session.update",
-            "session": {"listen": {**_LISTEN_24K, "turn_detection": _GATED_TURNS}, "think": {}, "speak": {}},
-        },
-        _APPEND,
-    ]
+    assert sent_before_zoom_accepts_the_gate == [opening_update, gate_update]
+    assert zoom.sent_events() == [opening_update, gate_update, _APPEND]
+
+
+@pytest.mark.parametrize(
+    ("client_events", "zoom_answers"),
+    [
+        ((_GUARDRAIL_UPDATE, _APPEND), (_SESSION_UPDATED,)),
+        ((_APPEND, _GUARDRAIL_UPDATE), (_SESSION_UPDATED, _SESSION_UPDATED)),
+        ((_APPEND, _GUARDRAIL_UPDATE), (_SESSION_UPDATED, _REFUSED_VOICE)),
+    ],
+    ids=["gate_in_opening_update", "gate_follows_opening_update", "zoom_refuses_the_gate"],
+)
+@pytest.mark.asyncio
+async def test_a_guarded_session_ends_before_held_audio_reaches_zoom_when_zoom_keeps_answering_on_its_own(
+    client_events: tuple[Mapping[str, object], ...], zoom_answers: tuple[str, ...]
+) -> None:
+    zoom: Final = _FakeZoomSocket(*zoom_answers)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_all(backend, *client_events)
+    for _ in zoom_answers[1:]:
+        await backend.recv()
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="kept answering speech on its own"):
+        await backend.recv()
+
+    assert _APPEND not in zoom.sent_events()
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_session_ends_when_a_later_zoom_answer_turns_answering_on_its_own_back_on() -> None:
+    zoom: Final = _FakeZoomSocket(_GATED_SESSION_UPDATED, _SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+
+    await _send_all(backend, _GUARDRAIL_UPDATE, _APPEND)
+    await backend.recv()
+    await backend.send(json.dumps({"type": "session.update", "session": {"instructions": "Be brief."}}))
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="kept answering speech on its own"):
+        await backend.recv()
 
 
 @pytest.mark.asyncio
 async def test_a_first_update_with_null_audio_settings_still_opens_zoom_with_the_guardrail_gate() -> None:
-    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    zoom: Final = _FakeZoomSocket(_GATED_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom)
 
     await _send_all(
@@ -568,7 +610,7 @@ _AUTO_RESPONSE_OFF: Final = {"type": "server_vad", "create_response": False}
 async def test_an_update_that_does_more_than_litellms_guardrail_update_goes_to_zoom_as_the_clients_own(
     event_id: str, session: dict[str, object]
 ) -> None:
-    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    zoom: Final = _FakeZoomSocket(_GATED_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom)
 
     await _send_all(backend, _GUARDRAIL_UPDATE, {"type": "session.update", "event_id": event_id, "session": session})
@@ -581,7 +623,7 @@ async def test_an_update_that_does_more_than_litellms_guardrail_update_goes_to_z
 
 @pytest.mark.asyncio
 async def test_a_guardrail_update_after_zoom_accepted_a_session_goes_to_zoom() -> None:
-    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, _SESSION_UPDATED)
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED, _GATED_SESSION_UPDATED)
     backend: Final = ZoomAIVoiceAgentBackend(zoom)
 
     await _send_each_and_read_zoom_answer(

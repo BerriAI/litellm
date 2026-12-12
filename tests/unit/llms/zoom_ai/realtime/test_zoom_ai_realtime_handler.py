@@ -157,6 +157,43 @@ async def test_a_beta_client_gets_an_invalid_request_error_and_close_1008_before
 
 
 @pytest.mark.asyncio
+async def test_a_transcription_intent_gets_an_invalid_request_error_and_close_1008_before_a_zoom_session_opens() -> None:
+    voice_agent: Final = _FakeVoiceAgent()
+    client: Final = MagicMock(
+        scope={"headers": []},
+        receive_text=AsyncMock(return_value=json.dumps({"type": "response.create"})),
+        send_text=AsyncMock(),
+        close=AsyncMock(),
+    )
+    async with voice_agent.serve() as server:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "zoom",
+                    "litellm_params": {
+                        "model": "zoom_ai/voice-agent",
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                    },
+                }
+            ]
+        )
+        await asyncio.wait_for(
+            router._arealtime(model="zoom", websocket=client, query_params={"intent": "transcription"}), timeout=10
+        )
+
+    assert _JSON.validate_json(client.send_text.await_args.args[0]) == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Zoom AI Voice Agent does not support intent=transcription. Connect without the intent query parameter",
+        },
+    }
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert voice_agent.handshakes == []
+
+
+@pytest.mark.asyncio
 async def test_the_health_check_opens_the_v2_voice_agent_with_the_env_key_like_a_session_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
