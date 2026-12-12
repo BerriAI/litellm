@@ -13778,6 +13778,28 @@ def test_reject_clientside_metadata_tags_rejects_the_pass_through_tags_header(mo
     assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.bad_request_error, "400")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["tags", "x-litellm-tags"])
+async def test_reject_clientside_metadata_tags_refuses_a_websocket_pass_through_tags_header(monkeypatch, header):
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"reject_clientside_metadata_tags": True}
+    )
+    websocket = MagicMock()
+    websocket.headers = Headers({header: "project-b"})
+    websocket.accept = AsyncMock()
+    websocket.close = AsyncMock()
+
+    await websocket_passthrough_request(
+        websocket=websocket,
+        target="wss://upstream.invalid/live",
+        custom_headers={},
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    websocket.accept.assert_not_awaited()
+    websocket.close.assert_awaited_once_with(code=1008, reason="Client-side tags header not allowed")
+
+
 def test_pass_through_tags_header_is_still_charged_when_reject_clientside_metadata_tags_is_off(monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 

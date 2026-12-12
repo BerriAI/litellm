@@ -918,7 +918,7 @@ def _has_caller_tag(tags: Iterable[object]) -> bool:
     return any(not is_system_tag(tag) for tag in tags)
 
 
-def request_header_tags(request: Request | None, header: str = "x-litellm-tags") -> str:
+def request_header_tags(request: HTTPConnection | None, header: str = "x-litellm-tags") -> str:
     headers: Final[object] = getattr(request, "headers", None)
     return ",".join(headers.getlist(header)) if isinstance(headers, Headers) else ""
 

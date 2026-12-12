@@ -3681,6 +3681,16 @@ async def websocket_passthrough_request(
         PassthroughStandardLoggingPayload,
     )
 
+    if general_settings_view().get("reject_clientside_metadata_tags", False) and any(
+        client_sent_tags({}, request_header_tags(websocket, header)) for header in ("tags", "x-litellm-tags")
+    ):
+        verbose_proxy_logger.warning(
+            "WebSocket passthrough (%s): refused, client-side tags header with reject_clientside_metadata_tags on",
+            endpoint,
+        )
+        await websocket.close(code=CloseCode.POLICY_VIOLATION, reason="Client-side tags header not allowed")
+        return
+
     # Initialize tracking variables
     start_time: Final = datetime.now()
     websocket_messages: Final[list[dict[str, object]]] = []
