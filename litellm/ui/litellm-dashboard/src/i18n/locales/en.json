@@ -3902,7 +3902,8 @@
         }
       },
       "maxSpend": "Max Budget",
-      "addWindow": "+ Add Budget Window"
+      "addWindow": "+ Add Budget Window",
+      "incompleteError": "Enter a max budget for each budget window or remove incomplete rows."
     },
     "endUserBudgetSelect": {
       "hint": "Reusable budget applied to every new customer (end user) this key creates via `user` or x-litellm-end-user-id. Overrides the proxy-wide max_end_user_budget_id; customers that already have their own budget keep it.",
@@ -18161,6 +18162,10 @@
         "softBudget": "Soft Budget:",
         "budgetReset": "Budget Reset: ",
         "never": "Never",
+        "budgetWindow": {
+          "line": "Budget Window ({{duration}}): ${{limit}}",
+          "lineWithSpent": "Budget Window ({{duration}}): ${{limit}}, spent ${{spent}}"
+        },
         "perModelBudget": {
           "line": "Per-Model Budget ({{model}}): ${{limit}} per {{period}}",
           "lineWithSpent": "Per-Model Budget ({{model}}): ${{limit}} per {{period}}, spent ${{spent}}"
@@ -22188,6 +22193,16 @@
         "lastUpdated": "Last Updated",
         "maxBudget": "Max Budget",
         "budgetReset": "Budget Reset",
+        "budgetWindows": "Budget Windows",
+        "budgetWindow": {
+          "line": "${{limit}} per {{duration}}",
+          "lineWithSpent": "${{limit}} per {{duration}}, spent ${{spent}}"
+        },
+        "perModelBudgets": "Per-Model Budgets",
+        "perModelBudget": {
+          "line": "{{model}}: ${{limit}} per {{period}}",
+          "lineWithSpent": "{{model}}: ${{limit}} per {{period}}, spent ${{spent}}"
+        },
         "metadata": "Metadata",
         "mcpPermissions": "MCP Permissions",
         "notSet": "Not Set",

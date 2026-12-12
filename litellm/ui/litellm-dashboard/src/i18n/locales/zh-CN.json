@@ -3624,7 +3624,8 @@
         }
       },
       "maxSpend": "预算上限（USD）",
-      "addWindow": "+ 添加预算周期"
+      "addWindow": "+ 添加预算周期",
+      "incompleteError": "请为每个预算周期填写预算上限，或删除未填写完整的行。"
     },
     "endUserBudgetSelect": {
       "hint": "此密钥通过 `user` 或 x-litellm-end-user-id 创建的新客户（终端用户）都将使用该可复用预算。此设置覆盖代理全局的 max_end_user_budget_id；已有独立预算的客户保持不变。",
@@ -17778,6 +17779,10 @@
         "softBudget": "预算预警阈值：",
         "budgetReset": "预算重置：",
         "never": "永不",
+        "budgetWindow": {
+          "line": "预算周期（{{duration}}）：${{limit}}",
+          "lineWithSpent": "预算周期（{{duration}}）：${{limit}}，已产生费用 ${{spent}}"
+        },
         "perModelBudget": {
           "line": "单模型预算（{{model}}）：${{limit}} / {{period}}",
           "lineWithSpent": "单模型预算（{{model}}）：${{limit}} / {{period}}，已产生费用 ${{spent}}"
@@ -21796,6 +21801,16 @@
         "lastUpdated": "最近更新时间",
         "maxBudget": "预算上限",
         "budgetReset": "预算重置",
+        "budgetWindows": "预算周期",
+        "budgetWindow": {
+          "line": "${{limit}} / {{duration}}",
+          "lineWithSpent": "${{limit}} / {{duration}}，已产生费用 ${{spent}}"
+        },
+        "perModelBudgets": "单模型预算",
+        "perModelBudget": {
+          "line": "{{model}}：${{limit}} / {{period}}",
+          "lineWithSpent": "{{model}}：${{limit}} / {{period}}，已产生费用 ${{spent}}"
+        },
         "metadata": "元数据",
         "mcpPermissions": "MCP 权限",
         "notSet": "未设置",
