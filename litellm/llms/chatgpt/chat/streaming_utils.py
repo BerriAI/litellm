@@ -49,6 +49,10 @@ class ChatGPTToolCallNormalizer:
     def __getattr__(self, name: str) -> object:
         return getattr(self._stream, name)
 
+    @property
+    def wrapped_stream(self) -> object:
+        return self._stream
+
     def __iter__(self) -> "ChatGPTToolCallNormalizer":
         return self
 

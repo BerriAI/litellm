@@ -46,6 +46,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     INTERNAL_CALLBACK_NAMES,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LITELLM_LOGGING_PROXY_REFUSED_STREAM,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REDACTED_BY_LITELLM,
@@ -324,6 +325,10 @@ _STANDARD_LOGGING_METADATA_RESOLVED_KEYS: Final[frozenset[str]] = frozenset(("us
 _STANDARD_LOGGING_METADATA_KEYS: Final[frozenset[str]] = (
     frozenset(StandardLoggingMetadata.__annotations__.keys()) - _STANDARD_LOGGING_METADATA_RESOLVED_KEYS
 )
+
+
+def a_provider_was_called(model_call_details: Mapping[str, object]) -> bool:
+    return "api_call_start_time" in model_call_details
 
 
 def _get_provider_request_id(original_exception: Exception) -> str | None:
@@ -620,6 +625,7 @@ class BilledRoundsSpend:
     usage: Usage
     cost: float
     cost_breakdown: CostBreakdown | None
+    cache_hit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -633,6 +639,13 @@ def configured_callbacks(configured: object) -> tuple[str | Callable[..., object
         return None
     entries: Final = _CALLBACK_ENTRIES.validate_python(configured)
     return tuple(entry for entry in entries if isinstance(entry, str | CustomLogger) or callable(entry))
+
+
+def same_attempt_marker(first: object, second: object) -> bool:
+    return first is second or first == second
+
+
+_NO_DISPATCHED_ATTEMPT: Final = object()
 
 
 def _is_async_success_callback(callback: str | Callable[..., object] | CustomLogger) -> bool:
@@ -667,6 +680,7 @@ class Logging(LiteLLMLoggingBaseClass):
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
+    _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
 
     @property
     def _defer_async_logging(self) -> bool:
@@ -875,6 +889,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # post_call guardrails have run; the @client decorator then stores the
         # enqueue closure here instead of firing it immediately.
         self.defer_async_logging: bool = False
+        self.request_tools_sent_to_provider: bool = True
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
@@ -906,6 +921,10 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
+
+    @property
+    def failure_dispatched_for_current_attempt(self) -> bool:
+        return same_attempt_marker(self._failure_dispatched_attempt, self.model_call_details.get("api_call_start_time"))
 
     def track_stream_success_log(self, success_log: asyncio.Task[None]) -> None:
         self._stream_success_log = success_log
@@ -2594,8 +2613,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = response_cost
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
+        if spend.cache_hit:
+            self.label_failure_a_cache_hit_unless_a_provider_was_called()
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
+
+    def label_failure_a_cache_hit_unless_a_provider_was_called(self) -> None:
+        if not a_provider_was_called(self.model_call_details):
+            self.model_call_details["cache_hit"] = True
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
@@ -2666,11 +2691,62 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt.model_call_details = dict(self.model_call_details)
         return attempt
 
-    def record_assembled_response_for_failure(self, assembled: ModelResponse) -> None:
+    def record_assembled_response_for_failure(self, assembled: ModelResponse, cache_hit: bool | None = None) -> None:
         """Bill a fully streamed response on the failure log when a post-call hook rejects it."""
         usage: Final = getattr(assembled, "usage", None)
+        if cache_hit is True:
+            self.label_failure_a_cache_hit_unless_a_provider_was_called()
         if isinstance(usage, Usage):
-            self.record_partial_usage_for_failure(usage, self.response_cost_calculator(result=assembled) or 0.0)
+            self.record_partial_usage_for_failure(
+                usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
+            )
+
+    def dispatch_attempt_failure_handlers(
+        self, exception: Exception, traceback_exception: str
+    ) -> Coroutine[None, None, None]:
+        self._failure_dispatched_attempt = self.model_call_details.get("api_call_start_time")
+        return self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
+
+    def withhold_call_credentials(self) -> None:
+        self.model_call_details["api_key"] = ""
+        self.model_call_details["additional_args"] = {}
+        if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
+            self._log_raw_request_of_no_provider_call()
+        else:
+            self._drop_raw_request()
+
+    def _rewrite_logged_metadata(self, rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]) -> None:
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_str_keyed_dict(logged_params):
+            return
+        logged_metadata: Final[object] = logged_params.get("metadata")
+        if is_str_keyed_dict(logged_metadata):
+            logged_params["metadata"] = rewrite(logged_metadata)
+
+    def _drop_raw_request(self) -> None:
+        self.model_call_details.pop("raw_request_typed_dict", None)
+        self._rewrite_logged_metadata(
+            lambda metadata: {key: value for key, value in metadata.items() if key != "raw_request"}
+        )
+
+    def _log_raw_request_of_no_provider_call(self) -> None:
+        """The raw request ``pre_call`` logs when it has no provider request to show, so a failure log that withholds
+        the provider call keeps both raw request keys without the request or its headers."""
+        self.model_call_details["raw_request_typed_dict"] = RawRequestTypedDict(
+            raw_request_api_base="", raw_request_body={}, raw_request_headers={}, error=None
+        )
+        self._rewrite_logged_metadata(
+            lambda metadata: {**metadata, "raw_request": self._raw_request_of_no_provider_call()}
+        )
+
+    def _raw_request_of_no_provider_call(self) -> str:
+        if should_redact_message_logging(self.model_call_details):
+            return REDACTED_BY_LITELLM
+        return redact_string(
+            self._get_request_curl_command(  # pyright: ignore[reportUnknownMemberType]  # additional_args is a bare dict
+                api_base="", headers={}, additional_args={}, data={}
+            )
+        )
 
     async def dispatch_failure_handlers(
         self,
@@ -4277,6 +4353,10 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
+        if self._stream_success_refused and not self.failure_dispatched_for_current_attempt:
+            self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
+        else:
+            self.model_call_details.pop(LITELLM_LOGGING_PROXY_REFUSED_STREAM, None)
 
         if (
             self.model_call_details.get("exception") is exception

@@ -167,7 +167,12 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     inferred_provider,
     resolve_model_and_provider_for_metadata,
 )
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, Logging, deployment_pricing_model_info
+from litellm.litellm_core_utils.litellm_logging import (
+    BilledRoundsDispatch,
+    Logging,
+    a_provider_was_called,
+    deployment_pricing_model_info,
+)
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
 from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -298,8 +303,11 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointT
 from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionResult
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
+    RecordsPartialStreamUsage,
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
+    partial_usage_recorder,
+    stream_served_from_cache,
 )
 
 if TYPE_CHECKING:
@@ -1823,6 +1831,12 @@ def _failure_fields_to_lift(
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
+        (
+            "cache_hit",
+            True
+            if _model_call_details.get("cache_hit") is True and not a_provider_was_called(_model_call_details)
+            else None,
+        ),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
         (
@@ -4073,6 +4087,7 @@ class ProxyLogging:
             route=user_api_key_dict.request_route,
             team_id=user_api_key_dict.team_id,
             stream_refused=_is_refused_stream(logging_obj),
+            stream_success_refused=isinstance(logging_obj, Logging) and logging_obj.stream_success_refused,
         ):
             await self._handle_logging_proxy_only_error(
                 request_data=request_data,
@@ -4140,6 +4155,7 @@ class ProxyLogging:
         route: str | None = None,
         team_id: str | None = None,
         stream_refused: bool = False,
+        stream_success_refused: bool = False,
     ) -> bool:
         """
         Return True if the error is a Proxy Only LLM API Error
@@ -4171,6 +4187,7 @@ class ProxyLogging:
         return (
             isinstance(original_exception, _PROXY_ONLY_LLM_API_ERRORS)
             or (stream_refused and isinstance(original_exception, BlockedPiiEntityError))
+            or stream_success_refused
             or (error_type == ProxyErrorTypes.auth_error)
         )
 
@@ -4220,6 +4237,11 @@ class ProxyLogging:
             request_data["metadata"].update(user_api_key_logged_metadata)
 
         if litellm_logging_obj is not None:
+            logged_provider_call: Final = (
+                litellm_logging_obj
+                if isinstance(litellm_logging_obj, Logging) and litellm_logging_obj.stream_success_refused
+                else None
+            )
             ## UPDATE LOGGING INPUT
             _optional_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
             _litellm_params: Final[dict[str, object]] = {}  # mutable-ok: filled below, then handed to the logger
@@ -4259,6 +4281,9 @@ class ProxyLogging:
                 dispatched=_reached_deployment(litellm_logging_obj),
             )
 
+            provider_call_details: Final[Mapping[str, object]] = (
+                MappingProxyType({}) if logged_provider_call is None else logged_provider_call.model_call_details
+            )
             litellm_logging_obj.update_environment_variables(
                 model=request_data.get("model", ""),
                 user=request_data.get("user", ""),
@@ -4301,11 +4326,15 @@ class ProxyLogging:
             # fabricate an LLM-call span for a call that did not happen (and, since
             # this runs inside the live ``auth`` phase span, would otherwise nest it
             # under auth). The marker tells them to skip span creation.
-            litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
-            litellm_logging_obj.pre_call(
-                input=input,
-                api_key="",
-            )
+            if logged_provider_call is None or provider_call_details.get("cache_hit") is True:
+                litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
+            if logged_provider_call is None:
+                litellm_logging_obj.pre_call(
+                    input=input,
+                    api_key="",
+                )
+            else:
+                logged_provider_call.withhold_call_credentials()
             if _is_refused_stream(litellm_logging_obj):
                 await litellm_logging_obj.mask_refused_stream_failure_log()
 
@@ -4791,6 +4820,7 @@ class ProxyLogging:
         """
         caps: Final = ProxyLogging.callback_capabilities()
         post_call_pipelines: Final = _streamable_post_call_pipelines(request_data, user_api_key_dict)
+        upstream: Final = cast(AsyncIterable[object], response)  # cast-ok: the hook's response parameter is untyped
         # Fast path: no real overrides. Internal proxy CustomLogger callbacks
         # (e.g. _PROXY_CacheControlCheck, ManagedFiles) inherit the default
         # ``async for chunk: yield chunk`` body, so wrapping the iterator
@@ -4798,12 +4828,12 @@ class ProxyLogging:
         # zero behavior change. Skip the chain entirely and stream through.
         if not caps.iterator_overrides and not post_call_pipelines:
             try:
-                async for chunk in response:
+                async for chunk in upstream:
                     yield chunk
             except (GeneratorExit, asyncio.CancelledError):
                 raise
             except Exception as e:
-                if not ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, e):
+                if not ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, e, upstream):
                     ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
             ProxyLogging.fire_deferred_stream_logging(request_data)
@@ -4814,7 +4844,6 @@ class ProxyLogging:
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
-        upstream: Final = cast(AsyncIterable[object], response)  # cast-ok: the hook's response parameter is untyped
         read_tap: Final = _ReadBytesTap(upstream) if _is_messages_route(user_api_key_dict) else None
         current_response = upstream if read_tap is None else read_tap
         stream_needs_translation: Final = ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)
@@ -4893,22 +4922,12 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
-            unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(
-                request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+            await ProxyLogging._settle_failed_guarded_stream(
                 e,
-                read_tap,
-                upstream,
-            )
-            if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
-                request_data, e
-            ):
-                await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-                ProxyLogging.fire_deferred_stream_logging(request_data)
-                raise
-            await ProxyLogging._bill_refused_stream(
                 request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
                 served_chunks,
-                unlogged_billing,
+                read_tap,
+                upstream,
                 partial(
                     self.post_call_failure_hook,
                     request_data=request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
@@ -5210,15 +5229,49 @@ class ProxyLogging:
     _fire_deferred_stream_logging = fire_deferred_stream_logging
 
     @staticmethod
-    def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:
+    async def bill_stream_ended_by_chunk_hook_error(request_data: Mapping[str, object], stream: object) -> bool:
+        if ProxyLogging._bill_parked_stream_on_failure_row(request_data, stream):
+            return True
+        if await ProxyLogging._bill_bridged_stream_on_failure_row(request_data, stream):
+            return True
+        await ProxyLogging._record_cut_stream_usage_for_failure(request_data, stream)
+        return False
+
+    @staticmethod
+    async def _record_cut_stream_usage_for_failure(request_data: Mapping[str, object], stream: object) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(logging_obj, Logging):
+            return
+        if getattr(logging_obj, "_on_deferred_stream_complete", None) is None:
+            return
+        if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
+            return
+        recorder: Final = partial_usage_recorder(stream)
+        if recorder is None or not await offload_token_count(recorder.record_streamed_usage_for_failure)():
+            return
+        logging_obj.refuse_stream_success()
+
+    @staticmethod
+    def _discard_deferred_stream_logging_for_failure(
+        request_data: Mapping[str, object], error: Exception, stream: object = None
+    ) -> bool:
         """Drop the parked success dispatch for an assembled chat stream that ends in an error
         ``post_call_failure_hook`` logs as a failure, billing its usage on the failure row instead.
         Returns False when the parked dispatch should still be flushed by the caller."""
+        return isinstance(error, _STREAM_REFUSAL_ERRORS) and ProxyLogging._bill_parked_stream_on_failure_row(
+            request_data, stream
+        )
+
+    @staticmethod
+    def _bill_parked_stream_on_failure_row(request_data: Mapping[str, object], stream: object) -> bool:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(logging_obj, Logging) or not isinstance(error, _STREAM_REFUSAL_ERRORS):
+        if not isinstance(logging_obj, Logging):
             return False
-        _args: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
-        match _args:
+        match getattr(logging_obj, "_deferred_stream_complete_args", None):
+            case (ModelResponse() as assembled, True, *_):
+                logging_obj.record_assembled_response_for_failure(assembled, cache_hit=True)
+            case (ModelResponse() as assembled, *_) if stream_served_from_cache(stream):
+                logging_obj.record_assembled_response_for_failure(assembled, cache_hit=True)
             case (ModelResponse() as assembled, *_):
                 logging_obj.record_assembled_response_for_failure(assembled)
             case (BilledRoundsDispatch() as billed,):
@@ -5226,10 +5279,65 @@ class ProxyLogging:
                 logging_obj.record_billed_rounds_for_failure(billed.spend)
             case _:
                 return False
+        ProxyLogging._refuse_parked_stream_success(request_data)
+        return True
+
+    @staticmethod
+    async def _bill_bridged_stream_on_failure_row(request_data: Mapping[str, object], stream: object) -> bool:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        recorder: Final = partial_usage_recorder(stream)
+        if not isinstance(logging_obj, Logging) or recorder is None:
+            return False
+        parked: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
+        match parked:
+            case (dispatch,) if asyncio.iscoroutine(dispatch):
+                if not await offload_token_count(recorder.record_streamed_usage_for_failure)():
+                    return False
+                dispatch.close()
+            case _:
+                return False
+        ProxyLogging._refuse_parked_stream_success(request_data)
+        return True
+
+    @staticmethod
+    def _refuse_parked_stream_success(request_data: Mapping[str, object]) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(logging_obj, Logging):
+            return
         logging_obj._on_deferred_stream_complete = None
         logging_obj._deferred_stream_complete_args = None
         logging_obj.refuse_stream_success()
-        return True
+
+    @staticmethod
+    async def _settle_failed_guarded_stream(
+        error: Exception,
+        request_data: dict[str, object],  # mutable-ok: same request-payload shape fire_deferred_stream_logging takes
+        served_chunks: Sequence[object],
+        read_tap: "_ReadBytesTap[object] | None",
+        upstream: object,
+        fail_request: Callable[[], Awaitable[HTTPException | None]],
+    ) -> None:
+        unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, upstream)
+        if unlogged_billing is not None or ProxyLogging._discard_deferred_stream_logging_for_failure(
+            request_data, error, upstream
+        ):
+            await ProxyLogging._bill_refused_stream(request_data, served_chunks, unlogged_billing, fail_request)
+            return
+        if (
+            not isinstance(error, _STREAM_REFUSAL_ERRORS)
+            or ProxyLogging._refusable_stream_recorder(request_data, upstream) is None
+        ):
+            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+            ProxyLogging.fire_deferred_stream_logging(request_data)
+            return
+        ProxyLogging._refuse_stream_its_failure_log_billed(request_data)
+        await ProxyLogging._bill_refused_stream(request_data, served_chunks, None, fail_request)
+
+    @staticmethod
+    def _refuse_stream_its_failure_log_billed(request_data: Mapping[str, object]) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging) and logging_obj.failure_dispatched_for_current_attempt:
+            logging_obj.refuse_stream_success()
 
     @staticmethod
     def _refuse_unparked_stream(
@@ -5237,7 +5345,7 @@ class ProxyLogging:
         error: Exception,
         read_tap: "_ReadBytesTap[object] | None",
         provider_stream: object,
-    ) -> "Callable[[Logging], Awaitable[None]] | None":
+    ) -> "Callable[[Logging], Awaitable[object]] | None":
         """Refuse a stream that error cut off before it parked a chat response, returning how to bill what the
         provider sent so far on the failure row, or None when the stream is not refused here."""
         if read_tap is not None:
@@ -5249,24 +5357,30 @@ class ProxyLogging:
             logging_obj.on_stream_refused = None
             stopping: Final = asyncio.ensure_future(stop_provider_stream())
             return lambda _: stopping
-        if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
-            return None
-        return partial(ProxyLogging._bill_cut_off_chat_stream, provider_stream)
+        return ProxyLogging._refuse_cut_off_stream(request_data, provider_stream)
 
     @staticmethod
-    def _refuse_cut_off_chat_stream(
-        request_data: Mapping[str, object], error: Exception, provider_stream: object
-    ) -> bool:
+    def _refusable_stream_recorder(
+        request_data: Mapping[str, object], provider_stream: object
+    ) -> RecordsPartialStreamUsage | None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(logging_obj, Logging) or not isinstance(error, _STREAM_REFUSAL_ERRORS):
-            return False
-        if logging_obj.stream_success_claimed or not isinstance(getattr(provider_stream, "chunks", None), list):
-            return False
+        if not isinstance(logging_obj, Logging) or logging_obj.stream_success_claimed:
+            return None
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
-            return False
+            return None
+        return partial_usage_recorder(provider_stream)
+
+    @staticmethod
+    def _refuse_cut_off_stream(
+        request_data: Mapping[str, object], provider_stream: object
+    ) -> "Callable[[Logging], Awaitable[object]] | None":
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        recorder: Final = ProxyLogging._refusable_stream_recorder(request_data, provider_stream)
+        if not isinstance(logging_obj, Logging) or recorder is None or not recorder.has_streamed_usage_to_record:
+            return None
         logging_obj.refuse_stream_success()
         logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
-        return True
+        return lambda _: offload_token_count(recorder.record_streamed_usage_for_failure)()
 
     @staticmethod
     def _refuse_messages_stream(request_data: Mapping[str, object], error: Exception) -> bool:
@@ -5296,7 +5410,7 @@ class ProxyLogging:
     async def _bill_refused_stream(
         request_data: Mapping[str, object],
         served_chunks: Sequence[object],
-        unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
+        unlogged_billing: "Callable[[Logging], Awaitable[object]] | None",
         fail_request: Callable[[], Awaitable[HTTPException | None]],
     ) -> None:
         """Record what a refused stream served and bill what the provider sent that no parked response accounts for,
@@ -5319,32 +5433,13 @@ class ProxyLogging:
     async def _record_refused_stream(
         request_data: Mapping[str, object],
         served_chunks: Sequence[object],
-        unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
+        unlogged_billing: "Callable[[Logging], Awaitable[object]] | None",
     ) -> None:
         await ProxyLogging._record_served_stream_output(request_data, served_chunks)
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if unlogged_billing is None or not isinstance(logging_obj, Logging):
             return
-        await unlogged_billing(logging_obj)
-
-    @staticmethod
-    async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
-        partial_response: Final = await offload_token_count(ProxyLogging._assemble_cut_off_chat_stream)(
-            provider_stream, logging_obj
-        )
-        if partial_response is not None:
-            logging_obj.record_assembled_response_for_failure(partial_response)
-
-    @staticmethod
-    def _assemble_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> ModelResponse | None:
-        from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
-
-        chunks: Final = list(object_items(getattr(provider_stream, "chunks", None)))
-        if not chunks:
-            return None
-        messages: Final = list(object_items(getattr(provider_stream, "messages", None)))
-        assembled: Final = stream_chunk_builder(chunks=chunks, messages=messages or None, logging_obj=logging_obj)
-        return assembled if isinstance(assembled, ModelResponse) else None
+        _ = await unlogged_billing(logging_obj)
 
     @staticmethod
     async def _bill_read_messages_stream(

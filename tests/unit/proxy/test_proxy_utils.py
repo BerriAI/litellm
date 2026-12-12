@@ -4026,7 +4026,8 @@ def _deferred_chat_stream_logging_obj(spend_rows: _SpendRows) -> Logging:
 
 
 class _DeferredChatProviderStream:
-    """Two chunks, then the assembled answer parked on the logging object for the post-call guardrails to release."""
+    """Two chunks, then the assembled answer parked on the logging object for the post-call guardrails to release.
+    Cut off before that, it bills the chunks it sent on the failure log, like a provider stream."""
 
     def __init__(self, logging_obj: Logging) -> None:
         self.logging_obj = logging_obj
@@ -4034,6 +4035,31 @@ class _DeferredChatProviderStream:
 
     def __aiter__(self) -> AsyncIterator[object]:
         return self._stream()
+
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        return bool(self.chunks)
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        from litellm.types.utils import ModelResponseStream, Usage
+
+        streamed: Final = tuple(ModelResponseStream.model_validate(chunk) for chunk in self.chunks)
+        self.logging_obj.record_assembled_response_for_failure(
+            litellm.ModelResponse(
+                model="gpt-4o-mini",
+                choices=[
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "".join(chunk.choices[0].delta.content or "" for chunk in streamed),
+                        },
+                    }
+                ],
+                usage=Usage(prompt_tokens=30, completion_tokens=len(streamed), total_tokens=30 + len(streamed)),
+            )
+        )
+        return True
 
     async def _stream(self) -> AsyncIterator[object]:
         from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage

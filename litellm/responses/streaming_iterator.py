@@ -361,6 +361,7 @@ class BaseResponsesAPIStreamingIterator:
     """
 
     _pending_logging_tasks: tuple[asyncio.Task[object], ...] = ()
+    _completed_response_cache_hit: bool | None = None
 
     def __init__(
         self,
@@ -391,7 +392,6 @@ class BaseResponsesAPIStreamingIterator:
         self._reading_on_after_consumer_left = False
         self._ended_in_a_failed_response = False
         self._success_handed_to_logging = False
-        self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
         self._stream_created_time: float = time.time()
 
@@ -617,8 +617,13 @@ class BaseResponsesAPIStreamingIterator:
             ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
             cost or 0.0,
             None if self._completed_response_cache_hit else self.logging_obj.cost_breakdown,
+            cache_hit=self._completed_response_cache_hit is True,
         )
         return BilledRoundsDispatch(logging_coroutine, spend)
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return self._completed_response_cache_hit is True
 
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
