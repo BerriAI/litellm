@@ -1279,14 +1279,14 @@ class TestStreamingTransform:
         ],
     )
     async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
-        self, detail: Mapping[str, object], message: str, data: dict[str, object]
+        self, detail: Mapping[str, object], message: str, data: Mapping[str, object]
     ):
         """JSON-RPC requires a string `message`. A nested error object gives its own message, and its other
         fields, its own `error` included, move into `data` next to the top-level ones, which keep their values
         on a clash. Any shape without a string message falls back to the detail as JSON text."""
-        exc = unified_module.HTTPException(status_code=400, detail=detail)
+        exc: Final = unified_module.HTTPException(status_code=400, detail=detail)
 
-        emitted = [
+        emitted: Final = [
             item
             async for item in UnifiedLLMGuardrails().emit_streaming_http_error(
                 exc,
