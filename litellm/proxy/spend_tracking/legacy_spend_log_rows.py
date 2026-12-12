@@ -141,8 +141,8 @@ def _sl_attribution_fallback(
 
 def _nested_payload_text(
     standard_logging_payload: StandardLoggingPayload | None,
-    field: Literal["hidden_params", "model_map_information"],
-    key: Literal["model_id", "model_map_key"],
+    field: Literal["hidden_params", "model_map_information", "metadata"],
+    key: Literal["model_id", "model_map_key", "user_api_key_user_id"],
 ) -> str:
     container: Final = as_str_mapping(
         standard_logging_payload.get(field) if standard_logging_payload is not None else None
@@ -816,12 +816,16 @@ def logging_payload(
         standard_logging_total_tokens = standard_logging_payload.get("total_tokens", 0)
     _trusted_hash = metadata.get("user_api_key_hash")
     _key_alias = metadata.get("user_api_key_alias")
+    _user_id: Final = metadata.get("user_api_key_user_id")
     _key_already_redacted = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == api_key
     )
-    api_key = redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias) or ""
+    api_key = (
+        redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias, user_id=_user_id)
+        or ""
+    )
 
     if (
         standard_logging_payload is not None
@@ -832,6 +836,7 @@ def logging_payload(
                 standard_logging_metadata.get("user_api_key_hash"),
                 already_redacted=True,
                 key_alias=standard_logging_metadata.get("user_api_key_alias"),
+                user_id=_nested_payload_text(standard_logging_payload, "metadata", "user_api_key_user_id"),
             )
             or ""
         )

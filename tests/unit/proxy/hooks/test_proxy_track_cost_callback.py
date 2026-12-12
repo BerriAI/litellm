@@ -2507,6 +2507,26 @@ async def test_enrich_remembers_as_many_missing_keys_as_the_auth_cache_holds_and
 
 
 @pytest.mark.asyncio
+async def test_enrich_failure_metadata_reads_no_key_row_for_a_jwt_session_but_still_names_its_team():
+    load_key: Final = AsyncMock(return_value=UserAPIKeyAuth(token="jwt-session-alice", key_alias="not-a-jwt-key"))
+    team: Final = MagicMock(team_alias="jwt-team-alias")
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+        patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
+        patch("litellm.proxy.hooks.proxy_track_cost_callback.get_team_object", AsyncMock(return_value=team)),
+    ):
+        result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(
+            {"user_api_key": "jwt-session-alice", "user_api_key_user_id": "alice", "user_api_key_team_id": "team-1"}
+        )
+
+    assert result.get("user_api_key_alias") is None
+    assert result["user_api_key_team_alias"] == "jwt-team-alias"
+    assert load_key.await_count == 0
+
+
+@pytest.mark.asyncio
 async def test_enrich_failure_metadata_skips_when_team_alias_present():
     """
     When team_alias is already populated, _enrich_failure_metadata_with_key_info

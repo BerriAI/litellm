@@ -2606,6 +2606,24 @@ class TestBatchCostAttribution:
         assert metadata["user_api_key_alias"] == "cli-session-alice"
 
     @pytest.mark.asyncio
+    async def test_jwt_session_batch_is_billed_to_its_session_key_without_reading_a_key_row(self):
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        instance = self._instance(key_row=MagicMock(key_alias="a-key-row-no-jwt-session-can-name"))
+
+        metadata = await instance.batch_metadata(self._job(api_key="jwt-session-alice"), "batch-1")
+
+        assert metadata.get("user_api_key_alias") is None
+        cost_row = get_logging_payload(
+            kwargs={"call_type": "aretrieve_batch", "litellm_params": {"metadata": dict(metadata)}},
+            response_obj={"id": "batch-1"},
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+        )
+        assert cost_row["api_key"] == "jwt-session-alice"
+        assert cost_row["user"] == "alice"
+
+    @pytest.mark.asyncio
     async def test_raw_cli_session_token_on_a_legacy_batch_row_is_not_treated_as_the_alias(self):
         instance = self._instance(key_row=None)
 

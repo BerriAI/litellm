@@ -1,3 +1,4 @@
+import hashlib
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -6,7 +7,7 @@ from typing import Final
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.accounting.delivery_projection import project_deliveries
+from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.application import _window
 from litellm.accounting.projection import project
 from litellm.accounting.snapshot import build_accounting_payload
@@ -519,6 +520,50 @@ def test_lean_row_without_model_does_not_fabricate_daily_entity_usage() -> None:
         }
     )
     assert tuple(item.table for item in projected) == ("LiteLLM_VerificationToken", "LiteLLM_DailyModelUsage")
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("logged_key", "key_spend"),
+    [
+        pytest.param("jwt-session-alice", {}, id="jwt_session_charges_no_key_row"),
+        pytest.param("cli-session-alice", {"cli-session-alice": 0.5}, id="cli_session_still_charges_its_key"),
+        pytest.param(_VIRTUAL_KEY_HASH, {_VIRTUAL_KEY_HASH: 0.5}, id="virtual_key_still_charges_its_key"),
+    ],
+)
+def test_a_jwt_session_key_adds_no_key_spend_and_every_other_charge_stays(
+    logged_key: str, key_spend: Mapping[str, float]
+) -> None:
+    row: Final[Mapping[str, object]] = {
+        "request_id": "jwt-session-charge",
+        "startTime": _NOW,
+        "api_key": logged_key,
+        "user": "alice",
+        "team_id": "team",
+        "organization_id": "org",
+        "model": "unpriced-projection-test",
+        "model_group": "group",
+        "custom_llm_provider": "openai",
+        "request_tags": '["tag"]',
+        "spend": 0.5,
+    }
+    charged_entities: Final = {"user": "alice", "team_id": "team", "organization_id": "org"}
+
+    contributions: Final = project(
+        {**row, "metadata": {"accounting_entities": {**charged_entities, "api_key": logged_key}}}
+    )
+    charged_without_a_key: Final = project({**row, "metadata": {"accounting_entities": charged_entities}})
+
+    transactions: Final = entity_transactions(contributions)
+    assert transactions["key_list_transactions"] == key_spend
+    assert transactions["user_list_transactions"] == {"alice": 0.5}
+    assert transactions["team_list_transactions"] == {"team": 0.5}
+    assert tuple(item for item in contributions if item.table != "LiteLLM_VerificationToken") == charged_without_a_key
+    assert {dict(item.key)["api_key"] for item in contributions if item.table == "LiteLLM_DailyTeamSpend"} == {
+        logged_key
+    }
 
 
 @pytest.mark.parametrize(

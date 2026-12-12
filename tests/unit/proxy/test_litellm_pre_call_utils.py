@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -12564,6 +12565,59 @@ def test_add_user_api_key_auth_to_request_metadata_keeps_the_hashed_token_for_vi
 
     assert metadata["user_api_key"] == hashed
     assert metadata["user_api_key_hash"] == hashed
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("caller", "logged_key"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="alice", team_id="team-1", jwt_claims={"sub": "alice"}),
+            "jwt-session-alice",
+            id="keyless_jwt_with_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
+            None,
+            id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
+            _VIRTUAL_KEY_HASH,
+            id="jwt_mapped_to_a_virtual_key",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="cli-session-Qm7xJ2kP9sLw4vT1nR8yAa",
+                key_alias="cli-session-alice",
+                user_id="alice",
+                is_session_token=True,
+            ),
+            "cli-session-alice",
+            id="cli_session",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, token=_VIRTUAL_KEY_HASH, key_alias="admin-key", user_id="alice"),
+            None,
+            id="impersonated_user",
+        ),
+    ],
+)
+def test_add_user_api_key_auth_to_request_metadata_gives_only_a_keyless_jwt_user_a_jwt_session_key(
+    caller: UserAPIKeyAuth, logged_key: str | None
+):
+    metadata = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "litellm_metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="litellm_metadata",
+    )["litellm_metadata"]
+
+    assert metadata["user_api_key"] == logged_key
+    assert metadata["user_api_key_hash"] == logged_key
+    assert metadata["user_api_key_alias"] == caller.key_alias
+    assert metadata["user_api_key_user_id"] == caller.user_id
 
 
 @pytest.mark.asyncio

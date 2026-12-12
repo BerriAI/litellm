@@ -103,6 +103,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
     {
         "user_api_key_hash",
         "user_api_key_alias",
+        "user_api_key_user_id",
         "user_api_key_end_user_id",
         "is_silent_experiment",
         "applied_guardrails",

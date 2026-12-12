@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, cast
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import CLI_SESSION_KEY_PREFIX
+from litellm.constants import CLI_SESSION_KEY_PREFIX, JWT_SESSION_KEY_PREFIX
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import (
@@ -374,7 +374,7 @@ class ManagedObjectCreatorAttribution:
     async def _live_key_row(
         self, api_key: str | None, created_by: str | None
     ) -> prisma_models.LiteLLM_VerificationToken | None:
-        if not api_key or _is_cli_session_key(api_key, created_by):
+        if not api_key or _is_cli_session_key(api_key, created_by) or _is_jwt_session_key(api_key, created_by):
             return None
         return await _token_table(self._prisma_client).find_unique(
             where={"token": api_key},
@@ -492,6 +492,10 @@ def _names_a_key_row(api_key: object) -> TypeGuard[str]:
 
 def _is_cli_session_key(api_key: str, created_by: str | None) -> bool:
     return bool(created_by) and api_key == f"{CLI_SESSION_KEY_PREFIX}-{created_by}"
+
+
+def _is_jwt_session_key(api_key: str, created_by: str | None) -> bool:
+    return bool(created_by) and api_key == f"{JWT_SESSION_KEY_PREFIX}-{created_by}"
 
 
 def _key_alias(
