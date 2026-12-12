@@ -754,6 +754,147 @@ def test_chat_completion_malformed_messages_returns_400(client_no_auth):
         pytest.fail(f"LiteLLM Proxy test failed. Exception - {str(e)}")
 
 
+_LEAKED_INTERNALS: Final = ("Traceback", 'File "', "/litellm/")
+_USER_HI: Final = ({"role": "user", "content": "hi"},)
+
+
+@pytest.fixture
+def operator_misconfigured_client(client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "misconfigured-gemini",
+                "litellm_params": {
+                    "model": "gemini/gemini-3.8-flash",
+                    "api_key": "fake-gemini-key",
+                    "extra_body": ["x"],
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    return client_no_auth
+
+
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI), "stream": True}, id="chat-stream"),
+        pytest.param("/v1/responses", {"input": "hi"}, id="responses"),
+        pytest.param("/v1/messages", {"messages": list(_USER_HI), "max_tokens": 16}, id="messages"),
+    ],
+)
+def test_server_side_attribute_error_is_a_500_without_the_traceback(
+    operator_misconfigured_client: TestClient, route: str, body: Mapping[str, object]
+) -> None:
+    response: Final = operator_misconfigured_client.post(route, json={"model": "misconfigured-gemini", **body})
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["type"] != "invalid_request_error", response.text
+    assert "object has no attribute" in response.json()["error"]["message"], response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+
+
+_OPENAI_CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-3.5-turbo",
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_OPENAI_RESPONSE: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-3.5-turbo",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.fixture
+def client_side_credentials_client(
+    client_no_auth: TestClient, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> TestClient:
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "allow_client_side_credentials", True)
+    return client_no_auth
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "param"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": ["hi"]}, "messages[0]", id="chat-string-message"),
+        pytest.param("/v1/chat/completions", {"messages": [None]}, "messages[0]", id="chat-null-message"),
+        pytest.param(
+            "/v1/messages", {"messages": ["hi"], "max_tokens": 16}, "messages[0]", id="anthropic-string-message"
+        ),
+        pytest.param("/v1/responses", {"input": ["hi"]}, "input[0]", id="responses-string-item"),
+        pytest.param(
+            "/v1/chat/completions", {"messages": list(_USER_HI), "user_config": ""}, "user_config", id="user-config"
+        ),
+        pytest.param(
+            "/v1/chat/completions", {"messages": list(_USER_HI), "extra_body": ["x"]}, "extra_body", id="extra-body"
+        ),
+    ],
+)
+def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_call(
+    client_side_credentials_client: TestClient, route: str, body: Mapping[str, object], param: str
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses|messages)$").mock(
+            return_value=httpx.Response(200, json=_OPENAI_CHAT_COMPLETION)
+        )
+        response: Final = client_side_credentials_client.post(route, json={"model": "test_openai_models", **body})
+
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert error["type"] == "invalid_request_error", response.text
+    assert f"Invalid type for '{param}'" in error["message"], response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "upstream_json"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "user_config": None, "extra_body": {}},
+            _OPENAI_CHAT_COMPLETION,
+            id="chat-object-messages-null-user-config",
+        ),
+        pytest.param("/v1/responses", {"input": "hi"}, _OPENAI_RESPONSE, id="responses-string-input"),
+        pytest.param("/v1/responses", {"input": _USER_HI[0]}, _OPENAI_RESPONSE, id="responses-single-input-object"),
+    ],
+)
+def test_well_shaped_caller_input_reaches_the_provider(
+    client_side_credentials_client: TestClient,
+    route: str,
+    body: Mapping[str, object],
+    upstream_json: Mapping[str, object],
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/(chat/completions|responses)$").mock(
+            return_value=httpx.Response(200, json=upstream_json)
+        )
+        response: Final = client_side_credentials_client.post(route, json={"model": "test_openai_models", **body})
+
+    assert response.status_code == 200, response.text
+    assert upstream.called
+
+
 def test_get_settings_request_timeout(client_no_auth):
     """
     When no timeout is set, it should use the litellm.request_timeout value

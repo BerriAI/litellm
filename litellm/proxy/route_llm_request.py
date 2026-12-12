@@ -362,18 +362,33 @@ class BodyParamShape:
     accepted: tuple[type, ...]
     description: str
     null_allowed: bool = True
+    items: "BodyParamShape | None" = None
 
 
-_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
-_REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
+_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
+_ITEM_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False)
+_ARRAY_OF_OBJECTS: Final = BodyParamShape(accepted=(list,), description="an array", items=_ITEM_OBJECT)
+_REQUIRED_ARRAY_OF_OBJECTS: Final = BodyParamShape(
+    accepted=(list,), description="an array", null_allowed=False, items=_ITEM_OBJECT
+)
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
-_RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
+_RESPONSES_INPUT: Final = BodyParamShape(
+    accepted=(str, list, Mapping), description="a string or an array", items=_ITEM_OBJECT
+)
+_OBJECT_OR_JSON_FORM_FIELD: Final = BodyParamShape(accepted=(Mapping, str), description="an object")
+
+_EVERY_ROUTE_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"user_config": _OBJECT, "extra_body": _OBJECT}
+)
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
-        "acompletion": MappingProxyType({"messages": _ARRAY}),
-        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
+        "acompletion": MappingProxyType({"messages": _ARRAY_OF_OBJECTS}),
+        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY_OF_OBJECTS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+        "avideo_create_character": MappingProxyType({"extra_body": _OBJECT_OR_JSON_FORM_FIELD}),
+        "avideo_edit": MappingProxyType({"extra_body": _OBJECT_OR_JSON_FORM_FIELD}),
+        "avideo_extension": MappingProxyType({"extra_body": _OBJECT_OR_JSON_FORM_FIELD}),
     }
 )
 
@@ -415,23 +430,52 @@ def _fits(value: object, shape: BodyParamShape) -> bool:
     return isinstance(value, shape.accepted) or (value is None and shape.null_allowed)
 
 
-def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
-    mistyped: Final = next(
+@dataclass(frozen=True, slots=True)
+class _MistypedBodyParam:
+    param: str
+    expected: str
+    received: object
+
+
+_BODY_ITEMS: Final = TypeAdapter(list[object])
+
+
+def _first_mistyped_item(param: str, value: object, item_shape: BodyParamShape | None) -> _MistypedBodyParam | None:
+    if item_shape is None or not isinstance(value, list):
+        return None
+    return next(
         (
-            (param, shape)
-            for param, shape in BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})).items()
-            if param in data and not _fits(data[param], shape)
+            _MistypedBodyParam(param=f"{param}[{index}]", expected=item_shape.description, received=item)
+            for index, item in enumerate(_BODY_ITEMS.validate_python(value))
+            if not _fits(item, item_shape)
+        ),
+        None,
+    )
+
+
+def _mistyped_body_param(param: str, value: object, shape: BodyParamShape) -> _MistypedBodyParam | None:
+    if not _fits(value, shape):
+        return _MistypedBodyParam(param=param, expected=shape.description, received=value)
+    return _first_mistyped_item(param, value, shape.items)
+
+
+def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
+    shapes: Final = MappingProxyType(
+        {**_EVERY_ROUTE_BODY_PARAM_SHAPES, **BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({}))}
+    )
+    mistyped: Final = next(
+        filter(
+            None, (_mistyped_body_param(param, data[param], shape) for param, shape in shapes.items() if param in data)
         ),
         None,
     )
     if mistyped is None:
         return
-    param, shape = mistyped
     raise ProxyMistypedBodyParamError(
         route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
-        param=param,
-        expected=shape.description,
-        received=data.get(param),
+        param=mistyped.param,
+        expected=mistyped.expected,
+        received=mistyped.received,
     )
 
 

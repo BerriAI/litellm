@@ -59,7 +59,6 @@ from litellm.constants import (
     CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS,
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
-    DEFAULT_MAX_RECURSE_DEPTH,
     IMAGE_CALL_TYPES,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
@@ -1341,19 +1340,23 @@ def proxy_exception_from_http_exception(exc: StarletteHTTPException, headers: di
     )
 
 
+def client_error_message(exc: BaseException) -> str:
+    message: Final = attribute_of(exc, "message", str(exc))
+    return redact_internal_details_from_client_message(
+        strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
+    )
+
+
 def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     if isinstance(exc, ProxyException):
         return exc
     if isinstance(exc, HTTPException):
         return proxy_exception_from_http_exception(exc, {})
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    message: Final = attribute_of(exc, "message", str(exc))
     carried_code: Final = attribute_of(exc, "code")
     provider_fields: Final = attribute_of(exc, "provider_specific_fields")
     return ProxyException(
-        message=redact_internal_details_from_client_message(
-            strip_bug_report_notice(message) if isinstance(message, str) else str(exc)
-        ),
+        message=client_error_message(exc),
         type=openai_error_type(exc, error_status),
         param=openai_error_param(exc),
         code=error_status,
@@ -2898,32 +2901,6 @@ def _classifier_cost_from_request_data(request_data: Mapping[str, object] | None
             continue
         return cost
     return None
-
-
-def _has_attribute_error_in_chain(exc: Exception) -> bool:
-    """Walk the exception chain to find an AttributeError at any depth.
-
-    Checks __cause__, __context__, and the litellm-specific original_exception
-    attribute iteratively. Depth is capped at DEFAULT_MAX_RECURSE_DEPTH to
-    avoid infinite loops from circular exception references.
-    """
-    stack: Final[list[BaseException]] = [exc]
-    seen: Final[set[int]] = set()
-    depth = 0
-    while stack and depth < DEFAULT_MAX_RECURSE_DEPTH:
-        current = stack.pop()
-        exc_id = id(current)
-        if exc_id in seen:
-            continue
-        seen.add(exc_id)
-        if isinstance(current, AttributeError):
-            return True
-        for attr in ("__cause__", "__context__", "original_exception"):
-            inner = getattr(current, attr, None)
-            if inner is not None and isinstance(inner, BaseException):
-                stack.append(inner)
-        depth += 1
-    return False
 
 
 _CLIENT_DISCONNECT_DETAIL: Final = LITELLM_CLIENT_DISCONNECT_DETAIL
@@ -5994,21 +5971,6 @@ class ProxyBaseLLMRequestProcessing:
                 detail={"error": error_text},
                 headers=safe_headers,
             )
-        error_msg: Final = f"{failure}"
-        # Check for AttributeError in the exception chain.
-        # The AttributeError may be wrapped in multiple layers
-        # (e.g. AttributeError -> OpenAIException -> APIConnectionError),
-        # so walk __cause__, __context__, and original_exception recursively.
-        has_attribute_error: Final = _has_attribute_error_in_chain(failure)
-
-        if has_attribute_error:
-            raise ProxyException(
-                message=f"Invalid request format: {error_msg}",
-                type="invalid_request_error",
-                param=None,
-                code=status.HTTP_400_BAD_REQUEST,
-                headers=safe_headers,
-            )
         # Extract status_code from the exception if it carries one.
         # Provider exceptions (NotFoundError, BadRequestError, GeminiError,
         # VertexAIError, etc.) all have a status_code attribute reflecting
@@ -6035,10 +5997,7 @@ class ProxyBaseLLMRequestProcessing:
                         )
                     )
                 )
-        client_message: Final = getattr(failure, "message", error_msg)
-        redacted_client_message: Final = redact_internal_details_from_client_message(
-            strip_bug_report_notice(client_message) if isinstance(client_message, str) else error_msg
-        )
+        redacted_client_message: Final = client_error_message(failure)
         provider_specific_fields: Final = relayed_provider_specific_fields(failure)
         if self.route_type in _OPENAI_OVERLOAD_ROUTE_TYPES and is_provider_overload(failure):
             raise OverloadedProxyException(

@@ -28,6 +28,7 @@ from litellm.proxy.anthropic_endpoints.answered_status import with_answered_stat
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
+    client_error_message,
     create_response,
     log_llm_api_exception,
     proxy_exception_from_http_exception,
@@ -283,10 +284,9 @@ async def anthropic_response(
         if isinstance(answered, HTTPException):
             return _anthropic_error_json_response(proxy_exception_from_http_exception(answered, headers), request)
 
-        error_msg: Final = f"{answered}"
         return _anthropic_error_json_response(
             ProxyException(
-                message=getattr(answered, "message", error_msg),
+                message=client_error_message(answered),
                 type=openai_error_type(answered, error_status_code(answered, 500)),
                 param=openai_error_param(answered),
                 code=error_status_code(answered, 500),

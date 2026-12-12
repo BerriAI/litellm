@@ -79,7 +79,6 @@ from litellm.proxy.common_request_processing import (
     _ClientDisconnectedBeforeFirstChunk,
     _extract_error_from_sse_chunk,
     _get_cost_breakdown_from_logging_obj,
-    _has_attribute_error_in_chain,
     _override_openai_response_model,
     _parse_event_data_for_error,
     _sse_error_frames,
@@ -5124,53 +5123,6 @@ class TestDDSpanTaggerTagRequest:
             )
 
         assert tags == {"litellm.key_alias": "my-prod-key", "litellm.requested_model": "gpt-4o"}
-
-
-class TestHasAttributeErrorInChain:
-    """Tests for _has_attribute_error_in_chain helper."""
-
-    def test_direct_attribute_error(self):
-        exc = AttributeError("'str' object has no attribute 'get'")
-        assert _has_attribute_error_in_chain(exc) is True
-
-    def test_no_attribute_error(self):
-        exc = ValueError("some other error")
-        assert _has_attribute_error_in_chain(exc) is False
-
-    def test_attribute_error_in_cause(self):
-        inner = AttributeError("bad attribute")
-        outer = RuntimeError("wrapper")
-        outer.__cause__ = inner
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_attribute_error_in_context(self):
-        inner = AttributeError("bad attribute")
-        outer = RuntimeError("wrapper")
-        outer.__context__ = inner
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_attribute_error_in_original_exception(self):
-        inner = AttributeError("bad attribute")
-        outer = RuntimeError("wrapper")
-        outer.original_exception = inner  # type: ignore
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_attribute_error_nested_two_levels(self):
-        """Simulates the real failure: AttributeError -> OpenAIException -> APIConnectionError."""
-        attr_err = AttributeError("'str' object has no attribute 'get'")
-        mid = Exception("OpenAIException wrapper")
-        mid.__context__ = attr_err
-        outer = Exception("APIConnectionError wrapper")
-        outer.__context__ = mid
-        assert _has_attribute_error_in_chain(outer) is True
-
-    def test_depth_limit_prevents_infinite_loop(self):
-        """Ensure circular references don't cause infinite recursion."""
-        exc_a = RuntimeError("a")
-        exc_b = RuntimeError("b")
-        exc_a.__context__ = exc_b
-        exc_b.__context__ = exc_a  # circular
-        assert _has_attribute_error_in_chain(exc_a) is False
 
 
 _COMPACTION_ITEM: Final = {

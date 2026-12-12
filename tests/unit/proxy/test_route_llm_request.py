@@ -1652,6 +1652,77 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
 
 
 @pytest.mark.parametrize(
+    ("route_type", "data", "param", "message"),
+    [
+        (
+            "acompletion",
+            {"messages": ["Hello"]},
+            "messages[0]",
+            "/chat/completions: Invalid type for 'messages[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}, None]},
+            "messages[1]",
+            "/chat/completions: Invalid type for 'messages[1]': expected an object, but got null instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": ["Hello"], "max_tokens": 16},
+            "messages[0]",
+            "anthropic_messages: Invalid type for 'messages[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "aresponses",
+            {"input": [{"role": "user", "content": "Hello"}, ["Hello"]]},
+            "input[1]",
+            "/responses: Invalid type for 'input[1]': expected an object, but got an array instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "user_config": ""},
+            "user_config",
+            "/chat/completions: Invalid type for 'user_config': expected an object, but got a string instead.",
+        ),
+        (
+            "aembedding",
+            {"input": "Hello", "user_config": 7},
+            "user_config",
+            "/embeddings: Invalid type for 'user_config': expected an object, but got an integer instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "extra_body": ["x"]},
+            "extra_body",
+            "/chat/completions: Invalid type for 'extra_body': expected an object, but got an array instead.",
+        ),
+        (
+            "aresponses",
+            {"input": "Hello", "extra_body": "x"},
+            "extra_body",
+            "/responses: Invalid type for 'extra_body': expected an object, but got a string instead.",
+        ),
+        (
+            "avideo_edit",
+            {"extra_body": ["x"]},
+            "extra_body",
+            "/videos/edits: Invalid type for 'extra_body': expected an object, but got an array instead.",
+        ),
+    ],
+)
+def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
+    route_type: str, data: dict[str, object], param: str, message: str
+) -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.param == param
+    assert exc_info.value.message == message
+
+
+@pytest.mark.parametrize(
     ("route_type", "data"),
     [
         ("acompletion", {"messages": [{"role": "user", "content": "Hello"}]}),
@@ -1664,6 +1735,13 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
         ("aresponses", {"previous_response_id": "resp_1"}),
         ("atext_completion", {"messages": 123}),
+        ("acompletion", {"user_config": None}),
+        ("acompletion", {"user_config": {"model_list": []}}),
+        ("aembedding", {"extra_body": {"input_type": "query"}}),
+        ("acompletion", {"extra_body": None}),
+        ("avideo_create_character", {"extra_body": '{"custom_llm_provider": "openai"}'}),
+        ("avideo_edit", {"extra_body": '{"custom_llm_provider": "openai"}'}),
+        ("avideo_extension", {"extra_body": '{"custom_llm_provider": "openai"}'}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
