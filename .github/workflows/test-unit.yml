@@ -350,6 +350,7 @@ jobs:
               tests/unit/llms/litellm_proxy
               tests/unit/llms/llamafile
               tests/unit/llms/lm_studio
+              tests/unit/llms/lokutor
               tests/unit/llms/manus
               tests/unit/llms/meta_llama
               tests/unit/llms/microsoft_365_copilot
