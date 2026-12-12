@@ -62,10 +62,9 @@ def record_backlog(backlog: DeliveryBacklog, seconds: float) -> None:
 
 
 def record_deferred(count: int) -> None:
-    instruments: Final = _instruments()
-    if instruments is None:
+    if _INSTRUMENTS is None:
         return
-    instruments.deferred.inc(count)
+    _INSTRUMENTS.deferred.inc(count)
 
 
 def record_storage(storage: DeliveryStorage) -> None:

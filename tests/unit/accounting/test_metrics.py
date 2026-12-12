@@ -36,7 +36,7 @@ def test_delivery_metrics_publish_backlog_and_clamp_clock_skew() -> None:
 
 
 def test_deferred_deliveries_add_up_across_flushes() -> None:
-    instruments = metrics._instruments()
+    instruments = metrics._INSTRUMENTS
     assert instruments is not None
     before = _sample(instruments.deferred, "_total")
 
