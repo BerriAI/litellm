@@ -10,7 +10,7 @@ from pydantic import JsonValue
 
 from litellm.constants import MCP_TOOL_LISTING_TIMEOUT
 from litellm.proxy.mcp_server import operations
-from litellm.proxy.mcp_server.capabilities import SKILLS, disabled_capabilities
+from litellm.proxy.mcp_server.capabilities import SKILLS, disabled_capabilities, supports_skills
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.subscriptions import (
     _resource_targets,  # pyright: ignore[reportPrivateUsage]  # identical caller-bound upstream sessions
@@ -33,7 +33,7 @@ class SkillResult(CacheableResult):
 
 def single_server(context: OperationContext) -> bool:
     return (
-        context.protocol_version == "2026-07-28"
+        supports_skills(context.protocol_version)
         and not context.mcp_proxy_mode
         and "resources" not in disabled_capabilities()
         and len(context.mcp_servers or ()) == 1
@@ -47,7 +47,7 @@ async def forward(
     if not single_server(context):
         raise unavailable
     targets: Final = await _resource_targets(context)
-    if len(targets) != 1 or targets[0].server.protocol_version != "2026-07-28":
+    if len(targets) != 1 or not supports_skills(targets[0].server.protocol_version):
         raise unavailable
     target: Final = targets[0]
     if await operations._mcp_server_rate_limit_rejection(target.server, context.user_api_key_auth) is not None:  # pyright: ignore[reportPrivateUsage]  # gateway admission

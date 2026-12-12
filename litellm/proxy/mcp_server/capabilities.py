@@ -62,7 +62,7 @@ REVISION_SUPPORT: Final[Mapping[str, RevisionSupport]] = MappingProxyType(
             results=frozenset({"complete"})
             if version.value in HANDSHAKE_PROTOCOL_VERSIONS
             else frozenset({"complete", "input_required"}),
-            extensions=frozenset({SKILLS}) if version.value == "2026-07-28" else frozenset(),
+            extensions=frozenset({SKILLS}) if version is MCPSpecVersion.jul_2026 else frozenset(),
             completed=version.value in HANDSHAKE_PROTOCOL_VERSIONS or version.value == "2026-07-28",
         )
         for version in MCPSpecVersion
@@ -72,6 +72,11 @@ _COMPLETED_REVISIONS: Final = tuple(version for version, support in REVISION_SUP
 TRANSLATION_PAIRS: Final = frozenset(product(_COMPLETED_REVISIONS, repeat=2))
 _ADVERTISED_VERSIONS: Final[TypeAdapter[tuple[MCPAdvertisedVersion, ...]]] = TypeAdapter(MCPAdvertisedVersions)
 _DISABLED_CAPABILITIES: Final[TypeAdapter[MCPDisabledCapabilities]] = TypeAdapter(MCPDisabledCapabilities)
+
+
+def supports_skills(version: str | None) -> bool:
+    support: Final = REVISION_SUPPORT.get(version or "")
+    return support is not None and support.completed and SKILLS in support.extensions
 
 
 def configured_versions() -> tuple[str, ...]:

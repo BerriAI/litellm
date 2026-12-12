@@ -56,6 +56,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
     raise_unusable_profile,
     resolve_effective_servers,
 )
+from litellm.proxy.mcp_server.capabilities import supports_skills
 from litellm.proxy.mcp_server.catalog import (
     ToolListingFailedOutright,
 )
@@ -299,7 +300,12 @@ async def subscription_capabilities(context: OperationContext) -> tuple[frozense
     declared: Final = tuple(await asyncio.gather(*(probe(target) for target in targets)))
     return versions, ServerCapabilities(
         extensions=declared[0].extensions
-        if len(declared) == 1 and len(context.mcp_servers or ()) == 1 and configured == frozenset({"2026-07-28"})
+        if (
+            len(declared) == 1
+            and len(context.mcp_servers or ()) == 1
+            and supports_skills(targets[0].server.protocol_version)
+            and not (isinstance(targets, _SubscriptionTargets) and targets.has_refusals)
+        )
         else None,
         tools=ToolsCapability(list_changed=True)
         if all(item.tools and item.tools.list_changed for item in declared)
