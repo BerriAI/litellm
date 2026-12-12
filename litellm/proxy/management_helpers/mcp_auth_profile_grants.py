@@ -125,3 +125,11 @@ def describe_grant_error(error: GrantError | MalformedGrants) -> str:
             return f"MCP server {_quoted(server_id)} has more than one auth profile matching {_quoted(profile_id)}."
         case _:
             assert_never(error)
+
+
+def describe_stranded_grant(error: UnreachableServer) -> str:
+    server: Final = _quoted(error.server_id)
+    return (
+        f"This update would leave the auth profile grant for MCP server {server} out of reach. "
+        f"Send mcp_auth_profiles without {server} in the same update."
+    )

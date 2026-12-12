@@ -8216,7 +8216,8 @@ async def test_bulk_update_keys_object_permission_is_granted_not_dropped(monkeyp
     """
     prisma = await _bulk_update_one_key(monkeypatch, {"object_permission": {"vector_stores": ["vs-1"]}})
 
-    upserted = prisma.db.litellm_objectpermissiontable.upsert.call_args.kwargs["data"]["create"]
+    transaction = prisma.tx.return_value.__aenter__.return_value
+    upserted = transaction.litellm_objectpermissiontable.upsert.call_args.kwargs["data"]["create"]
     assert upserted["vector_stores"] == ["vs-1"]
     written = _written_key_row(prisma)
     assert written["object_permission_id"] == upserted["object_permission_id"]
@@ -25591,6 +25592,8 @@ async def test_update_key_audits_only_the_managed_fleet_limits(monkeypatch: pyte
     await drain_audit_tasks()
 
     assert response.status_code == 204
+    key_table.update_many.assert_awaited_once()
+    prisma_client.update_data.assert_not_called()
     audit_insert.assert_awaited_once()
     audit_row: Final = audit_insert.await_args.kwargs["data"]
     assert (audit_row["action"], audit_row["table_name"], audit_row["object_id"], audit_row["changed_by"]) == (
