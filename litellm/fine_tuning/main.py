@@ -24,6 +24,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
 from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
@@ -261,13 +262,7 @@ def create_fine_tuning_job(
 
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -468,13 +463,7 @@ def cancel_fine_tuning_job(
 
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -626,13 +615,7 @@ def list_fine_tuning_jobs(
 
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:
@@ -767,13 +750,7 @@ def retrieve_fine_tuning_job(
 
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
             stored_extra_body: Final = optional_params.get("extra_body", {})
             if stored_extra_body is not None:

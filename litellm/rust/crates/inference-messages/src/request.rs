@@ -39,6 +39,7 @@ use litellm_llms::base_llm::{
     },
     messages::{
         context::MessagesTransformContext,
+        final_turn::final_turn_opens_with_unsigned_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
@@ -228,7 +229,11 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                shaping.settings.module_api_key.as_ref(),
+                if config.skips_module_api_key(&connection_params) {
+                    None
+                } else {
+                    shaping.settings.module_api_key.as_ref()
+                },
             ),
             api_base: api_base.as_deref(),
             connection_params: &connection_params,
@@ -259,6 +264,12 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
+    let transform_context = MessagesTransformContext {
+        caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
+            &trimmed.messages,
+        ),
+        ..transform_context
+    };
     let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
