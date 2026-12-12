@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from typing import Final
+
 from litellm.cost.chat.token_route import token_cost
 from litellm.cost.image.response import image_response_cost
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
-from litellm.cost.shared.model_resolution import deployment_model_info
+from litellm.cost.shared.model_resolution import deployment_model_info, pricing_provider_for_cost_candidate
 from litellm.cost.shared.response_usage import served_image_service_tier
 from litellm.types.utils import ImageResponse
 
@@ -11,10 +13,27 @@ from litellm.types.utils import ImageResponse
 def image_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
     if not isinstance(request.completion_response, ImageResponse):
         return token_cost(request, resolved)
+    pricing_provider: Final = pricing_provider_for_cost_candidate(
+        candidate_provider=resolved.candidate.pricing_provider,
+        request_provider=resolved.candidate.request_provider,
+        current_provider=resolved.custom_llm_provider,
+    )
+    pricing_provider_cost: Final = _image_cost_under(request, resolved, request.completion_response, pricing_provider)
+    if pricing_provider_cost > 0 or pricing_provider == resolved.custom_llm_provider:
+        return pricing_provider_cost
+    return _image_cost_under(request, resolved, request.completion_response, resolved.custom_llm_provider)
+
+
+def _image_cost_under(
+    request: CostRequest,
+    resolved: ResolvedCandidate,
+    completion_response: ImageResponse,
+    custom_llm_provider: str | None,
+) -> float:
     return image_response_cost(
         model=resolved.model,
-        custom_llm_provider=resolved.custom_llm_provider,
-        completion_response=request.completion_response,
+        custom_llm_provider=custom_llm_provider,
+        completion_response=completion_response,
         quality=request.quality,
         n=request.n,
         size=request.size,
@@ -22,6 +41,6 @@ def image_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
         call_type=request.call_type,
         model_info=deployment_model_info(request.litellm_logging_obj, request.custom_pricing, request.router_model_id),
         vertex_location=request.vertex_location,
-        service_tier=served_image_service_tier(request.completion_response, request.usage),
+        service_tier=served_image_service_tier(completion_response, request.usage),
         logging_obj=request.litellm_logging_obj,
     )

@@ -3704,6 +3704,133 @@ def test_a_failed_rerank_bills_its_deployments_per_query_rate_when_the_id_is_ano
     assert _rerank_failure_input_cost("pinned-anthropic-rerank") == pytest.approx(0.5)
 
 
+def _azure_ai_alias_failure_input_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    base_model: str | None,
+    prompt_tokens: int,
+    logged_model: str,
+    deployment_model: str = "azure_ai/custom-deployment-alias",
+) -> float:
+    from litellm.proxy.utils import _estimated_input_cost
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "azure-ai-alias",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "api_base": "https://example.services.ai.azure.com",
+                    "api_key": "fake",
+                },
+                "model_info": {"id": "dep-azure-ai-alias", "base_model": base_model},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    return _estimated_input_cost(
+        model_call_details={
+            "model": logged_model,
+            "custom_llm_provider": "azure_ai",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"model_group": "azure-ai-alias"}},
+        },
+        prompt_tokens=prompt_tokens,
+        deployment_id="dep-azure-ai-alias",
+        base_model=base_model,
+    )
+
+
+@pytest.mark.parametrize("call_type", ["arerank", "rerank"])
+@pytest.mark.parametrize(
+    "logged_model",
+    [
+        pytest.param("azure-ai-alias", id="cancel-logs-the-model-group"),
+        pytest.param("custom-deployment-alias", id="timeout-logs-the-attempts-model"),
+    ],
+)
+def test_a_failed_rerank_bills_the_per_query_rate_of_a_base_model_another_provider_publishes(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, logged_model: str
+) -> None:
+    published_rate: Final = litellm.get_model_info(model=PER_QUERY_RERANK_MODEL)["input_cost_per_query"]
+
+    cost: Final = _azure_ai_alias_failure_input_cost(
+        monkeypatch, call_type, PER_QUERY_RERANK_MODEL, 4_730, logged_model
+    )
+
+    assert published_rate
+    assert cost == pytest.approx(published_rate)
+
+
+def test_a_failed_chat_bills_the_token_rate_of_a_base_model_another_provider_publishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_model: Final = "xai/grok-4.7"
+    published_input_cost, _ = litellm.cost_per_token(model=base_model, prompt_tokens=36)
+
+    cost: Final = _azure_ai_alias_failure_input_cost(monkeypatch, "acompletion", base_model, 36, "azure-ai-alias")
+
+    assert published_input_cost > 0
+    assert cost == pytest.approx(published_input_cost)
+
+
+def test_a_failed_chat_keeps_the_deployment_providers_rate_for_a_base_model_both_providers_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_model: Final = "host-and-owner-priced-chat"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"azure_ai/{base_model}",
+        {"litellm_provider": "azure_ai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        base_model,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
+    )
+    finished_cost: Final = litellm.completion_cost(
+        completion_response=litellm.ModelResponse(
+            usage=litellm.Usage(prompt_tokens=1_000, completion_tokens=0, total_tokens=1_000)
+        ),
+        model="azure_ai/custom-deployment-alias",
+        custom_llm_provider="azure_ai",
+        base_model=base_model,
+    )
+
+    cost: Final = _azure_ai_alias_failure_input_cost(monkeypatch, "acompletion", base_model, 1_000, "azure-ai-alias")
+
+    assert cost == pytest.approx(finished_cost)
+    assert cost == pytest.approx(1_000 * 0.25)
+
+
+@pytest.mark.parametrize(
+    "deployment_model, base_model, logged_model",
+    [
+        pytest.param("azure_ai/rerank-v3.5", None, "azure-ai-alias", id="cancel-no-base-model"),
+        pytest.param("azure_ai/rerank-v3.5", None, "rerank-v3.5", id="timeout-no-base-model"),
+        pytest.param("azure_ai/custom-deployment-alias", PER_QUERY_RERANK_MODEL, "azure-ai-alias", id="base-model"),
+    ],
+)
+def test_a_failed_rerank_bills_what_a_finished_one_query_rerank_on_the_same_deployment_costs(
+    monkeypatch: pytest.MonkeyPatch, deployment_model: str, base_model: str | None, logged_model: str
+) -> None:
+    from litellm.types.rerank import RerankResponse
+
+    finished_cost: Final = litellm.completion_cost(
+        completion_response=RerankResponse(id="rerank", results=[], meta={"billed_units": {"search_units": 1}}),
+        model=deployment_model,
+        custom_llm_provider="azure_ai",
+        call_type="arerank",
+        base_model=base_model,
+    )
+
+    cost: Final = _azure_ai_alias_failure_input_cost(
+        monkeypatch, "arerank", base_model, 4_730, logged_model, deployment_model
+    )
+
+    assert cost == pytest.approx(finished_cost)
+
+
 COST_MAP_CHAT_MODEL: Final = f"openai/{FAILURE_USAGE_MODEL}"
 
 
