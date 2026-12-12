@@ -1538,7 +1538,8 @@ def _priced_row_key(row: Mapping[str, object]) -> str:
 
 
 def _billed_row(serving: _ServingDeployment) -> Mapping[str, object]:
-    """`serving`'s model info at the prices billing charges it, which carry its Vertex regional uplift."""
+    """`serving`'s model info at the prices billing charges it, tiers included, which carry its Vertex regional
+    uplift."""
     params: Final = _get_value(serving.deployment, "litellm_params")
     backend_model: Final = _get_value(params, "model")
     provider: Final = serving.model_info.get("litellm_provider")
@@ -1552,7 +1553,10 @@ def _billed_row(serving: _ServingDeployment) -> Mapping[str, object]:
         serving.model_info,
         resolve_vertex_location_for_cost(provider, as_str_mapping(params), None, backend_model),
     )
-    return serving.model_info if pricing is None else {**serving.model_info, **pricing.costs}
+    if pricing is None:
+        return serving.model_info
+    tiers: Final = tuple({"range": tier.range, **tier.costs} for tier in pricing.tiered_pricing)
+    return {**serving.model_info, **pricing.costs, **({"tiered_pricing": tiers} if tiers else {})}
 
 
 def max_cost_for_cost_info(
@@ -1830,7 +1834,7 @@ class _RequestInputTokens:
 
     by_model: Mapping[str, int | None]
     by_name: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
-    unread: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+    unread: Mapping[str, int | None] = field(default_factory=lambda: _NO_NAMED_TOKENS)
     bounds: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
 
 
@@ -1925,7 +1929,7 @@ async def _hold_request_input_tokens(
             {
                 model: _held_count(
                     tokens,
-                    _largest_count(unread, counted_models.get(model, ()), 0),
+                    _largest_unread(unread, counted_models.get(model, ())),
                     _largest_count(bounds, held_models.get(model, ()), 0),
                 )
                 for model, tokens in counted.by_model.items()
@@ -1947,7 +1951,7 @@ def _deployment_input_tokens(
     counts: Final = tuple(
         _held_count(
             named.by_name.get(counted_name),
-            named.unread.get(counted_name),
+            named.unread.get(counted_name, 0),
             None if held_name is None else named.bounds.get(held_name),
         )
         for counted_name, held_name in (
@@ -2027,7 +2031,12 @@ def _bound_or_largest_input_window(bound: int | None) -> int | None:
 
 
 def _held_count(counted: int | None, unread: int | None, bound: int | None) -> int | None:
-    return None if counted is None else max(counted + (unread or 0), bound or 0)
+    return None if counted is None or unread is None else max(counted + unread, bound or 0)
+
+
+def _largest_unread(unread: Mapping[str, int | None], names: Sequence[str]) -> int | None:
+    counts: Final = tuple(unread.get(name, 0) for name in names)
+    return None if None in counts else max(filter(None, counts), default=0)
 
 
 def _served_models(

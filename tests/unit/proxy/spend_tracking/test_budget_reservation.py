@@ -2471,6 +2471,37 @@ async def test_a_pdf_too_big_to_read_holds_the_largest_input_window_on_a_deploym
 
 
 @pytest.mark.asyncio
+async def test_a_strict_hold_on_a_pdf_too_big_to_read_beside_a_prompt_template_holds_the_largest_input_window(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    group: Final = "self-hosted"
+    pdf: Final = pdf_base64(("Cover page.",), drawing=b" n" * (BUDGET_HOLD_MAX_PDF_WORK // 2 + 1))
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+    body: Final = {
+        "model": group,
+        "prompt": {"id": "pmpt_template"},
+        "input": [{"role": "user", "content": [pdf_part]}],
+        "max_output_tokens": 16,
+    }
+    largest_window: Final = max(
+        row["max_input_tokens"] for row in litellm.model_cost.values() if isinstance(row.get("max_input_tokens"), int)
+    )
+
+    reservation: Final = await _reserve_long_prompt(
+        _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
+        group,
+        max_budget=2 * largest_window * _LONG_PROMPT_INPUT_RATE,
+        fail_closed=True,
+        request_body=body,
+        route="/v1/responses",
+    )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] >= largest_window * _LONG_PROMPT_INPUT_RATE
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
 async def test_a_key_without_fail_closed_enforcement_holds_nothing_for_an_uncounted_request_without_a_pdf(
     spend_counter_store: SpendCounterStore,
 ) -> None:
@@ -2875,7 +2906,9 @@ def test_mixed_openai_and_gemini_group_guards_decoy_and_high_gemini_cap() -> Non
     assert high_max_output > uncapped
 
 
-def _priced_deployment(group: str, litellm_params: dict[str, object], prices: dict[str, float]) -> dict[str, object]:
+def _priced_deployment(
+    group: str, litellm_params: dict[str, object], prices: Mapping[str, object]
+) -> dict[str, object]:
     return {
         "model_name": group,
         "litellm_params": litellm_params,
@@ -2947,6 +2980,56 @@ async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_deare
     )
     assert reservations["dear-claude-regional"]["reserved_cost"] == pytest.approx(
         reservations["dear-claude-global"]["reserved_cost"] * 1.1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_group_whose_deployments_count_a_pdf_differently_holds_tier_prices_with_the_regional_uplift(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
+) -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _RASTER_IMAGE
+
+    cheap_openai_prices: Final = {"input_cost_per_token": 1e-09, "output_cost_per_token": 1e-09}
+    tiered_claude_prices: Final = {
+        **_claude_prices(1e-05),
+        "tiered_pricing": [
+            {"range": [0, 200_000], "input_cost_per_token": 1e-05, "output_cost_per_token": 5e-07},
+            {"range": [200_000, 2_000_000], "input_cost_per_token": 2e-05, "output_cost_per_token": 1e-06},
+        ],
+    }
+    router: Final = Router(
+        model_list=[
+            _priced_deployment("tiered-claude-global", _GPT_4O_MINI, cheap_openai_prices),
+            _priced_deployment("tiered-claude-global", _vertex_claude("global"), tiered_claude_prices),
+            _priced_deployment("tiered-claude-regional", _GPT_4O_MINI, cheap_openai_prices),
+            _priced_deployment("tiered-claude-regional", _vertex_claude("us-east5"), tiered_claude_prices),
+        ]
+    )
+    pdf: Final = pdf_base64(
+        tuple(f"Page {page}." for page in range(5)),
+        xobjects=(_RASTER_IMAGE,),
+        drawing=b" q 500 0 0 500 56 146 cm /X0 Do Q",
+    )
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+    reservations: Final = {
+        group: await _reserve_long_prompt(
+            router,
+            group,
+            max_budget=1000.0,
+            fail_closed=fail_closed,
+            request_body={"model": group, "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+        for group in ("tiered-claude-global", "tiered-claude-regional")
+    }
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in reservations.values() if held is not None)
+    )
+
+    assert all(reservations.values())
+    assert reservations["tiered-claude-regional"]["reserved_cost"] == pytest.approx(
+        reservations["tiered-claude-global"]["reserved_cost"] * 1.1
     )
 
 

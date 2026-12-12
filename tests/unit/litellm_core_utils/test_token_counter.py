@@ -14,7 +14,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import partial
-from itertools import chain
+from itertools import accumulate, chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
@@ -3290,12 +3290,17 @@ def test_pdf_page_rendering_cost_follows_anthropic_image_scaling(fields: dict[st
     assert strip == 328
 
 
+def _uninstall_pypdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.delitem(sys.modules, "litellm.litellm_core_utils.charged_pdf_reader", raising=False)
+
+
 def test_pdf_document_without_pypdf_is_priced_like_an_image(monkeypatch: pytest.MonkeyPatch):
     prompt: Final = {"type": "text", "text": "Summarize this file."}
     source: Final = _pdf_source(_pdf_base64(("Revenue grew eleven percent while churn fell to two percent.",)))
     priced_by_page: Final = _count_user_content([prompt, {"type": "document", "source": source}])
 
-    monkeypatch.setitem(sys.modules, "pypdf", None)
+    _uninstall_pypdf(monkeypatch)
 
     priced_as_image: Final = _count_user_content([prompt, {"type": "document", "source": source}])
     assert priced_as_image == _count_user_content([prompt, {"type": "image", "source": source}])
@@ -3838,6 +3843,59 @@ def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_t
     assert lookup_work(100_000) > lookup_work(0) + 10_000
 
 
+def _pdf_reading_an_object_stream(looked_up: int, reads: int, padding: int) -> str:
+    """A page whose /Contents reads object `looked_up` `reads` times, where the cross-reference stream (object 7)
+    places objects 8 and 9 in object stream 6, which holds only object 9 and then `padding` spaces."""
+    text: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode()
+    held: Final = b"9 0 null" + b" " * padding
+    bodies: Final = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [ 5 0 R ] >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(text)} >>\nstream\n".encode() + text + b"\nendstream",
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+            f"/Contents [4 0 R{f' {looked_up} 0 R' * reads}] >>"
+        ).encode(),
+        f"<< /Type /ObjStm /N 1 /First 4 /Length {len(held)} >>\nstream\n".encode() + held + b"\nendstream",
+    )
+    header: Final = b"%PDF-1.5\n"
+    objects: Final = tuple(
+        f"{number} 0 obj\n".encode() + body + b"\nendobj\n" for number, body in enumerate(bodies, start=1)
+    )
+    offsets: Final = tuple(accumulate((len(header), *map(len, objects))))
+    entries: Final = (
+        (0, 0, 65535),
+        *((1, offset, 0) for offset in offsets),
+        (2, 6, 1),
+        (2, 6, 0),
+    )
+    xref: Final = b"".join(
+        bytes((kind,)) + first.to_bytes(4, "big") + second.to_bytes(2, "big") for kind, first, second in entries
+    )
+    xref_stream: Final = (
+        f"7 0 obj\n<< /Type /XRef /Size 10 /W [1 4 2] /Root 1 0 R /Length {len(xref)} >>\nstream\n".encode()
+        + xref
+        + b"\nendstream\nendobj\n"
+    )
+    return base64.b64encode(
+        header + b"".join(objects) + xref_stream + f"startxref\n{offsets[-1]}\n%%EOF\n".encode()
+    ).decode()
+
+
+def test_each_read_from_an_object_stream_pypdf_has_not_cached_needs_pdf_work_for_the_whole_stream():
+    def extra_work(looked_up: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_reading_an_object_stream(looked_up, 20, 10_000)) - (
+            _least_pdf_work_that_counts(_pdf_reading_an_object_stream(looked_up, 20, 0))
+        )
+
+    assert extra_work(8) >= 20 * 10_000
+    assert 10_000 <= extra_work(9) < 2 * 10_000
+    assert _pdf_cost("", _pdf_reading_an_object_stream(8, 20, 10_000)) == _pdf_cost(
+        "", _pdf_reading_an_object_stream(8, 20, 0)
+    )
+
+
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)
 _OTHER_PDF: Final = _pdf_base64((_HEADCOUNT_LINE, ""))
 
@@ -4000,7 +4058,7 @@ def test_repricing_a_line_wrapped_pdf_matches_the_unwrapped_one():
 def test_repricing_without_pypdf_moves_nothing(monkeypatch: pytest.MonkeyPatch):
     messages: Final = [{"role": "user", "content": [_document(_THREE_PAGE_PDF), _file(_OTHER_PDF)]}]
 
-    monkeypatch.setitem(sys.modules, "pypdf", None)
+    _uninstall_pypdf(monkeypatch)
 
     assert inline_pdf_token_deltas("", messages, ("openai", "single_image")) == {"openai": 0, "single_image": 0}
 

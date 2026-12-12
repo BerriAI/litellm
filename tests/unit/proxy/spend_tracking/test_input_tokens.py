@@ -6,7 +6,6 @@ import asyncio
 import base64
 import io
 import json
-import math
 import struct
 import wave
 from collections.abc import Callable, Mapping
@@ -18,7 +17,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, OPENAI_PDF_PAGE_RENDER_DPI, PDF_DATA_URL_PREFIX
+from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens, max_input_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
@@ -468,25 +467,38 @@ _RASTER_IMAGE: Final = (
 )
 
 
-@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-5.5"])
+@pytest.mark.parametrize("detail", [None, "low", "high"])
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-5.4-nano", "gpt-5.5"])
 @pytest.mark.asyncio
-async def test_a_responses_pdf_page_drawing_an_image_is_held_at_least_like_that_page_rendered_as_an_image(
-    model: str,
+async def test_a_responses_pdf_page_drawing_an_image_is_held_at_least_like_the_largest_image_the_model_bills(
+    model: str, detail: str | None
 ) -> None:
-    width, height = 612, 792
     pdf: Final = pdf_base64(
-        ("Chart below.",), width, height, xobjects=(_RASTER_IMAGE,), drawing=b" q 500 0 0 500 56 146 cm /X0 Do Q"
+        ("Chart below.",), 612, 792, xobjects=(_RASTER_IMAGE,), drawing=b" q 612 0 0 792 0 0 cm /X0 Do Q"
     )
-    rendered_page: Final = _png_header_data_url(
-        math.ceil(width * OPENAI_PDF_PAGE_RENDER_DPI / 72), math.ceil(height * OPENAI_PDF_PAGE_RENDER_DPI / 72)
-    )
-    with_pdf: Final = _responses_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}")
+    with_pdf: Final = {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "filename": "r.pdf",
+                        "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}",
+                        **({} if detail is None else {"detail": detail}),
+                    }
+                ],
+            }
+        ]
+    }
     without_pdf: Final = {"input": [{"role": "user", "content": []}]}
 
     counted: Final = await count_input_tokens(request_body=with_pdf, raw_body=None, models=(model,))
     counted_without: Final = await count_input_tokens(request_body=without_pdf, raw_body=None, models=(model,))
 
-    assert counted[model] - counted_without[model] >= estimate_image_tokens(model, rendered_page, "auto")
+    assert counted[model] - counted_without[model] >= max(
+        estimate_image_tokens(model, "", image_detail) for image_detail in ("low", "high", "original")
+    )
 
 
 @pytest.mark.parametrize("model", ["gpt-4o-mini", "claude-sonnet-5-5"])

@@ -43,7 +43,6 @@ from litellm.constants import (
     MAX_TILE_WIDTH,
     OPENAI_CHAT_MODES,
     OPENAI_MODEL_NAME_MAX_DASHES,
-    OPENAI_PDF_PAGE_RENDER_DPI,
     OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS,
     PDF_DATA_URL_PREFIX,
     PDF_MAX_FORM_XOBJECT_DEPTH,
@@ -1907,23 +1906,18 @@ def _openai_pdf_page_tokens(
     page: _PdfPageText, count_function: TokenCounterFunction, media_models: Sequence[str] = ()
 ) -> int:
     if page.draws_raster_image():
-        return count_function(page.text()) + _openai_rendered_page_image_tokens(
+        return count_function(page.text()) + _openai_page_image_tokens(
             float(page.page.mediabox.width), float(page.page.mediabox.height), media_models
         )
     text: Final = page.text()
     return count_function(text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if text.strip() else 0
 
 
-def _openai_rendered_page_image_tokens(width: float, height: float, media_models: Sequence[str]) -> int:
-    """A page OpenAI reads as an image, billed by each of `media_models`' own image policy for the page rendered at
-    its DPI, and never below what Anthropic bills for it."""
-    rendered: Final = (
-        math.ceil(width * OPENAI_PDF_PAGE_RENDER_DPI / 72),
-        math.ceil(height * OPENAI_PDF_PAGE_RENDER_DPI / 72),
-    )
-    model_tokens: Final = (
-        _estimate_image_tokens(media_models, lambda: rendered, "auto") if media_models and min(rendered) > 0 else 0
-    )
+def _openai_page_image_tokens(width: float, height: float, media_models: Sequence[str]) -> int:
+    """A page OpenAI reads as an image, held at the most one image costs under each of `media_models`' own image
+    policy at any detail, since OpenAI does not document the size it renders a page at, and never below what
+    Anthropic bills for it."""
+    model_tokens: Final = _estimate_image_tokens(media_models, lambda: None, "original") if media_models else 0
     return max(_anthropic_rendered_page_image_tokens(width, height), model_tokens)
 
 
@@ -1994,8 +1988,8 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 
 @contextmanager
 def pdf_count_budget(max_work: int) -> Generator[None]:
-    """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content or CMap byte
-    pypdf parses plus more per content token, page, font and form."""
+    """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content, CMap or object
+    stream byte pypdf parses plus more per content token, page, font and form."""
     token: Final = _pdf_reading.set(_PdfReading(max_work))
     try:
         yield
@@ -2460,15 +2454,22 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     ):
         return None
     try:
-        from pypdf import PdfReader
+        from litellm.litellm_core_utils.charged_pdf_reader import ChargedPdfReader
     except ImportError:
         verbose_logger.debug("pypdf is not installed, so the PDF document is priced like one image")
         return None
     return _pdf_or_none(
         lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
-            _PdfReader, PdfReader(_PdfFileBytes(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])))
+            _PdfReader,
+            ChargedPdfReader(
+                _PdfFileBytes(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])), _charge_object_stream_read
+            ),
         )
     )
+
+
+def _charge_object_stream_read(stream: object) -> None:
+    _charge_pdf_work((len(_pdf_stream_bytes(stream)),))
 
 
 def _pdf_page_text(page: _PdfPage, keeps_text: bool) -> _PdfPageText:

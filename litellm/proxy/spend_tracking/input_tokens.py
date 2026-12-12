@@ -288,7 +288,8 @@ async def count_input_token_bounds(
     served_models: Sequence[str] = (),
 ) -> Mapping[str, int]:
     """Input tokens per model at one token per UTF-8 byte of text, the most any byte-level tokenizer splits the text
-    into, with images at their default count and the fields `count_unread_input_tokens` reads included."""
+    into, with images at their default count and the fields `count_unread_input_tokens` reads included, or no model at
+    all when those fields cannot be counted."""
     if not models:
         return MappingProxyType({})
     count: Final = partial(_count_input_token_bounds, request_body=request_body, models=models)
@@ -300,21 +301,25 @@ async def count_input_token_bounds(
 def _count_input_token_bounds(
     request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str]
 ) -> Mapping[str, int]:
-    bounds: Final = _count_input_tokens_for_models(
-        request_body=dict(request_body), models=models, served_models=served_models, counting=_UTF8_BYTE_BOUND
-    )
     unread: Final = _count_unread_input_tokens(
         request_body=request_body, models=models[:1], served_models=served_models, counting=_UTF8_BYTE_BOUND
     )
-    return MappingProxyType({model: tokens + sum(unread.values()) for model, tokens in bounds.items()})
+    if None in unread.values():
+        return MappingProxyType({})
+    unread_tokens: Final = sum(filter(None, unread.values()))
+    bounds: Final = _count_input_tokens_for_models(
+        request_body=dict(request_body), models=models, served_models=served_models, counting=_UTF8_BYTE_BOUND
+    )
+    return MappingProxyType({model: tokens + unread_tokens for model, tokens in bounds.items()})
 
 
 async def count_unread_input_tokens(
     request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
-) -> Mapping[str, int]:
+) -> Mapping[str, int | None]:
     """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`,
     a response schema, a Responses `instructions` and `tools`, and every prompt field after the first it reads, such as
-    a Responses `input` beside a `prompt` template, which counts its images and PDFs as Responses input does."""
+    a Responses `input` beside a `prompt` template, which counts its images and PDFs as Responses input does. A model
+    is None when those fields cannot be counted for it, as with a PDF past its work limit."""
     count: Final = partial(
         _count_unread_input_tokens,
         request_body=request_body,
@@ -329,16 +334,12 @@ async def count_unread_input_tokens(
 
 def _count_unread_input_tokens(
     request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str], counting: _Counting
-) -> Mapping[str, int]:
+) -> Mapping[str, int | None]:
     unread: Final = _unread_fields(request_body)
     if not unread:
         return MappingProxyType({})
     return MappingProxyType(
-        {
-            model: tokens
-            for model in models
-            if (tokens := _unread_tokens_for_model(unread, model, served_models, counting)) is not None
-        }
+        {model: _unread_tokens_for_model(unread, model, served_models, counting) for model in models}
     )
 
 
@@ -350,22 +351,13 @@ def _unread_tokens_for_model(
         count_input_tokens_for_model(request_body={"prompt": text}, model=model, counting=counting) if text else 0
     )
     input_tokens: Final = (
-        _unread_responses_input_tokens(unread["input"], model, served_models, counting) if "input" in unread else 0
+        count_input_tokens_for_model(
+            request_body={"input": unread["input"]}, model=model, served_models=served_models, counting=counting
+        )
+        if "input" in unread
+        else 0
     )
     return None if text_tokens is None or input_tokens is None else text_tokens + input_tokens
-
-
-def _unread_responses_input_tokens(
-    value: object, model: str, served_models: Sequence[str], counting: _Counting
-) -> int | None:
-    responses_tokens: Final = count_input_tokens_for_model(
-        request_body={"input": value}, model=model, served_models=served_models, counting=counting
-    )
-    if responses_tokens is not None:
-        return responses_tokens
-    return count_input_tokens_for_model(
-        request_body={"prompt": (billable_input_since_newest_compaction(value),)}, model=model, counting=counting
-    )
 
 
 _PROMPT_FIELDS: Final = (("messages",), ("prompt",), ("input",), ("query", "documents"), ("contents",))
