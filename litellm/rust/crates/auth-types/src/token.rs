@@ -25,6 +25,15 @@ impl ResolvedCredential {
     }
 }
 
+impl litellm_credential_refresh::Expires for ResolvedCredential {
+    fn expires_at(&self) -> Option<SystemTime> {
+        match self {
+            Self::Static(_) => None,
+            Self::AccessToken { expires_on, .. } => *expires_on,
+        }
+    }
+}
+
 pub type TokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ResolvedCredential, Error>> + Send + 'a>>;
 

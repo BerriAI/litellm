@@ -6,6 +6,7 @@ use std::{
 };
 
 use futures_util::{Stream, stream};
+use litellm_credential_refresh::{Expires, Policy, Standing};
 use litellm_redis_client::{BasicAuth, RedisError, StreamingCredentialsProvider};
 use litellm_secret_value::SecretValue;
 use tokio::{sync::watch, time::Instant};
@@ -13,6 +14,8 @@ use tokio::{sync::watch, time::Instant};
 use crate::Error;
 
 const TOKEN_ONLY_USERNAME: &str = "default";
+/// A credential is refreshed once three quarters of its lifetime has passed.
+const REFRESH: Policy = Policy::fraction_of_lifetime(3, 4);
 const UNKNOWN_LIFETIME: Duration = Duration::from_secs(300);
 const MIN_REFRESH: Duration = Duration::from_secs(1);
 const ACQUISITION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,6 +27,12 @@ pub struct Expiring {
     pub username: Option<String>,
     pub password: SecretValue,
     pub expires_at: Option<SystemTime>,
+}
+
+impl Expires for Expiring {
+    fn expires_at(&self) -> Option<SystemTime> {
+        self.expires_at
+    }
 }
 
 pub type SourceFuture<'a> = Pin<Box<dyn Future<Output = Result<Expiring, Error>> + Send + 'a>>;
@@ -142,12 +151,12 @@ struct Fresh {
 }
 
 fn fresh(credentials: Expiring, now: SystemTime) -> Result<Fresh, Error> {
+    if REFRESH.standing(now, credentials.expires_at, now) == Standing::Expired {
+        return Err(Error::ExpiredCredential);
+    }
     let remaining = credentials
         .expires_at
         .map(|expires_at| expires_at.duration_since(now).unwrap_or_default());
-    if remaining == Some(Duration::ZERO) {
-        return Err(Error::ExpiredCredential);
-    }
     Ok(Fresh {
         latest: Latest::Ready {
             username: credentials
@@ -229,10 +238,12 @@ async fn refresh(source: impl CredentialSource, sender: watch::Sender<Latest>) {
 }
 
 fn refresh_after(expires_at: Option<SystemTime>, now: SystemTime) -> Duration {
-    let remaining = expires_at
-        .map(|expires_at| expires_at.duration_since(now).unwrap_or_default())
-        .unwrap_or(UNKNOWN_LIFETIME);
-    (remaining * 3 / 4).max(MIN_REFRESH)
+    let expires_at = expires_at.unwrap_or(now + UNKNOWN_LIFETIME);
+    REFRESH
+        .refresh_at(now, Some(expires_at))
+        .and_then(|refresh_at| refresh_at.duration_since(now).ok())
+        .unwrap_or_default()
+        .max(MIN_REFRESH)
 }
 
 #[cfg(test)]
@@ -248,6 +259,7 @@ mod tests {
     };
 
     use futures_util::StreamExt;
+    use litellm_credential_refresh_testing::{Case, HolderSubject, check};
     use litellm_redis_client::StreamingCredentialsProvider;
     use litellm_secret_value::SecretValue;
     use rstest::rstest;
@@ -278,6 +290,42 @@ mod tests {
             refresh_after(lifetime.map(|lifetime| now + lifetime), now),
             expected
         );
+    }
+
+    /// The refresh loop keeps its own schedule, so what conforms here is the policy it reads
+    /// and the credential it carries, held by the shared holder.
+    #[rstest]
+    #[tokio::test]
+    async fn the_refresh_policy_and_credential_keep_the_shared_refresh_rules(
+        #[values(
+            Case::Fresh,
+            Case::StaleFresherFetch,
+            Case::StaleSameFetch,
+            Case::StaleFailedFetch,
+            Case::StaleExpiredFetch,
+            Case::StaleBurst,
+            Case::ExpiredFreshFetch,
+            Case::ExpiredExpiredFetch,
+            Case::ExpiredFailedFetch,
+            Case::Undated,
+            Case::ConcurrentCold
+        )]
+        case: Case,
+    ) {
+        check(case, super::REFRESH, |script, clock| {
+            HolderSubject::new(
+                super::REFRESH,
+                script,
+                clock,
+                |serial, expires_at| Expiring {
+                    username: None,
+                    password: SecretValue::new(serial.to_string()),
+                    expires_at,
+                },
+                |held| held.password.expose().parse().unwrap(),
+            )
+        })
+        .await;
     }
 
     struct Scripted {

@@ -4,8 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aws_credential_types::provider::{SharedCredentialsProvider, error::CredentialsError};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use aws_types::os_shim_internal::{Env, Fs};
+use litellm_credential_refresh::{Holder, Policy};
 use litellm_secret_value::SecretValue;
-use moka::{Expiry, future::Cache};
+use moka::future::Cache;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use aws_credential_types::Credentials;
@@ -31,12 +32,14 @@ use super::constants::{
 use crate::error::{CredentialFlow, Error, SigningStage};
 use crate::region::{session_region, sts_endpoint_region};
 
-const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(600);
-const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
-/// How long credentials inside `EXPIRY_BUFFER` are reused before the provider is asked again.
-/// Container providers such as EKS Pod Identity keep serving the same credentials until shortly
-/// before they expire, so asking on every request in that window only adds load.
-const NEAR_EXPIRY_RECHECK: Duration = Duration::from_secs(5);
+const HELD_IDENTITIES: u64 = 200;
+/// Credentials are read from the provider again from 60 seconds before they expire, and every 10
+/// minutes when they carry no expiry. Container providers such as EKS Pod Identity keep serving the same credentials until
+/// shortly before they expire, so inside that minute the provider is asked at most every 5
+/// seconds.
+const REFRESH: Policy = Policy::before_expiry(Duration::from_secs(60))
+    .recheck_every(Duration::from_secs(5))
+    .refresh_undated_after(Duration::from_secs(600));
 
 pub type WebIdentityTokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<SecretValue>, litellm_error::Source>> + Send + 'a>>;
@@ -48,7 +51,7 @@ pub trait WebIdentityTokenSource: Send + Sync + std::fmt::Debug {
 #[derive(Clone)]
 pub struct AwsAuthService {
     providers: Cache<AwsAuthConfig, SharedCredentialsProvider>,
-    credentials: Cache<AwsAuthConfig, Credentials>,
+    credentials: Holder<AwsAuthConfig, Credentials>,
     loader: Arc<dyn ProviderLoader>,
 }
 
@@ -63,12 +66,17 @@ pub type WebIdentityTokenResolver = Arc<dyn Fn(&str) -> Result<String, String> +
 impl AwsAuthService {
     fn new(loader: Arc<dyn ProviderLoader>) -> Self {
         Self {
-            providers: Cache::builder().max_capacity(200).build(),
-            credentials: Cache::builder()
-                .max_capacity(200)
-                .expire_after(CredentialExpiry)
-                .build(),
+            providers: Cache::builder().max_capacity(HELD_IDENTITIES).build(),
+            credentials: Holder::new(REFRESH, HELD_IDENTITIES),
             loader,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(self, clock: litellm_credential_refresh::Clock) -> Self {
+        Self {
+            credentials: self.credentials.with_clock(clock),
+            ..self
         }
     }
 
@@ -87,27 +95,6 @@ impl AwsAuthService {
             tokens: Some(Arc::new(ResolverWebIdentityTokens(resolver))),
             session_policy,
             ..NativeProviderLoader::default()
-        }))
-    }
-}
-
-struct CredentialExpiry;
-
-impl Expiry<AwsAuthConfig, Credentials> for CredentialExpiry {
-    fn expire_after_create(
-        &self,
-        _: &AwsAuthConfig,
-        credentials: &Credentials,
-        _: std::time::Instant,
-    ) -> Option<Duration> {
-        Some(credentials.expiry().map_or(CREDENTIAL_CACHE_TTL, |expiry| {
-            let remaining = expiry.duration_since(SystemTime::now()).unwrap_or_default();
-            match remaining.checked_sub(EXPIRY_BUFFER) {
-                Some(until_buffer) if !until_buffer.is_zero() => {
-                    until_buffer.min(CREDENTIAL_CACHE_TTL)
-                }
-                _ => remaining.min(NEAR_EXPIRY_RECHECK),
-            }
         }))
     }
 }
@@ -434,7 +421,7 @@ impl AwsAuthService {
         {
             return Err(Error::WebIdentityTokenReference);
         }
-        match (self.fresh_credentials(&resolved, &flow).await, &flow) {
+        match (self.held_credentials(&resolved, &flow).await, &flow) {
             (
                 Err(Error::Credentials {
                     flow: CredentialFlow::Profile,
@@ -450,14 +437,13 @@ impl AwsAuthService {
         }
     }
 
-    pub async fn invalidate_credentials(
+    pub fn invalidate_credentials(
         &self,
         config: AwsAuthConfig,
         env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
     ) {
         self.credentials
-            .invalidate(&config.with_environment(env_lookup))
-            .await;
+            .invalidate(&config.with_environment(env_lookup));
     }
 
     /// The credentials botocore's default chain finds in `region`, without LiteLLM's Bedrock settings
@@ -467,60 +453,30 @@ impl AwsAuthService {
             region_name: Some(region.to_owned()),
             ..Default::default()
         };
-        self.fresh_credentials(&config, &AwsAuthFlow::DefaultChain)
+        self.held_credentials(&config, &AwsAuthFlow::DefaultChain)
             .await
     }
 
-    async fn fresh_credentials(
+    async fn held_credentials(
         &self,
         resolved: &AwsAuthConfig,
         flow: &AwsAuthFlow,
     ) -> Result<Credentials, Error> {
-        let (cached, fetched_now) = self.cached_credentials(resolved, flow).await?;
-        if fresh(&cached) {
-            return Ok(cached);
-        }
-        // A cached entry inside the buffer is one the provider handed out no fresher within the
-        // last NEAR_EXPIRY_RECHECK, since that is how long CredentialExpiry keeps it, so asking
-        // again now would only get the same credentials back.
-        if !fetched_now && unexpired(&cached) {
-            return Ok(cached);
-        }
-        self.credentials.invalidate(resolved).await;
-        let (refetched, _) = self.cached_credentials(resolved, flow).await?;
-        if unexpired(&refetched) {
-            return Ok(refetched);
-        }
-        self.credentials.invalidate(resolved).await;
-        Err(Error::ExpiredCredentials)
-    }
-
-    async fn cached_credentials(
-        &self,
-        resolved: &AwsAuthConfig,
-        flow: &AwsAuthFlow,
-    ) -> Result<(Credentials, bool), Error> {
-        let entry = self
-            .credentials
-            .entry(resolved.clone())
-            .or_try_insert_with(async {
-                let provider = self
-                    .providers
-                    .try_get_with(
-                        resolved.clone(),
-                        self.loader.load(resolved.clone(), flow.clone()),
-                    )
-                    .await
-                    .map_err(|error| (*error).clone())?;
-                provider
-                    .provide_credentials()
-                    .await
-                    .map_err(Error::credentials(flow.credential_flow()))
-            })
-            .await
-            .map_err(|error| (*error).clone())?;
-        let fetched_now = entry.is_fresh();
-        Ok((entry.into_value(), fetched_now))
+        let fetch = || async {
+            let provider = self
+                .providers
+                .try_get_with(
+                    resolved.clone(),
+                    self.loader.load(resolved.clone(), flow.clone()),
+                )
+                .await
+                .map_err(|error| (*error).clone())?;
+            provider
+                .provide_credentials()
+                .await
+                .map_err(Error::credentials(flow.credential_flow()))
+        };
+        Ok(self.credentials.get(resolved, &fetch).await?)
     }
 }
 
@@ -542,18 +498,6 @@ fn names_the_environment(
     env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> bool {
     reference.starts_with("os.environ/") || env_lookup(reference).is_some()
-}
-
-fn fresh(credentials: &Credentials) -> bool {
-    credentials
-        .expiry()
-        .is_none_or(|expiry| expiry > SystemTime::now() + EXPIRY_BUFFER)
-}
-
-fn unexpired(credentials: &Credentials) -> bool {
-    credentials
-        .expiry()
-        .is_none_or(|expiry| expiry > SystemTime::now())
 }
 
 impl AwsAuthFlow {
@@ -1308,6 +1252,7 @@ mod tests {
     use super::*;
     use crate::constants::{AWS_REGION, BEDROCK_SERVICE};
     use crate::error::StsFailure;
+    use litellm_credential_refresh_testing::{Case, Refused, Reply, Script, Subject, check};
     use reqwest::header::CONTENT_TYPE;
 
     #[cfg(unix)]
@@ -1736,38 +1681,41 @@ mod tests {
         assert_eq!(credentials.session_token(), None);
     }
 
-    struct CountingLoader {
+    /// Hands out the script's replies as credentials whose session token is the reply's serial.
+    struct ScriptedLoader {
+        script: Script,
         loads: Arc<std::sync::atomic::AtomicUsize>,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-        short_lifetime: Duration,
-        short_calls: usize,
     }
 
-    impl ProviderLoader for CountingLoader {
+    impl ScriptedLoader {
+        fn new(script: Script) -> Self {
+            Self {
+                script,
+                loads: Arc::default(),
+            }
+        }
+    }
+
+    impl ProviderLoader for ScriptedLoader {
         fn load(&self, config: AwsAuthConfig, _: AwsAuthFlow) -> ProviderFuture<'_> {
-            let loads = self.loads.clone();
-            let provider = CountingProvider {
-                calls: self.calls.clone(),
-                short_lifetime: self.short_lifetime,
-                short_calls: self.short_calls,
+            let provider = ScriptedProvider {
+                script: self.script.clone(),
                 key: config.access_key_id.unwrap(),
             };
             Box::pin(async move {
-                loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(SharedCredentialsProvider::new(provider))
             })
         }
     }
 
     #[derive(Debug)]
-    struct CountingProvider {
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-        short_lifetime: Duration,
-        short_calls: usize,
+    struct ScriptedProvider {
+        script: Script,
         key: SecretValue,
     }
 
-    impl ProvideCredentials for CountingProvider {
+    impl ProvideCredentials for ScriptedProvider {
         fn provide_credentials<'a>(
             &'a self,
         ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
@@ -1775,22 +1723,76 @@ mod tests {
             Self: 'a,
         {
             aws_credential_types::provider::future::ProvideCredentials::new(async move {
-                tokio::task::yield_now().await;
-                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let lifetime = if call < self.short_calls {
-                    self.short_lifetime
-                } else {
-                    Duration::from_secs(3600)
-                };
-                Ok(Credentials::new(
-                    self.key.expose(),
-                    "credential-value",
-                    Some(format!("session-{call}")),
-                    Some(SystemTime::now() + lifetime),
-                    "counting",
-                ))
+                match self.script.fetch().await {
+                    Reply::Granted { serial, expires_at } => Ok(Credentials::new(
+                        self.key.expose(),
+                        "credential-value",
+                        Some(serial.to_string()),
+                        expires_at,
+                        "scripted",
+                    )),
+                    Reply::Failed => Err(CredentialsError::provider_error("provider is down")),
+                }
             })
         }
+    }
+
+    struct Resolving {
+        auth: AwsAuthService,
+        config: AwsAuthConfig,
+    }
+
+    impl Resolving {
+        fn identity(auth: AwsAuthService, access_key_id: &str) -> Self {
+            Self {
+                auth,
+                config: AwsAuthConfig {
+                    access_key_id: Some(access_key_id.into()),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+
+    impl Subject for Resolving {
+        async fn get(&self) -> Result<u32, Refused> {
+            match self
+                .auth
+                .resolve_credentials(self.config.clone(), &no_env)
+                .await
+            {
+                Ok(credentials) => Ok(credentials.session_token().unwrap().parse().unwrap()),
+                Err(Error::ExpiredCredentials) => Err(Refused::Expired),
+                Err(_) => Err(Refused::Source),
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn resolved_credentials_keep_the_shared_refresh_rules(
+        #[values(
+            Case::Fresh,
+            Case::StaleFresherFetch,
+            Case::StaleSameFetch,
+            Case::StaleFailedFetch,
+            Case::StaleExpiredFetch,
+            Case::StaleBurst,
+            Case::ExpiredFreshFetch,
+            Case::ExpiredExpiredFetch,
+            Case::ExpiredFailedFetch,
+            Case::Undated,
+            Case::ConcurrentCold
+        )]
+        case: Case,
+    ) {
+        check(case, REFRESH, |script, clock| {
+            Resolving::identity(
+                AwsAuthService::new(Arc::new(ScriptedLoader::new(script))).with_clock(clock),
+                "identity",
+            )
+        })
+        .await;
     }
 
     #[derive(Default)]
@@ -1844,177 +1846,132 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn near_expiry_credentials_are_refreshed_without_rebuilding_the_provider() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let loads = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let auth = AwsAuthService::new(Arc::new(CountingLoader {
-            loads: loads.clone(),
-            calls: calls.clone(),
-            short_lifetime: Duration::from_secs(30),
-            short_calls: 1,
-        }));
-        let config = AwsAuthConfig {
-            access_key_id: Some("identity".into()),
-            ..Default::default()
-        };
-        let first = auth
-            .resolve_credentials(config.clone(), &no_env)
-            .await
-            .unwrap();
-        let second = auth
-            .clone()
-            .resolve_credentials(config.clone(), &no_env)
-            .await
-            .unwrap();
-        assert_eq!(first.session_token(), Some("session-1"));
-        assert_eq!(first.session_token(), second.session_token());
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[rstest::rstest]
-    #[case::recovered_by_one_refetch(1, Some("session-1"))]
-    #[case::still_expired_after_refetch(2, None)]
-    #[tokio::test]
-    async fn expired_credentials_are_refetched_once(
-        #[case] short_calls: usize,
-        #[case] session: Option<&str>,
-    ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = Arc::new(AtomicUsize::new(0));
-        let auth = AwsAuthService::new(Arc::new(CountingLoader {
-            loads: Arc::new(AtomicUsize::new(0)),
-            calls: calls.clone(),
-            short_lifetime: Duration::ZERO,
-            short_calls,
-        }));
-        let config = AwsAuthConfig {
-            access_key_id: Some("identity".into()),
-            ..Default::default()
-        };
-        let result = auth.resolve_credentials(config, &no_env).await;
-        assert_eq!(
-            result.as_ref().ok().and_then(Credentials::session_token),
-            session
-        );
-        assert!(session.is_some() || matches!(result, Err(Error::ExpiredCredentials)));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    fn no_fresher_refetch(start: SystemTime) -> Script {
+        Script::scripted([1, 2].map(|serial| Reply::Granted {
+            serial,
+            expires_at: Some(start + Duration::from_secs(30)),
+        }))
     }
 
     #[rstest::rstest]
     #[tokio::test]
     async fn near_expiry_credentials_are_used_when_the_refetch_is_no_fresher() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = Arc::new(AtomicUsize::new(0));
-        let auth = AwsAuthService::new(Arc::new(CountingLoader {
-            loads: Arc::new(AtomicUsize::new(0)),
-            calls: calls.clone(),
-            short_lifetime: Duration::from_secs(30),
-            short_calls: usize::MAX,
-        }));
-        let config = AwsAuthConfig {
-            access_key_id: Some("identity".into()),
-            ..Default::default()
-        };
-        let credentials = auth
-            .resolve_credentials(config, &no_env)
-            .await
-            .expect("unexpired credentials inside the refresh buffer");
-        assert_eq!(credentials.session_token(), Some("session-1"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now = Arc::new(std::sync::Mutex::new(start));
+        let clock = now.clone();
+        let script = no_fresher_refetch(start);
+        let resolving = Resolving::identity(
+            AwsAuthService::new(Arc::new(ScriptedLoader::new(script.clone())))
+                .with_clock(Arc::new(move || *clock.lock().unwrap())),
+            "identity",
+        );
+        resolving.get().await.expect("unexpired credentials");
+        *now.lock().unwrap() = start + REFRESH.recheck();
+
+        let refetched = resolving.get().await;
+
+        assert_eq!(refetched, Ok(2));
+        assert_eq!(script.fetches(), 2);
     }
 
     #[rstest::rstest]
     #[tokio::test]
     async fn requests_inside_the_buffer_reuse_a_no_fresher_refetch_instead_of_asking_again() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = Arc::new(AtomicUsize::new(0));
-        let auth = AwsAuthService::new(Arc::new(CountingLoader {
-            loads: Arc::new(AtomicUsize::new(0)),
-            calls: calls.clone(),
-            short_lifetime: Duration::from_secs(30),
-            short_calls: usize::MAX,
-        }));
-        let config = AwsAuthConfig {
-            access_key_id: Some("identity".into()),
-            ..Default::default()
-        };
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now = Arc::new(std::sync::Mutex::new(start));
+        let clock = now.clone();
+        let script = no_fresher_refetch(start);
+        let resolving = Resolving::identity(
+            AwsAuthService::new(Arc::new(ScriptedLoader::new(script.clone())))
+                .with_clock(Arc::new(move || *clock.lock().unwrap())),
+            "identity",
+        );
+        resolving.get().await.expect("unexpired credentials");
+        *now.lock().unwrap() = start + REFRESH.recheck();
+
         for _ in 0..10 {
-            let credentials = auth
-                .resolve_credentials(config.clone(), &no_env)
-                .await
-                .expect("unexpired credentials inside the refresh buffer");
-            assert_eq!(credentials.session_token(), Some("session-1"));
+            assert_eq!(resolving.get().await, Ok(2));
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        assert_eq!(script.fetches(), 2);
     }
 
     #[rstest::rstest]
-    #[case::fresh_until_the_buffer(Some(600), Duration::from_secs(540))]
-    #[case::capped_at_the_cache_ttl(Some(3600), CREDENTIAL_CACHE_TTL)]
-    #[case::inside_the_buffer_rechecked(Some(30), NEAR_EXPIRY_RECHECK)]
-    #[case::expiring_before_the_recheck(Some(3), Duration::from_secs(3))]
-    #[case::already_expired(Some(0), Duration::ZERO)]
-    #[case::no_expiry(None, CREDENTIAL_CACHE_TTL)]
-    fn credentials_are_cached_until_the_buffer_and_rechecked_inside_it(
-        #[case] remaining_seconds: Option<u64>,
-        #[case] expected: Duration,
-    ) {
-        let credentials = Credentials::new(
-            "ak",
-            "sk",
-            None,
-            remaining_seconds.map(|seconds| SystemTime::now() + Duration::from_secs(seconds)),
-            "test",
+    #[tokio::test]
+    async fn held_credentials_inside_the_buffer_outlive_a_provider_outage() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now = Arc::new(std::sync::Mutex::new(start));
+        let clock = now.clone();
+        let script = Script::scripted([
+            Reply::Granted {
+                serial: 1,
+                expires_at: Some(start + Duration::from_secs(30)),
+            },
+            Reply::Failed,
+        ]);
+        let resolving = Resolving::identity(
+            AwsAuthService::new(Arc::new(ScriptedLoader::new(script.clone())))
+                .with_clock(Arc::new(move || *clock.lock().unwrap())),
+            "identity",
         );
-        let ttl = CredentialExpiry
-            .expire_after_create(
-                &AwsAuthConfig::default(),
-                &credentials,
-                std::time::Instant::now(),
-            )
-            .expect("a TTL");
-        assert!(
-            ttl <= expected && expected - ttl < Duration::from_secs(1),
-            "{ttl:?} vs {expected:?}"
+        resolving.get().await.expect("the provider is up");
+        *now.lock().unwrap() = start + REFRESH.recheck();
+
+        let during_outage = resolving.get().await;
+
+        assert_eq!(script.fetches(), 2);
+        assert_eq!(during_outage, Ok(1));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn refreshed_credentials_come_from_the_provider_that_was_built_first() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now = Arc::new(std::sync::Mutex::new(start));
+        let clock = now.clone();
+        let script = Script::scripted([
+            Reply::Granted {
+                serial: 1,
+                expires_at: Some(start + Duration::from_secs(30)),
+            },
+            Reply::Granted {
+                serial: 2,
+                expires_at: Some(start + Duration::from_secs(3600)),
+            },
+        ]);
+        let loader = Arc::new(ScriptedLoader::new(script));
+        let resolving = Resolving::identity(
+            AwsAuthService::new(loader.clone())
+                .with_clock(Arc::new(move || *clock.lock().unwrap())),
+            "identity",
         );
+        let first = resolving.get().await;
+        *now.lock().unwrap() = start + REFRESH.recheck();
+        let second = resolving.get().await;
+
+        assert_eq!((first, second), (Ok(1), Ok(2)));
+        assert_eq!(loader.loads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[rstest::rstest]
     #[tokio::test]
     async fn concurrent_calls_share_acquisition_and_distinct_identities_stay_isolated() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let loads = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let auth = AwsAuthService::new(Arc::new(CountingLoader {
-            loads: loads.clone(),
-            calls: calls.clone(),
-            short_lifetime: Duration::from_secs(3600),
-            short_calls: 0,
-        }));
-        let first = AwsAuthConfig {
-            access_key_id: Some("first".into()),
-            ..Default::default()
+        let granted = |serial| Reply::Granted {
+            serial,
+            expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
         };
-        let second = AwsAuthConfig {
-            access_key_id: Some("second".into()),
-            ..Default::default()
-        };
-        let (a, b, c) = tokio::join!(
-            auth.resolve_credentials(first.clone(), &no_env),
-            auth.resolve_credentials(first, &no_env),
-            auth.resolve_credentials(second, &no_env)
-        );
-        let a = a.unwrap();
-        let b = b.unwrap();
-        let c = c.unwrap();
-        assert_eq!(a.session_token(), b.session_token());
-        assert_ne!(a.access_key_id(), c.access_key_id());
-        assert_eq!(loads.load(Ordering::SeqCst), 2);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let script = Script::scripted([granted(1), granted(2)]);
+        let loader = Arc::new(ScriptedLoader::new(script.clone()));
+        let auth = AwsAuthService::new(loader.clone());
+        let first = Resolving::identity(auth.clone(), "first");
+        let second = Resolving::identity(auth, "second");
+
+        let (a, b, c) = tokio::join!(first.get(), first.get(), second.get());
+
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(loader.loads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(script.fetches(), 2);
     }
 
     #[rstest::rstest]

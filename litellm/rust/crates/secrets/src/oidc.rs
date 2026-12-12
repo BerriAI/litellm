@@ -1,20 +1,39 @@
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use litellm_credential_refresh::{Clock, Holder, Policy};
 use litellm_env::Lookup;
 use litellm_http::Client;
-use moka::future::Cache;
 use serde::Deserialize;
 
 use crate::Error;
 use litellm_secret_value::SecretValue;
 
-const GOOGLE_TOKEN_MAX_TTL: Duration = Duration::from_secs(3540);
+const HELD_AUDIENCES: u64 = 200;
+/// A Google identity token is fetched anew from 60 seconds before its `exp`, and after 59 minutes
+/// when it carries no readable `exp`.
+const GOOGLE: Policy =
+    Policy::before_expiry(Duration::from_secs(60)).refresh_undated_after(Duration::from_secs(3540));
+/// Python holds a Google identity token for at most 59 minutes whatever its `exp` says, which is
+/// 60 seconds before this.
+const GOOGLE_TOKEN_LONGEST_LIFE: Duration = Duration::from_secs(3600);
+/// A GitHub token is used for [`GITHUB_TOKEN_TTL`] and then fetched anew.
+const GITHUB: Policy = Policy::at_expiry();
 const GITHUB_TOKEN_TTL: Duration = Duration::from_secs(295);
-const TOKEN_EXPIRY_MARGIN_SECONDS: f64 = 60.0;
+
+type Token = (SecretValue, Option<SystemTime>);
+
+#[derive(Debug, thiserror::Error)]
+enum GithubAnswer {
+    #[error("the GitHub OIDC response has no token")]
+    NoToken,
+    #[error(transparent)]
+    Failed(Error),
+}
 const CIRCLE_OIDC_TOKEN: &str = "CIRCLE_OIDC_TOKEN";
 const CIRCLE_OIDC_TOKEN_V2: &str = "CIRCLE_OIDC_TOKEN_V2";
 const AZURE_FEDERATED_TOKEN_FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
@@ -64,12 +83,6 @@ impl<'a> TryFrom<&'a str> for OidcReference<'a> {
     }
 }
 
-impl OidcReference<'_> {
-    fn cache_key(self) -> (OidcProvider, String) {
-        (self.provider, self.audience.to_owned())
-    }
-}
-
 #[derive(Deserialize)]
 struct OidcTokenClaims {
     exp: Option<NumericDate>,
@@ -97,8 +110,8 @@ impl NumericDate {
 pub struct OidcResolver {
     client: Client,
     google_identity_endpoint: reqwest::Url,
-    cache: Cache<(OidcProvider, String), (SecretValue, SystemTime)>,
-    clock: fn() -> SystemTime,
+    google: Holder<String, Token>,
+    github: Holder<String, Token>,
     #[cfg(feature = "azure")]
     azure_token_provider: std::sync::Arc<dyn litellm_secrets_azure::AzureTokenProvider>,
 }
@@ -114,11 +127,8 @@ impl OidcResolver {
             client,
             google_identity_endpoint: reqwest::Url::parse(GOOGLE_IDENTITY_ENDPOINT)
                 .expect("static URL"),
-            cache: Cache::builder()
-                .max_capacity(200)
-                .time_to_live(GOOGLE_TOKEN_MAX_TTL)
-                .build(),
-            clock: SystemTime::now,
+            google: Holder::new(GOOGLE, HELD_AUDIENCES),
+            github: Holder::new(GITHUB, HELD_AUDIENCES),
             #[cfg(feature = "azure")]
             azure_token_provider: std::sync::Arc::new(
                 litellm_secrets_azure::NativeAzureTokenProvider::default(),
@@ -144,8 +154,13 @@ impl OidcResolver {
         }
     }
 
-    pub fn with_clock(self, clock: fn() -> SystemTime) -> Self {
-        Self { clock, ..self }
+    pub fn with_clock(self, clock: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        let clock: Clock = Arc::new(clock);
+        Self {
+            google: self.google.with_clock(clock.clone()),
+            github: self.github.with_clock(clock),
+            ..self
+        }
     }
 
     pub async fn resolve(
@@ -194,81 +209,92 @@ impl OidcResolver {
             OidcProvider::Github => {
                 let url = required_env(environment, ACTIONS_ID_TOKEN_REQUEST_URL)?;
                 let authorization = required_env(environment, ACTIONS_ID_TOKEN_REQUEST_TOKEN)?;
-                if let Some(value) = self.read_cached(reference).await {
-                    return Ok(Some(value));
+                let fetch = || self.github_token(&url, &authorization, audience);
+                match self.github.get(&audience.to_owned(), &fetch).await {
+                    Ok((token, _)) => Ok(Some(token)),
+                    Err(litellm_credential_refresh::Error::Source(GithubAnswer::NoToken)) => {
+                        Ok(None)
+                    }
+                    Err(litellm_credential_refresh::Error::Source(GithubAnswer::Failed(error))) => {
+                        Err(error)
+                    }
+                    Err(litellm_credential_refresh::Error::Expired) => Err(Error::ExpiredOidcToken),
                 }
-                let response = self
-                    .client
-                    .get(url)
-                    .timeout(REQUEST_TIMEOUT)
-                    .query(&[("audience", audience)])
-                    .bearer_auth(authorization)
-                    .header("Accept", "application/json; api-version=2.0")
-                    .send()
-                    .await
-                    .map_err(|error| Error::OidcHttp(error.into()))?;
-                if response.status() != reqwest::StatusCode::OK {
-                    return Err(Error::OidcStatus(response.status().as_u16()));
-                }
-                #[derive(Deserialize)]
-                struct Token {
-                    value: Option<SecretValue>,
-                }
-                let token: Token = response
-                    .json()
-                    .await
-                    .map_err(|error| Error::OidcResponse(error.into()))?;
-                if let Some(value) = &token.value {
-                    self.cache
-                        .insert(
-                            reference.cache_key(),
-                            (value.clone(), (self.clock)() + GITHUB_TOKEN_TTL),
-                        )
-                        .await;
-                }
-                Ok(token.value)
             }
             OidcProvider::Google => {
                 if !cfg!(feature = "google") {
                     return Err(Error::UnsupportedOidc);
                 }
-                if let Some(value) = self.read_cached(reference).await {
-                    return Ok(Some(value));
+                let answered = parking_lot::Mutex::new(None);
+                let fetch = || async {
+                    let token = self.google_token(audience).await?;
+                    *answered.lock() = Some(token.0.clone());
+                    Ok::<_, Error>(token)
+                };
+                match self.google.get(&audience.to_owned(), &fetch).await {
+                    Ok((token, _)) => Ok(Some(token)),
+                    // Python hands on the token the metadata server answered whatever its `exp`
+                    // says, so one that reads as expired is passed on and not held.
+                    Err(litellm_credential_refresh::Error::Expired) => Ok(answered.into_inner()),
+                    Err(litellm_credential_refresh::Error::Source(error)) => Err(error),
                 }
-                let response = self
-                    .client
-                    .get(self.google_identity_endpoint.clone())
-                    .timeout(REQUEST_TIMEOUT)
-                    .query(&[("audience", audience)])
-                    .header("Metadata-Flavor", "Google")
-                    .send()
-                    .await
-                    .map_err(|error| Error::OidcHttp(error.into()))?;
-                if response.status() != reqwest::StatusCode::OK {
-                    return Err(Error::OidcStatus(response.status().as_u16()));
-                }
-                let token = response
-                    .text()
-                    .await
-                    .map_err(|error| Error::OidcResponse(error.into()))?;
-                let now = (self.clock)();
-                let ttl = oidc_token_cache_ttl(&token, now, GOOGLE_TOKEN_MAX_TTL);
-                let value = SecretValue::new(token);
-                if let Some(ttl) = ttl.filter(|ttl| !ttl.is_zero()) {
-                    self.cache
-                        .insert(reference.cache_key(), (value.clone(), now + ttl))
-                        .await;
-                }
-                Ok(Some(value))
             }
         }
     }
 
-    async fn read_cached(&self, reference: OidcReference<'_>) -> Option<SecretValue> {
-        self.cache
-            .get(&reference.cache_key())
+    async fn github_token(
+        &self,
+        url: &str,
+        authorization: &str,
+        audience: &str,
+    ) -> Result<Token, GithubAnswer> {
+        #[derive(Deserialize)]
+        struct Answer {
+            value: Option<SecretValue>,
+        }
+        let response = self
+            .client
+            .get(url)
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("audience", audience)])
+            .bearer_auth(authorization)
+            .header("Accept", "application/json; api-version=2.0")
+            .send()
             .await
-            .and_then(|(value, expires)| ((self.clock)() < expires).then_some(value))
+            .map_err(|error| GithubAnswer::Failed(Error::OidcHttp(error.into())))?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(GithubAnswer::Failed(Error::OidcStatus(
+                response.status().as_u16(),
+            )));
+        }
+        let answer: Answer = response
+            .json()
+            .await
+            .map_err(|error| GithubAnswer::Failed(Error::OidcResponse(error.into())))?;
+        let token = answer.value.ok_or(GithubAnswer::NoToken)?;
+        Ok((token, Some(self.github.now() + GITHUB_TOKEN_TTL)))
+    }
+
+    async fn google_token(&self, audience: &str) -> Result<Token, Error> {
+        let response = self
+            .client
+            .get(self.google_identity_endpoint.clone())
+            .timeout(REQUEST_TIMEOUT)
+            .query(&[("audience", audience)])
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .map_err(|error| Error::OidcHttp(error.into()))?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Error::OidcStatus(response.status().as_u16()));
+        }
+        let token = response
+            .text()
+            .await
+            .map_err(|error| Error::OidcResponse(error.into()))?;
+        let longest = self.google.now() + GOOGLE_TOKEN_LONGEST_LIFE;
+        let expires_at = oidc_token_expiry(&token).map(|expiry| expiry.min(longest));
+        Ok((SecretValue::new(token), expires_at))
     }
 }
 
@@ -310,23 +336,14 @@ async fn read_allowed_file(
     Err(Error::UnsafeOidcPath)
 }
 
-fn oidc_token_cache_ttl(token: &str, now: SystemTime, max_ttl: Duration) -> Option<Duration> {
-    let fallback = Some(max_ttl);
+/// The `exp` claim of a JWT, or `None` when the token is not a JWT or its `exp` cannot be read.
+fn oidc_token_expiry(token: &str) -> Option<SystemTime> {
     let segments: Vec<_> = token.split('.').collect();
     let [_, payload, _] = segments.as_slice() else {
-        return fallback;
+        return None;
     };
-    let Ok(decoded) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
-        return fallback;
-    };
-    let Ok(claims) = serde_json::from_slice::<OidcTokenClaims>(&decoded) else {
-        return fallback;
-    };
-    let Some(exp) = claims.exp.and_then(NumericDate::seconds) else {
-        return fallback;
-    };
-    let seconds = exp.trunc()
-        - now.duration_since(UNIX_EPOCH).ok()?.as_secs() as f64
-        - TOKEN_EXPIRY_MARGIN_SECONDS;
-    (seconds > 0.0).then(|| Duration::from_secs_f64(seconds.min(max_ttl.as_secs_f64())))
+    let decoded = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims = serde_json::from_slice::<OidcTokenClaims>(&decoded).ok()?;
+    let seconds = claims.exp.and_then(NumericDate::seconds)?.trunc().max(0.0);
+    UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(seconds).ok()?)
 }

@@ -179,11 +179,11 @@ async fn file_allowlist_resolves_symlinks_while_environment_paths_remain_explici
 
 #[cfg(feature = "google")]
 #[rstest::rstest]
-#[case::at_refresh_boundary(serde_json::json!(1060), 2)]
+#[case::at_refresh_boundary(serde_json::json!(1060), 1)]
 #[case::beyond_refresh_boundary(serde_json::json!(1061), 1)]
 #[case::already_expired(serde_json::json!(999), 2)]
 #[case::string_expiry(serde_json::json!("999"), 2)]
-#[case::fractional_expiry(serde_json::json!(1060.9), 2)]
+#[case::fractional_expiry(serde_json::json!(1060.9), 1)]
 #[case::negative_expiry(serde_json::json!(-1), 2)]
 #[case::boolean_expiry(serde_json::json!(true), 2)]
 #[case::padded_numeric_expiry(serde_json::json!(" 999 "), 2)]
@@ -191,7 +191,7 @@ async fn file_allowlist_resolves_symlinks_while_environment_paths_remain_explici
 #[case::unreadable_expiry(serde_json::json!("invalid"), 1)]
 #[case::nonfinite_expiry(serde_json::json!("NaN"), 1)]
 #[tokio::test]
-async fn google_expiry_caps_cache_and_preserves_audience(
+async fn google_tokens_are_held_until_their_expiry_and_keep_their_audience(
     #[case] expiry: serde_json::Value,
     #[case] calls: u64,
 ) {
@@ -490,5 +490,97 @@ async fn google_cache_uses_payload_expiry_without_requiring_a_jwt_header() {
                 .expose(),
             token
         );
+    }
+}
+
+#[cfg(feature = "google")]
+mod google_conformance {
+    use std::{
+        sync::{Arc, OnceLock},
+        time::UNIX_EPOCH,
+    };
+
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use litellm_credential_refresh::{Clock, Policy};
+    use litellm_credential_refresh_testing::{Case, Refused, Reply, Script, Subject, check};
+    use litellm_secrets::OidcResolver;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    use super::environment;
+
+    struct Identity(OidcResolver);
+
+    impl Subject for Identity {
+        async fn get(&self) -> Result<u32, Refused> {
+            let token = self
+                .0
+                .resolve("oidc/google/audience", environment(&[]).as_ref())
+                .await
+                .map_err(|_| Refused::Source)?
+                .unwrap();
+            let payload = token.expose().split('.').nth(1).unwrap();
+            let claims: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+            Ok(claims["serial"].as_u64().unwrap().try_into().unwrap())
+        }
+    }
+
+    fn identity_answer(script: &Script) -> ResponseTemplate {
+        let Reply::Granted { serial, expires_at } = script.pop() else {
+            return ResponseTemplate::new(503);
+        };
+        let exp = expires_at.map(|at| at.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let claims = match exp {
+            Some(exp) => serde_json::json!({"serial": serial, "exp": exp}),
+            None => serde_json::json!({"serial": serial}),
+        };
+        ResponseTemplate::new(200).set_body_string(format!(
+            "header.{}.signature",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        ))
+    }
+
+    /// The policy `OidcResolver` declares for Google identity tokens, which the crate keeps
+    /// private. `google_tokens_expire_at_the_python_cache_deadline` pins both numbers.
+    const GOOGLE: Policy = Policy::before_expiry(std::time::Duration::from_secs(60))
+        .refresh_undated_after(std::time::Duration::from_secs(3540));
+
+    /// Every case but `ExpiredExpiredFetch`: Python hands on the token the metadata server
+    /// answered whatever its `exp` says, which `google_tokens_are_held_until_their_expiry_and_keep_their_audience`
+    /// pins, so an expired answer is passed on and not refused.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_google_identity_token_keeps_the_shared_refresh_rules(
+        #[values(
+            Case::Fresh,
+            Case::StaleFresherFetch,
+            Case::StaleSameFetch,
+            Case::StaleFailedFetch,
+            Case::StaleExpiredFetch,
+            Case::StaleBurst,
+            Case::ExpiredFreshFetch,
+            Case::ExpiredFailedFetch,
+            Case::Undated,
+            Case::ConcurrentCold
+        )]
+        case: Case,
+    ) {
+        let server = MockServer::start().await;
+        let scripted = Arc::new(OnceLock::<Script>::new());
+        let answering = scripted.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |_: &wiremock::Request| identity_answer(answering.get().unwrap()))
+            .mount(&server)
+            .await;
+
+        check(case, GOOGLE, |script, clock: Clock| {
+            scripted.set(script).ok();
+            Identity(
+                OidcResolver::new(litellm_http::Client::for_test())
+                    .with_google_identity_endpoint(server.uri().parse().unwrap())
+                    .with_clock(move || clock()),
+            )
+        })
+        .await;
     }
 }
