@@ -173,6 +173,19 @@ _ERROR_OF_AN_EVENT_THE_APP_NAMED: Final = {
     "type": "error",
     "error": {"type": "invalid_request_error", "code": "response_cancel_not_active", "event_id": "app_cancel_1"},
 }
+_INVALID_PARAMETER_OF_THE_CALLS_OWN_EVENT: Final = {
+    "type": "error",
+    "error": {"type": "invalid_request_error", "code": "invalid_parameter", "param": "session.voice", "event_id": None},
+}
+_INVALID_PARAMETER_OF_AN_EVENT_THE_APP_NAMED: Final = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "code": "invalid_parameter",
+        "param": "session.voice",
+        "event_id": "app_update_1",
+    },
+}
 
 
 def _call_answering(
@@ -260,8 +273,16 @@ def _call_naming_its_model_after(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("app_error", "refusal_grace"),
-    [(_ERROR_OF_THE_CALLS_OWN_EVENT, 1.0), (_ERROR_OF_AN_EVENT_THE_APP_NAMED, 0.01)],
-    ids=["model-within-the-grace-after-an-error-naming-no-event", "model-after-the-grace-after-an-event-the-app-named"],
+    [
+        (_INVALID_PARAMETER_OF_THE_CALLS_OWN_EVENT, 1.0),
+        (_ERROR_OF_THE_CALLS_OWN_EVENT, 0.01),
+        (_INVALID_PARAMETER_OF_AN_EVENT_THE_APP_NAMED, 0.01),
+    ],
+    ids=[
+        "model-within-the-grace-after-an-invalid-parameter-naming-no-event",
+        "model-after-the-grace-after-another-error-naming-no-event",
+        "model-after-the-grace-after-an-invalid-parameter-of-an-event-the-app-named",
+    ],
 )
 async def test_a_call_that_names_its_model_after_an_error_of_its_own_events_is_metered(
     app_error: Mapping[str, object], refusal_grace: float
@@ -272,6 +293,33 @@ async def test_a_call_that_names_its_model_after_an_error_of_its_own_events_is_m
     async with _sideband_tasks_finished():
         joined: Final = await join_sideband(
             "/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=refusal_grace
+        )
+
+    assert joined == SidebandJoined()
+    assert [client.unmetered_reason for client in clients] == [None]
+
+
+def _call_erring_before_its_model_is_asked(clients: list[SidebandClientWebSocket]) -> SidebandSession:
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        clients.append(client)
+        await client.send_text(json.dumps({"type": "session.created"}))
+        await client.send_text(json.dumps(_INVALID_PARAMETER_OF_THE_CALLS_OWN_EVENT))
+        _ = await client.receive_text()
+        await asyncio.sleep(0.1)
+        await client.send_text(json.dumps(_UPDATED_TO_GPT_REALTIME))
+        await client.send_text(json.dumps({"type": "session.closed"}))
+
+    return _session
+
+
+@pytest.mark.asyncio
+async def test_an_error_naming_no_event_before_the_model_is_asked_does_not_refuse_the_call() -> None:
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _call_erring_before_its_model_is_asked(clients)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband(
+            "/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=0.01
         )
 
     assert joined == SidebandJoined()
