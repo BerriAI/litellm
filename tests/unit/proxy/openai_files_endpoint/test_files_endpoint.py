@@ -787,28 +787,33 @@ def test_create_file_tells_a_caller_whose_file_list_comes_from_litellm_that_the_
 
 
 def test_create_file_returns_the_clients_call_id_on_a_successful_upload(
-    monkeypatch: pytest.MonkeyPatch, llm_router: Router
+    monkeypatch: pytest.MonkeyPatch, llm_router: Router, mocker: MockerFixture
 ):
     import litellm.proxy.proxy_server as ps
-    from litellm.proxy.openai_files_endpoints import files_endpoints as fe
 
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(
+        "litellm.proxy.openai_files_endpoints.files_endpoints.files_config",
+        [{"custom_llm_provider": "openai", "api_key": "sk-test"}],
+    )
     setup_proxy_logging_object(monkeypatch, llm_router)
 
-    async def uploading_route_create_file(**_: object) -> OpenAIFileObject:
-        return OpenAIFileObject(
-            id="file-uploaded",
-            object="file",
-            bytes=len(_BATCH_INPUT_LINE),
-            created_at=1234567890,
-            filename="batch.jsonl",
-            purpose="batch",
-            status="uploaded",
-        )
-
-    monkeypatch.setattr(fe, "route_create_file", uploading_route_create_file)
+    provider_upload: Final = mocker.patch(  # test-quality-ok: the route calls litellm.acreate_file directly with no injection seam
+        "litellm.acreate_file",
+        new=mocker.AsyncMock(
+            return_value=OpenAIFileObject(
+                id="file-uploaded",
+                object="file",
+                bytes=len(_BATCH_INPUT_LINE),
+                created_at=1234567890,
+                filename="batch.jsonl",
+                purpose="batch",
+                status="uploaded",
+            )
+        ),
+    )
     monkeypatch.setitem(
         app.dependency_overrides,
         ps.user_api_key_auth,
@@ -825,6 +830,7 @@ def test_create_file_returns_the_clients_call_id_on_a_successful_upload(
     assert response.status_code == 200, response.text
     assert response.json()["id"] == "file-uploaded"
     assert response.headers.get("x-litellm-call-id") == "call-upload-ok"
+    assert provider_upload.await_args.kwargs["litellm_call_id"] == "call-upload-ok"
 
 
 @pytest.mark.parametrize(
