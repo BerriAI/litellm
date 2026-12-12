@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import redact_string
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.llms.anthropic.common_utils import is_claude_strict_tools_rejection
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
@@ -60,7 +61,7 @@ _HEADERS_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _header_error_type(error: BaseLLMException) -> str | None:
-    raw_headers: Final[object] = getattr(error, "headers", None)
+    raw_headers: Final = attribute_or_none(error, "headers")
     if not isinstance(raw_headers, Mapping):
         return None
     try:
