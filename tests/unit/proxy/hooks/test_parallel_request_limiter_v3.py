@@ -2897,8 +2897,27 @@ def test_media_models_resolve_to_each_deployment_base_model():
         ({"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
         ({"model": "voyage/voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
         ({"model": "litellm_proxy/photos", "custom_llm_provider": "litellm_proxy"}, {"base_model": "gpt-4o"}, "gpt-4o"),
+        (
+            {"model": "twelvelabs.marengo-embed-3-0-v1:0", "custom_llm_provider": "bedrock"},
+            {"base_model": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/photos"},
+            "bedrock/twelvelabs.marengo-embed-3-0-v1:0",
+        ),
+        (
+            {
+                "model": "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/photos",
+                "model_id": "us.twelvelabs.marengo-embed-3-0-v1:0",
+            },
+            {},
+            "bedrock/us.twelvelabs.marengo-embed-3-0-v1:0",
+        ),
     ],
-    ids=["bare_model_with_provider", "prefixed_model_with_provider", "base_model_kept_as_set"],
+    ids=[
+        "bare_model_with_provider",
+        "prefixed_model_with_provider",
+        "base_model_kept_as_set",
+        "unpriced_arn_base_model_falls_back_to_the_provider_model",
+        "application_profile_reads_its_model_id",
+    ],
 )
 def test_media_models_carry_the_deployment_provider_only_when_the_model_lacks_it(
     litellm_params: dict[str, str], model_info: dict[str, str], expected: str

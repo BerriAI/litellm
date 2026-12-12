@@ -26,12 +26,24 @@ def deployment_pricing_models(deployment: object) -> tuple[str, ...]:
 
 
 def deployment_backend_model(deployment: object) -> str:
-    params: Final = str_keyed(str_keyed(deployment).get("litellm_params"))
-    backend: Final = next(iter(deployment_pricing_models(deployment)), "")
-    provider: Final = params.get("custom_llm_provider")
-    if not isinstance(provider, str) or not provider or backend != params.get("model"):
+    return next(iter(deployment_pricing_models(deployment)), "")
+
+
+def provider_qualified_model(backend: str, model: object, provider: object) -> str:
+    if not isinstance(provider, str) or not provider or backend != model:
         return backend
     return backend if backend.startswith(f"{provider}/") else f"{provider}/{backend}"
+
+
+def _deployment_media_model(deployment: object) -> str:
+    params: Final = str_keyed(str_keyed(deployment).get("litellm_params"))
+    return provider_qualified_model(
+        deployment_backend_model(deployment), params.get("model"), params.get("custom_llm_provider")
+    )
+
+
+def deployment_media_models(deployments: Iterable[object]) -> tuple[str, ...]:
+    return tuple(map(_deployment_media_model, deployments))
 
 
 def deployment_backend_models(deployments: Iterable[object]) -> tuple[str, ...]:

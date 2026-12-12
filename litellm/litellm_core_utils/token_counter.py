@@ -67,7 +67,7 @@ from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEnc
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_media_models, deployment_pricing_models
 from litellm.litellm_core_utils.url_utils import safe_get
 from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
 from litellm.rust_bridge.tokenizer import get_encoding
@@ -842,9 +842,7 @@ def deployment_input_tokens(
     deployments: Sequence[object],
 ) -> Callable[[object], int]:
     try:
-        embedding_text, media_tokens = split_embedding_input_tokens(
-            text, partial(deployment_backend_models, deployments)
-        )
+        embedding_text, media_tokens = split_embedding_input_tokens(text, partial(deployment_media_models, deployments))
         shared: Final = litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
         clips: Final = input_audio_durations(messages)
     except Exception:
