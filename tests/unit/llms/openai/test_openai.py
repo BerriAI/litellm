@@ -3628,9 +3628,10 @@ def test_openai_sync_completion_retries_when_messages_contain_uncopyable_model(
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from openai import OpenAI
-    from pydantic import BaseModel, PrivateAttr
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
 
     class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
         role: str = "user"
         content: str = "hi"
         _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
