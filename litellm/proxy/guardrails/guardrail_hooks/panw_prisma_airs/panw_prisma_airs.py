@@ -21,13 +21,13 @@ from fastapi import HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError, field_validator
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm._internal_context import in_during_call_scan
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
-    in_during_call_scan,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import (

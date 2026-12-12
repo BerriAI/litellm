@@ -111,23 +111,6 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
-_during_call_scan: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
-    "litellm_guardrail_during_call_scan", default=False
-)
-
-
-@contextlib.contextmanager
-def during_call_scan() -> Generator[None]:
-    """Scope a during_call hook's scans. It runs beside the call it scans, so a rewritten request never reaches it."""
-    token: Final = _during_call_scan.set(True)
-    try:
-        yield
-    finally:
-        _during_call_scan.reset(token)
-
-
-def in_during_call_scan() -> bool:
-    return _during_call_scan.get()
 
 
 def _infer_event_type_from_function_name(

@@ -15,11 +15,11 @@ import anyio
 import pytest
 
 import litellm
+from litellm._internal_context import in_during_call_scan
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
-    in_during_call_scan,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route

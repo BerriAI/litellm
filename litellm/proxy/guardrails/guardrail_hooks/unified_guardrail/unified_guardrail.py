@@ -18,13 +18,13 @@ import anyio
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
+from litellm._internal_context import during_call_scan
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.cost.shared.response_usage import infer_call_type
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     clear_masked_entity_counts,
-    during_call_scan,
     guardrail_log_entries,
     guardrail_log_entries_since,
 )
