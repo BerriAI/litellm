@@ -10071,6 +10071,7 @@ async def test_fire_mcp_tool_call_logging_strips_credentials_from_failure_hook()
     )
 
     logging_obj = _mock_mcp_logging_obj()
+    logging_obj.litellm_call_id = "cid"
     proxy_logging_mock = _mock_mcp_proxy_logging()
     user_auth = UserAPIKeyAuth(api_key="test-key", user_id="test-user")
     request_data = {
