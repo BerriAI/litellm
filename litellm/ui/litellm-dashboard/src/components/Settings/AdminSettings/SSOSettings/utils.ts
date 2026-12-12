@@ -1,4 +1,83 @@
-import { SSOSettingsValues } from "@/app/(dashboard)/hooks/sso/useSSOSettings";
+import type { SSOSettingsValues } from "@/app/(dashboard)/hooks/sso/useSSOSettings";
+
+const authentikPaths = {
+  generic_authorization_endpoint: "/application/o/authorize/",
+  generic_token_endpoint: "/application/o/token/",
+  generic_userinfo_endpoint: "/application/o/userinfo/",
+} as const;
+
+type AuthentikEndpoints = Record<keyof typeof authentikPaths, string>;
+
+export const getAuthentikOrigin = (value: string | undefined): string | undefined => {
+  if (!value || !/^https:\/\//i.test(value.trim())) return undefined;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol === "https:" && url.href === url.origin + "/") return url.origin;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+export const getAuthentikEndpoints = (origin: string): AuthentikEndpoints => ({
+  generic_authorization_endpoint: origin + authentikPaths.generic_authorization_endpoint,
+  generic_token_endpoint: origin + authentikPaths.generic_token_endpoint,
+  generic_userinfo_endpoint: origin + authentikPaths.generic_userinfo_endpoint,
+});
+
+const detectAuthentikOrigin = (values: Partial<Pick<SSOSettingsValues, keyof AuthentikEndpoints>>) => {
+  try {
+    const endpoint = values.generic_authorization_endpoint;
+    const origin = endpoint ? getAuthentikOrigin(new URL(endpoint).origin) : undefined;
+    if (!origin) return undefined;
+    const expected = getAuthentikEndpoints(origin);
+    return Object.entries(expected).every(([key, url]) => values[key as keyof AuthentikEndpoints] === url)
+      ? origin
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+export const getAuthentikFormFields = (
+  provider: string | null,
+  values: Partial<Pick<SSOSettingsValues, keyof AuthentikEndpoints | "generic_client_id" | "generic_client_secret">>,
+) => {
+  const origin = provider === "authentik" ? detectAuthentikOrigin(values) : undefined;
+  if (!origin) return {};
+  return {
+    authentik_origin: origin,
+    generic_client_secret: "",
+    authentik_saved_client:
+      values.generic_client_id && values.generic_client_secret ? { origin, id: values.generic_client_id } : undefined,
+  };
+};
+
+export const supportsGenericMappings = (provider: string | undefined): boolean =>
+  provider === "okta" || provider === "generic" || provider === "authentik";
+
+export const normalizeSSOProviderFields = <
+  T extends {
+    sso_provider?: string;
+    authentik_origin?: string;
+    authentik_saved_client?: { origin: string; id: string };
+    generic_scope?: string;
+    generic_client_secret?: string;
+  },
+>(
+  values: T,
+) => {
+  const { authentik_origin, authentik_saved_client, ...rest } = values;
+  if (rest.sso_provider !== "authentik") return rest;
+  const origin = getAuthentikOrigin(authentik_origin);
+  return {
+    ...rest,
+    sso_provider: "generic",
+    ...(origin ? getAuthentikEndpoints(origin) : {}),
+    generic_scope: rest.generic_scope?.trim() || "openid profile email",
+    generic_client_secret: rest.generic_client_secret?.trim() ? rest.generic_client_secret : undefined,
+  };
+};
 
 /**
  * Processes SSO settings form values and transforms them into the payload format expected by the API
@@ -19,7 +98,7 @@ export const processSSOSettingsPayload = (formValues: Record<string, any>): Reco
   } = formValues;
 
   const payload: any = {
-    ...rest,
+    ...normalizeSSOProviderFields(rest),
   };
 
   if (typeof payload.saml_allow_unsolicited === "boolean") {
@@ -28,8 +107,7 @@ export const processSSOSettingsPayload = (formValues: Record<string, any>): Reco
 
   // Add role mappings only if use_role_mappings is checked AND provider supports role mappings
   const provider = rest.sso_provider;
-  const supportsRoleMappings = provider === "okta" || provider === "generic";
-  if (use_role_mappings && supportsRoleMappings) {
+  if (use_role_mappings && supportsGenericMappings(provider)) {
     // Helper function to split comma-separated string into array
     const splitTeams = (teams: string | undefined): string[] => {
       if (!teams || teams.trim() === "") return [];
@@ -61,8 +139,7 @@ export const processSSOSettingsPayload = (formValues: Record<string, any>): Reco
   }
 
   // Add team mappings only if use_team_mappings is checked AND provider supports team mappings
-  const supportsTeamMappings = provider === "okta" || provider === "generic";
-  if (use_team_mappings && supportsTeamMappings) {
+  if (use_team_mappings && supportsGenericMappings(provider)) {
     payload.team_mappings = {
       team_ids_jwt_field: team_ids_jwt_field,
     };
@@ -115,10 +192,11 @@ export const CLEARED_SSO_SETTINGS = {
 } as const;
 
 // Determine the SSO provider based on the configuration
-export const detectSSOProvider = (values: SSOSettingsValues): string | null => {
+export const detectSSOProvider = (values: Partial<SSOSettingsValues>): string | null => {
   if (values.google_client_id) return "google";
   if (values.microsoft_client_id) return "microsoft";
   if (values.generic_client_id) {
+    if (detectAuthentikOrigin(values)) return "authentik";
     // Check if it looks like Okta/Auth0 based on endpoints
     if (
       values.generic_authorization_endpoint?.includes("okta") ||

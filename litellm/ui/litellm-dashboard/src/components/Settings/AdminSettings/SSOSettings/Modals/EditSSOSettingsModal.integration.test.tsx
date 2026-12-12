@@ -18,6 +18,18 @@ const storedGoogleConfig = {
   proxy_base_url: "https://gateway.example.com",
 };
 
+const authentikOrigin = "https://identity.example.com";
+const storedAuthentikConfig = {
+  ...storedGoogleConfig,
+  google_client_id: null,
+  google_client_secret: null,
+  generic_client_id: "litellm",
+  generic_client_secret: "stored-client-secret",
+  generic_authorization_endpoint: authentikOrigin + "/application/o/authorize/",
+  generic_token_endpoint: authentikOrigin + "/application/o/token/",
+  generic_userinfo_endpoint: authentikOrigin + "/application/o/userinfo/",
+};
+
 const seed = (values: Record<string, unknown> = storedGoogleConfig) => {
   vi.mocked(useSSOSettings).mockReturnValue({
     data: { values },
@@ -81,6 +93,35 @@ describe("EditSSOSettingsModal (real form tree)", () => {
 
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     expect(mutateAsync.mock.calls[0][0]).toEqual({ google_client_secret: "new-secret" });
+  });
+
+  it("reopens Authentik and saves a scope edit without resending the secret", async () => {
+    seed(storedAuthentikConfig);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders(<EditSSOSettingsModal isVisible={true} onCancel={vi.fn()} onSuccess={vi.fn()} />);
+
+    expect(await screen.findByLabelText("Identity Provider URL")).toHaveValue(authentikOrigin);
+    expect(screen.getByLabelText("Client Secret")).toHaveValue("");
+    expect(screen.getByText("https://identity.example.com/application/o/token/")).toBeInTheDocument();
+    expect(screen.getByText(/https:\/\/gateway.example.com\/sso\/callback/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Scopes"), { target: { value: "openid email" } });
+    await user.click(saveButton());
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledWith({ generic_scope: "openid email" }, expect.anything()));
+  });
+
+  it("requires credentials for a different Authentik origin", async () => {
+    seed(storedAuthentikConfig);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders(<EditSSOSettingsModal isVisible={true} onCancel={vi.fn()} onSuccess={vi.fn()} />);
+
+    fireEvent.change(await screen.findByLabelText("Identity Provider URL"), {
+      target: { value: "https://new.example.com" },
+    });
+    await user.click(saveButton());
+
+    expect(await screen.findByText("Enter the client secret for this connection")).toBeInTheDocument();
+    expect(mutateAsync).not.toHaveBeenCalled();
   });
 
   it("sends role_mappings null when the admin unchecks role mappings", async () => {

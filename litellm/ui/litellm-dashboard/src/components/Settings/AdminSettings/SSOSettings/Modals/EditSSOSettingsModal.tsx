@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { toast } from "@/lib/toast";
 import { parseErrorMessage } from "@/components/shared/errorUtils";
-import { detectSSOProvider, processSSOSettingsPayload } from "../utils";
+import { detectSSOProvider, getAuthentikFormFields, processSSOSettingsPayload } from "../utils";
 import { useSSOSettings, type SSOSettingsValues } from "@/app/(dashboard)/hooks/sso/useSSOSettings";
 import { useEditSSOSettings } from "@/app/(dashboard)/hooks/sso/useEditSSOSettings";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -32,10 +32,11 @@ const joinTeams = (teams: string[] | undefined): string => {
 export const toSSOFormValues = (values: SSOSettingsValues): SSOSettingsFormValues => {
   const roleMappings = values.role_mappings;
   const teamMappings = values.team_mappings;
+  const provider = detectSSOProvider(values);
 
   return {
     ...emptySSOSettingsFormValues,
-    sso_provider: detectSSOProvider(values) ?? "",
+    sso_provider: provider ?? "",
     google_client_id: values.google_client_id ?? "",
     google_client_secret: values.google_client_secret ?? "",
     microsoft_client_id: values.microsoft_client_id ?? "",
@@ -47,6 +48,7 @@ export const toSSOFormValues = (values: SSOSettingsValues): SSOSettingsFormValue
     generic_token_endpoint: values.generic_token_endpoint ?? "",
     generic_userinfo_endpoint: values.generic_userinfo_endpoint ?? "",
     generic_scope: values.generic_scope ?? undefined,
+    ...getAuthentikFormFields(provider, values),
     saml_idp_metadata_url: values.saml_idp_metadata_url ?? undefined,
     saml_idp_metadata_xml: values.saml_idp_metadata_xml ?? undefined,
     saml_sp_entity_id: values.saml_sp_entity_id ?? undefined,
