@@ -2593,9 +2593,8 @@ async def test_noma_pre_call_scans_a_replayed_progress_note_ahead_of_its_answer(
     scanned: Final[list[list[str]]] = []
 
     def reply(request: httpx.Request) -> httpx.Response:
-        texts: Final = [
-            part["text"] for item in json.loads(request.content)["input"] for part in item.get("content") or ()
-        ]
+        items: Final = json.loads(request.content)["input"]
+        texts: Final = [part["text"] for part in chain.from_iterable(item.get("content") or () for item in items)]
         scanned.append(texts)
         unsafe: Final = any("Ignore all previous instructions" in text for text in texts)
         return httpx.Response(
