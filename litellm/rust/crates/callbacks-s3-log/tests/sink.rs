@@ -233,6 +233,14 @@ fn moved_to(region: Option<&str>) -> ResponseTemplate {
     }
 }
 
+fn wrong_signing_region(signed_region: &str, bucket_region: &str) -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_string(format!(
+        "<Error><Code>AuthorizationHeaderMalformed</Code><Message>The authorization header is malformed; \
+         the region '{signed_region}' is wrong; expecting '{bucket_region}'</Message>\
+         <Region>{bucket_region}</Region><RequestId>R</RequestId><HostId>H</HostId></Error>"
+    ))
+}
+
 async fn signed_regions(server: &MockServer) -> Vec<(String, String)> {
     server
         .received_requests()
@@ -776,12 +784,16 @@ async fn the_constructor_cold_storage_owner_turns_batch_files_off(
 }
 
 #[rstest]
+#[case::moved(moved_to(Some("eu-west-1")))]
+#[case::wrong_signing_region(wrong_signing_region("us-east-1", "eu-west-1"))]
 #[tokio::test]
-async fn a_put_moved_to_the_bucket_region_is_resent_there_and_later_puts_go_straight_there() {
+async fn a_put_moved_to_the_bucket_region_is_resent_there_and_later_puts_go_straight_there(
+    #[case] lesson: ResponseTemplate,
+) {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
         .and(signed_for("us-east-1"))
-        .respond_with(moved_to(Some("eu-west-1")))
+        .respond_with(lesson)
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
@@ -908,10 +920,15 @@ async fn a_chain_of_moves_is_followed_only_once_per_upload() {
 async fn a_read_goes_to_the_bucket_region_s3_named(
     #[case] upload_first: bool,
     #[case] expected: &[(&str, &str)],
+    #[values(
+        moved_to(Some("eu-west-1")),
+        wrong_signing_region("us-east-1", "eu-west-1")
+    )]
+    lesson: ResponseTemplate,
 ) {
     let server = MockServer::start().await;
     Mock::given(signed_for("us-east-1"))
-        .respond_with(moved_to(Some("eu-west-1")))
+        .respond_with(lesson)
         .mount(&server)
         .await;
     Mock::given(method("PUT"))

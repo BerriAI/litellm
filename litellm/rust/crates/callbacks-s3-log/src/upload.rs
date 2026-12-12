@@ -171,17 +171,17 @@ enum Attempt {
     Failed(SendError),
 }
 
+fn xml_element<'a>(body: &'a str, element: &str) -> Option<&'a str> {
+    let open = format!("<{element}>");
+    let close = format!("</{element}>");
+    body.split(open.as_str()).skip(1).find_map(|after| {
+        let length = after.find('<').unwrap_or(after.len());
+        (length > 0 && after[length..].starts_with(close.as_str())).then_some(&after[..length])
+    })
+}
+
 pub fn error_code(body: &str) -> Option<&str> {
-    let mut rest = body;
-    while let Some(start) = rest.find("<Code>") {
-        let after = &rest[start + "<Code>".len()..];
-        let code_length = after.find('<').unwrap_or(after.len());
-        if code_length > 0 && after[code_length..].starts_with("</Code>") {
-            return Some(&after[..code_length]);
-        }
-        rest = after;
-    }
-    None
+    xml_element(body, "Code")
 }
 
 pub fn is_terminal(status: u16, body: &str) -> bool {
@@ -197,10 +197,13 @@ pub fn taught_region<'a>(reply: &'a Reply, signed_region: &str) -> Option<&'a st
     if !matches!(reply.status, 301 | 400) {
         return None;
     }
-    reply
-        .bucket_region
-        .as_deref()
-        .filter(|region| valid_region(region) && *region != signed_region)
+    let teaches = |region: &&str| valid_region(region) && *region != signed_region;
+    reply.bucket_region.as_deref().filter(teaches).or_else(|| {
+        std::str::from_utf8(&reply.body)
+            .ok()
+            .and_then(|body| xml_element(body, "Region"))
+            .filter(teaches)
+    })
 }
 
 fn is_throttled(attempt: &Attempt) -> bool {
@@ -529,6 +532,36 @@ mod tests {
             body: Bytes::new(),
         };
         assert_eq!(taught_region(&reply, "us-east-1"), expected);
+    }
+
+    fn wrong_signing_region(bucket_region: &str) -> Bytes {
+        Bytes::from(format!(
+            "<Error><Code>AuthorizationHeaderMalformed</Code><Message>The authorization header is malformed; \
+             the region 'us-west-2' is wrong; expecting '{bucket_region}'</Message>\
+             <Region>{bucket_region}</Region><RequestId>R</RequestId><HostId>H</HostId></Error>"
+        ))
+    }
+
+    #[rstest]
+    #[case::body_names_the_bucket_region(400, None, "us-east-2", "us-west-2", Some("us-east-2"))]
+    #[case::invalid_header(400, Some("EU_West"), "us-east-2", "us-west-2", Some("us-east-2"))]
+    #[case::header_wins(400, Some("eu-west-1"), "us-east-2", "us-west-2", Some("eu-west-1"))]
+    #[case::signed_for_the_body_region(400, None, "us-east-2", "us-east-2", None)]
+    #[case::invalid_body_region(400, None, "US_East", "us-west-2", None)]
+    #[case::forbidden(403, None, "us-east-2", "us-west-2", None)]
+    fn a_wrong_region_error_body_teaches_when_the_header_does_not(
+        #[case] status: u16,
+        #[case] bucket_region: Option<&str>,
+        #[case] body_region: &str,
+        #[case] signed_region: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let reply = Reply {
+            status,
+            bucket_region: bucket_region.map(str::to_owned),
+            body: wrong_signing_region(body_region),
+        };
+        assert_eq!(taught_region(&reply, signed_region), expected);
     }
 
     #[rstest]
