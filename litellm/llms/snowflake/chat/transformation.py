@@ -17,9 +17,11 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 import httpx
 from typing_extensions import ReadOnly
 
+import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
     convert_to_anthropic_tool_result,
@@ -61,6 +63,22 @@ ANTHROPIC_VERSION: Final = "2023-06-01"
 _CLAUDE_MODEL_PREFIXES: Final = (
     "claude-",
     "claude_",
+)
+
+_OPENAI_MODEL_PREFIX: Final = "openai-"
+
+_CORTEX_OPENAI_ONLY_PARAMS: Final = (
+    "frequency_penalty",
+    "logit_bias",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "reasoning_effort",
+    "response_format",
+    "stop",
+)
+
+_PARAMS_OPENAI_REASONING_MODELS_REJECT: Final = frozenset(
+    {"frequency_penalty", "logit_bias", "presence_penalty", "stop"}
 )
 
 
@@ -109,6 +127,35 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _declared(row: Mapping[str, object], flag: str) -> bool | None:
+    value: Final = row.get(flag)
+    return value if isinstance(value, bool) else None
+
+
+def _openai_only_params(model: str) -> tuple[str, ...]:
+    name: Final = model.lower().removeprefix("snowflake/")
+    if not name.startswith(_OPENAI_MODEL_PREFIX):
+        return ()
+    row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
+    accepted_by_openai: Final = frozenset(
+        litellm.OpenAIConfig().get_supported_openai_params(name.removeprefix(_OPENAI_MODEL_PREFIX))
+    )
+    is_reasoning_model: Final = _declared(row, "supports_reasoning")
+    declared_by_param: Final = {
+        "reasoning_effort": is_reasoning_model,
+        "response_format": _declared(row, "supports_response_schema"),
+        "parallel_tool_calls": _declared(row, "supports_function_calling"),
+        **dict.fromkeys(
+            _PARAMS_OPENAI_REASONING_MODELS_REJECT, None if is_reasoning_model is None else not is_reasoning_model
+        ),
+    }
+    return tuple(
+        param
+        for param in _CORTEX_OPENAI_ONLY_PARAMS
+        if (param in accepted_by_openai if declared_by_param[param] is None else declared_by_param[param])
+    )
 
 
 def _convert_image_url_to_anthropic(block: Mapping[str, object]) -> object:
@@ -257,7 +304,38 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             params.append("thinking")
         else:
             params.append("stream_options")
-        return params
+        return [*params, *_openai_only_params(model)]
+
+    def map_openai_params(
+        self,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
+        mapped: Final = super().map_openai_params(non_default_params, optional_params, model, drop_params)
+        if "reasoning_effort" not in mapped:
+            return mapped
+        requested: Final = mapped.pop("reasoning_effort")
+        effort_object: Final = as_str_mapping(requested)
+        effort: Final = requested if effort_object is None else effort_object.get("effort")
+        dropping: Final = litellm.drop_params or drop_params
+        is_single_tier: Final = effort_object is None or (effort is not None and len(effort_object) == 1)
+        if not (is_single_tier or dropping):
+            raise litellm.UnsupportedParamsError(
+                message=(
+                    f"snowflake/{model.removeprefix('snowflake/')} takes reasoning_effort as a single tier, "
+                    f"not {requested!r}. To drop unsupported params set `litellm.drop_params = True`"
+                ),
+                status_code=400,
+            )
+        if effort is None:
+            return mapped
+        openai_name: Final = model.lower().removeprefix("snowflake/").removeprefix(_OPENAI_MODEL_PREFIX)
+        return {
+            **mapped,
+            **litellm.OpenAIConfig().map_openai_params({"reasoning_effort": effort}, {}, openai_name, dropping),
+        }
 
     def get_complete_url(
         self,
