@@ -3480,20 +3480,23 @@ class AmazonConverseConfig(BaseConfig):
         list[ChatCompletionToolCallChunk],
         list[BedrockConverseReasoningContentBlock] | None,
         list[CitationsContentBlock] | None,
+        tuple[ChatCompletionAnnotation, ...],
     ]:
         """
         Translate the message content to a string and a list of tool calls, reasoning content blocks, and citations.
 
         Returns:
-            content_str: str
+            content_str: str, including the cited text of citationsContent blocks in response order
             tools: List[ChatCompletionToolCallChunk]
             reasoningContentBlocks: Optional[List[BedrockConverseReasoningContentBlock]]
-            citationsContentBlocks: Optional[List[CitationsContentBlock]] - Citations from Nova grounding
+            citationsContentBlocks: Optional[List[CitationsContentBlock]]
+            annotations: url_citation annotations spanning each cited block's text within content_str
         """
         content_str = ""
         tools: Final[list[ChatCompletionToolCallChunk]] = []
         reasoningContentBlocks: list[BedrockConverseReasoningContentBlock] | None = None
         citationsContentBlocks: list[CitationsContentBlock] | None = None
+        annotations: tuple[ChatCompletionAnnotation, ...] = ()
         for idx, content in enumerate(content_blocks):
             """
             - Content is either a tool response or text
@@ -3536,82 +3539,43 @@ class AmazonConverseConfig(BaseConfig):
                 if reasoningContentBlocks is None:
                     reasoningContentBlocks = []
                 reasoningContentBlocks.append(content["reasoningContent"])
-            # Handle Nova grounding citations content
             if "citationsContent" in content:
+                citations_block = content["citationsContent"]
                 if citationsContentBlocks is None:
                     citationsContentBlocks = []
-                citationsContentBlocks.append(content["citationsContent"])
-
-        return content_str, tools, reasoningContentBlocks, citationsContentBlocks
-
-    @staticmethod
-    def _transform_citations_to_annotations(
-        citations_content_blocks: list[CitationsContentBlock] | None,
-    ) -> tuple[str | None, list[ChatCompletionAnnotation] | None]:
-        """
-        Convert Bedrock citationsContent blocks into OpenAI-style annotations.
-
-        Returns:
-            citations_text: concatenated text from citationsContent.content
-            annotations: OpenAI URL citation annotations
-        """
-        if not citations_content_blocks:
-            return None, None
-
-        annotations: Final[list[ChatCompletionAnnotation]] = []
-        citations_text_parts: Final[list[str]] = []
-        content_offset = 0
-
-        for citations_block in citations_content_blocks:
-            block_text = ""
-            raw_content = citations_block.get("content")
-            if isinstance(raw_content, list):
-                for content_part in raw_content:
-                    if isinstance(content_part, dict):
-                        _text = content_part.get("text")
-                        if isinstance(_text, str):
-                            block_text += _text
-
-            block_offset = content_offset
-            if block_text:
-                citations_text_parts.append(block_text)
-                content_offset += len(block_text)
-
-            raw_citations = citations_block.get("citations")
-            if not isinstance(raw_citations, list):
-                continue
-
-            for citation in raw_citations:
-                if not isinstance(citation, dict):
-                    continue
-
-                location = citation.get("location")
-                if not isinstance(location, dict):
-                    continue
-
-                search_location = location.get("searchResultLocation")
-                if not isinstance(search_location, dict):
-                    continue
-
-                start = search_location.get("start")
-                end = search_location.get("end")
-                if not isinstance(start, int) or not isinstance(end, int):
-                    continue
-
-                annotations.append(
-                    ChatCompletionAnnotation(
-                        type="url_citation",
-                        url_citation={
-                            "start_index": block_offset + start,
-                            "end_index": block_offset + end,
-                            "title": str(citation.get("title") or ""),
-                            "url": str(citation.get("source") or ""),
-                        },
-                    )
+                citationsContentBlocks.append(citations_block)
+                cited_start = len(content_str)
+                content_str += "".join(
+                    text for part in citations_block.get("content", []) if isinstance(text := part.get("text"), str)
+                )
+                annotations += tuple(
+                    self.citation_to_annotation(citation, start_index=cited_start, end_index=len(content_str))
+                    for citation in citations_block.get("citations", [])
                 )
 
-        citations_text: Final = "".join(citations_text_parts) if citations_text_parts else None
-        return citations_text, annotations or None
+        return content_str, tools, reasoningContentBlocks, citationsContentBlocks, annotations
+
+    @staticmethod
+    def citation_to_annotation(
+        citation: CitationReferenceBlock, start_index: int, end_index: int
+    ) -> ChatCompletionAnnotation:
+        """
+        Map one Bedrock citation onto the span of generated text it supports.
+
+        The citation's own searchResultLocation start/end index the cited source's content
+        array, so the span comes from where the cited block's text sits in the answer.
+        """
+        web_location: Final = citation.get("location", CitationLocationBlock()).get("web", CitationWebLocationBlock())
+        url: Final = citation.get("source") or web_location.get("url")
+        return ChatCompletionAnnotation(
+            type="url_citation",
+            url_citation={
+                "start_index": start_index,
+                "end_index": end_index,
+                "title": str(citation.get("title") or ""),
+                "url": str(url or ""),
+            },
+        )
 
     @staticmethod
     def _unwrap_bedrock_properties(json_str: str) -> str:
@@ -3770,6 +3734,7 @@ class AmazonConverseConfig(BaseConfig):
         tools: list[ChatCompletionToolCallChunk] = []
         reasoningContentBlocks: list[BedrockConverseReasoningContentBlock] | None = None
         citationsContentBlocks: list[CitationsContentBlock] | None = None
+        annotations: tuple[ChatCompletionAnnotation, ...] = ()
 
         if message is not None:
             (
@@ -3777,6 +3742,7 @@ class AmazonConverseConfig(BaseConfig):
                 tools,
                 reasoningContentBlocks,
                 citationsContentBlocks,
+                annotations,
             ) = self._translate_message_content(message["content"])
 
         # Initialize provider_specific_fields if we have any special content blocks
@@ -3789,21 +3755,8 @@ class AmazonConverseConfig(BaseConfig):
         if provider_specific_fields:
             chat_completion_message["provider_specific_fields"] = provider_specific_fields
 
-        citations_text, annotations = self._transform_citations_to_annotations(citationsContentBlocks)
-        citations_included_in_content = False
-        if citations_text:
-            stripped_content: Final = content_str.strip()
-            if not stripped_content:
-                content_str = citations_text
-                citations_included_in_content = True
-            elif not any(char.isalnum() for char in stripped_content):
-                # Bedrock may emit the cited sentence in citationsContent and only
-                # punctuation in the text blocks; stitch citations_text in front so
-                # its annotation span indices stay aligned with the final content.
-                content_str = citations_text + content_str
-                citations_included_in_content = True
-        if annotations and citations_included_in_content:
-            chat_completion_message["annotations"] = annotations
+        if annotations:
+            chat_completion_message["annotations"] = list(annotations)
 
         if reasoningContentBlocks is not None:
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
