@@ -159,6 +159,18 @@ def test_get_complete_url_forwards_language_as_a_query_parameter(language: str):
     assert parse_qs(urlsplit(url).query) == {"model": ["nova-3"], "language": [language], "punctuate": ["true"]}
 
 
+@pytest.mark.parametrize("language", [None, ""])
+def test_get_complete_url_leaves_out_an_unset_language(language: str | None):
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
+        api_base=None,
+        api_key=None,
+        model="nova-3",
+        optional_params={"language": language, "punctuate": True},
+        litellm_params={},
+    )
+    assert parse_qs(urlsplit(url).query, keep_blank_values=True) == {"model": ["nova-3"], "punctuate": ["true"]}
+
+
 def test_get_complete_url_with_custom_api_base():
     """Test URL generation with custom API base"""
     handler = DeepgramAudioTranscriptionConfig()

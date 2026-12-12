@@ -253,7 +253,7 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         """
         openai_params: Final = self.get_supported_openai_params(model)
         forwarded_openai_params: Final = {
-            key: optional_params[key] for key in openai_params if optional_params.get(key) is not None
+            key: optional_params[key] for key in openai_params if optional_params.get(key) not in (None, "")
         }
         provider_specific_params: Final = self.get_provider_specific_params(
             optional_params=optional_params,
