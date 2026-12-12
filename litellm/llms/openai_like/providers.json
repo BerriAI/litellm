@@ -11,6 +11,11 @@
       "convert_content_list_to_string": true
     }
   },
+  "piris": {
+    "base_url": "https://api.pirislabs.io/v1",
+    "api_key_env": "PIRIS_API_KEY",
+    "api_base_env": "PIRIS_API_BASE"
+  },
   "helicone": {
     "base_url": "https://ai-gateway.helicone.ai/",
     "api_key_env": "HELICONE_API_KEY"
