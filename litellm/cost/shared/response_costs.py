@@ -44,7 +44,7 @@ def _bounded_response_text(completion_response: object) -> str:
     if isinstance(completion_response, (bytes, bytearray)):
         return f"<{len(completion_response)} bytes>"
     text: Final = str(completion_response)
-    if len(text) <= MAX_STRING_LENGTH_STDOUT_LOG:
+    if MAX_STRING_LENGTH_STDOUT_LOG <= 0 or len(text) <= MAX_STRING_LENGTH_STDOUT_LOG:
         return text
     return f"{text[:MAX_STRING_LENGTH_STDOUT_LOG]}... ({len(text) - MAX_STRING_LENGTH_STDOUT_LOG} more characters)"
 
