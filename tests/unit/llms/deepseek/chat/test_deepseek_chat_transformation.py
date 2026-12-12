@@ -9,6 +9,7 @@ import pytest
 import respx
 from litellm._logging import verbose_logger
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_IMAGE_PLACEHOLDER
 from litellm.llms.deepseek.chat.transformation import DeepSeekChatConfig
 
 DEEPSEEK_API_BASE: Final = "https://api.deepseek.com/beta"
@@ -511,6 +512,37 @@ class TestDeepSeekVisionMultimodalContent:
         content = body["messages"][0]["content"]
         assert isinstance(content, list)
         assert any(block.get("type") == "image_url" for block in content)
+
+    def test_tool_search_result_names_the_loaded_tool_and_keeps_its_image(self):
+        image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        messages: Final = [
+            {"role": "user", "content": "load the weather tool"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "tool_reference", "tool_name": "get_weather"}, image_part],
+            },
+        ]
+
+        result: Final = self.config.transform_messages(messages, model=self.NON_VISION_MODEL)
+
+        assert result[2] == {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [
+                {"type": "text", "text": "Loaded tool get_weather.\n"},
+                {"type": "text", "text": TOOL_RESULT_IMAGE_PLACEHOLDER},
+            ],
+        }
+        assert result[3]["role"] == "user"
+        assert image_part in result[3]["content"]
 
 
 @pytest.mark.usefixtures("_deepseek_httpx_transport")

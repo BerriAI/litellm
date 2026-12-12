@@ -1357,6 +1357,32 @@ def test_mistral_api_receives_the_callers_tool_call_ids():
     ]
 
 
+def test_mistral_api_receives_the_tools_a_tool_search_result_loaded():
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
+
+    result: Final = _mistral_request_messages(
+        [
+            {"role": "user", "content": "Find weather tools"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "Matches:"},
+                    {"type": "tool_reference", "tool_name": "get_weather"},
+                    {"type": "tool_reference", "tool_name": "get_forecast"},
+                ],
+            },
+        ]
+    )
+
+    assert result[2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Matches:\nLoaded tool get_weather.\nLoaded tool get_forecast.",
+    }
+
+
 def test_mistral_transform_request_keeps_an_empty_tool_message_after_its_tool_call():
     messages: List[AllMessageValues] = cast(
         List[AllMessageValues],

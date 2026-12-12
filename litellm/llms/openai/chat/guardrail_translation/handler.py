@@ -31,7 +31,12 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tool_names,
 )
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    drop_tool_reference_extra_fields,
+    is_tool_reference_part,
+    tool_reference_text,
+)
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -50,6 +55,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
+    declared_tool_names,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -66,6 +72,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_items,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
+    undeclared_tool_reference_text,
     with_speech_style,
 )
 from litellm.types.llms.openai import (
@@ -144,12 +151,17 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         messages: Final = data.get("messages")
         if messages is None:
             return data
+        request_fields: Final = as_str_mapping(data)
+        drop_tool_reference_extra_fields(
+            chain.from_iterable(list_field(message, "content") for message in list_field(request_fields, "messages"))
+        )
 
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
         scan_only_tool_results: Final = effective_scan_only_tool_results_for_guardrail(guardrail_to_apply)
         include_tool_calls: Final = tool_calls_in_guardrail_scope(guardrail_to_apply)
 
+        declared_tools: Final = declared_tool_names(request_fields)
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[ChatCompletionToolParam]] = []
@@ -166,6 +178,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 tool_calls_to_check=tool_calls_to_check,
                 text_task_mappings=text_task_mappings,
                 tool_call_task_mappings=tool_call_task_mappings,
+                declared_tools=declared_tools,
                 skip_system_message=skip_system,
                 skip_tool_message=skip_tool,
                 scan_only_tool_results=scan_only_tool_results,
@@ -296,7 +309,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         elif (
             not images_to_check
             and not guardrail_to_apply.records_own_guardrail_information
-            and (not_run_reason := self._not_run_reason(messages)) is not None
+            and (not_run_reason := self._not_run_reason(messages, declared_tools)) is not None
         ):
             guardrail_to_apply.add_standard_logging_guardrail_information_to_request_data(
                 guardrail_json_response=not_run_reason,
@@ -314,6 +327,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     def _not_run_reason(
         self,
         messages: Sequence[Mapping[str, object]],
+        declared_tools: frozenset[str],
     ) -> str | None:
         """Why nothing was scanned, or None when the only unscoped content is images, which this handler never scans."""
         texts: Final[list[str]] = []  # mutable-ok: filled by _extract_inputs
@@ -328,6 +342,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 tool_calls_to_check=tool_calls,
                 text_task_mappings=[],
                 tool_call_task_mappings=[],
+                declared_tools=declared_tools,
             )
         if texts or tool_calls:
             return "no scannable content after message scoping"
@@ -356,6 +371,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         tool_calls_to_check: list[ChatCompletionToolParam],
         text_task_mappings: list[MessageTextSlot],
         tool_call_task_mappings: list[tuple[int, int]],
+        declared_tools: frozenset[str],
         skip_system_message: bool = False,
         skip_tool_message: bool = False,
         scan_only_tool_results: bool = False,
@@ -392,10 +408,17 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 # List content (e.g., multimodal with text and images)
                 for content_idx, content_item in enumerate(content):
                     # Extract text
-                    text_str = content_item.get("text", None)
+                    text_str = (
+                        None
+                        if is_tool_reference_part(part := _content_part(message, content_idx))
+                        else content_item.get("text", None)
+                    )
                     if text_str is not None:
                         texts_to_check.append(text_str)
                         text_task_mappings.append((msg_idx, int(content_idx)))
+                    elif (reference_text := undeclared_tool_reference_text(part, declared_tools)) is not None:
+                        texts_to_check.append(reference_text)
+                        text_task_mappings.append((msg_idx, int(content_idx), "tool_reference"))
 
                     # Extract images (image_url)
                     if content_item.get("type") == "image_url":
@@ -440,6 +463,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
                 messages[msg_idx]["content"] = guardrail_response
+
+            elif isinstance(content, list) and len(mapping) == 3 and mapping[2] == "tool_reference":
+                if guardrail_response != tool_reference_text(_content_part(messages[msg_idx], mapping[1])):
+                    content[mapping[1]] = {"type": "text", "text": guardrail_response}
 
             elif isinstance(content, list) and len(mapping) == 3:
                 content[mapping[1]]["speech_metadata"] = with_speech_style(
@@ -1569,6 +1596,11 @@ class _BlockedChunk(TypedDict):
     model: ReadOnly[str]
     choices: ReadOnly[tuple[_BlockedChunkChoice, ...]]
     usage: NotRequired[ReadOnly[_BlockedChunkUsage]]
+
+
+def _content_part(message: Mapping[str, object], content_idx: int) -> object:
+    parts: Final = as_object_list(message.get("content"))
+    return parts[content_idx] if parts is not None and content_idx < len(parts) else None
 
 
 def _chat_sse_chunk(payload: _BlockedChunk) -> bytes:

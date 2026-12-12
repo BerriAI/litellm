@@ -26,6 +26,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import ModifyResponseException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
+from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1155,6 +1157,183 @@ async def test_during_call_hook_still_scans_tool_result_turn_carrying_text():
     assert "now summarize that" in sent
     # tool_result text is not extracted by this path (https://github.com/BerriAI/litellm/issues/33086)
     assert "18C and sunny" not in sent
+
+
+_LONG_TOOL_NAME: Final = "mcp__orchard_inventory_service__look_up_a_fig_variety_by_its_catalog_identifier"
+
+
+def _loaded_tool_references(declared_tool: str, declared_reference_text: str | None = None) -> list[dict[str, str]]:
+    declared_reference: Final = {"type": "tool_reference", "tool_name": declared_tool}
+    return [
+        declared_reference if declared_reference_text is None else {**declared_reference, "text": declared_reference_text},
+        {"type": "tool_reference", "tool_name": "persimmon_lookup"},
+    ]
+
+
+def _chat_request_loading_tools(
+    declared_tool: str = "fig_lookup", declared_reference_text: str | None = None
+) -> dict[str, object]:
+    return {
+        "model": "gpt-5",
+        "tools": [{"type": "function", "function": {"name": declared_tool, "parameters": {"type": "object"}}}],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": _loaded_tool_references(declared_tool, declared_reference_text),
+            },
+            {"role": "user", "content": "my SSN is 123-45-6789"},
+        ],
+    }
+
+
+def _messages_request_loading_tools(
+    declared_tool: str = "fig_lookup", loaded_tool: str | None = None, declared_reference_text: str | None = None
+) -> dict[str, object]:
+    return {
+        "model": "claude-sonnet-5-5",
+        "tools": [{"name": declared_tool, "input_schema": {"type": "object"}, "defer_loading": True}],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": _loaded_tool_references(loaded_tool or declared_tool, declared_reference_text),
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "Both tools are loaded."},
+            {"role": "user", "content": "my SSN is 123-45-6789"},
+        ],
+    }
+
+
+_LATEST_TURN_SSN: Final = "123-45-6789"
+
+
+def _bedrock_anonymizing_ssns(request: httpx.Request) -> httpx.Response:
+    content: Final = json.loads(request.content)["content"]
+    return httpx.Response(
+        200,
+        json={
+            "action": "GUARDRAIL_INTERVENED",
+            "outputs": [{"text": item["text"]["text"].replace(_LATEST_TURN_SSN, "{SSN}")} for item in content],
+            "assessments": [
+                {
+                    "sensitiveInformationPolicy": {
+                        "piiEntities": [
+                            {"type": "US_SOCIAL_SECURITY_NUMBER", "match": _LATEST_TURN_SSN, "action": "ANONYMIZED"}
+                        ]
+                    }
+                }
+            ],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "request_body"),
+    [
+        (OpenAIChatCompletionsHandler(), _chat_request_loading_tools()),
+        (AnthropicMessagesHandler(), _messages_request_loading_tools()),
+        (OpenAIChatCompletionsHandler(), _chat_request_loading_tools(_LONG_TOOL_NAME)),
+        (AnthropicMessagesHandler(), _messages_request_loading_tools(_LONG_TOOL_NAME)),
+        (
+            AnthropicMessagesHandler(),
+            _messages_request_loading_tools(truncate_tool_name(_LONG_TOOL_NAME), loaded_tool=_LONG_TOOL_NAME),
+        ),
+        (OpenAIChatCompletionsHandler(), _chat_request_loading_tools(declared_reference_text="fig")),
+        (AnthropicMessagesHandler(), _messages_request_loading_tools(declared_reference_text="fig")),
+    ],
+    ids=[
+        "chat",
+        "messages",
+        "chat-long-tool-name",
+        "messages-long-tool-name",
+        "messages-short-form-defined",
+        "chat-defined-reference-with-text",
+        "messages-defined-reference-with-text",
+    ],
+)
+async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
+    handler: OpenAIChatCompletionsHandler | AnthropicMessagesHandler, request_body: dict[str, object]
+) -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-mask-latest-user",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_anonymizing_ssns)),
+        experimental_use_latest_role_message_only=True,
+    )
+
+    result: Final = await handler.process_input_messages(data=request_body, guardrail_to_apply=guardrail)
+
+    sent: Final = json.dumps(result["messages"])
+    assert "123-45-6789" not in sent
+    assert sent.count('"tool_reference"') == 2
+
+
+def _chat_request_with_reference_beside_latest_ssn(reference: dict[str, object]) -> dict[str, object]:
+    return {
+        "model": "gpt-5",
+        "tools": [{"type": "function", "function": {"name": "fig_lookup", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "user", "content": [reference, {"type": "text", "text": f"my SSN is {_LATEST_TURN_SSN}"}]}
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"type": "tool_reference", "tool_name": "persimmon_lookup"},
+        {"type": "tool_reference", "tool_name": "persimmon_lookup", "text": "fig"},
+        {"type": "tool_reference", "tool_name": "fig_lookup", "text": "fig"},
+        {"type": "tool_reference", "tool_name": "persimmon_lookup", "speech_metadata": {"style": "Calm"}},
+        {"type": "tool_reference", "tool_name": "fig_lookup", "speech_metadata": {"style": "Calm"}},
+    ],
+    ids=["undefined", "undefined-with-text", "defined-with-text", "undefined-with-style", "defined-with-style"],
+)
+async def test_latest_user_masking_lands_on_the_text_beside_a_reference_in_that_message(
+    reference: dict[str, object],
+) -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-mask-latest-user",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_anonymizing_ssns)),
+        experimental_use_latest_role_message_only=True,
+    )
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        data=_chat_request_with_reference_beside_latest_ssn(reference), guardrail_to_apply=guardrail
+    )
+
+    sent: Final = json.dumps(result["messages"])
+    assert _LATEST_TURN_SSN not in sent
+    assert "my SSN is {SSN}" in sent
+    assert str(reference["tool_name"]) in sent
 
 
 @pytest.mark.asyncio

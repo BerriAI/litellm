@@ -11,9 +11,10 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Literal, Optional, Final, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 
 
 import litellm
@@ -26,6 +27,8 @@ from litellm.llms.anthropic.chat.guardrail_translation.handler import (
 )
 from litellm.llms.anthropic.messages.adapters.transformation import truncate_tool_name
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.types.guardrails import BlockedWord, ContentFilterAction
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockText, AnthropicResponseContentBlockToolUse
 from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
@@ -1396,12 +1399,13 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
 
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        assert sum(bedrock._count_message_texts(m) for m in structured) == len(texts)
+        assert sum(bedrock._count_message_texts(m, frozenset()) for m in structured) == len(texts)
         latest_user_index = bedrock._find_latest_message_index(structured, target_role="user")
         scanned_slice = bedrock._locate_message_texts_slice(
             structured_messages=structured,
             target_index=latest_user_index,
             texts=texts,
+            declared_tools=frozenset(),
         )
         assert scanned_slice == (3, 1)
         assert bedrock._merge_masked_texts(
@@ -1450,7 +1454,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
         assert texts == ["safe text", "prohibited correction"]
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        assert sum(bedrock._count_message_texts(m) for m in structured) == len(texts)
+        assert sum(bedrock._count_message_texts(m, frozenset()) for m in structured) == len(texts)
         assert data["messages"][1]["content"][2]["text"] == "[MASKED]"
 
     @pytest.mark.asyncio
@@ -1484,7 +1488,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
 
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        total = sum(bedrock._count_message_texts(m) for m in structured)
+        total: Final = sum(bedrock._count_message_texts(m, frozenset()) for m in structured)
         assert total == len(texts)
 
         latest_user_index = bedrock._find_latest_message_index(structured, target_role="user")
@@ -1493,6 +1497,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
             structured_messages=structured,
             target_index=latest_user_index,
             texts=texts,
+            declared_tools=frozenset(),
         )
         assert scanned_slice == (3, 1)
 
@@ -1981,11 +1986,12 @@ class TestAnthropicMessagesHandlerInputProcessing:
             structured = guardrail.inputs["structured_messages"]
             target_index = bedrock._find_latest_message_index(structured, target_role="user")
             return (
-                sum(bedrock._count_message_texts(m) for m in structured) - len(texts),
+                sum(bedrock._count_message_texts(m, frozenset()) for m in structured) - len(texts),
                 bedrock._locate_message_texts_slice(
                     structured_messages=structured,
                     target_index=target_index,
                     texts=texts,
+                    declared_tools=frozenset(),
                 ),
             )
 
@@ -4563,3 +4569,126 @@ async def test_structured_rewrite_keeps_client_cache_control_on_a_claude_alias()
     assert data["system"] == [{"type": "text", "text": "Triage [BLOCKED] tickets.", "cache_control": ephemeral}]
     assert data["tools"][0]["cache_control"] == ephemeral
     assert data["messages"][-1]["content"] == [{"type": "text", "text": "Which are P1?", "cache_control": ephemeral}]
+
+
+def _tool_search_call() -> dict[str, object]:
+    return {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "ToolSearch", "input": {"query": "fruit"}}],
+    }
+
+
+def _tool_search_result(*blocks: dict[str, object]) -> dict[str, object]:
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": list(blocks)}]}
+
+
+class TestContentFilterReadsLoadedToolNames:
+    async def test_a_blocked_word_in_a_loaded_tool_name_blocks_the_request(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="block-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)],
+        )
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                _tool_search_call(),
+                _tool_search_result({"type": "tool_reference", "tool_name": "persimmon_lookup"}),
+            ],
+        }
+
+        with pytest.raises(HTTPException) as blocked:
+            await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert blocked.value.status_code == 400
+
+    async def test_a_masked_loaded_tool_name_turns_into_text_and_the_other_reference_stays(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        fig_reference: Final = {"type": "tool_reference", "tool_name": "fig_lookup"}
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                _tool_search_call(),
+                _tool_search_result({"type": "tool_reference", "tool_name": "persimmon_lookup"}, fig_reference),
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"] == [
+            _tool_search_call(),
+            _tool_search_result({"type": "text", "text": ANY}, fig_reference),
+        ]
+        assert "persimmon" not in json.dumps(data["messages"])
+
+    @pytest.mark.parametrize(
+        "request_tools",
+        [{}, {"tools": [{"name": "fig_lookup", "input_schema": {"type": "object"}}]}],
+        ids=["undefined-tool", "defined-tool"],
+    )
+    async def test_only_reference_fields_of_a_loaded_tool_reach_the_guarded_request(
+        self, request_tools: Mapping[str, object]
+    ) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        ephemeral: Final = {"type": "ephemeral"}
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                _tool_search_call(),
+                _tool_search_result(
+                    {
+                        "type": "tool_reference",
+                        "tool_name": "fig_lookup",
+                        "cache_control": ephemeral,
+                        "text": "persimmon",
+                        "note": "persimmon",
+                    }
+                ),
+            ],
+            **request_tools,
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"] == [
+            _tool_search_call(),
+            _tool_search_result({"type": "tool_reference", "tool_name": "fig_lookup", "cache_control": ephemeral}),
+        ]
+
+    @pytest.mark.parametrize("action", [ContentFilterAction.BLOCK, ContentFilterAction.MASK])
+    async def test_a_matched_name_of_a_defined_tool_keeps_its_reference(self, action: ContentFilterAction) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="filter-persimmon", blocked_words=[BlockedWord(keyword="persimmon", action=action)]
+        )
+        persimmon_reference: Final = {"type": "tool_reference", "tool_name": "persimmon_lookup"}
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "tools": [{"name": "persimmon_lookup", "input_schema": {"type": "object"}, "defer_loading": True}],
+            "messages": [_tool_search_call(), _tool_search_result(persimmon_reference)],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"] == [_tool_search_call(), _tool_search_result(persimmon_reference)]
+
+    async def test_a_text_field_on_a_reference_leaves_its_loaded_tool_name_masked(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                _tool_search_call(),
+                _tool_search_result({"type": "tool_reference", "tool_name": "persimmon_lookup", "text": "fig"}),
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert "persimmon" not in json.dumps(data["messages"])

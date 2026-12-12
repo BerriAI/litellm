@@ -77,7 +77,7 @@ GPT_6_1_SOL_TOOL_SEARCH_TEST_CASE: Final = TranslationTestCase(
                 "content": [
                     {
                         "toolResult": {
-                            "content": [{"text": "WebSearch"}],
+                            "content": [{"text": "Loaded tool WebSearch."}],
                             "toolUseId": "call_tool_search_1",
                         }
                     }

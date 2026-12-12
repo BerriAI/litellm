@@ -15,6 +15,8 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
@@ -163,7 +165,7 @@ def stream_item_field(item: object, field: str) -> object | None:
     return getattr(item, field, None)
 
 
-MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style"]]
+MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style", "tool_reference"]]
 
 
 def _content_items(message: object) -> Sequence[object]:
@@ -487,6 +489,56 @@ def anthropic_mcp_server_name(server: object) -> str | None:
     fields: Final = _dict_or_none(server)
     name: Final = fields.get("name") if fields is not None else None
     return name if isinstance(name, str) and name else None
+
+
+def _declared_tool_name(tool: object) -> str | None:
+    names: Final = frozenset(anthropic_tool_names(tool))
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def _tool_reference_name(part: object) -> str | None:
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)}:
+            return tool_name
+        case _:
+            return None
+
+
+def _block_and_tool_result_parts(block: object) -> tuple[object, ...]:
+    match block:
+        case {"type": "tool_result"}:
+            return (block, *list_field(block, "content"))
+        case _:
+            return (block,)
+
+
+def _referenced_tool_names(data: object) -> frozenset[str]:
+    blocks: Final = chain.from_iterable(list_field(message, "content") for message in list_field(data, "messages"))
+    parts: Final = chain.from_iterable(map(_block_and_tool_result_parts, blocks))
+    return frozenset(name for name in map(_tool_reference_name, parts) if name is not None)
+
+
+def declared_tool_names(data: object) -> frozenset[str]:
+    """Names of the tools a chat or /v1/messages request defines, in ``tools[]`` or inline, each with the
+    short form the chat translation gives a long name. A tool whose flat ``name`` and ``function.name`` differ
+    declares neither, since the route decides which one the provider sees. A short form that an undefined
+    referenced name also shortens to declares nothing, so neither side of the translation trusts it."""
+    tools: Final = chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data))
+    names: Final = frozenset(name for name in map(_declared_tool_name, tools) if name is not None)
+    with_short_forms: Final = names | frozenset(map(truncate_tool_name, names))
+    undefined_references: Final = _referenced_tool_names(data) - with_short_forms
+    contested: Final = frozenset(map(truncate_tool_name, undefined_references)) & with_short_forms
+    return frozenset(name for name in with_short_forms if truncate_tool_name(name) not in contested)
+
+
+def undeclared_tool_reference_text(part: object, declared_tools: frozenset[str]) -> str | None:
+    """The ``Loaded tool <name>.`` line a guardrail reads for a tool_reference. A reference whose exact name
+    the request defines is skipped like that tool's definition, so it reaches the provider unchanged."""
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name not in declared_tools:
+            return tool_reference_text(part)
+        case _:
+            return None
 
 
 def anthropic_tool_name(tool: object) -> str | None:

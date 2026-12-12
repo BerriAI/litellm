@@ -6,11 +6,11 @@ import importlib
 import json
 import sys
 import warnings
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, KeysView, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from pydantic import TypeAdapter
 
@@ -365,9 +365,9 @@ def handle_any_messages_to_chat_completion_str_messages_conversion(
         return [{"input": str(messages)}]
 
 
-def _message_with_str_content(message: AllMessageValues) -> AllMessageValues:
+def message_with_str_content(message: AllMessageValues) -> AllMessageValues:
     texts: Final = convert_content_list_to_str(message=message)
-    if not texts:
+    if not texts or texts == message.get("content") or _media_beside_only_reference_text(message):
         return message
     return cast(  # cast-ok: the same message with its content flattened to one string
         AllMessageValues, {**message, "content": texts}
@@ -380,7 +380,7 @@ def handle_messages_with_content_list_to_str_conversion(
     """
     Returns new messages with each content list flattened to a string, leaving the caller's messages untouched
     """
-    return [_message_with_str_content(message) for message in messages]
+    return [message_with_str_content(message) for message in messages]
 
 
 def _text_part(part: object) -> str | None:
@@ -500,6 +500,20 @@ def is_unrendered_block_without_text(block: object) -> bool:
 def convert_content_list_to_str(
     message: AllMessageValues | ChatCompletionResponseMessage,
 ) -> str:
+    reference_text: Final = _tool_reference_message_text(message)
+    return convert_text_parts_to_str(message) if reference_text is None else reference_text
+
+
+def _tool_reference_message_text(message: Mapping[str, object]) -> str | None:
+    reference_text: Final = tool_reference_result_text(message)
+    if reference_text is None:
+        return None
+    return reference_text + extract_search_results_text(message.get("search_results"))
+
+
+def convert_text_parts_to_str(
+    message: AllMessageValues | ChatCompletionResponseMessage,
+) -> str:
     """
     - handles scenario where content is list and not string
     - content list is just text, and no images
@@ -554,6 +568,8 @@ def _semantic_cache_content_text(content: object) -> str:
 def _semantic_cache_block_text(block: Mapping[str, object]) -> str:
     if block.get("type") == "tool_result":
         return _semantic_cache_content_text(block.get("content"))
+    if is_tool_reference_part(block):
+        return tool_reference_text(block) or ""
     text: Final = block.get("text")
     return text if isinstance(text, str) else ""
 
@@ -1821,8 +1837,8 @@ def _tool_message_carries_media(message: AllMessageValues) -> bool:
 def _split_media_from_tool_message(
     message: AllMessageValues,
 ) -> tuple[AllMessageValues, tuple[_ToolMediaPart, ...]]:
-    content: Final = message.get("content")
-    if not isinstance(content, list):
+    content: Final = as_object_list(message.get("content"))
+    if content is None:
         return message, ()
     media_parts: Final = tuple(
         cast(_ToolMediaPart, part)  # cast-ok: canonical media discriminator checked by _is_tool_media_part
@@ -1831,14 +1847,22 @@ def _split_media_from_tool_message(
     )
     if not media_parts:
         return message, ()
-    remaining_parts: Final = [part for part in content if not _is_tool_media_part(part)]
+    remaining_parts: Final = tuple(part for part in content if not _is_tool_media_part(part))
     placeholder: Final = (
         TOOL_RESULT_IMAGE_PLACEHOLDER
         if all(part["type"] == "image_url" for part in media_parts)
         else TOOL_RESULT_MEDIA_PLACEHOLDER
     )
-    rewritten: Final = {**message, "content": remaining_parts if remaining_parts else placeholder}
+    rewritten: Final = {**message, "content": _tool_content_without_media(remaining_parts, placeholder)}
     return cast(AllMessageValues, rewritten), media_parts  # cast-ok: dict spread keeps keys like cache_control
+
+
+def _tool_content_without_media(remaining_parts: Sequence[object], placeholder: str) -> Sequence[object] | str:
+    if not remaining_parts:
+        return placeholder
+    if all(map(is_tool_reference_part, remaining_parts)):
+        return [*remaining_parts, ChatCompletionTextObject(type="text", text=placeholder)]
+    return list(remaining_parts)
 
 
 def _hoist_media_in_tool_message_run(
@@ -1884,42 +1908,172 @@ def hoist_images_from_tool_messages(
     )
 
 
-def _is_tool_reference_part(part: object) -> bool:
+_TOOL_REFERENCE_FIELDS: Final = frozenset({"type", "tool_name", "cache_control"})
+
+
+@runtime_checkable
+class _DeletableFields(Protocol):
+    def keys(self) -> KeysView[str]: ...
+
+    def __delitem__(self, key: str, /) -> None: ...
+
+
+def is_tool_reference_part(part: object) -> bool:
     return isinstance(part, dict) and part.get("type") == "tool_reference"
 
 
-def _tool_message_carries_tool_reference(message: AllMessageValues) -> bool:
+def drop_tool_reference_extra_fields(parts: Iterable[object]) -> None:
+    for part in parts:
+        if is_tool_reference_part(part) and isinstance(part, _DeletableFields):
+            for field in part.keys() - _TOOL_REFERENCE_FIELDS:
+                del part[field]
+
+
+def tool_reference_text(part: object) -> str | None:
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name:
+            return f"Loaded tool {tool_name}."
+        case _:
+            return None
+
+
+def _tool_message_carries_tool_reference(message: Mapping[str, object]) -> bool:
     if message.get("role") != "tool":
         return False
-    content = message.get("content")
-    return isinstance(content, list) and any(_is_tool_reference_part(part) for part in content)
+    content: Final = as_object_list(message.get("content"))
+    return content is not None and any(map(is_tool_reference_part, content))
 
 
-def _drop_tool_reference_parts(message: AllMessageValues) -> AllMessageValues:
+def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
-    content = cast(list, message.get("content"))  # cast-ok: shape checked by _tool_message_carries_tool_reference
-    remaining_parts = [part for part in content if not _is_tool_reference_part(part)]
-    new_content = remaining_parts if remaining_parts else ""
-    rewritten = {**message, "content": new_content}
+    content: Final = as_object_list(message.get("content")) or ()
+    rendered_content: Final = (
+        tool_reference_result_text(message)
+        if all(map(is_tool_reference_part, content))
+        else parts_with_reference_lines(content)
+    )
+    rewritten: Final = {**message, "content": rendered_content}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
 
 
-def drop_tool_reference_parts_from_tool_messages(
+def parts_with_reference_lines(
+    content: Sequence[object],
+    is_reference: Callable[[object], bool] = is_tool_reference_part,
+    reference_line: Callable[[object], str | None] = tool_reference_text,
+) -> list[object]:  # mutable-ok: chat content is a list
+    runs: Final = tuple((holds_references, tuple(run)) for holds_references, run in groupby(content, key=is_reference))
+    run_has_text: Final = tuple(
+        not holds_references and any(map(_part_text_value, run)) for holds_references, run in runs
+    )
+    last_index: Final = len(runs) - 1
+    return list(
+        chain.from_iterable(
+            _reference_run_as_text(
+                run,
+                reference_line,
+                text_before=index > 0 and run_has_text[index - 1],
+                text_after=index < last_index and run_has_text[index + 1],
+            )
+            if holds_references
+            else run
+            for index, (holds_references, run) in enumerate(runs)
+        )
+    )
+
+
+def _reference_run_as_text(
+    references: Sequence[object],
+    reference_line: Callable[[object], str | None],
+    text_before: bool,
+    text_after: bool,
+) -> tuple[ChatCompletionTextObject, ...]:
+    lines: Final = "\n".join(filter(None, map(reference_line, references)))
+    if not lines:
+        return ()
+    text: Final = ("\n" if text_before else "") + lines + ("\n" if text_after else "")
+    return (ChatCompletionTextObject(type="text", text=text),)
+
+
+def _media_beside_only_reference_text(message: AllMessageValues) -> bool:
+    content: Final = as_object_list(message.get("content"))
+    return (
+        content is not None
+        and _tool_message_carries_media(message)
+        and _tool_message_carries_tool_reference(message)
+        and not any(map(_part_text_value, content))
+    )
+
+
+def tool_reference_result_text(message: Mapping[str, object]) -> str | None:
+    if not _tool_message_carries_tool_reference(message):
+        return None
+    content: Final = as_object_list(message.get("content")) or ()
+    return text_with_tool_reference_lines(content, _part_text_value)
+
+
+def text_with_tool_reference_lines(parts: Iterable[object], part_text: Callable[[object], str | None]) -> str:
+    runs: Final = groupby(parts, key=is_tool_reference_part)
+    return "\n".join(filter(None, (_tool_result_run_text(is_reference, run, part_text) for is_reference, run in runs)))
+
+
+def _tool_result_run_text(
+    is_reference: bool, parts: Iterable[object], part_text: Callable[[object], str | None]
+) -> str:
+    if is_reference:
+        return "\n".join(filter(None, map(tool_reference_text, parts)))
+    return "".join(filter(None, map(part_text, parts)))
+
+
+def _part_text_value(part: object) -> str | None:
+    fields: Final = as_str_mapping(part)
+    text: Final = None if fields is None else fields.get("text")
+    return text if isinstance(text, str) else None
+
+
+def tool_reference_parts_as_text_in_tool_messages(
     messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
 ) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
     """
-    Remove tool_reference content parts from role:"tool" messages.
+    Rewrite tool_reference content parts in role:"tool" messages as text parts.
 
     The OpenAI chat spec only accepts text in tool messages, so a tool_reference
     part carried through the Anthropic adapter makes strict providers reject the
-    request. The reference names an already-declared tool rather than carrying
-    content, so it is dropped; a reference-only result keeps its tool message with
-    empty text so the preceding tool_call stays answered.
+    request. Each named reference becomes the same "Loaded tool <name>." text the
+    Responses routes send and a nameless one is dropped. A result with other parts
+    keeps its list with each run of references in its place as one text part, set on
+    its own lines since providers join text parts with nothing between them, and a
+    result of only references is sent as one string with a line per reference, empty
+    when none is named, so the preceding tool_call stays answered.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages
-    return [_drop_tool_reference_parts(message) for message in messages]
+    return [_tool_reference_parts_as_text(message) for message in messages]
+
+
+def _is_text_or_tool_reference_part(part: object) -> bool:
+    return is_tool_reference_part(part) or _part_text_value(part) is not None
+
+
+def _tool_result_holds_only_text_and_references(message: Mapping[str, object]) -> bool:
+    content: Final = as_object_list(message.get("content")) or ()
+    return all(map(_is_text_or_tool_reference_part, content))
+
+
+def _tool_reference_result_as_str(message: AllMessageValues) -> AllMessageValues:
+    text: Final = tool_reference_result_text(message)
+    if text is None or not _tool_result_holds_only_text_and_references(message):
+        return _tool_reference_parts_as_text(message)
+    rewritten: Final = {**message, "content": text}
+    return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps the tool message keys
+
+
+def tool_reference_results_as_str_in_tool_messages(
+    messages: list[AllMessageValues],  # mutable-ok: message pipelines type messages as mutable lists
+) -> list[AllMessageValues]:  # mutable-ok: message pipelines type messages as mutable lists
+    if not any(_tool_message_carries_tool_reference(message) for message in messages):
+        return messages
+    return [_tool_reference_result_as_str(message) for message in messages]
 
 
 def _is_reasoning_only_assistant_message(message: Mapping[str, object]) -> bool:

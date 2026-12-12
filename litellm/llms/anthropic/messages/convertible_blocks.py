@@ -11,7 +11,10 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    is_unrendered_block_without_text,
+    tool_reference_text,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import sanitize_anthropic_tool_use_id
 from litellm.types.utils import TokenCountMessagesFormat
 
@@ -22,7 +25,7 @@ _CONVERTIBLE_BLOCK_TYPES: Final = MappingProxyType(
     }
 )
 _SOURCED_BLOCK_TYPES: Final = frozenset({"image", "document"})
-_TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"text", "image", "document"})
+_TOOL_RESULT_BLOCK_TYPES: Final = frozenset({"text", "image", "document", "tool_reference"})
 
 
 _JSON_MESSAGES: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
@@ -159,8 +162,13 @@ def tool_result_text_part(block: object) -> str | None:
             return None
 
 
+def _tool_result_output_part(block: object) -> str | None:
+    reference: Final = tool_reference_text(block)
+    return tool_result_text_part(block) if reference is None else reference
+
+
 def tool_result_text_parts(tool_result: Mapping[str, object]) -> tuple[str, ...]:
-    parts: Final = map(tool_result_text_part, _list_items(tool_result.get("content")))
+    parts: Final = map(_tool_result_output_part, _list_items(tool_result.get("content")))
     return tuple(part for part in parts if part is not None)
 
 

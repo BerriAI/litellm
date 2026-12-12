@@ -30,10 +30,16 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
+    as_object_list,
     as_str_mapping,
     is_undecodable_json_object,
     iter_items,
     loads_json_object,
+)
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    drop_tool_reference_extra_fields,
+    is_tool_reference_part,
+    tool_reference_text,
 )
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
@@ -71,6 +77,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
+    declared_tool_names,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -82,6 +89,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_fingerprint,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
+    undeclared_tool_reference_text,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
@@ -140,6 +148,13 @@ class ToolResultBlockTextTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolResultReferenceTarget:
+    msg_idx: int
+    content_idx: int
+    block_idx: int
+
+
+@dataclass(frozen=True, slots=True)
 class SystemStringTarget:
     pass
 
@@ -155,7 +170,13 @@ class ToolUseInputTarget:
     content_idx: int
 
 
-MessageTextTarget = MessageContentTarget | ContentBlockTextTarget | ToolResultStringTarget | ToolResultBlockTextTarget
+MessageTextTarget = (
+    MessageContentTarget
+    | ContentBlockTextTarget
+    | ToolResultStringTarget
+    | ToolResultBlockTextTarget
+    | ToolResultReferenceTarget
+)
 InputWriteBackTarget = SystemStringTarget | SystemBlockTextTarget | MessageTextTarget
 
 
@@ -433,8 +454,29 @@ def _tool_use_name(block: object) -> str | None:
     return anthropic_tool_name(fields)
 
 
-def _tool_use_names(message: object) -> tuple[str, ...]:
-    return tuple(name for name in map(_tool_use_name, list_field(message, "content")) if name is not None)
+def _tool_reference_name(part: object) -> str | None:
+    fields: Final = as_str_mapping(part)
+    if fields is None or fields.get("type") != "tool_reference":
+        return None
+    name: Final = fields.get("tool_name")
+    return name if isinstance(name, str) else None
+
+
+def _tool_result_parts(block: object) -> Sequence[object]:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") != "tool_result":
+        return ()
+    return list_field(fields, "content")
+
+
+def _tool_reference_parts(message: object) -> Iterator[object]:
+    return chain.from_iterable(map(_tool_result_parts, list_field(message, "content")))
+
+
+def _tool_names_used(message: object) -> tuple[str, ...]:
+    tool_uses: Final = map(_tool_use_name, list_field(message, "content"))
+    references: Final = map(_tool_reference_name, _tool_reference_parts(message))
+    return tuple(name for name in chain(tool_uses, references) if name is not None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,15 +499,18 @@ def _restorable_names(names: Iterable[str]) -> Mapping[str, str]:
 def _original_tool_names(request: Mapping[str, object]) -> _OriginalToolNames:
     return _OriginalToolNames(
         declared=_restorable_names(chain.from_iterable(map(anthropic_tool_names, list_field(request, "tools")))),
-        used=_restorable_names(chain.from_iterable(map(_tool_use_names, list_field(request, "messages")))),
+        used=_restorable_names(chain.from_iterable(map(_tool_names_used, list_field(request, "messages")))),
     )
 
 
-def _restore_tool_use_names(messages: Sequence[object], original_names: Mapping[str, str]) -> None:
+def _restore_tool_names(messages: Sequence[object], original_names: Mapping[str, str]) -> None:
     for message in messages:
         for block in list_field(message, "content"):
             if (name := _tool_use_name(block)) is not None and name in original_names and isinstance(block, dict):
                 block["name"] = original_names[name]
+        for part in _tool_reference_parts(message):
+            if (name := _tool_reference_name(part)) is not None and name in original_names and isinstance(part, dict):
+                part["tool_name"] = original_names[name]
 
 
 def _with_original_name(tool: ChatCompletionToolParam, original_names: Mapping[str, str]) -> ChatCompletionToolParam:
@@ -586,6 +631,20 @@ def _tools_after_guardrail(
     ]
 
 
+def _scanned_tool_result_block(
+    block: Mapping[str, object], msg_idx: int, content_idx: int, block_idx: int, declared_tools: frozenset[str]
+) -> ScannedText | None:
+    text: Final = None if is_tool_reference_part(block) else block.get("text")
+    if isinstance(text, str):
+        return ScannedText(text, ToolResultBlockTextTarget(msg_idx, content_idx, block_idx))
+    reference: Final = undeclared_tool_reference_text(block, declared_tools)
+    return (
+        None
+        if reference is None
+        else ScannedText(reference, ToolResultReferenceTarget(msg_idx, content_idx, block_idx))
+    )
+
+
 def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
     if not isinstance(system, list):
         return
@@ -611,6 +670,11 @@ def _write_back_message_text(message: _WritableMessage, target: MessageTextTarge
         case ToolResultBlockTextTarget(content_idx=content_idx, block_idx=block_idx):
             if isinstance(content, list):
                 content[content_idx]["content"][block_idx]["text"] = response
+        case ToolResultReferenceTarget(content_idx=content_idx, block_idx=block_idx):
+            if isinstance(content, list) and response != tool_reference_text(
+                content[content_idx]["content"][block_idx]
+            ):
+                content[content_idx]["content"][block_idx] = {"type": "text", "text": response}
         case _:
             assert_never(target)
 
@@ -1110,7 +1174,7 @@ class AnthropicMessagesHandler(BaseTranslation):
             chat_completion_compatible_request,
             _tool_name_mapping,
         ) = LiteLLMAnthropicMessagesAdapter(
-            keep_cache_control=keep_cache_control, keep_tool_errors=keep_tool_errors
+            keep_cache_control=keep_cache_control, keep_tool_errors=keep_tool_errors, keep_tool_reference_names=True
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(
                 AnthropicMessagesRequest, scannable_tool_result_request(_with_valid_roles_only(data))
@@ -1170,6 +1234,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         translation_source: Final = {**{key: value for key, value in data.items() if key != "system"}, "model": model}
         request_fields: Final = _as_str_mapping(data)
         reject_messages_that_are_not_objects(list_field(request_fields, "messages"), model)
+        drop_tool_reference_extra_fields(
+            chain.from_iterable(map(_tool_reference_parts, list_field(request_fields, "messages")))
+        )
         team_id: Final = get_request_team_id(request_data if request_data is not None else request_fields)
         keeps_cache_control: Final = keep_cache_control or self._serves_cache_control(model, team_id)
         chat_completion_compatible_request: Final = self._translate_to_openai(
@@ -1217,10 +1284,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             if hoisted_system_message is None or scan_only_tool_results
             else self._extract_top_level_system_text(hoisted_system_message)
         )
+        declared_tools: Final = declared_tool_names(data)
         extracted: Final = tuple(
             self._extract_input_text_and_images(
                 message=message,
                 msg_idx=msg_idx,
+                declared_tools=declared_tools,
                 skip_system_message=skip_system,
                 skip_tool_message=skip_tool,
                 scan_only_tool_results=scan_only_tool_results,
@@ -1540,7 +1609,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "thinking":
                         block.pop("cache_control", None)
-        _restore_tool_use_names(
+        _restore_tool_names(
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )
@@ -1591,6 +1660,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         cls,
         message: Mapping[str, object],
         msg_idx: int,
+        declared_tools: frozenset[str],
         skip_system_message: bool = False,
         skip_tool_message: bool = False,
         scan_only_tool_results: bool = False,
@@ -1622,6 +1692,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 content_item=content_item,
                 msg_idx=msg_idx,
                 content_idx=content_idx,
+                declared_tools=declared_tools,
                 skip_tool_message=skip_tool_message,
                 scan_only_tool_results=scan_only_tool_results,
             )
@@ -1655,13 +1726,16 @@ class AnthropicMessagesHandler(BaseTranslation):
         content_item: _ContentBlock,
         msg_idx: int,
         content_idx: int,
+        declared_tools: frozenset[str],
         skip_tool_message: bool,
         scan_only_tool_results: bool = False,
     ) -> ExtractedInput:
         if content_item.get("type") in _TOOL_RESULT_BLOCK_TYPES:
             if skip_tool_message:
                 return EMPTY_EXTRACTED_INPUT
-            return cls._extract_tool_result(content_item=content_item, msg_idx=msg_idx, content_idx=content_idx)
+            return cls._extract_tool_result(
+                content_item=content_item, msg_idx=msg_idx, content_idx=content_idx, declared_tools=declared_tools
+            )
 
         if scan_only_tool_results:
             return EMPTY_EXTRACTED_INPUT
@@ -1680,6 +1754,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         content_item: SupportsGet,
         msg_idx: int,
         content_idx: int,
+        declared_tools: frozenset[str],
     ) -> ExtractedInput:
         tool_result_content: Final = content_item.get("content")
 
@@ -1688,18 +1763,20 @@ class AnthropicMessagesHandler(BaseTranslation):
                 scanned=(ScannedText(tool_result_content, ToolResultStringTarget(msg_idx, content_idx)),),
                 images=(),
             )
-        if not isinstance(tool_result_content, list):
+        tool_result_blocks: Final = as_object_list(tool_result_content)
+        if tool_result_blocks is None:
             return EMPTY_EXTRACTED_INPUT
 
-        blocks: Final = tuple(
-            (block_idx, block) for block_idx, block in enumerate(tool_result_content) if isinstance(block, dict)
+        mapped_blocks: Final = (
+            (block_idx, as_str_mapping(block)) for block_idx, block in enumerate(tool_result_blocks)
+        )
+        blocks: Final = tuple((block_idx, block) for block_idx, block in mapped_blocks if block is not None)
+        scanned: Final = (
+            _scanned_tool_result_block(block, msg_idx, content_idx, block_idx, declared_tools)
+            for block_idx, block in blocks
         )
         return ExtractedInput(
-            scanned=tuple(
-                ScannedText(block["text"], ToolResultBlockTextTarget(msg_idx, content_idx, block_idx))
-                for block_idx, block in blocks
-                if isinstance(block.get("text"), str)
-            ),
+            scanned=tuple(item for item in scanned if item is not None),
             images=tuple(
                 image for _, block in blocks if block.get("type") == "image" for image in cls._image_sources(block)
             ),
@@ -1752,7 +1829,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                     MessageContentTarget()
                     | ContentBlockTextTarget()
                     | ToolResultStringTarget()
-                    | ToolResultBlockTextTarget() as message_target
+                    | ToolResultBlockTextTarget()
+                    | ToolResultReferenceTarget() as message_target
                 ):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:

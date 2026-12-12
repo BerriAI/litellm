@@ -2485,7 +2485,22 @@ def test_azure_ai_reshapes_breakpoints_for_foundry_only_under_drop_params(
     assert request["messages"][0]["content"] == [wire_part]
 
 
-def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
+@pytest.mark.parametrize(
+    ("content", "sent_content"),
+    [
+        pytest.param([{"type": "tool_reference", "tool_name": "WebFetch"}], "Loaded tool WebFetch.", id="reference-only"),
+        pytest.param(
+            [
+                {"type": "text", "text": "foo"},
+                {"type": "text", "text": "bar"},
+                {"type": "tool_reference", "tool_name": "WebFetch"},
+            ],
+            "foobar\nLoaded tool WebFetch.",
+            id="split-text-then-reference",
+        ),
+    ],
+)
+def test_azure_ai_tool_result_names_the_loaded_tool_after_its_text(content: list[object], sent_content: str):
     messages: Final = [
         {"role": "user", "content": "load the WebFetch tool"},
         {
@@ -2493,11 +2508,7 @@ def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
             "content": None,
             "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
         },
-        {
-            "role": "tool",
-            "tool_call_id": "call_1",
-            "content": [{"type": "tool_reference", "tool_name": "WebFetch"}],
-        },
+        {"role": "tool", "tool_call_id": "call_1", "content": content},
     ]
 
     request: Final = AzureAIStudioConfig().transform_request(
@@ -2508,7 +2519,7 @@ def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
         headers={},
     )
 
-    assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+    assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": sent_content}
 
 
 @pytest.mark.parametrize(
