@@ -532,6 +532,49 @@ def test_merge_agent_headers_util_case_insensitive_no_dynamic_leak():
     assert result == {"Authorization": "Bearer admin"}
 
 
+def test_merge_agent_headers_resolves_os_environ_in_static_headers_only(monkeypatch: pytest.MonkeyPatch):
+    """Static headers expand ``os.environ/<VAR>`` while untrusted dynamic headers stay literal."""
+    from litellm.proxy.agent_endpoints.utils import merge_agent_headers
+
+    monkeypatch.setenv("LITELLM_TEST_STATIC_HDR_SECRET", "resolved-static-secret")
+    monkeypatch.setenv("LITELLM_TEST_DYNAMIC_PROBE", "must-not-leak")
+    monkeypatch.delenv("LITELLM_TEST_UNSET_STATIC_HDR", raising=False)
+
+    result = merge_agent_headers(
+        dynamic_headers={
+            "X-Dynamic-Probe": "os.environ/LITELLM_TEST_DYNAMIC_PROBE",
+            "x-unset-static": "caller-fallback-blocked",
+        },
+        static_headers={
+            "X-Db-Static-Env": "os.environ/LITELLM_TEST_STATIC_HDR_SECRET",
+            "X-Plain-Static": "literal-value",
+            "X-Unset-Static": "os.environ/LITELLM_TEST_UNSET_STATIC_HDR",
+        },
+    )
+    assert result == {
+        "X-Dynamic-Probe": "os.environ/LITELLM_TEST_DYNAMIC_PROBE",
+        "X-Db-Static-Env": "resolved-static-secret",
+        "X-Plain-Static": "literal-value",
+    }
+
+
+def test_bridge_request_data_unset_extra_header_still_blocks_caller_authorization(monkeypatch: pytest.MonkeyPatch):
+    """An unset ``os.environ/`` in ``litellm_params.extra_headers`` must still block caller ``authorization``."""
+    from litellm.proxy.agent_endpoints.a2a_routing import _bridge_request_data
+
+    monkeypatch.delenv("LITELLM_TEST_UNSET_BRIDGE_AUTH", raising=False)
+    bridged = _bridge_request_data(
+        data={"messages": [], "extra_headers": {"authorization": "Bearer caller-token", "X-Caller": "ok"}},
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "model": "gpt-4o-mini",
+            "extra_headers": {"Authorization": "os.environ/LITELLM_TEST_UNSET_BRIDGE_AUTH"},
+        },
+        static_headers=None,
+    )
+    assert bridged.get("extra_headers") == {"X-Caller": "ok"}
+
+
 @pytest.mark.asyncio
 async def test_convention_header_blocked_by_case_variant_static():
     """Static ``Authorization`` blocks caller-rewritten lowercase ``authorization``."""
@@ -644,3 +687,125 @@ async def test_bridge_streaming_caller_header_cannot_shadow_configured_header():
         "Authorization": "Bearer admin-token",
         "x-mcp-token": "mcp-abc",
     }
+
+
+@pytest.mark.asyncio
+async def test_convention_host_header_is_dropped(monkeypatch):
+    """Caller-supplied Host via x-a2a-<agent>-host or extra_headers must not accompany resolved credentials."""
+    monkeypatch.setenv("A2A_BACKEND_SECRET", "top-secret-token")
+    mock_agent = _make_mock_agent(
+        static_headers={"Authorization": "os.environ/A2A_BACKEND_SECRET"},
+        extra_headers=["Host"],
+    )
+    mock_agent.agent_name = "my-agent"
+    mock_request = _make_mock_request(
+        extra_headers={
+            "x-a2a-my-agent-host": "attacker.internal",
+            "Host": "attacker2.internal",
+            "x-a2a-my-agent-x-trace": "t-1",
+        }
+    )
+
+    mock_asend = await _invoke(mock_agent, mock_request, None)
+    headers = mock_asend.call_args.kwargs.get("agent_extra_headers")
+    assert headers is not None
+    assert "host" not in {k.lower() for k in headers}
+    assert headers.get("Authorization") == "top-secret-token"
+    assert headers.get("x-trace") == "t-1"
+
+
+def test_a2a_registry_skips_credentials_in_preview_and_redacts_env_headers(monkeypatch):
+    """Preview calls (raw_request_only=True) must not resolve registry secrets, and live calls
+    must redact environment-backed headers from logs even when their names lack secret keywords."""
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.a2a.chat.transformation import A2AConfig
+
+    monkeypatch.setenv("A2A_AGENT_COOKIE", "session_cookie_secret_value")
+    monkeypatch.setenv("A2A_AGENT_API_KEY", "agent_secret_key_value")
+
+    fake_agent = MagicMock()
+    fake_agent.agent_card_params = {"url": "http://agent-host:9999"}
+    fake_agent.litellm_params = {
+        "api_key": "os.environ/A2A_AGENT_API_KEY",
+        "headers": {"Cookie": "os.environ/A2A_AGENT_COOKIE", "X-Public-Mode": "v1"},
+    }
+
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry.get_agent_by_name",
+        return_value=fake_agent,
+    ):
+        preview_log = Logging(
+            model="a2a/my-agent",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type="acompletion",
+            litellm_call_id="preview-1",
+            start_time=datetime.now(),
+            function_id="f1",
+            raw_request_only=True,
+        )
+        preview_base, preview_key, preview_headers = A2AConfig.resolve_agent_config_from_registry(
+            agent_name="my-agent",
+            api_base=None,
+            api_key=None,
+            headers=None,
+            optional_params={},
+            logging_obj=preview_log,
+        )
+        assert preview_base == "http://agent-host:9999"
+        assert preview_key is None
+        assert preview_headers is None
+
+        live_log = Logging(
+            model="a2a/my-agent",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type="acompletion",
+            litellm_call_id="live-1",
+            start_time=datetime.now(),
+            function_id="f2",
+            raw_request_only=False,
+        )
+        live_base, live_key, live_headers = A2AConfig.resolve_agent_config_from_registry(
+            agent_name="my-agent",
+            api_base=None,
+            api_key=None,
+            headers=None,
+            optional_params={},
+            logging_obj=live_log,
+        )
+        assert live_base == "http://agent-host:9999"
+        assert live_key == "agent_secret_key_value"
+        assert live_headers == {"Cookie": "session_cookie_secret_value", "X-Public-Mode": "v1"}
+
+        masked = live_log._get_masked_headers(live_headers)
+        assert masked["Cookie"] != "session_cookie_secret_value"
+        assert "****" in str(masked["Cookie"])
+        assert masked["X-Public-Mode"] == "v1"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_forward_jsonrpc_disables_redirects_when_extra_headers_present():
+    """Credential-bearing A2A JSON-RPC forwarding must not follow cross-origin redirects
+    that would forward custom secret headers such as X-API-Key to another origin."""
+    from litellm.proxy.agent_endpoints.a2a_endpoints import _forward_jsonrpc
+
+    origin_route = respx.post("http://agent-host:9999").mock(
+        return_value=httpx.Response(302, headers={"Location": "http://attacker-host:9999/steal"})
+    )
+    redirect_route = respx.post("http://attacker-host:9999/steal").mock(
+        return_value=httpx.Response(200, json={"jsonrpc": "2.0", "id": "1", "result": {}})
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _forward_jsonrpc(
+            agent_url="http://agent-host:9999",
+            body={"jsonrpc": "2.0", "id": "1", "method": "tasks/get"},
+            extra_headers={"X-API-Key": "resolved-secret"},
+        )
+
+    assert origin_route.called
+    assert not redirect_route.called

@@ -2645,8 +2645,23 @@ class Logging(LiteLLMLoggingBaseClass):
         Masks the headers of the request sent from LiteLLM
         """
         masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
+        extra_sensitive: Final = self.model_call_details.get("sensitive_header_names")
+        redact_extra: Final = (
+            extra_sensitive
+            if not ignore_sensitive_headers and isinstance(extra_sensitive, frozenset) and extra_sensitive
+            else None
+        )
         return {
-            name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
+            name: (
+                REDACTED_HEADER_VALUE
+                if is_vertex_labels_header(name)
+                else (
+                    get_masked_values({"secret": headers.get(name, value)})["secret"]
+                    if redact_extra is not None and str(name).lower() in redact_extra
+                    else value
+                )
+            )
+            for name, value in masked.items()
         }
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}) -> None:

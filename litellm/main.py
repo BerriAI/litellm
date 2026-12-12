@@ -2795,6 +2795,7 @@ def _complete_a2a(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
         api_key=api_key,
         headers=headers,
         optional_params=optional_params,
+        logging_obj=logging,
     )
 
     # Fall back to environment variables and defaults
