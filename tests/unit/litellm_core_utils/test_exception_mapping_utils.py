@@ -15,6 +15,7 @@ from openai import AsyncOpenAI, OpenAI
 import litellm
 from litellm import completion
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
+from litellm._provider_install import ProviderNotInstalledError
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.exception_mapping_utils import (
     ExceptionCheckers,
@@ -3654,11 +3655,22 @@ def _pre_call_utils_httpx(
     return data, original_function, mapped_target
 
 
-@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat", "aws_polly", "openai"])
+@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat", "aws_polly", "bedrock"])
 @pytest.mark.parametrize("dependency", ["boto3", "botocore"])
-def test_missing_aws_dependency_is_not_mapped_to_provider_failure(provider, dependency):
+def test_missing_aws_dependency_names_the_extra_of_the_provider_that_needs_it(provider, dependency):
     failure = ModuleNotFoundError(f"No module named '{dependency}'", name=dependency)
-    assert exception_type(model="test-model", original_exception=failure, custom_llm_provider=provider) is failure
+    mapped = exception_type(model="test-model", original_exception=failure, custom_llm_provider=provider)
+    assert isinstance(mapped, ProviderNotInstalledError)
+    assert not isinstance(mapped, litellm.APIConnectionError)
+    assert (mapped.provider, mapped.name) == (provider, dependency)
+    assert f"pip install 'litellm-core[{provider}]'" in str(mapped)
+    assert "pip install boto3" in str(mapped)
+
+
+@pytest.mark.parametrize("dependency", ["boto3", "botocore"])
+def test_missing_dependency_of_another_provider_is_not_mapped(dependency):
+    failure = ModuleNotFoundError(f"No module named '{dependency}'", name=dependency)
+    assert exception_type(model="test-model", original_exception=failure, custom_llm_provider="openai") is failure
 
 
 @pytest.mark.parametrize("failure", [ImportError("broken import"), ModuleNotFoundError(name="unrelated_dependency")])

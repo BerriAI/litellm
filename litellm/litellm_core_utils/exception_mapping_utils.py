@@ -20,7 +20,8 @@ from litellm._logging import (
     redact_string,
     verbose_logger,
 )
-from litellm._providers import BoundProviders, ProviderNotInstalledError
+from litellm._provider_install import missing_provider_error
+from litellm._providers import BoundProviders
 from litellm._providers import (
     provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
 )
@@ -2964,8 +2965,15 @@ def exception_type(
         return original_exception
     if _is_guardrail_block(original_exception):
         return original_exception
-    if isinstance(original_exception, ProviderNotInstalledError):
-        return original_exception
+    missing_provider: Final = (
+        missing_provider_error(
+            original_exception, custom_llm_provider if isinstance(custom_llm_provider, str) else None
+        )
+        if isinstance(original_exception, ImportError)
+        else None
+    )
+    if missing_provider is not None:
+        return missing_provider
     if isinstance(original_exception, ImportError) and (
         original_exception.name in ("boto3", "botocore") or custom_llm_provider in ("bedrock", "bedrock_mantle")
     ):

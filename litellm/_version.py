@@ -12,7 +12,12 @@ def _installed_version(distribution: str) -> str | None:
 _legacy_version: Final = _installed_version("litellm")
 _core_version: Final = _installed_version("litellm-core")
 
-if _legacy_version is not None and _core_version is not None:
+
+def _installs_through_core() -> bool:
+    return any(requirement.startswith("litellm-core") for requirement in importlib.metadata.requires("litellm") or ())
+
+
+if _legacy_version is not None and _core_version is not None and not _installs_through_core():
     raise RuntimeError(
         "litellm and litellm-core are both installed and share the litellm namespace. "
         "Install them in separate environments."

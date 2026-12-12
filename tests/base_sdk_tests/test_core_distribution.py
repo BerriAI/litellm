@@ -1,5 +1,6 @@
 import email
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -63,6 +64,21 @@ def test_build_command_selects_requested_distributions(
     assert not stage.call_args.args[1].exists()
 
 
+ROOT_DEPENDENCIES: Final = ("boto3>=1.43.117,<2.0", "tokenizers>=0.21.0,<1.0", "huggingface-hub>=0.34.0,<3.0")
+
+
+def write_packaging_inputs(source: Path, version: str) -> str:
+    """Give a synthetic source tree the root manifest, provider table, and provider packages staging reads."""
+    manifest: Final = (
+        f'[project]\nname = "litellm"\nversion = "{version}"\ndependencies = {json.dumps(list(ROOT_DEPENDENCIES))}\n'
+    )
+    (source / "pyproject.toml").write_text(manifest)
+    (source / "litellm" / "_provider_install.py").write_bytes((ROOT / "litellm" / "_provider_install.py").read_bytes())
+    for provider in ("bedrock", "groq", "base_llm"):
+        (source / "litellm" / "llms" / provider).mkdir(parents=True)
+    return manifest
+
+
 @pytest.fixture
 def source_repository(tmp_path: Path) -> Path:
     source: Final = tmp_path / "source"
@@ -94,7 +110,7 @@ def test_staging_stamps_release_version_without_modifying_sources(
     for name in BUILD.PROXY_SOURCES:
         (source / name).parent.mkdir(parents=True, exist_ok=True)
         (source / name).write_text(f"shared {name}")
-    (source / "pyproject.toml").write_text('[project]\nname = "litellm"\nversion = "9.8.7rc1"\n')
+    root_manifest: Final = write_packaging_inputs(source, "9.8.7rc1")
     manifest: Final = source / "litellm" / "packaging" / package / "pyproject.toml"
     manifest.parent.mkdir(parents=True)
     manifest.write_bytes((ROOT / "litellm" / "packaging" / package / "pyproject.toml").read_bytes())
@@ -116,7 +132,7 @@ def test_staging_stamps_release_version_without_modifying_sources(
             )
         )
     assert manifest.read_bytes() == original
-    assert (source / "pyproject.toml").read_text() == '[project]\nname = "litellm"\nversion = "9.8.7rc1"\n'
+    assert (source / "pyproject.toml").read_text() == root_manifest
     expected: Final = tuple(name for name in SOURCES if package == "litellm-core" or name != "litellm")
     assert all(
         (stage / name).read_bytes() == (source / name).read_bytes()
@@ -125,6 +141,14 @@ def test_staging_stamps_release_version_without_modifying_sources(
     )
     if package == "litellm-core":
         assert (stage / "litellm" / "__init__.py").read_text() == "shared litellm"
+        extras: Final = staged_project["project"]["optional-dependencies"]
+        assert extras["bedrock"] == [ROOT_DEPENDENCIES[0]]
+        assert extras["huggingface"] == list(ROOT_DEPENDENCIES[1:])
+        assert extras["groq"] == []
+        assert "base_llm" not in extras
+        assert sorted(extras["all"]) == sorted(ROOT_DEPENDENCIES)
+    else:
+        assert "optional-dependencies" not in staged_project["project"]
     assert (stage / "litellm/rust/Cargo.toml").read_text() == "shared rust"
 
 
@@ -175,7 +199,7 @@ def test_core_wheel_metadata_and_resources(distributions: tuple[Path, Path]) -> 
         )
         assert metadata["Name"] == "litellm-core"
         assert metadata["Version"] == tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-        assert not metadata.get_all("Provides-Extra")
+        assert {"all", "bedrock", "huggingface"} <= set(metadata.get_all("Provides-Extra", ()))
         assert not any(n.endswith(".dist-info/entry_points.txt") for n in names)
         requirements: Final = tomllib.loads((ROOT / "litellm/packaging/litellm-core/pyproject.toml").read_text())["project"][
             "dependencies"
@@ -186,13 +210,26 @@ def test_core_wheel_metadata_and_resources(distributions: tuple[Path, Path]) -> 
                 (requirement.name, requirement.specifier, frozenset(requirement.extras))
                 for item in metadata.get_all("Requires-Dist", ())
                 for requirement in (Requirement(item),)
-                if requirement.marker is None or requirement.marker.evaluate(environment)
+                if requirement.marker is None or requirement.marker.evaluate({**environment, "extra": ""})
             } == {
                 (requirement.name, requirement.specifier, frozenset(requirement.extras))
                 for item in requirements
                 for requirement in (Requirement(item),)
                 if requirement.marker is None or requirement.marker.evaluate(environment)
             }
+        legacy_only: Final = {
+            (requirement.name, requirement.specifier)
+            for item in tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
+            for requirement in (Requirement(item),)
+            if requirement.name in {"boto3", "tokenizers", "huggingface-hub"}
+        }
+        assert {
+            (requirement.name, requirement.specifier)
+            for item in metadata.get_all("Requires-Dist", ())
+            for requirement in (Requirement(item),)
+            if requirement.marker is not None and requirement.marker.evaluate({"extra": "all"})
+            and not requirement.marker.evaluate({"extra": ""})
+        } == legacy_only
         assert "litellm/model_prices_and_context_window_backup.json" in names
         assert "litellm/router_strategy/complexity_router/fuse_presets.json" in names
         assert "litellm/proxy/proxy_cli.py" in names
@@ -271,7 +308,7 @@ def test_staging_copies_sources_without_build_artifacts(tmp_path: Path, source_r
         (source / name / "stale.so").write_text("old native extension")
         (source / name / "__pycache__").mkdir()
         (source / name / "__pycache__/old.pyc").write_bytes(b"stale bytecode")
-    (source / "pyproject.toml").write_text('[project]\nname = "litellm"\nversion = "1.2.3"\n')
+    write_packaging_inputs(source, "1.2.3")
     manifest: Final = source / "litellm/packaging/litellm-core/pyproject.toml"
     manifest.parent.mkdir(parents=True)
     manifest.write_bytes((ROOT / "litellm/packaging/litellm-core/pyproject.toml").read_bytes())
@@ -288,7 +325,7 @@ def test_staging_preserves_gitignore_rules(tmp_path: Path, source_repository: Pa
     for name in SOURCES:
         (source / name).mkdir()
         (source / name / "shared.txt").write_text("shared payload")
-    (source / "pyproject.toml").write_text('[project]\nname = "litellm"\nversion = "1.2.3"\n')
+    write_packaging_inputs(source, "1.2.3")
     manifest: Final = source / "litellm/packaging/litellm-core/pyproject.toml"
     manifest.parent.mkdir(parents=True)
     manifest.write_bytes((ROOT / "litellm/packaging/litellm-core/pyproject.toml").read_bytes())

@@ -91,12 +91,16 @@ uv add litellm
 ```
 
 An independent `litellm-core` distribution provides the Python SDK with the same
-`import litellm` API and runtime dependencies. It has no optional extras, CLI entry
-points, or bundled dashboard. Install one SDK distribution per environment because
-`litellm` and `litellm-core` own overlapping Python files. Use `litellm` for the
-proxy, CLI, and optional extras
+`import litellm` API. It leaves out `boto3`, `tokenizers`, and `huggingface-hub`, and
+has no CLI entry points or bundled dashboard. Every provider has an extra that installs
+what it needs, such as `litellm-core[bedrock]` or `litellm-core[huggingface]`, and
+`litellm-core[all]` installs the requirements of every provider. A call that resolves to
+a provider whose requirement is missing raises an error that names the extra to install.
+Install one SDK distribution per environment because `litellm` and `litellm-core` own
+overlapping Python files. Use `litellm` for the proxy, CLI, and its optional extras
 
-Build and install core from this checkout while its release integration is pending:
+Build and install core from this checkout while its release integration is pending.
+On Python 3.10 the build script also needs `tomli` installed:
 
 ```shell
 python litellm/scripts/build_core_distribution.py --out-dir dist/core
