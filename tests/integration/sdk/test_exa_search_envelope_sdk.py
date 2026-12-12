@@ -34,6 +34,14 @@ _RESULT: Final[dict[str, JsonValue]] = {
     "author": None,
     "highlights": ["First line.", "Second line."],
     "highlightScores": [0.61, 0.42],
+    "diagnostic": "provider-only result detail",
+    "subpages": [
+        {"title": "Child", "url": "https://result.invalid/child", "diagnostic": "provider-only subpage detail"}
+    ],
+    "entities": [
+        {"type": "company", "id": "company-1", "version": 1, "properties": {"name": "Example"}},
+        {"type": "provider-only", "id": "opaque", "version": 1, "properties": {}},
+    ],
 }
 _EXPECTED: Final[dict[str, JsonValue]] = {
     "object": "search",
@@ -49,6 +57,8 @@ _EXPECTED: Final[dict[str, JsonValue]] = {
             "highlight_scores": [0.61, 0.42],
             "score": 0.73,
             "author": None,
+            "subpages": [{"title": "Child", "url": "https://result.invalid/child"}],
+            "entities": [{"type": "company", "id": "company-1", "version": 1, "properties": {"name": "Example"}}],
         }
     ],
     "provider_metadata": _ENVELOPE,
@@ -84,6 +94,7 @@ _DEEP_REQUEST: Final[ExaAISearchRequest] = {
 _DEEP_METADATA: Final[dict[str, JsonValue]] = {
     "output": {"content": {"answer": "verified"}, "grounding": []},
     "warnings": [{"code": "IGNORED_FIELD", "path": "/startCrawlDate", "message": "Crawl date filter is ignored"}],
+    "notices": [{"code": "RESTRICTIONS_RELAXED", "path": "/query", "message": "Search restrictions were relaxed"}],
 }
 
 
@@ -131,7 +142,11 @@ async def test_exa_search_request_response_and_logged_cost_cross_real_http(
         assert request.headers["x-api-key"] == "test-key"
         assert request.headers["exa-beta"] == "dynamic-highlights-2026-08-28"
         assert json.loads(request.body) == provider_request
-        return Reply(body=json.dumps({**metadata, "results": [_RESULT]}).encode())
+        return Reply(
+            body=json.dumps(
+                {**metadata, "internal": {"diagnostic": "provider-only response detail"}, "results": [_RESULT]}
+            ).encode()
+        )
 
     with wire_server(respond) as server:
         params: Final = {
