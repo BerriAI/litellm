@@ -1791,18 +1791,30 @@ class TestDisablePasswordLoginWhenSSOEnabled:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("managed_secret", "rejected_status"), [("configured", "403"), (None, "401")])
-    async def test_login_throttle_limits_microsoft_secret_reads(self, monkeypatch, managed_secret, rejected_status):
+    async def test_login_throttle_limits_microsoft_secret_reads(
+        self, monkeypatch: pytest.MonkeyPatch, managed_secret: str | None, rejected_status: str
+    ) -> None:
         import litellm
         from litellm.integrations.custom_secret_manager import CustomSecretManager
         from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
-        reads: list[str] = []
+        reads: Final[list[str]] = []  # mutable-ok: records each call across all sign-in attempts
 
         class RecordingSecretManager(CustomSecretManager):
-            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
                 raise AssertionError("Sign-in must use the async secret manager")
 
-            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
                 reads.append(secret_name)
                 return managed_secret
 
@@ -1814,11 +1826,10 @@ class TestDisablePasswordLoginWhenSSOEnabled:
             KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
         )
         _set_throttle_clock(monkeypatch, now=100)
-        throttle = _throttle(source_limit=1, user_limit=10)
+        throttle: Final = _throttle(source_limit=1, user_limit=10)
 
         with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
-            statuses = []
-            for username in ("first", "second", "third"):
+            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
                 with pytest.raises(ProxyException) as rejected:
                     await authenticate_user(
                         username=username,
@@ -1828,9 +1839,8 @@ class TestDisablePasswordLoginWhenSSOEnabled:
                         throttle=throttle,
                         general_settings={"disable_password_login_when_sso_enabled": True},
                     )
-                statuses.append(rejected.value.code)
+                assert rejected.value.code == expected_status
 
-        assert statuses == [rejected_status, rejected_status, "429"]
         assert reads == ["MICROSOFT_CLIENT_SECRET"] * 2
 
     @pytest.mark.asyncio
