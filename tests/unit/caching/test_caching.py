@@ -1264,6 +1264,21 @@ async def test_a_lookup_already_inside_the_phase_does_not_open_a_second_one(v2_s
     assert [s.name for s in v2_span_exporter.get_finished_spans()] == ["cache.get llm_response"]
 
 
+@pytest.mark.asyncio
+async def test_cache_reads_use_the_subclass_entry_formatter() -> None:
+    class FormattedCache(Cache):
+        def _get_cache_logic(self, cached_result: object | None, max_age: float | None) -> object | None:
+            response: Final = super()._get_cache_logic(cached_result, max_age)
+            return {"formatted": response} if response is not None else None
+
+    cache: Final = FormattedCache(type=LiteLLMCacheType.LOCAL)
+    response: Final = {"id": "stored"}
+    cache.add_cache(response, **_REQUEST)
+
+    assert cache.get_cache(**_REQUEST) == {"formatted": response}
+    assert await cache.async_get_cache(**_REQUEST) == {"formatted": response}
+
+
 def test_cache_override():
     # test if we can override the cache, when `caching=False` but litellm.cache = Cache() is set
     # in this case it should not return cached responses

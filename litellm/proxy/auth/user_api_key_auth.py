@@ -2972,7 +2972,7 @@ async def _load_team_member_default_model_budget(
     )
 
 
-@tracer.wrap()
+@tracer.wrap(name=f"{__name__}._run_centralized_common_checks")
 async def run_centralized_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,

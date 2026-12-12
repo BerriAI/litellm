@@ -1071,9 +1071,14 @@ class Cache:
         cached_result: object | None,
         max_age: float | None,
     ) -> object | None:
-        """
-        Common get cache logic across sync + async implementations
-        """
+        """Common get cache logic across sync and async implementations."""
+        return self._get_cache_logic(cached_result=cached_result, max_age=max_age)
+
+    def _get_cache_logic(
+        self,
+        cached_result: object | None,
+        max_age: float | None,
+    ) -> object | None:
         # Check if a timestamp was stored with the cached response
         if cached_result is not None and isinstance(cached_result, dict) and "timestamp" in cached_result:
             if not response_cache_entry_is_fresh(cached_result, max_age):
@@ -1093,8 +1098,6 @@ class Cache:
                 cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
             return _with_stored_entry_fields(cached_response, cached_result)
         return cached_result
-
-    _get_cache_logic = get_cache_logic
 
     def response_cache_max_age(self, kwargs: Mapping[str, object], *, sync: bool = False) -> float | None:
         scoped_ttl: Final = response_cache_policy_ttl(kwargs)
