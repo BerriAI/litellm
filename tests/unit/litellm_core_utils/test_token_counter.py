@@ -4028,8 +4028,9 @@ def test_image_estimate_uses_model_resolution_and_detail(
     assert estimate_image_tokens(model, _png_data_url(width, height), detail) == expected
 
 
-# Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, and Bedrock
-# InvokeModel's x-amzn-bedrock-input-token-count header, for one image per request
+# Billed tokens measured 2026-12-11: api.cohere.com /v2/embed meta.billed_units.image_tokens, Bedrock
+# InvokeModel's x-amzn-bedrock-input-token-count header, and Azure AI Foundry /models/images/embeddings
+# usage.prompt_tokens, for one image per request
 @pytest.mark.parametrize(
     ("model", "width", "height", "billed"),
     [
@@ -4060,6 +4061,20 @@ def test_image_estimate_uses_model_resolution_and_detail(
         ("bedrock/cohere.embed-v4:0", 2000, 1500, 12051),
         ("bedrock/us.cohere.embed-v4:0", 640, 640, 2082),
         ("bedrock/us.cohere.embed-v4:0", 3000, 200, 2944),
+        ("cohere/embed-v4.0", 70, 70, 11),
+        ("cohere/embed-v4.0", 350, 350, 171),
+        ("cohere/embed-v4.0", 1078, 630, 899),
+        ("cohere/embed-v4.0", 294, 1022, 409),
+        ("cohere/embed-v4.0", 1582, 1540, 3137),
+        ("cohere/embed-v5.0-pro", 1280, 720, 922),
+        ("cohere/embed-v5.0-fast", 400, 400, 173),
+        ("bedrock/cohere.embed-v4:0", 350, 350, 671),
+        ("bedrock/cohere.embed-v4:0", 1022, 1022, 5375),
+        ("azure_ai/embed-v-4-0", 640, 640, 2082),
+        ("azure_ai/embed-v-4-0", 12, 70, 28),
+        ("azure_ai/embed-v-4-0", 1078, 630, 3525),
+        ("azure_ai/embed-v-4-0", 1582, 1540, 12298),
+        ("azure_ai/embed-v-4-0", 4000, 3000, 12051),
     ],
 )
 def test_cohere_embed_image_estimate_matches_the_billed_tokens(model: str, width: int, height: int, billed: int) -> None:
@@ -4079,12 +4094,50 @@ def test_cohere_embed_image_estimate_stays_between_the_smallest_image_and_the_un
 # Measured 2026-12-11 with one request holding a 640x640 and a 1000x750 image. Bedrock rounds the batch total once,
 # so the per-image estimate may run one token over per image
 @pytest.mark.parametrize(
-    ("backend", "billed"), [("cohere/embed-v4.0", 1505), ("bedrock/us.cohere.embed-v4:0", 5900)], ids=["cohere", "bedrock"]
+    ("backend", "billed"),
+    [("cohere/embed-v4.0", 1505), ("bedrock/us.cohere.embed-v4:0", 5900), ("azure_ai/embed-v-4-0", 5900)],
+    ids=["cohere", "bedrock", "azure_ai"],
 )
 def test_cohere_image_embedding_batch_reserves_its_billed_image_tokens(backend: str, billed: int) -> None:
     images: Final = [_png_data_url(640, 640), _png_data_url(1000, 750)]
     _, media_tokens = split_embedding_input_tokens(images, lambda: (backend,))
     assert billed <= media_tokens <= billed + len(images)
+
+
+def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:
+    buffer: Final = io.BytesIO()
+    Image.new("RGB", (640, 640)).save(buffer, "JPEG", exif=exif, icc_profile=icc_profile)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("model", ["bedrock/cohere.embed-v4:0", "cohere/embed-v5.0-pro", "claude-haiku-5-5", "gpt-4o"])
+@pytest.mark.parametrize(
+    "jpeg",
+    [
+        _jpeg_640(exif=b"Exif\x00\x00" + bytes(60_000)),
+        _jpeg_640(icc_profile=bytes(200_000)),
+        _jpeg_640().replace(b"\xff\xc0", b"\xff\xff\xff\xc0", 1),
+    ],
+    ids=["large-exif", "large-icc-profile", "fill-bytes-before-frame"],
+)
+def test_image_estimate_reads_the_jpeg_size_past_its_metadata(model: str, jpeg: bytes) -> None:
+    data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    assert estimate_image_tokens(model, data_url) == estimate_image_tokens(model, _png_data_url(640, 640))
+
+
+@pytest.mark.parametrize(
+    "jpeg",
+    [
+        b"\xff\xd8\xff\xe0\x00\x10" + bytes(14) + b"\x00\xc0\x00\x11\x08\x02\x80\x02\x80" + bytes(32),
+        b"\xff\xd8" + b"\xff\xfe\x00\x02" * 65 + _jpeg_640()[2:],
+        b"\xff\xd8\xff\xe0\x00\x10" + bytes(16),
+    ],
+    ids=["broken-marker-chain", "too-many-markers-before-frame", "truncated"],
+)
+def test_image_estimate_reserves_the_unknown_size_ceiling_for_an_unreadable_jpeg(jpeg: bytes) -> None:
+    data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    unknown_size: Final = estimate_image_tokens("cohere/embed-v4.0", "https://image.invalid/photo.png")
+    assert estimate_image_tokens("cohere/embed-v4.0", data_url) == unknown_size
 
 
 @pytest.mark.parametrize(

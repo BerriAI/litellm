@@ -413,6 +413,7 @@ def calculate_img_tokens(
 
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
+_JPEG_MAX_MARKERS_BEFORE_FRAME: Final = 64
 _MAX_IMAGE_PATCHES: Final = 30_000
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
@@ -460,8 +461,34 @@ _COHERE_EMBED_IMAGE_POLICIES: Final = MappingProxyType(
         "cohere/embed-v5.0-pro": _CohereImagePolicy(32, 2),
         "cohere/embed-v5.0-fast": _CohereImagePolicy(32, 4),
         "bedrock/cohere.embed-v4:0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
+        "azure_ai/embed-v-4-0": _CohereImagePolicy(28, 2, Fraction(98, 25)),
     }
 )
+
+
+def _base64_bytes(data: str, payload_start: int, offset: int, length: int) -> bytes:
+    first_group: Final = offset // 3
+    end_group: Final = -(-(offset + length) // 3)
+    decoded: Final = base64.b64decode(
+        data[payload_start + first_group * 4 : payload_start + end_group * 4], validate=True
+    )
+    return decoded[offset - first_group * 3 : offset - first_group * 3 + length]
+
+
+def _jpeg_frame_dimensions(
+    data: str, payload_start: int, offset: int = 2, markers_left: int = _JPEG_MAX_MARKERS_BEFORE_FRAME
+) -> tuple[int, int] | None:
+    if markers_left == 0:
+        return None
+    marker, marker_type, segment_length = _unpack_ints(">BBH", _base64_bytes(data, payload_start, offset, 4))
+    if marker != 0xFF:
+        return None
+    if marker_type == 0xFF:
+        return _jpeg_frame_dimensions(data, payload_start, offset + 1, markers_left - 1)
+    if 0xC0 <= marker_type <= 0xCF and marker_type not in (0xC4, 0xC8, 0xCC):
+        height, width = _unpack_ints(">HH", _base64_bytes(data, payload_start, offset + 5, 4))
+        return width, height
+    return _jpeg_frame_dimensions(data, payload_start, offset + 2 + segment_length, markers_left - 1)
 
 
 def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
@@ -476,8 +503,14 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
             return None
         if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
             return None
-        dimensions: Final = _image_dimensions_from_bytes(header)
+        dimensions: Final = (
+            _jpeg_frame_dimensions(data, separator + 1)
+            if image_type == "jpeg"
+            else _image_dimensions_from_bytes(header)
+        )
     except (ValueError, TypeError, struct.error):
+        return None
+    if dimensions is None:
         return None
     width, height = dimensions
     return (width, height) if width > 0 and height > 0 else None
@@ -597,9 +630,13 @@ def _cohere_embed_image_family(model: str) -> str | None:
     return next((family for family in families if family in _COHERE_EMBED_IMAGE_POLICIES), None)
 
 
+def _round_half_up_to_patch(length: int, patch_px: int) -> int:
+    return (2 * length + patch_px) // (2 * patch_px) * patch_px
+
+
 def _cohere_image_patches(width: int, height: int, patch_px: int) -> int:
-    rounded_width: Final = max(patch_px, round(width / patch_px) * patch_px)
-    rounded_height: Final = max(patch_px, round(height / patch_px) * patch_px)
+    rounded_width: Final = max(patch_px, _round_half_up_to_patch(width, patch_px))
+    rounded_height: Final = max(patch_px, _round_half_up_to_patch(height, patch_px))
     if rounded_width * rounded_height >= _COHERE_IMAGE_MAX_PIXELS:
         shrink: Final = math.sqrt(width * height / _COHERE_IMAGE_MAX_PIXELS)
         return max(1, math.floor(width / shrink / patch_px)) * max(1, math.floor(height / shrink / patch_px))
@@ -672,7 +709,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
 def estimate_image_tokens(
     model: str | Sequence[str], data: str, detail: str = "auto", *, fallback_model: str | None = None
 ) -> int:
-    """Estimate image policies from at most 48 KiB of inline headers, without fetching media."""
+    """Estimate image policies from inline image headers, without fetching media."""
     if detail not in ("low", "high", "auto", "original"):
         return DEFAULT_IMAGE_TOKEN_COUNT
     models: Final = (model,) if isinstance(model, str) else model
