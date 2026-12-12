@@ -211,6 +211,8 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
+    WebSocketClientFrameAnswer,
+    WebSocketRoutedDeployment,
     WebSocketSessionMeter,
     WebSocketSessionUsage,
     WebsocketUpstreamFrameKind,
@@ -1095,7 +1097,7 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
 
 
 def _build_passthrough_failure_request_payload(
-    parsed_body: dict[str, object] | None,
+    parsed_body: Mapping[str, object] | None,
     kwargs: Mapping[str, object] | None,
     logging_obj: LiteLLMLoggingObj | None,
     custom_llm_provider: str | None,
@@ -3094,6 +3096,7 @@ def _rewrite_vertex_live_setup_model(text_data: str, setup_model_rewriter: Calla
 
 
 VERTEX_LIVE_UNDECODABLE_BINARY_CLOSE_REASON: Final = "Rejected Request: binary messages must be UTF-8 encoded JSON"
+TEXT_ONLY_BINARY_CLOSE_REASON: Final = "Rejected Request: this endpoint accepts only text messages"
 
 
 def _rewrite_vertex_live_binary_setup_model(
@@ -3275,6 +3278,11 @@ class _ForwardClientFrame:
 @dataclass(frozen=True, slots=True)
 class _RefuseClientFrame:
     refusal: WebsocketFrameModelRefused
+
+
+@dataclass(frozen=True, slots=True)
+class _AnsweredClientFrame:
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -3480,6 +3488,39 @@ def _stamp_billed_turn(kwargs: Mapping[str, object], turn: _TurnAuthorization) -
         metadata["model_group"] = turn.requested_model
 
 
+def _routed_deployment_metadata(routed_deployment: WebSocketRoutedDeployment) -> Mapping[str, object]:
+    return {"model_group": routed_deployment.model_group, "model_info": dict(routed_deployment.model_info)}
+
+
+def _stamp_routed_deployment(kwargs: Mapping[str, object], routed_deployment: WebSocketRoutedDeployment) -> None:
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    metadata: Final = None if litellm_params is None else litellm_params.get("metadata")
+    if isinstance(metadata, MutableMapping):
+        for key, value in _routed_deployment_metadata(routed_deployment).items():
+            metadata[key] = value
+
+
+def _relay_failure_body(model: str | None, routed_deployment: WebSocketRoutedDeployment | None) -> Mapping[str, object]:
+    return {
+        **({} if model is None else {"model": model}),
+        **({} if routed_deployment is None else {"metadata": _routed_deployment_metadata(routed_deployment)}),
+    }
+
+
+async def _close_when_idle(websocket: WebSocket, frame_moved: asyncio.Event, idle_close_seconds: float) -> None:
+    while True:
+        frame_moved.clear()
+        try:
+            await asyncio.wait_for(frame_moved.wait(), timeout=idle_close_seconds)
+        except asyncio.TimeoutError:
+            break
+    if _client_socket_is_open(websocket):
+        await websocket.close(
+            code=CloseCode.NORMAL_CLOSURE,
+            reason=f"Closed after {idle_close_seconds:g} seconds with no frames in either direction",
+        )
+
+
 def _opening_model(target: str) -> str | None:
     return next(iter(parse_qs(urlparse(target).query).get("model", ())), None)
 
@@ -3592,6 +3633,26 @@ _UNDECODABLE_BINARY_CLIENT_FRAME: Final = _RefuseClientFrame(
         message=VERTEX_LIVE_UNDECODABLE_BINARY_CLOSE_REASON, error_type="invalid_request_error"
     )
 )
+_TEXT_ONLY_BINARY_CLIENT_FRAME: Final = _RefuseClientFrame(
+    refusal=WebsocketFrameModelRefused(message=TEXT_ONLY_BINARY_CLOSE_REASON, error_type="invalid_request_error")
+)
+
+
+async def _relay_client_text_frame(
+    websocket: WebSocket,
+    upstream_ws: ClientConnection,
+    text_data: str,
+    setup_model_rewriter: Callable[[str], str] | None,
+    client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None,
+    gate: WebsocketFrameModelGate | None,
+    ledger: _WebsocketTurnLedger,
+) -> _ForwardClientFrame | _RefuseClientFrame | _AnsweredClientFrame:
+    setup_rewritten: Final = _rewrite_vertex_live_setup_model(text_data, setup_model_rewriter)
+    forwarded: Final = setup_rewritten if client_text_rewriter is None else client_text_rewriter(setup_rewritten)
+    if isinstance(forwarded, WebSocketClientFrameAnswer):
+        await websocket.send_text(forwarded.text)
+        return _AnsweredClientFrame()
+    return await _relay_client_frame(websocket, upstream_ws, text_data, forwarded, gate, ledger)
 
 
 async def _relay_client_binary_frame(
@@ -3601,7 +3662,11 @@ async def _relay_client_binary_frame(
     setup_model_rewriter: Callable[[str], str] | None,
     gate: WebsocketFrameModelGate | None,
     ledger: _WebsocketTurnLedger,
+    text_only: bool,
 ) -> _ForwardClientFrame | _RefuseClientFrame:
+    if text_only:
+        await websocket.close(code=CloseCode.UNSUPPORTED_DATA, reason=TEXT_ONLY_BINARY_CLOSE_REASON)
+        return _TEXT_ONLY_BINARY_CLIENT_FRAME
     rewritten_bytes: Final = _rewrite_vertex_live_binary_setup_model(bytes_data, setup_model_rewriter)
     if rewritten_bytes is None:
         await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=VERTEX_LIVE_UNDECODABLE_BINARY_CLOSE_REASON)
@@ -3640,6 +3705,11 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
+    client_text_rewriter: Callable[[str], str | WebSocketClientFrameAnswer] | None = None,
+    routed_deployment: WebSocketRoutedDeployment | None = None,
+    logs_upstream_frame: Callable[[Mapping[str, object]], bool] | None = None,
+    idle_close_seconds: float | None = None,
+    on_upstream_connect_failure: Callable[[Exception], Exception] | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3661,6 +3731,17 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
+        client_text_rewriter: Optional rewrite of every client text frame before it reaches the upstream, or an answer
+            sent back to the client in place of forwarding the frame. A relay with one forwards text frames only and
+            closes the client with 1003 on a binary frame
+        routed_deployment: The router model group and deployment the route picked the upstream from, logged on
+            every success and failure row
+        logs_upstream_frame: Optional filter of the upstream JSON frames the session log keeps, so frames carrying
+            audio are not held in memory until the socket closes
+        idle_close_seconds: Optional time with no frame in either direction after which the relay closes the session
+        on_upstream_connect_failure: Optional report of an upstream that never connected, so the route can hold the
+            failure against the deployment it picked. It returns the error the failure row records, so the row can
+            carry the provider error the route's REST call would raise
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj
@@ -3776,6 +3857,8 @@ async def websocket_passthrough_request(
         )
 
     kwargs: Final = init_call_kwargs(user_api_key_dict, passthrough_logging_payload, litellm_call_id, logging_obj)
+    if routed_deployment is not None:
+        _stamp_routed_deployment(kwargs, routed_deployment)
 
     def start_call_logging(call_logging: LiteLLMLoggingObj, call_kwargs: Mapping[str, object]) -> None:
         call_logging.update_environment_variables(
@@ -3906,6 +3989,7 @@ async def websocket_passthrough_request(
         proxy_logging_obj.leave_responses_websocket_reservation_to_close()
 
     unfinished_turn: Final = asyncio.Event()
+    upstream_open: Final = asyncio.Event()
     try:
         verbose_proxy_logger.debug(
             "WebSocket passthrough (%s): Establishing upstream connection to %s", endpoint, target
@@ -3914,9 +3998,30 @@ async def websocket_passthrough_request(
             target,
             additional_headers=upstream_headers,
         ) as upstream_ws:
+            upstream_open.set()
             verbose_proxy_logger.info(
                 "WebSocket passthrough (%s): Upstream connection established successfully", endpoint
             )
+
+            frame_moved: Final = asyncio.Event()
+
+            async def measure_relayed_client_text(text_data: str) -> int | None:
+                match await _relay_client_text_frame(
+                    websocket,
+                    upstream_ws,
+                    text_data,
+                    setup_model_rewriter,
+                    client_text_rewriter,
+                    client_frame_model_gate,
+                    ledger,
+                ):
+                    case _RefuseClientFrame():
+                        return None
+                    case _ForwardClientFrame():
+                        observe_delivered_frame(text_data)
+                        return _metered_client_text(meter, text_data)
+                    case _AnsweredClientFrame():
+                        return 0
 
             async def forward_client_to_upstream() -> None:
                 """Forward messages from client to upstream WebSocket"""
@@ -3924,6 +4029,7 @@ async def websocket_passthrough_request(
                 try:
                     while True:
                         message = await websocket.receive()
+                        frame_moved.set()
                         message_type = message.get("type")
                         if message_type == "websocket.disconnect":
                             break
@@ -3988,20 +4094,9 @@ async def websocket_passthrough_request(
                                     )
                                     # Not a JSON message or doesn't contain setup data
 
-                            if isinstance(
-                                await _relay_client_frame(
-                                    websocket,
-                                    upstream_ws,
-                                    text_data,
-                                    _rewrite_vertex_live_setup_model(text_data, setup_model_rewriter),
-                                    client_frame_model_gate,
-                                    ledger,
-                                ),
-                                _RefuseClientFrame,
-                            ):
+                            if (measured := await measure_relayed_client_text(text_data)) is None:
                                 break
-                            observe_delivered_frame(text_data)
-                            metered_total += _metered_client_text(meter, text_data)
+                            metered_total += measured
                         elif bytes_data is not None:
                             if isinstance(
                                 await _relay_client_binary_frame(
@@ -4011,6 +4106,7 @@ async def websocket_passthrough_request(
                                     setup_model_rewriter,
                                     client_frame_model_gate,
                                     ledger,
+                                    text_only=client_text_rewriter is not None,
                                 ),
                                 _RefuseClientFrame,
                             ):
@@ -4050,7 +4146,8 @@ async def websocket_passthrough_request(
                 if is_vertex_live and next(json_frame_ordinal) == 0:
                     _extract_vertex_live_model_from_setup_response(message_data)
                     return
-                websocket_messages.append(message_data)
+                if logs_upstream_frame is None or logs_upstream_frame(message_data):
+                    websocket_messages.append(message_data)
                 match None if upstream_frame_kind is None else upstream_frame_kind(message_data):
                     case "opens_session":
                         ledger.open_session()
@@ -4075,6 +4172,7 @@ async def websocket_passthrough_request(
                         pass
 
             async def relay_upstream_frame(upstream_message: str | bytes) -> None:
+                frame_moved.set()
                 record_upstream_frame(upstream_message)
                 if not _client_socket_is_open(websocket):
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
@@ -4114,7 +4212,15 @@ async def websocket_passthrough_request(
             # Create tasks for bidirectional message forwarding
             client_task: Final = asyncio.create_task(forward_client_to_upstream())
             upstream_task: Final = asyncio.create_task(forward_upstream_to_client())
-            tasks: Final = (client_task, upstream_task)
+            tasks: Final = (
+                client_task,
+                upstream_task,
+                *(
+                    ()
+                    if idle_close_seconds is None
+                    else (asyncio.create_task(_close_when_idle(websocket, frame_moved, idle_close_seconds)),)
+                ),
+            )
 
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             if client_task.done() and _turn_owed(upstream_frame_kind, websocket_messages, ledger):
@@ -4169,15 +4275,14 @@ async def websocket_passthrough_request(
 
     except InvalidStatus as exc:
         verbose_proxy_logger.exception("WebSocket passthrough (%s): upstream rejected WebSocket connection", endpoint)
-
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
-            original_exception=exc,
+            original_exception=exc if on_upstream_connect_failure is None else on_upstream_connect_failure(exc),
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_relay_failure_body(model, routed_deployment),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None,
+                custom_llm_provider=None if routed_deployment is None else routed_deployment.custom_llm_provider,
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
             ),
@@ -4195,15 +4300,18 @@ async def websocket_passthrough_request(
         verbose_proxy_logger.exception(
             "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
         )
-
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
-            original_exception=e,
+            original_exception=(
+                on_upstream_connect_failure(e)
+                if on_upstream_connect_failure is not None and not upstream_open.is_set()
+                else e
+            ),
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=_relay_failure_body(model, routed_deployment),
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None,
+                custom_llm_provider=None if routed_deployment is None else routed_deployment.custom_llm_provider,
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
             ),

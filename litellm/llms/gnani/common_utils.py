@@ -5,11 +5,18 @@ from typing import Final
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.model_cost_table import published
+from litellm.secret_managers.main import get_secret_str
 
 _REGION_CODE: Final = re.compile(r"([A-Za-z]{2})-([A-Za-z]{2})")
 _V25_MODEL: Final = "prisma-v2.5"
 _REALTIME_ENDPOINT: Final = "/v1/realtime"
 V25_FIELDS_FLAG: Final = "gnani_v25_request_fields"
+GNANI_DEFAULT_API_BASE: Final = "https://api.vachana.ai"
+GNANI_API_KEY_HEADER: Final = "X-API-Key-ID"
+
+
+def gnani_api_base(api_base: str | None) -> str:
+    return api_base or get_secret_str("GNANI_API_BASE") or GNANI_DEFAULT_API_BASE
 
 
 def _lists_realtime(row: Mapping[str, object]) -> bool:

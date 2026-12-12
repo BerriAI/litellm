@@ -25,7 +25,7 @@ from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import BaseRoute, Mount, Route
+from starlette.routing import BaseRoute, Mount, Route, WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.types import Lifespan
 
@@ -59,6 +59,7 @@ from litellm.integrations.prometheus_metrics_endpoint import make_metrics_asgi_a
 from litellm.proxy._lazy_features import LazyFeature, _lazy_routes, attach_lazy_features
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 from litellm.proxy.proxy_server import app
 from litellm.proxy.ui_crud_endpoints import wrapped_endpoints
 from litellm.runtime.backend.routes.allowlist import BACKEND_MOUNT_PATHS
@@ -459,6 +460,18 @@ async def test_registered_http_routes_survive_split_startup() -> None:
         f"HTTP routes lost during split startup: {sorted(unassigned - known_chat_gaps)}. "
         f"Remove restored Chat routes from the exceptions: {sorted((registered & known_chat_gaps) - unassigned)}."
     )
+
+
+@pytest.mark.asyncio
+async def test_gateway_keeps_every_provider_websocket_pass_through_after_startup() -> None:
+    provider_sockets: Final = tuple(
+        route for route in llm_passthrough_router.routes if isinstance(route, WebSocketRoute)
+    )
+    gateway: Final = FastAPI(routes=list(provider_sockets))
+    async with _gateway_lifespan(gateway, lifespan=gateway.router.lifespan_context):
+        served: Final = tuple(route for route in gateway.routes if isinstance(route, WebSocketRoute))
+
+    assert served == provider_sockets
 
 
 def test_every_app_mount_is_assigned_to_a_component():
