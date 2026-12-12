@@ -213,6 +213,8 @@ pub enum AzureIdentity {
         client_id: String,
         client_secret: SecretValue,
     },
+    /// azure-identity's `ManagedIdentityCredential`, which exchanges the pod's projected token for this client id
+    /// on AKS Workload Identity and asks the instance metadata service everywhere else.
     ManagedIdentity {
         client_id: String,
     },
@@ -246,13 +248,33 @@ fn identity_plan(
                 authority,
             },
         )?)),
-        AzureIdentity::ManagedIdentity { client_id } => Ok(AzureCredentialPlan::Native(
-            ValidatedAzureRequest::new(NativeAzureRequest::ManagedIdentity {
-                client_id: Some(deployment(client_id)),
-                scope,
-                selection_source: InputSource::Deployment,
-            })?,
-        )),
+        AzureIdentity::ManagedIdentity { client_id } => {
+            let hosted_endpoint = env_lookup(AzureSecretName::IdentityEndpoint.into()).is_some()
+                || env_lookup(AzureSecretName::MsiEndpoint.into()).is_some();
+            let projected = (!hosted_endpoint)
+                .then(|| {
+                    environment(AzureSecretName::TenantId.into())
+                        .zip(environment(AzureSecretName::FederatedTokenFile.into()))
+                })
+                .flatten();
+            let request = match projected {
+                Some((tenant_id, token_file_path)) => NativeAzureRequest::WorkloadIdentity {
+                    tenant_id,
+                    client_id: deployment(client_id),
+                    token_file_path,
+                    scope,
+                    authority,
+                },
+                None => NativeAzureRequest::ManagedIdentity {
+                    client_id: Some(deployment(client_id)),
+                    scope,
+                    selection_source: InputSource::Deployment,
+                },
+            };
+            Ok(AzureCredentialPlan::Native(ValidatedAzureRequest::new(
+                request,
+            )?))
+        }
         AzureIdentity::Default => {
             let tenant_id = environment(AzureSecretName::TenantId.into());
             let client_id = environment(AzureSecretName::ClientId.into());
@@ -1079,6 +1101,59 @@ mod tests {
 
         assert_eq!(credential.secret().expose(), "chain-token");
         assert_eq!(*acquirer.requests.lock().unwrap(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::aks_workload_identity(
+        &[("AZURE_TENANT_ID", "tenant"), ("AZURE_CLIENT_ID", "pod-client"), ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/token")],
+        "workload-identity"
+    )]
+    #[case::no_projected_token(&[("AZURE_TENANT_ID", "tenant")], "managed-identity")]
+    #[case::no_tenant(&[("AZURE_FEDERATED_TOKEN_FILE", "/var/run/token")], "managed-identity")]
+    #[case::blank_projected_token(
+        &[("AZURE_TENANT_ID", "tenant"), ("AZURE_FEDERATED_TOKEN_FILE", " ")],
+        "managed-identity"
+    )]
+    #[case::app_service_endpoint_wins(
+        &[("AZURE_TENANT_ID", "tenant"), ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/token"), ("IDENTITY_ENDPOINT", "http://app-service.test")],
+        "managed-identity"
+    )]
+    #[case::msi_endpoint_wins(
+        &[("AZURE_TENANT_ID", "tenant"), ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/token"), ("MSI_ENDPOINT", "http://msi.test")],
+        "managed-identity"
+    )]
+    #[tokio::test]
+    async fn a_managed_identity_client_id_uses_the_projected_workload_token(
+        #[case] environment: &[(&str, &str)],
+        #[case] expected: &'static str,
+    ) {
+        let acquirer = Arc::new(ChainAcquirer {
+            terminal_on: None,
+            requests: Mutex::new(Vec::new()),
+            succeed_on: Some(expected),
+        });
+        let service = AzureAuthService::with_acquirer(acquirer.clone());
+        let lookup = |name: &str| {
+            environment
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+
+        let credential = service
+            .identity_token(
+                &super::AzureIdentity::ManagedIdentity {
+                    client_id: "configured-client".to_owned(),
+                },
+                "https://redis.azure.com/.default",
+                &lookup,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(credential.secret().expose(), "chain-token");
+        assert_eq!(*acquirer.requests.lock().unwrap(), [expected]);
     }
 
     #[rstest::rstest]
