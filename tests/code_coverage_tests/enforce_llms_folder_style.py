@@ -17,6 +17,7 @@ SEARCH_PROVIDERS = [
     "linkup",
     "duckduckgo",
     "searchapi",
+    "searchdataapi",
     "serper",
     "seltz",
     "apiserpent",
