@@ -32,6 +32,7 @@ from litellm.proxy.public_endpoints.model_hub_rows import (
     PassThroughRow,
     published_hub_rows,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import get_custom_url
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
@@ -481,6 +482,7 @@ async def get_supported_providers() -> list[str]:
 
 @router.get(
     "/public/providers/fields",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "providers"],
     response_model=list[ProviderCreateInfo],
 )
@@ -497,6 +499,7 @@ async def get_provider_fields() -> tuple[ProviderCreateInfo, ...]:
 
 @router.get(
     "/public/complexity_router/scorer_defaults",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "auto router"],
     response_model=ComplexityScorerDefaults,
 )
@@ -527,6 +530,7 @@ async def get_public_fuse_presets() -> FusePresetCatalog:
 
 @router.get(
     "/public/litellm_model_cost_map",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "model management"],
 )
 async def get_litellm_model_cost_map(catalog_only: bool = False):
@@ -638,6 +642,7 @@ async def get_autorouter_presets(
 
 @router.get(
     "/public/autorouter_presets",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "auto router"],
     response_model=dict[str, AutoRouterPresetRecord],
 )
@@ -673,6 +678,7 @@ async def get_supported_endpoints() -> SupportedEndpointsResponse:
 
 @router.get(
     "/public/agents/fields",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["public", "[beta] Agents"],
     response_model=list[AgentCreateInfo],
 )

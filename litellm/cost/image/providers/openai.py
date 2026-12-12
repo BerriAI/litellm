@@ -7,14 +7,14 @@ These models use token-based pricing instead of pixel-based pricing like DALL-E.
 from typing import Final
 
 from litellm import verbose_logger
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.image_token_cost import (
     ImageTokenCostReporter,
     calculate_image_response_cost_from_usage,
     calculate_image_token_cost,
     flat_image_cost,
-    generic_cost_per_token,
     resolve_image_model_info,
 )
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import ImageResponse, ModelInfo, Usage
 
 

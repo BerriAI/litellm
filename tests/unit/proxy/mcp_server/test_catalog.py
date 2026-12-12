@@ -26,7 +26,12 @@ from mcp.types import (
 from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
 
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
+    LiteLLM_OrganizationTable,
+    LiteLLM_TeamTable,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import catalog
 from litellm.proxy.mcp_server import operations as mcp_operations
@@ -47,7 +52,7 @@ from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthSc
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.mcp_auth_profiles import tickets_server
-from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
 CatalogKind = Literal["tools", "prompts", "resources", "templates"]
 OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTemplatesResult
@@ -214,25 +219,28 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
     assert original.object_permission == grants
 
 
-@pytest.mark.asyncio
-async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+def _fresh_team_and_org_caller_over_servers(
+    monkeypatch: pytest.MonkeyPatch, server_ids: tuple[str, ...]
+) -> tuple[RustAuthStores, UserAPIKeyAuth]:
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import mcp_server_manager
 
-    server_ids: Final = ("alpha", "beta")
-    initial: Final = LiteLLM_ObjectPermissionTable(
-        object_permission_id="list-policy",
-        mcp_servers=list(server_ids),
-        mcp_tool_permissions={server_id: ["read", "write"] for server_id in server_ids},
-    )
-    updated: Final = initial.model_copy(
-        update={"mcp_tool_permissions": {server_id: ["read"] for server_id in server_ids}}
-    )
+    grants: Final = {"mcp_servers": list(server_ids), "mcp_tool_permissions": {s: ["read"] for s in server_ids}}
     stores: Final = install_rust_auth_stores(monkeypatch)
-    stores.key.rows["list-key"] = {"token": "list-key", "team_id": "listing-team"}
-    team: Final = LiteLLM_TeamTable(team_id="listing-team", object_permission_id=initial.object_permission_id)
-    stores.team.rows[team.team_id] = team
-    stores.object_permission.seed(initial.object_permission_id, initial)
+    stores.key.rows["list-key"] = {"token": "list-key", "team_id": "listing-team", "org_id": "listing-org"}
+    stores.team.rows["listing-team"] = LiteLLM_TeamTable(team_id="listing-team", object_permission_id="team-policy")
+    stores.organization.rows["listing-org"] = LiteLLM_OrganizationTable(
+        organization_id="listing-org",
+        organization_alias="listing-org",
+        budget_id="listing-budget",
+        created_by="test",
+        updated_by="test",
+        object_permission_id="org-policy",
+    )
+    for permission_id in ("team-policy", "org-policy"):
+        stores.object_permission.seed(
+            permission_id, LiteLLM_ObjectPermissionTable(object_permission_id=permission_id, **grants)
+        )
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
 
@@ -256,15 +264,12 @@ async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monk
                 },
             )
         assert message["method"] == "tools/list"
-        stores.object_permission.seed(initial.object_permission_id, updated)
         return httpx2.Response(
             200,
             json={
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "result": {
-                    "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")],
-                },
+                "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")]},
             },
         )
 
@@ -273,15 +278,42 @@ async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monk
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
     for server_id in server_ids:
         manager.registry[server_id] = MCPServer(
-            server_id=server_id, name=server_id, url="https://tools.test/mcp", transport=MCPTransport.http
+            server_id=server_id, name=server_id, url=f"https://{server_id}.test/mcp", transport=MCPTransport.http
         )
-    caller: Final = UserAPIKeyAuth(api_key="list-key", team_id=team.team_id)
+    caller: Final = UserAPIKeyAuth(api_key="list-key", team_id="listing-team", org_id="listing-org")
+    caller.requires_fresh_policy = True
     caller.via_virtual_key = True
+    return stores, caller
+
+
+def _policy_row_reads(stores: RustAuthStores) -> tuple[int, Mapping[str, int]]:
+    return len(stores.team.lookups), Counter(permission_id for permission_id, _ in stores.object_permission.lookups)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_count", [2, 20])
+async def test_tool_listing_reads_each_policy_row_once(monkeypatch: pytest.MonkeyPatch, server_count: int) -> None:
+    server_ids: Final = tuple(f"server{index}" for index in range(server_count))
+    stores, caller = _fresh_team_and_org_caller_over_servers(monkeypatch, server_ids)
     context: Final = mcp_operations.prepare_context(user_api_key_auth=caller)
+
     result: Final = await catalog.list_gateway_catalog(context, ListToolsRequest(), log_list_tools_to_spendlogs=False)
 
     assert isinstance(result, ListToolsResult)
-    assert tuple(sorted(tool.name for tool in result.tools)) == ("alpha-read", "beta-read")
+    assert sorted(tool.name for tool in result.tools) == sorted(f"{server_id}-read" for server_id in server_ids)
+    assert _policy_row_reads(stores) == (1, {"team-policy": 1, "org-policy": 1})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_count", [2, 20])
+async def test_proxy_tool_lookup_reads_each_policy_row_once(monkeypatch: pytest.MonkeyPatch, server_count: int) -> None:
+    server_ids: Final = tuple(f"server{index}" for index in range(server_count))
+    stores, caller = _fresh_team_and_org_caller_over_servers(monkeypatch, server_ids)
+
+    tool: Final = await mcp_operations.find_mcp_proxy_tool("unknown-tool", caller, None, None, None, None, None, None)
+
+    assert tool is None
+    assert _policy_row_reads(stores) == (1, {"team-policy": 1, "org-policy": 1})
 
 
 def page(name: str, cursor: str | None = None, revision: str = "stable") -> ListToolsResult:
