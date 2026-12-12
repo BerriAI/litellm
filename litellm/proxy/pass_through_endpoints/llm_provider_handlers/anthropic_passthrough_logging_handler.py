@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
 
@@ -13,6 +14,10 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
 from litellm.cost.chat.providers.anthropic import ANTHROPIC_API_HOST
 from litellm.litellm_core_utils.core_helpers import (
+    RESPONSE_COST_HEADER,
+    as_str_mapping,
+    billable_header_cost,
+    bills_provider_reported_cost,
     claude_subscription_covers_cost,
     claude_subscription_usage,
     json_contains,
@@ -20,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     mark_upstream_bills_refusals,
     native_messages_reported_cost,
     override_stamped_response_cost,
+    process_response_headers,
     response_cost_in_hidden_params,
     set_provider_response_headers_in_hidden_params,
 )
@@ -120,13 +126,46 @@ def _stamp_provider_response_headers(response: ModelResponse, logging_obj: LiteL
     )
 
 
+def _message_start_usages(all_chunks: Sequence[str | bytes]) -> Iterator[object]:
+    for chunk in all_chunks:
+        yield from (
+            _started_message_usage(payload)
+            for payload in map(_event_payload, split_sse_chunk_into_events(chunk))
+            if payload is not None and payload.get("type") == "message_start"
+        )
+
+
+def _started_message_usage(payload: Mapping[str, object]) -> object:
+    message: Final = as_str_mapping(payload.get("message"))
+    return message.get("usage") if message is not None else None
+
+
+def _header_reported_cost(logging_obj: LiteLLMLoggingObj) -> float | None:
+    try:
+        headers: Final = _PROVIDER_RESPONSE_HEADERS.validate_python(
+            logging_obj.model_call_details.get("response_headers")
+        )
+    except ValidationError:
+        return None
+    return billable_header_cost(process_response_headers(headers).get(RESPONSE_COST_HEADER))
+
+
 def _stamp_reported_stream_cost(
     response: ModelResponse, all_chunks: Sequence[str | bytes], logging_obj: LiteLLMLoggingObj
 ) -> None:
-    """The final ``message_delta`` is where a provider that prices its own responses reports the cost."""
+    """The terminal ``message_delta`` is where a provider that prices its own responses reports the cost. For a
+    deployment that bills its provider's reported cost, ``message_start`` usage and then the response's cost header
+    stand in when the deltas report none."""
     provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
-    costs: Final = (native_messages_reported_cost(usage, provider) for usage in _message_delta_usages(all_chunks))
-    reported: Final = next((cost for cost in costs if cost is not None), None)
+    bills_reported_cost: Final = bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
+    usages: Final = chain(
+        _message_delta_usages(all_chunks), _message_start_usages(all_chunks) if bills_reported_cost else ()
+    )
+    costs: Final = (native_messages_reported_cost(usage, provider, bills_reported_cost) for usage in usages)
+    reported: Final = next(
+        (cost for cost in costs if cost is not None),
+        _header_reported_cost(logging_obj) if bills_reported_cost else None,
+    )
     if reported is not None:
         override_stamped_response_cost(response, reported)
 
@@ -467,7 +506,9 @@ class AnthropicPassthroughLoggingHandler:
             if isinstance(litellm_model_response, ModelResponse)
             else None
         )
-        if reported_cost is not None and not custom_pricing:
+        if reported_cost is not None and (
+            not custom_pricing or bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
+        ):
             return reported_cost
         return litellm.completion_cost(
             completion_response=litellm_model_response,

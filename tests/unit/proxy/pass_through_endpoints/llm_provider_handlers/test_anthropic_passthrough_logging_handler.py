@@ -3821,3 +3821,42 @@ def test_a_refused_stream_that_fails_before_it_ends_is_charged_by_the_same_rule_
     assert logging_obj.model_call_details["response_cost"] == pytest.approx(
         _price_of(usage, _DEPLOYMENT_PRICING) if charged else 0.0
     )
+
+
+@pytest.mark.parametrize("reported_cost", (0.0137, 0.0), ids=("positive", "zero"))
+def test_an_opted_in_stream_that_fails_after_reporting_a_cost_is_billed_that_cost_over_its_prices(
+    monkeypatch: pytest.MonkeyPatch, reported_cost: float
+) -> None:
+    logging_obj: Final = _deployment_priced_logging_obj(monkeypatch, stream=True)
+    litellm_params: Final = {**logging_obj.litellm_params, "bill_provider_reported_cost": True}
+    logging_obj.litellm_params = litellm_params
+    logging_obj.model_call_details["litellm_params"] = litellm_params
+    started: Final = {
+        "id": "msg_reported_then_failed",
+        "type": "message",
+        "role": "assistant",
+        "model": "sonnet-dep",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 100, "output_tokens": 0},
+    }
+    events: Final = (
+        {"type": "message_start", "message": started},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 10, "cost": reported_cost},
+        },
+    )
+
+    AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
+        litellm_logging_obj=logging_obj,
+        request_body={"model": "sonnet-dep", "stream": True},
+        all_chunks=[f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events],
+        url_route="https://gateway.example.com/v1/messages",
+    )
+
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(reported_cost)

@@ -7,7 +7,12 @@ from typing import Final, Literal
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of
-from litellm.litellm_core_utils.core_helpers import require_attributes, str_param, unpackable_mapping
+from litellm.litellm_core_utils.core_helpers import (
+    reported_cost_setting,
+    require_attributes,
+    str_param,
+    unpackable_mapping,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
@@ -213,6 +218,7 @@ def rerank(
                 "preset_cache_key": None,
                 "stream_response": {},
                 **optional_params.model_dump(exclude_unset=True),
+                **reported_cost_setting(optional_params.bill_provider_reported_cost),
             }
         )
 

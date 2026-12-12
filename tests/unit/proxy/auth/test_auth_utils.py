@@ -924,7 +924,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -4498,6 +4502,27 @@ class TestIsRequestBodySafeBlocksFireworksForwardUserId:
                 model="fireworks-model",
             )
             is True
+        )
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize(
+    "body_for",
+    [
+        pytest.param(lambda value: {"bill_provider_reported_cost": value}, id="root"),
+        pytest.param(lambda value: {"extra_body": {"bill_provider_reported_cost": value}}, id="extra_body"),
+        pytest.param(lambda value: {"metadata": {"bill_provider_reported_cost": value}}, id="metadata"),
+    ],
+)
+def test_a_caller_cannot_pick_the_cost_a_request_is_billed_at(
+    body_for: Callable[[bool], dict[str, object]], value: bool
+) -> None:
+    with pytest.raises(ValueError, match="bill_provider_reported_cost"):
+        is_request_body_safe(
+            request_body={"model": "router-model", **body_for(value)},
+            general_settings={},
+            llm_router=None,
+            model="router-model",
         )
 
 

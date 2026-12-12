@@ -3608,3 +3608,251 @@ def test_streamed_delta_on_an_event_that_is_not_tool_input_is_left_as_sent():
     )
 
     assert fields["delta"] == {"q": 1}
+
+
+class _BilledResponsesStream(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_cost: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_cost", "usage_cost", "billed"),
+    (("0.25", None, 0.25), ("0", None, 0.0), ("0.25", 0.5, 0.25)),
+    ids=("header-only", "zero-header", "header-over-usage-cost"),
+)
+@pytest.mark.parametrize(
+    ("model", "faked_stream"), (("gpt-4o-mini", False), ("o1-pro", True)), ids=("native-stream", "faked-stream")
+)
+async def test_an_opted_in_responses_stream_bills_the_reported_cost_header_like_a_non_streaming_response(
+    monkeypatch: pytest.MonkeyPatch,
+    header_cost: str,
+    usage_cost: float | None,
+    billed: float,
+    model: str,
+    faked_stream: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    completed: Final = {
+        "id": "resp_reported",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": model,
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_reported",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+            }
+        ],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+            **({"cost": usage_cost} if usage_cost is not None else {}),
+        },
+    }
+    events: Final = (
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {**completed, "status": "in_progress", "output": [], "usage": None},
+        },
+        {"type": "response.completed", "sequence_number": 1, "response": completed},
+    )
+    body: Final = (
+        json.dumps(completed).encode()
+        if faked_stream
+        else "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+    )
+    content_type: Final = "application/json" if faked_stream else "text/event-stream"
+    recorder: Final = _BilledResponsesStream()
+    upstream: Final = litellm.AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": content_type, "x-litellm-response-cost": header_cost},
+                content=body,
+                request=request,
+            )
+        )
+    )
+
+    stream: Final = await litellm.aresponses(
+        model=f"openai/{model}",
+        api_base="http://reported-cost.test/v1",
+        api_key="test-key",
+        input="hi",
+        stream=True,
+        client=upstream,
+        callbacks=[recorder],
+        input_cost_per_token=1e-06,
+        output_cost_per_token=1e-05,
+        bill_provider_reported_cost=True,
+    )
+    terminal: Final = [event async for event in stream][-1]
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert terminal.response.usage.cost == pytest.approx(billed), terminal.response.usage
+    assert recorder.response_cost == pytest.approx(billed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_cost", "billed"), (("0.25", 0.25), ("0", 0.0), ("-0.25", 0.0)), ids=("reported", "zero", "negative")
+)
+async def test_an_opted_in_responses_stream_that_fails_without_usage_bills_its_reported_cost_header(
+    monkeypatch: pytest.MonkeyPatch, header_cost: str, billed: float
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    started: Final = {
+        "id": "resp_failed",
+        "object": "response",
+        "created_at": 1,
+        "status": "in_progress",
+        "model": "gpt-4o-mini",
+        "output": [],
+        "usage": None,
+    }
+    failed: Final = {
+        **started,
+        "status": "failed",
+        "error": {"code": "server_error", "message": "The provider failed."},
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": started},
+        {"type": "response.failed", "sequence_number": 1, "response": failed},
+    )
+    body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+    recorder: Final = _BilledResponsesStream()
+    upstream: Final = litellm.AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", "x-litellm-response-cost": header_cost},
+                content=body,
+                request=request,
+            )
+        )
+    )
+
+    stream: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        api_base="http://reported-cost.test/v1",
+        api_key="test-key",
+        input="hi",
+        stream=True,
+        client=upstream,
+        callbacks=[recorder],
+        input_cost_per_token=1e-06,
+        output_cost_per_token=1e-05,
+        bill_provider_reported_cost=True,
+    )
+    with suppress(Exception):
+        async for _ in stream:
+            pass
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(billed)
+
+
+async def _billed_and_shown_responses_cost(
+    recorder: _BilledResponsesStream, stream: bool, header_cost: str | None, usage_cost: float | None
+) -> tuple[object, object]:
+    recorder.logged.clear()
+    completed: Final = {
+        "id": "resp_margin",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_margin",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+            }
+        ],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+            **({"cost": usage_cost} if usage_cost is not None else {}),
+        },
+    }
+    events: Final = (
+        {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {**completed, "status": "in_progress", "output": [], "usage": None},
+        },
+        {"type": "response.completed", "sequence_number": 1, "response": completed},
+    )
+    body: Final = (
+        "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+        if stream
+        else json.dumps(completed).encode()
+    )
+    headers: Final = {
+        "content-type": "text/event-stream" if stream else "application/json",
+        **({"x-litellm-response-cost": header_cost} if header_cost is not None else {}),
+    }
+    upstream: Final = litellm.AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, headers=headers, content=body, request=request)
+        )
+    )
+    result: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        api_base="http://reported-cost.test/v1",
+        api_key="test-key",
+        input="hi",
+        stream=stream,
+        client=upstream,
+        callbacks=[recorder],
+        input_cost_per_token=1e-06,
+        output_cost_per_token=1e-05,
+        bill_provider_reported_cost=True,
+    )
+    shown: Final = [event async for event in result][-1].response.usage.cost if stream else result.usage.cost
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+    return recorder.response_cost, shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_cost", "usage_cost", "billed"),
+    ((None, 0.25, 0.25 * 1.5), ("0.25", None, 0.25)),
+    ids=("usage-cost-with-margin", "header-as-reported"),
+)
+async def test_an_opted_in_responses_stream_bills_a_reported_cost_with_the_margin_a_non_streaming_response_gets(
+    monkeypatch: pytest.MonkeyPatch, header_cost: str | None, usage_cost: float | None, billed: float
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"percentage": 0.5}})
+    recorder: Final = _BilledResponsesStream()
+
+    non_streaming: Final = await _billed_and_shown_responses_cost(recorder, False, header_cost, usage_cost)
+    streaming: Final = await _billed_and_shown_responses_cost(recorder, True, header_cost, usage_cost)
+
+    assert non_streaming == (pytest.approx(billed), pytest.approx(billed))
+    assert streaming == (pytest.approx(billed), pytest.approx(billed))

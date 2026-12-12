@@ -271,12 +271,14 @@ from ._logging import WarningLogger, verbose_logger
 from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
+    BILL_PROVIDER_REPORTED_COST,
     allowed_openai_param_names,
     as_str_mapping,
     drops_unsupported_params,
     joined,
     keyword_arguments,
     normalize_drop_params,
+    reported_cost_setting,
     require_attributes,
     safe_deep_copy,
     str_param,
@@ -6954,6 +6956,7 @@ def completion(
                     "github_copilot_user_session",
                     PROVIDER_AFFINITY_HEADER_KWARG_KEY,
                     "fireworks_forward_user_id",
+                    "bill_provider_reported_cost",
                     "thought_signature_in_tool_call_id",
                     "responses_api_version",
                     "allowed_openai_params",
@@ -9476,7 +9479,8 @@ def transcription(
 
     api_key = dynamic_api_key if dynamic_api_key is not None else api_key
 
-    litellm_params_dict: Final = get_litellm_params(**_REQUEST_KWARGS_ADAPTER.validate_python(kwargs))
+    request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+    litellm_params_dict: Final = get_litellm_params(**request_kwargs)
     configured_base_model: Final = litellm_params_dict.get("base_model")
     pricing_model: Final = (
         configured_base_model.removeprefix(f"{custom_llm_provider}/")
@@ -9518,6 +9522,7 @@ def transcription(
             "preset_cache_key": None,
             "stream_response": {},
             **kwargs,
+            **reported_cost_setting(request_kwargs.get(BILL_PROVIDER_REPORTED_COST)),
         },
         custom_llm_provider=custom_llm_provider,
     )

@@ -4,15 +4,21 @@ Tests for get_litellm_params and related helpers.
 Ensures backward compatibility after sparse kwargs extraction optimization.
 """
 
+import asyncio
+import json
+from collections.abc import Mapping
+from datetime import datetime
 from typing import Final
 
 import httpx
 import pytest
+import respx
 from openai import OpenAI
 from pydantic import ValidationError
 
 import litellm
 from litellm.constants import CONTROL_OPTIONS_KEY
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_litellm_params import (
     _OPTIONAL_KWARGS_KEYS,
     InvalidControlOption,
@@ -74,9 +80,7 @@ class TestGetBaseModelFromLitellmCallMetadata:
         assert get_base_model_from_litellm_call_metadata({"model_info": {}}) is None
 
     def test_returns_base_model(self):
-        result = get_base_model_from_litellm_call_metadata(
-            {"model_info": {"base_model": "gpt-4"}}
-        )
+        result = get_base_model_from_litellm_call_metadata({"model_info": {"base_model": "gpt-4"}})
         assert result == "gpt-4"
 
     @pytest.mark.parametrize(
@@ -288,9 +292,7 @@ class TestGetLitellmParamsBaseModel:
         assert result["base_model"] == "explicit"
 
     def test_falls_back_to_metadata(self):
-        result = get_litellm_params(
-            metadata={"model_info": {"base_model": "from-metadata"}}
-        )
+        result = get_litellm_params(metadata={"model_info": {"base_model": "from-metadata"}})
         assert result["base_model"] == "from-metadata"
 
     def test_none_when_no_source(self):
@@ -443,9 +445,7 @@ class TestMetadataFallsBackToLitellmMetadata:
     "value, expected",
     [("true", True), ("false", False), (" TRUE ", True), (True, True), (None, None), ("os.environ/DROP_PARAMS", None)],
 )
-def test_drop_params_strings_reach_litellm_params_as_flags(
-    value: str | bool | None, expected: bool | None
-) -> None:
+def test_drop_params_strings_reach_litellm_params_as_flags(value: str | bool | None, expected: bool | None) -> None:
     assert get_litellm_params(drop_params=value)["drop_params"] is expected
 
 
@@ -570,3 +570,103 @@ class TestOpenAIWifKeys:
         params = get_litellm_params()
         for key in self.THREE_KEYS:
             assert key not in params
+
+
+class _BilledCost(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_cost: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+def _chat_answer_reporting_a_cost(stream: bool) -> httpx.Response:
+    usage: Final = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.0137}
+    chunk: Final = {"id": "chatcmpl-priced", "object": "chat.completion.chunk", "created": 1, "model": "router-model"}
+    if not stream:
+        return httpx.Response(
+            200,
+            json={
+                **chunk,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": usage,
+            },
+        )
+    events: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": usage},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("completion", "stream"))
+async def test_a_chat_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _BilledCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "acompletion",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="chat-router",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    respx_mock.post("http://limited.test/v1/chat/completions").mock(
+        return_value=httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}})
+    )
+    respx_mock.post("http://priced.test/v1/chat/completions").mock(return_value=_chat_answer_reporting_a_cost(stream))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat-router",
+                "litellm_params": {
+                    "model": "openai/router-model",
+                    "api_base": "http://limited.test/v1",
+                    "api_key": "test-key",
+                    "bill_provider_reported_cost": True,
+                },
+            },
+            {
+                "model_name": "priced-fallback",
+                "litellm_params": {
+                    "model": "openai/router-model",
+                    "api_base": "http://priced.test/v1",
+                    "api_key": "test-key",
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 2e-06,
+                },
+            },
+        ],
+        fallbacks=[{"chat-router": ["priced-fallback"]}],
+        num_retries=0,
+    )
+
+    response: Final = await router.acompletion(
+        model="chat-router",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        litellm_logging_obj=proxy_logger,
+    )
+    if stream:
+        async for _ in response:
+            pass
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(10 * 1e-06 + 5 * 2e-06)

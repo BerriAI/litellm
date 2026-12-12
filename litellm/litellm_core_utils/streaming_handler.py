@@ -51,6 +51,7 @@ from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_str_mapping,
     attribute_or_none,
+    bills_provider_reported_cost,
     chunk_usage,
     concatenated,
     decoded_json_object,
@@ -2706,6 +2707,7 @@ class CustomStreamWrapper:
         response: "ModelResponse",
         custom_llm_provider: str | None,
         chunks: Sequence[object] = (),
+        bill_provider_reported_cost: bool = False,
     ) -> None:
         """The builder's usage only keeps declared fields, so provider blocks like usage.opencode are read off the chunks."""
         if custom_llm_provider not in _USAGE_COST_HEADER_PROVIDERS:
@@ -2714,7 +2716,9 @@ class CustomStreamWrapper:
             getattr(response, "usage", None),
             *(chunk_usage(chunk) for chunk in reversed(chunks)),
         )
-        costs: Final = (provider_reported_usage_cost(usage, custom_llm_provider) for usage in usages)
+        costs: Final = (
+            provider_reported_usage_cost(usage, custom_llm_provider, bill_provider_reported_cost) for usage in usages
+        )
         _cost: Final = next((cost for cost in costs if cost is not None), None)
         if _cost is not None:
             if "additional_headers" not in response.hidden_params:
@@ -2909,7 +2913,10 @@ class CustomStreamWrapper:
                 logs_stream_end: Final = not self.sent_stream_usage
                 if complete_streaming_response is not None:
                     self._propagate_usage_cost_to_hidden_params(
-                        complete_streaming_response, self.custom_llm_provider, self.chunks
+                        complete_streaming_response,
+                        self.custom_llm_provider,
+                        self.chunks,
+                        bills_provider_reported_cost(getattr(self.logging_obj, "litellm_params", None)),
                     )
 
                     setattr(
@@ -3147,7 +3154,10 @@ class CustomStreamWrapper:
             response: Final = self._new_usage_chunk()
             if complete_streaming_response is not None:
                 self._propagate_usage_cost_to_hidden_params(
-                    complete_streaming_response, self.custom_llm_provider, self.chunks
+                    complete_streaming_response,
+                    self.custom_llm_provider,
+                    self.chunks,
+                    bills_provider_reported_cost(getattr(self.logging_obj, "litellm_params", None)),
                 )
 
                 setattr(

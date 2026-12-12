@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
@@ -11251,9 +11252,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."
@@ -13244,3 +13243,94 @@ def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_
         )
 
     assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+
+
+_REPORTED_COST: Final = 0.0137
+_DEPLOYMENT_PRICES: Final = MappingProxyType({"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06})
+_PRICED_AT_DEPLOYMENT_PRICES: Final = 10 * 1e-06 + 5 * 2e-06
+
+
+def _routed_reply(model: str, usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "id": "msg_routed",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "Hello"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": usage,
+    }
+
+
+def _billed_completion(
+    respx_mock: respx.MockRouter, model: str, usage: Mapping[str, object], **params: object
+) -> float:
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_routed_reply(model, usage))
+    )
+    response: Final = litellm.completion(
+        model=f"anthropic/{model}", messages=[{"role": "user", "content": "Hello"}], api_key="test-key", **params
+    )
+    assert "bill_provider_reported_cost" not in json.loads(route.calls.last.request.content)
+    return response._hidden_params["response_cost"]
+
+
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "usage", "billed"),
+    (
+        pytest.param(
+            True, {"input_tokens": 10, "output_tokens": 5, "cost": _REPORTED_COST}, _REPORTED_COST, id="number"
+        ),
+        pytest.param(
+            True,
+            {"input_tokens": 10, "output_tokens": 5, "cost": {"total_cost": _REPORTED_COST}},
+            _REPORTED_COST,
+            id="breakdown",
+        ),
+        pytest.param(True, {"input_tokens": 10, "output_tokens": 5}, _PRICED_AT_DEPLOYMENT_PRICES, id="unreported"),
+        pytest.param(
+            False,
+            {"input_tokens": 10, "output_tokens": 5, "cost": _REPORTED_COST},
+            _PRICED_AT_DEPLOYMENT_PRICES,
+            id="not-opted-in",
+        ),
+        pytest.param(
+            "true",
+            {"input_tokens": 10, "output_tokens": 5, "cost": _REPORTED_COST},
+            _REPORTED_COST,
+            id="opted-in-as-text",
+        ),
+        pytest.param(
+            "false",
+            {"input_tokens": 10, "output_tokens": 5, "cost": _REPORTED_COST},
+            _PRICED_AT_DEPLOYMENT_PRICES,
+            id="opted-out-as-text",
+        ),
+    ),
+)
+def test_anthropic_completion_bills_the_reported_usage_cost_over_deployment_prices_only_when_opted_in(
+    respx_mock: respx.MockRouter, bill_provider_reported_cost: object, usage: Mapping[str, object], billed: float
+) -> None:
+    cost: Final = _billed_completion(
+        respx_mock,
+        "model-the-router-picked",
+        usage,
+        **_DEPLOYMENT_PRICES,
+        bill_provider_reported_cost=bill_provider_reported_cost,
+    )
+
+    assert cost == pytest.approx(billed)
+
+
+def test_anthropic_completion_without_the_setting_bills_the_same_whether_or_not_a_cost_is_reported(
+    respx_mock: respx.MockRouter,
+) -> None:
+    unreported: Final = _billed_completion(respx_mock, "claude-haiku-5-5", {"input_tokens": 10, "output_tokens": 5})
+
+    reported: Final = _billed_completion(
+        respx_mock, "claude-haiku-5-5", {"input_tokens": 10, "output_tokens": 5, "cost": _REPORTED_COST}
+    )
+
+    assert 0 < unreported != _REPORTED_COST
+    assert reported == unreported

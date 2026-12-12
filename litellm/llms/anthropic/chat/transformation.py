@@ -37,11 +37,13 @@ from litellm.litellm_core_utils.asyncify import is_event_loop_running
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
+    bills_provider_reported_cost,
     coerce_token_limit,
     drops_unsupported_params,
     iter_items,
     json_contains,
     map_finish_reason,
+    provider_reported_usage_cost,
     require_attributes,
     require_get,
     subscript,
@@ -3392,6 +3394,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         reasoning_content: str | None,
         completion_response: dict[str, Any] | None = None,
         speed: str | None = None,
+        bill_provider_reported_cost: bool = False,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this
         raw_prompt_tokens: Final = usage_object.get("input_tokens", 0) or 0
@@ -3496,6 +3499,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             inference_geo=inference_geo,
             speed=resolved_speed,
             service_tier=service_tier,
+            cost=(
+                provider_reported_usage_cost(usage_object, self.custom_llm_provider, bill_provider_reported_cost)
+                if bill_provider_reported_cost
+                else None
+            ),
         )
         return usage
 
@@ -3623,6 +3631,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         speed: str | None = None,
         tool_name_reverse_map: dict[str, str] | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
+        bill_provider_reported_cost: bool = False,
     ):
         _hidden_params: Final[dict[str, object]] = {}
         _hidden_params["additional_headers"] = process_anthropic_headers(dict(raw_response.headers))
@@ -3734,6 +3743,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             reasoning_content=reasoning_content,
             completion_response=completion_response,
             speed=speed,
+            bill_provider_reported_cost=bill_provider_reported_cost,
         )
         setattr(model_response, "usage", usage)
 
@@ -3821,6 +3831,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             speed=speed,
             tool_name_reverse_map=tool_name_reverse_map,
             response_format_schema=response_format_schema,
+            bill_provider_reported_cost=bills_provider_reported_cost(litellm_params),
         )
         return model_response
 

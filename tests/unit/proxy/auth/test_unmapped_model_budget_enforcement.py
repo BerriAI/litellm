@@ -8,6 +8,7 @@ See: https://github.com/BerriAI/litellm/issues/24770
 """
 
 import copy
+from typing import Final
 
 import pytest
 
@@ -324,6 +325,26 @@ class TestUnmappedModelBudgetEnforcement:
         assert is_model_cost_zero(model="ptu-model-alias", llm_router=router) is False, (
             "An aliased PTU group must not be read as free"
         )
+
+    @pytest.mark.parametrize("opted_in", (True, False), ids=("opted-in", "not-opted-in"))
+    def test_a_zero_priced_group_billed_at_the_provider_reported_cost_enforces_budget(self, opted_in: bool):
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "reported-cost-model",
+                    "litellm_params": {
+                        "model": "openai/reported-cost-deployment",
+                        "api_base": "http://reported-cost.test/v1",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                        "bill_provider_reported_cost": opted_in,
+                    },
+                    "model_info": {"id": "reported-cost-model-id"},
+                },
+            ],
+        )
+
+        assert is_model_cost_zero(model="reported-cost-model", llm_router=router) is not opted_in
 
     def test_hidden_model_group_alias_to_free_model_bypasses_budget(self):
         """A hidden alias to an explicitly free group bypasses budget, like the group itself.

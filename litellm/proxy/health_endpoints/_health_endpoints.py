@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
     clientside_credential_keys,
 )
+from litellm.litellm_core_utils.core_helpers import BILL_PROVIDER_REPORTED_COST
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -167,7 +168,9 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     param
     for param in _BANNED_REQUEST_BODY_PARAMS
-    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
+    if param not in VERTEX_TARGET_PARAMS
+    and param not in CustomPricingLiteLLMParams.model_fields
+    and param != BILL_PROVIDER_REPORTED_COST
 )
 
 

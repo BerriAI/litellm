@@ -86,7 +86,7 @@ def rust_priced_request_cost(request: CostRequest) -> float | None:
         vertex_location=request.vertex_location,
         standard_built_in_tools_params=request.standard_built_in_tools_params,
         litellm_logging_obj=request.litellm_logging_obj,
-        reported_cost_applies=not request.caller_set_prices,
+        reported_cost_applies=request.reported_cost_applies,
     )
 
 

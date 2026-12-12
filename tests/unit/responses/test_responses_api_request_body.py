@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import AsyncMock, patch
 
@@ -24,6 +25,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -1585,6 +1587,169 @@ async def test_responses_bills_per_call_custom_pricing_from_usage(
     assert math.isclose(_response_cost(response), expected)
 
 
+_REPORTED_RESPONSE_COST: Final = 0.0137
+_PRICED_AT_DEPLOYMENT_PRICES: Final = 10 * 1e-5 + 5 * 2e-5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "billed"),
+    ((True, _REPORTED_RESPONSE_COST), (False, _PRICED_AT_DEPLOYMENT_PRICES)),
+    ids=("opted-in", "not-opted-in"),
+)
+async def test_responses_bill_the_reported_usage_cost_over_deployment_prices_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    bill_provider_reported_cost: bool,
+    billed: float,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    payload: Final = _minimal_responses_api_payload("resp_reported_cost", "custom-priced-model-not-in-cost-map")
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200, json={**payload, "usage": {**payload["usage"], "cost": _REPORTED_RESPONSE_COST}}
+        )
+    )
+
+    response: Final = await _invoke_responses(
+        sync_mode,
+        "openai/custom-priced-model-not-in-cost-map",
+        {
+            "input_cost_per_token": 1e-5,
+            "output_cost_per_token": 2e-5,
+            "bill_provider_reported_cost": bill_provider_reported_cost,
+        },
+    )
+
+    assert math.isclose(_response_cost(response), billed)
+    assert "bill_provider_reported_cost" not in json.loads(route.calls.last.request.content)
+
+
+class _BilledResponseCost(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_cost: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("response", "stream"))
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "billed"),
+    ((True, _REPORTED_RESPONSE_COST), (False, _PRICED_AT_DEPLOYMENT_PRICES)),
+    ids=("opted-in", "not-opted-in"),
+)
+async def test_a_proxy_routed_responses_call_bills_the_reported_cost_only_when_the_deployment_opts_in(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    stream: bool,
+    bill_provider_reported_cost: bool,
+    billed: float,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-api-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _BilledResponseCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "aresponses",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="responses-router",
+        input="hi",
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    payload: Final = _minimal_responses_api_payload("resp_reported_cost", "gpt-6.3-astra")
+    reported: Final = {**payload, "usage": {**payload["usage"], "cost": _REPORTED_RESPONSE_COST}}
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=(
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join(
+                    f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': reported})}\n\n"
+                    for kind in ("response.created", "response.completed")
+                ),
+            )
+            if stream
+            else httpx.Response(200, json=reported)
+        )
+    )
+
+    result: Final = await litellm.aresponses(
+        model="openai/gpt-6.3-astra",
+        input="hi",
+        stream=stream,
+        input_cost_per_token=1e-5,
+        output_cost_per_token=2e-5,
+        bill_provider_reported_cost=bill_provider_reported_cost,
+        litellm_logging_obj=proxy_logger,
+    )
+    if stream:
+        async for _ in result:
+            pass
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(billed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "billed"),
+    ((True, _REPORTED_RESPONSE_COST), (False, _PRICED_AT_DEPLOYMENT_PRICES)),
+    ids=("opted-in", "not-opted-in"),
+)
+async def test_responses_bridged_to_an_anthropic_deployment_bill_the_reported_usage_cost_only_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    bill_provider_reported_cost: bool,
+    billed: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_bridged",
+                "type": "message",
+                "role": "assistant",
+                "model": "model-the-router-picked",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cost": _REPORTED_RESPONSE_COST},
+            },
+        )
+    )
+
+    response: Final = await _invoke_responses(
+        sync_mode,
+        "anthropic/model-the-router-picked",
+        {
+            "api_key": "test-key",
+            "input_cost_per_token": 1e-5,
+            "output_cost_per_token": 2e-5,
+            "bill_provider_reported_cost": bill_provider_reported_cost,
+        },
+    )
+
+    assert math.isclose(_response_cost(response), billed)
+
+
 @pytest.mark.asyncio
 async def test_concurrent_responses_calls_keep_their_own_per_call_prices(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -1824,3 +1989,168 @@ async def test_aresponses_websocket_refuses_a_user_api_key_dict_without_auth_att
     assert refused_relay_calls == 0
     assert outcome is relay.return_value
     assert relay.call_args.kwargs["user_api_key_dict"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("response", "stream"))
+async def test_a_responses_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _BilledResponseCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "aresponses",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="responses-router",
+        input="hi",
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    payload: Final = _minimal_responses_api_payload("resp_reported_cost", "gpt-6.3-astra")
+    reported: Final = {**payload, "usage": {**payload["usage"], "cost": _REPORTED_RESPONSE_COST}}
+    respx_mock.post("http://limited.test/v1/responses").mock(
+        return_value=httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}})
+    )
+    respx_mock.post("http://priced.test/v1/responses").mock(
+        return_value=(
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join(
+                    f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': reported})}\n\n"
+                    for kind in ("response.created", "response.completed")
+                ),
+            )
+            if stream
+            else httpx.Response(200, json=reported)
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "responses-router",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_base": "http://limited.test/v1",
+                    "api_key": "test-key",
+                    "bill_provider_reported_cost": True,
+                },
+            },
+            {
+                "model_name": "priced-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_base": "http://priced.test/v1",
+                    "api_key": "test-key",
+                    "input_cost_per_token": 1e-5,
+                    "output_cost_per_token": 2e-5,
+                },
+            },
+        ],
+        fallbacks=[{"responses-router": ["priced-fallback"]}],
+        num_retries=0,
+    )
+
+    result: Final = await router.aresponses(
+        model="responses-router", input="hi", stream=stream, litellm_logging_obj=proxy_logger
+    )
+    if stream:
+        async for _ in result:
+            pass
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(_PRICED_AT_DEPLOYMENT_PRICES)
+
+
+async def _billed_routed_compaction(*deployments: Mapping[str, object]) -> object:
+    recorder: Final = _BilledResponseCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "acompact_responses",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="responses-router",
+        input="hi",
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": name, "litellm_params": dict(params)} for name, params in deployments],
+        fallbacks=[{"responses-router": ["priced-fallback"]}],
+        num_retries=0,
+    )
+
+    await router.acompact_responses(model="responses-router", input="hi", litellm_logging_obj=proxy_logger)
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    return recorder.response_cost
+
+
+def _compaction_reporting_a_cost(respx_mock: respx.MockRouter, api_base: str) -> None:
+    payload: Final = _minimal_responses_api_payload("resp_compacted", "gpt-6.3-astra")
+    respx_mock.post(f"{api_base}/responses/compact").mock(
+        return_value=httpx.Response(
+            200, json={**payload, "usage": {**payload["usage"], "cost": _REPORTED_RESPONSE_COST}}
+        )
+    )
+
+
+_PRICED_DEPLOYMENT: Final = MappingProxyType(
+    {
+        "model": "openai/gpt-6.3-astra",
+        "api_key": "test-key",
+        "input_cost_per_token": 1e-5,
+        "output_cost_per_token": 2e-5,
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "billed"),
+    ((True, _REPORTED_RESPONSE_COST), (False, _PRICED_AT_DEPLOYMENT_PRICES)),
+    ids=("opted-in", "not-opted-in"),
+)
+async def test_a_routed_compaction_bills_the_reported_cost_only_when_the_deployment_opts_in(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, bill_provider_reported_cost: bool, billed: float
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    _compaction_reporting_a_cost(respx_mock, "http://compact.test/v1")
+
+    cost: Final = await _billed_routed_compaction(
+        (
+            "responses-router",
+            {
+                **_PRICED_DEPLOYMENT,
+                "api_base": "http://compact.test/v1",
+                "bill_provider_reported_cost": bill_provider_reported_cost,
+            },
+        )
+    )
+
+    assert cost == pytest.approx(billed)
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("http://limited.test/v1/responses/compact").mock(
+        return_value=httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}})
+    )
+    _compaction_reporting_a_cost(respx_mock, "http://priced.test/v1")
+
+    cost: Final = await _billed_routed_compaction(
+        (
+            "responses-router",
+            {**_PRICED_DEPLOYMENT, "api_base": "http://limited.test/v1", "bill_provider_reported_cost": True},
+        ),
+        ("priced-fallback", {**_PRICED_DEPLOYMENT, "api_base": "http://priced.test/v1"}),
+    )
+
+    assert cost == pytest.approx(_PRICED_AT_DEPLOYMENT_PRICES)

@@ -4,7 +4,9 @@
 # route prices. A `base_model` the Rust route finds no such row for goes to Python for every caller,
 # which prices the call its own way and writes its spend log row. A deployment with prices of its own
 # goes to Python, since the Rust app builds no cost map row under its id, and so does a group that
-# falls back to one.
+# falls back to one. One that bills its provider's reported cost goes to Python too, since only Python
+# bills it, while one that turns that off, as `false`, as `null` or as text Python reads as false,
+# stays here.
 config:
   model_list:
     - model_name: claude
@@ -58,6 +60,26 @@ config:
         api_key: provider-key
       model_info:
         input_cost_per_token: 0.000001
+    - model_name: claude-billing-its-providers-reported-cost
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        bill_provider_reported_cost: true
+    - model_name: claude-not-billing-its-providers-reported-cost
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        bill_provider_reported_cost: false
+    - model_name: claude-not-billing-its-providers-reported-cost-as-text
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        bill_provider_reported_cost: "false"
+    - model_name: claude-leaving-billing-its-providers-reported-cost-unset
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        bill_provider_reported_cost: null
     - model_name: claude-backed
       litellm_params:
         model: anthropic/claude-haiku-5-5
@@ -135,3 +157,25 @@ requests:
     expect: python
     reason: model
     over: 'router_settings fallback to claude-priced-in-params: model_list.litellm_params.input_cost_per_token'
+
+  - name: a deployment that bills its provider's reported cost
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-billing-its-providers-reported-cost, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.bill_provider_reported_cost
+
+  - name: a deployment that turns billing its provider's reported cost off
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-not-billing-its-providers-reported-cost, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment that turns it off with text Python reads as false
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-not-billing-its-providers-reported-cost-as-text, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment that leaves billing its provider's reported cost unset as null
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-leaving-billing-its-providers-reported-cost-unset, max_tokens: 16, messages: []}
+    expect: rust

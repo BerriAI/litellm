@@ -46,7 +46,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, bills_provider_reported_cost
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -640,6 +640,15 @@ def is_model_cost_zero(model: str | Sequence[str] | None, llm_router: RegistryRe
                 verbose_proxy_logger.debug(
                     "Model %s prices reserved PTU capacity as a flat cost, so its zero per-token "
                     "rate is not a free model (enforce budget)",
+                    safe_name,
+                )
+                if zero_cost_cache is not None:
+                    zero_cost_cache[model_name] = False
+                return False
+
+            if any(bills_provider_reported_cost(deployment["litellm_params"]) for deployment in served_deployments):
+                verbose_proxy_logger.debug(
+                    "Model %s routes to a deployment billed at its provider's reported cost (enforce budget)",
                     safe_name,
                 )
                 if zero_cost_cache is not None:

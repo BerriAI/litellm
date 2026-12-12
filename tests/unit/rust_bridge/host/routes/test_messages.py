@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import datetime
 import errno
@@ -50,6 +51,7 @@ from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
 from litellm.types.utils import ModelResponse, Usage
+from litellm.utils import Rules, function_setup
 
 
 def test_response_is_a_detached_public_messages_dict() -> None:
@@ -4434,3 +4436,338 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
     )
 
     assert settings["pricing"] is None
+
+
+_PROVIDER_REPORTED_COST: Final = 0.0137
+
+
+def _routed_reply(reported: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "id": "msg_routed",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 100, "output_tokens": 10, **reported},
+    }
+
+
+def _routed_stream(
+    reported: Mapping[str, object], reported_at_start: Mapping[str, object] = MappingProxyType({})
+) -> bytes:
+    started: Final = {
+        **_routed_reply({}),
+        "content": [],
+        "stop_reason": None,
+        "usage": {"input_tokens": 100, **reported_at_start},
+    }
+    events: Final = (
+        {"type": "message_start", "message": started},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 10, **reported},
+        },
+        {"type": "message_stop"},
+    )
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+@contextlib.contextmanager
+def _upstream_answering(
+    content_type: str, body: bytes, status: int = 200, headers: Mapping[str, str] = MappingProxyType({})
+) -> Iterator[tuple[str, "queue.SimpleQueue[bytes]"]]:
+    sent: Final[queue.SimpleQueue[bytes]] = queue.SimpleQueue()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            sent.put(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", sent
+    finally:
+        server.shutdown()
+
+
+class _BilledCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_cost: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+def _logger_the_proxy_opens(recorder: _BilledCostRecorder, stream: bool) -> Logging:
+    logger, _ = function_setup(
+        "anthropic_messages",
+        Rules(),
+        datetime.datetime(2026, 1, 1),
+        model="messages-router",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    return logger
+
+
+async def _billed_routed_call(
+    recorder: _BilledCostRecorder,
+    stream: bool,
+    reported: Mapping[str, object],
+    proxy_opens_the_logger: bool = False,
+    **deployment: object,
+) -> object:
+    recorder.logged.clear()
+    body: Final = _routed_stream(reported) if stream else json.dumps(_routed_reply(reported)).encode()
+    caller: Final = (
+        {"litellm_logging_obj": _logger_the_proxy_opens(recorder, stream)}
+        if proxy_opens_the_logger
+        else {"callbacks": [recorder]}
+    )
+    with _upstream_answering("text/event-stream" if stream else "application/json", body) as (api_base, sent):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "messages-router",
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_base": api_base,
+                        "api_key": "test-key",
+                        **deployment,
+                    },
+                }
+            ]
+        )
+        result: Final = await router.aanthropic_messages(
+            model="messages-router",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=stream,
+            **caller,
+        )
+        if stream:
+            async for _ in result:
+                pass
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        assert "bill_provider_reported_cost" not in json.loads(sent.get_nowait())
+    return recorder.response_cost
+
+
+_DEPLOYMENT_PRICES: Final = MappingProxyType({"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_opens_the_logger", (False, True), ids=("sdk", "proxy"))
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+@pytest.mark.parametrize(
+    ("deployment", "reported", "billed"),
+    (
+        pytest.param({}, {"cost": _PROVIDER_REPORTED_COST}, _PROVIDER_REPORTED_COST, id="no-prices"),
+        pytest.param(_DEPLOYMENT_PRICES, {"cost": _PROVIDER_REPORTED_COST}, _PROVIDER_REPORTED_COST, id="prices"),
+        pytest.param(
+            _DEPLOYMENT_PRICES,
+            {"cost": {"total_cost": _PROVIDER_REPORTED_COST}},
+            _PROVIDER_REPORTED_COST,
+            id="breakdown",
+        ),
+        pytest.param(_DEPLOYMENT_PRICES, {}, 100 * 1e-06 + 10 * 2e-06, id="prices-unreported"),
+        pytest.param(
+            _DEPLOYMENT_PRICES,
+            {"cost": -_PROVIDER_REPORTED_COST},
+            100 * 1e-06 + 10 * 2e-06,
+            id="prices-negative-reported",
+        ),
+    ),
+)
+async def test_an_opted_in_deployment_is_billed_the_reported_usage_cost_else_its_prices(
+    proxy_opens_the_logger: bool,
+    stream: bool,
+    deployment: Mapping[str, object],
+    reported: Mapping[str, object],
+    billed: float,
+) -> None:
+    cost: Final = await _billed_routed_call(
+        _BilledCostRecorder(),
+        stream,
+        reported,
+        proxy_opens_the_logger,
+        bill_provider_reported_cost=True,
+        **deployment,
+    )
+
+    assert cost == pytest.approx(billed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_opens_the_logger", (False, True), ids=("sdk", "proxy"))
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+@pytest.mark.parametrize("deployment", ({}, _DEPLOYMENT_PRICES), ids=("no-prices", "prices"))
+async def test_a_deployment_without_the_setting_is_billed_the_same_whether_or_not_a_cost_is_reported(
+    proxy_opens_the_logger: bool, stream: bool, deployment: Mapping[str, object]
+) -> None:
+    recorder: Final = _BilledCostRecorder()
+    unreported: Final = await _billed_routed_call(recorder, stream, {}, proxy_opens_the_logger, **deployment)
+
+    reported: Final = await _billed_routed_call(
+        recorder, stream, {"cost": _PROVIDER_REPORTED_COST}, proxy_opens_the_logger, **deployment
+    )
+
+    assert isinstance(unreported, float) and 0 < unreported != _PROVIDER_REPORTED_COST
+    assert reported == pytest.approx(unreported)
+
+
+_RATE_LIMITED: Final = json.dumps(
+    {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
+).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+async def test_a_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(stream: bool) -> None:
+    recorder: Final = _BilledCostRecorder()
+    answer: Final = (
+        _routed_stream({"cost": _PROVIDER_REPORTED_COST})
+        if stream
+        else json.dumps(_routed_reply({"cost": _PROVIDER_REPORTED_COST})).encode()
+    )
+    with (
+        _upstream_answering("application/json", _RATE_LIMITED, status=429) as (limited_base, _),
+        _upstream_answering("text/event-stream" if stream else "application/json", answer) as (priced_base, _),
+    ):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "messages-router",
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_base": limited_base,
+                        "api_key": "test-key",
+                        "bill_provider_reported_cost": True,
+                    },
+                },
+                {
+                    "model_name": "priced-fallback",
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_base": priced_base,
+                        "api_key": "test-key",
+                        **_DEPLOYMENT_PRICES,
+                    },
+                },
+            ],
+            fallbacks=[{"messages-router": ["priced-fallback"]}],
+            num_retries=0,
+        )
+        result: Final = await router.aanthropic_messages(
+            model="messages-router",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=stream,
+            litellm_logging_obj=_logger_the_proxy_opens(recorder, stream),
+        )
+        if stream:
+            async for _ in result:
+                pass
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(100 * 1e-06 + 10 * 2e-06)
+
+
+_PRICED_AT_DEPLOYMENT_PRICES: Final = 100 * 1e-06 + 10 * 2e-06
+_COST_HEADER: Final = "x-litellm-response-cost"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_at_start", "reported", "headers", "billed"),
+    (
+        pytest.param({"cost": _PROVIDER_REPORTED_COST}, {}, {}, _PROVIDER_REPORTED_COST, id="message-start-only"),
+        pytest.param({}, {}, {_COST_HEADER: "0.0137"}, _PROVIDER_REPORTED_COST, id="header-only"),
+        pytest.param(
+            {"cost": 0.5},
+            {"cost": _PROVIDER_REPORTED_COST},
+            {_COST_HEADER: "0.9"},
+            _PROVIDER_REPORTED_COST,
+            id="delta-first",
+        ),
+        pytest.param(
+            {"cost": _PROVIDER_REPORTED_COST},
+            {},
+            {_COST_HEADER: "0.9"},
+            _PROVIDER_REPORTED_COST,
+            id="start-before-header",
+        ),
+        pytest.param({}, {"cost": 0}, {_COST_HEADER: "0.9"}, 0.0, id="a-reported-zero-stands"),
+        pytest.param(
+            {"cost": -0.5}, {"cost": -0.5}, {_COST_HEADER: "-0.5"}, _PRICED_AT_DEPLOYMENT_PRICES, id="negatives-refused"
+        ),
+    ),
+)
+@pytest.mark.parametrize("cost_injection", (False, True), ids=("relayed", "cost-injection"))
+async def test_an_opted_in_stream_bills_the_cost_wherever_the_provider_reports_it(
+    monkeypatch: pytest.MonkeyPatch,
+    reported_at_start: Mapping[str, object],
+    reported: Mapping[str, object],
+    headers: Mapping[str, str],
+    billed: float,
+    cost_injection: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", cost_injection)
+    recorder: Final = _BilledCostRecorder()
+    body: Final = _routed_stream(reported, reported_at_start)
+    with _upstream_answering("text/event-stream", body, headers=headers) as (api_base, _):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "messages-router",
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_base": api_base,
+                        "api_key": "test-key",
+                        "bill_provider_reported_cost": True,
+                        **_DEPLOYMENT_PRICES,
+                    },
+                }
+            ]
+        )
+        result: Final = await router.aanthropic_messages(
+            model="messages-router",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            litellm_logging_obj=_logger_the_proxy_opens(recorder, True),
+        )
+        relayed: Final = b"".join([bytes(chunk) async for chunk in result])
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    terminal_usage: Final = next(
+        event["usage"]
+        for line in relayed.decode().splitlines()
+        if line.startswith("data:") and (event := json.loads(line.removeprefix("data:")))["type"] == "message_delta"
+    )
+    assert recorder.response_cost == pytest.approx(billed)
+    assert terminal_usage == {"output_tokens": 10, **reported}
