@@ -4,6 +4,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, EndUserRecord};
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const GET_END_USER_OBJECT: Call = Call {
@@ -34,9 +35,11 @@ impl EndUserRepository {
         end_user_id: &str,
     ) -> Result<Option<EndUserRecord>, litellm_db::Error> {
         self.database
-            .run(GET_END_USER_OBJECT, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_end_user_record(session.executor(), end_user_id).await
+            .run(GET_END_USER_OBJECT, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_end_user_record(db, end_user_id).await
+                    })
             })
             .await
     }
@@ -44,9 +47,11 @@ impl EndUserRepository {
     /// Ids of end users that restrict something, at most `limit` of them.
     pub async fn find_restricted_ids(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
-            .run(FIND_RESTRICTED_END_USER_IDS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_restricted_end_user_ids(session.executor(), limit).await
+            .run(FIND_RESTRICTED_END_USER_IDS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
+                        queries::find_restricted_end_user_ids(db, limit).await
+                    })
             })
             .await
     }
