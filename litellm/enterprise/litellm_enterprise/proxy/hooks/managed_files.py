@@ -596,6 +596,15 @@ class _WriterRoutedDatabase(Protocol):
     def writer(self) -> _ManagedResourceDatabase: ...
 
 
+@runtime_checkable
+class _DegradableRoutedDatabase(Protocol):
+    @property
+    def writer_unavailable(self) -> bool: ...
+
+    @property
+    def reader_unavailable(self) -> bool: ...
+
+
 class _SchedulerWithJobLookup(Protocol):
     def get_job(self, job_id: str) -> object: ...
 
@@ -883,6 +892,29 @@ def _managed_object_table(prisma_client: _ManagedResourcePrismaClient) -> _Manag
 def _writer_database(db: _ManagedResourceDatabase) -> _ManagedResourceDatabase:
     """Reads that feed a write must see the create that just happened; a lagging read replica may not"""
     return db.writer if isinstance(db, _WriterRoutedDatabase) else db
+
+
+async def _find_file_row_just_created(
+    prisma_client: _ManagedResourcePrismaClient, unified_file_id: str
+) -> Optional[_ManagedFileRow]:
+    """A file used right after its upload may not have reached a lagging read replica yet"""
+    database: Final = _managed_database(prisma_client)
+    where: Final = {"unified_file_id": unified_file_id}
+    degraded: Final = isinstance(database, _DegradableRoutedDatabase)
+    first_read_runs_on_the_writer: Final = degraded and database.reader_unavailable
+    row: Final = await database.litellm_managedfiletable.find_first(where=where)
+    writer: Final = _writer_database(database)
+    writer_is_down: Final = degraded and database.writer_unavailable
+    # A provider-format id's ownership check reads the replica only, so its row must come from there too.
+    is_managed_id: Final = bool(_is_base64_encoded_unified_file_id(unified_file_id))
+    primary_has_nothing_to_add: Final = writer is database or writer_is_down or first_read_runs_on_the_writer
+    if row is not None or primary_has_nothing_to_add or not is_managed_id:
+        return row
+    try:
+        return await writer.litellm_managedfiletable.find_first(where=where)
+    except Exception as e:
+        verbose_logger.warning(f"Managed file lookup on the primary failed, using the replica's answer: {type(e).__name__}")
+        return row
 
 
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -1279,7 +1311,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return LiteLLM_ManagedFileTable.model_validate(result)
 
         ## CHECK DB
-        db_object = await _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
+        db_object = await self._file_row_just_created(file_id)
 
         if db_object:
             return LiteLLM_ManagedFileTable.model_validate(db_object.model_dump())
@@ -1291,7 +1323,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     ) -> OpenAIFileObject:
         file_table: Final = _managed_file_table(self.prisma_client)
         ## get old value
-        initial_value = await file_table.find_first(where={"unified_file_id": file_id})
+        initial_value = await self._file_row_just_created(file_id)
         if initial_value is None:
             raise Exception(f"LiteLLM Managed File object with id={file_id} not found")
         ## delete old value
@@ -1325,10 +1357,11 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             where={"unified_file_id": {"in": forgotten_ids}}  # bounded-ok: single-copy rows of one file id
         )
 
+    async def _file_row_just_created(self, unified_file_id: str) -> Optional[_ManagedFileRow]:
+        return await _find_file_row_just_created(self.prisma_client, unified_file_id)
+
     async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_file = await _managed_file_table(self.prisma_client).find_first(
-            where={"unified_file_id": unified_file_id}
-        )
+        managed_file = await self._file_row_just_created(unified_file_id)
 
         if managed_file:
             return can_access_resource(
@@ -3066,6 +3099,26 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             verbose_logger.warning(f"Error checking batch polling configuration: {e}. Assuming disabled.")
             return False
 
+    async def _unfinished_batches_just_created(self, take: int) -> "Sequence[PrismaManagedObjectRow]":
+        """A batch created a moment ago may not have reached a lagging read replica, and it must still block a delete"""
+        database: Final = _managed_database(self.prisma_client)
+        writer: Final = _writer_database(database)
+        where: Final = {
+            "file_purpose": "batch",
+            "batch_processed": False,
+            "status": {"not_in": ["failed", "expired", "cancelled", "stale_expired"]},
+        }
+        order: Final = {"created_at": "desc"}
+        writer_is_down: Final = isinstance(database, _DegradableRoutedDatabase) and database.writer_unavailable
+        if writer is not database and not writer_is_down:
+            try:
+                return await writer.litellm_managedobjecttable.find_many(where=where, take=take, order=order)
+            except Exception as e:
+                verbose_logger.warning(
+                    f"Batch reference lookup on the primary failed, using the replica's answer: {type(e).__name__}"
+                )
+        return await database.litellm_managedobjecttable.find_many(where=where, take=take, order=order)
+
     async def _get_batches_referencing_file(self, file_id: str) -> List[Dict[str, object]]:
         """
         Find batches that reference this file and still need cost tracking.
@@ -3094,15 +3147,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         MAX_MATCHES_TO_RETURN = 10
 
-        batches = await _managed_object_table(self.prisma_client).find_many(
-            where={
-                "file_purpose": "batch",
-                "batch_processed": False,
-                "status": {"not_in": ["failed", "expired", "cancelled", "stale_expired"]},
-            },
-            take=MAX_MATCHES_TO_RETURN,
-            order={"created_at": "desc"},
-        )
+        batches = await self._unfinished_batches_just_created(MAX_MATCHES_TO_RETURN)
 
         input_file_cutoff: Final = self._clock() - timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
         referencing_batches: Final[list[dict[str, object]]] = []
