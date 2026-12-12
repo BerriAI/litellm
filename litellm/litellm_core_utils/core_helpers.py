@@ -1342,12 +1342,12 @@ def chunk_usage(chunk: object) -> object:
     return getattr(chunk, "usage", None)
 
 
-# Stav reports usage.cost in the workspace's billing currency (EUR, USD, NOK, SEK or DKK, named in
-# usage.cost_currency), so it is billed from the price map in USD instead.
 PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go", "stav"})
 
-# Providers whose usage.cost is not a USD amount, so no path may bill or log it as one.
-PROVIDERS_REPORTING_COST_IN_ANOTHER_CURRENCY: Final = frozenset({"stav"})
+# Providers whose usage.cost is not a USD amount and which state the USD figure in another usage field.
+# Stav's usage.cost is in the workspace's billing currency (named in usage.cost_currency); usage.cost_usd
+# is the same charge in USD at Stav's own exchange rate. usage.cost is never read for these providers.
+USD_COST_FIELD_BY_PROVIDER: Final[Mapping[str, str]] = MappingProxyType({"stav": "cost_usd"})
 
 
 UPSTREAM_USAGE_COST: Final = "upstream_usage_cost"
@@ -1377,6 +1377,9 @@ def billed_usage_cost(response: object, custom_llm_provider: str | None) -> floa
     """The charge an OpenAI-compatible upstream reports in ``usage.cost``, skipped for providers billed from their own
     usage fields. Once litellm wrote its own bill into ``usage.cost`` (the stream builder and the Responses terminal
     event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
+    if custom_llm_provider in USD_COST_FIELD_BY_PROVIDER:
+        usd: Final = provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
+        return usd if usd is not None and usd >= 0 else None
     if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
         return None
     hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
@@ -1412,9 +1415,10 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
 
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
+    A provider in ``USD_COST_FIELD_BY_PROVIDER`` is read from its USD field only, never from ``usage.cost``.
     """
-    if custom_llm_provider in PROVIDERS_REPORTING_COST_IN_ANOTHER_CURRENCY:
-        return None
+    if (usd_field := USD_COST_FIELD_BY_PROVIDER.get(custom_llm_provider or "")) is not None:
+        return _reported_cost_value(_usage_field(usage, usd_field))
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
     return _reported_cost_value(_usage_field(usage, "cost"))

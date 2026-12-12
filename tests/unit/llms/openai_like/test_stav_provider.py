@@ -198,10 +198,25 @@ def test_stav_wildcard_lists_every_stav_row():
     assert set(get_known_models_from_wildcard("stav/*")) == _STAV_ROWS
 
 
-def test_stav_reported_cost_is_not_read_as_usd():
+_UNMAPPED_MODEL: Final = "stav/acme/not-in-the-price-map"
+_NOK_USAGE: Final = {**_CHAT_COMPLETION["usage"], "cost": 0.5, "cost_currency": "NOK", "cost_usd": 0.05}
+
+
+def _stav_sse(model: str) -> str:
+    chunks: Final = (
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": _NOK_USAGE},
+    )
+    head: Final = {"id": "chatcmpl-stav", "object": "chat.completion.chunk", "created": 1_790_000_000, "model": model}
+    return "".join(f"data: {json.dumps({**head, **chunk})}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
+def test_stav_is_billed_from_cost_usd_never_from_cost():
     from litellm.litellm_core_utils.core_helpers import billed_usage_cost
 
-    reply: Final = {
+    reply: Final = {**_CHAT_COMPLETION, "usage": _NOK_USAGE}
+    without_usd: Final = {
         **_CHAT_COMPLETION,
         "usage": {**_CHAT_COMPLETION["usage"], "cost": 0.5, "cost_currency": "NOK"},
     }
@@ -210,16 +225,69 @@ def test_stav_reported_cost_is_not_read_as_usd():
         response: Final = litellm.completion(
             model=_CHAT_MODEL, messages=[{"role": "user", "content": "Say hello"}], api_key="stav-test-key"
         )
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=without_usd)
+        older: Final = litellm.completion(
+            model=_CHAT_MODEL, messages=[{"role": "user", "content": "Say hello"}], api_key="stav-test-key"
+        )
 
     assert billed_usage_cost(response, "openai") == pytest.approx(0.5)
-    assert billed_usage_cost(response, "stav") is None
+    assert billed_usage_cost(response, "stav") == pytest.approx(0.05)
+    assert billed_usage_cost(older, "stav") is None
 
 
-def test_stav_reported_cost_is_never_read_on_the_streaming_and_responses_paths():
+def test_stav_reported_cost_on_the_streaming_and_responses_paths_is_cost_usd():
     from litellm.litellm_core_utils.core_helpers import provider_reported_usage_cost
     from litellm.types.llms.openai import ResponseAPIUsage
 
-    usage: Final = ResponseAPIUsage(input_tokens=10, output_tokens=3, total_tokens=13, cost=0.5)
+    usage: Final = ResponseAPIUsage(input_tokens=10, output_tokens=3, total_tokens=13, cost=0.5, cost_usd=0.05)
+    older: Final = ResponseAPIUsage(input_tokens=10, output_tokens=3, total_tokens=13, cost=0.5)
 
     assert provider_reported_usage_cost(usage, "openai") == pytest.approx(0.5)
-    assert provider_reported_usage_cost(usage, "stav") is None
+    assert provider_reported_usage_cost(usage, "stav") == pytest.approx(0.05)
+    assert provider_reported_usage_cost(older, "stav") is None
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_stav_model_missing_from_the_price_map_is_billed_its_cost_usd():
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json={**_CHAT_COMPLETION, "usage": _NOK_USAGE})
+        response: Final = litellm.completion(
+            model=_UNMAPPED_MODEL, messages=[{"role": "user", "content": "Say hello"}], api_key="stav-test-key"
+        )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(0.05)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_stav_stream_missing_from_the_price_map_is_billed_its_cost_usd():
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model=_UNMAPPED_MODEL,
+        messages=[{"role": "user", "content": "Say hello"}],
+        stream=True,
+        call_type="completion",
+        start_time=None,
+        litellm_call_id="stav-stream-cost",
+        function_id="stav-stream-cost",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "stav"
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(
+            200, text=_stav_sse("acme/not-in-the-price-map"), headers={"content-type": "text/event-stream"}
+        )
+        stream: Final = litellm.completion(
+            model=_UNMAPPED_MODEL,
+            messages=[{"role": "user", "content": "Say hello"}],
+            api_key="stav-test-key",
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        chunks: Final = list(stream)
+
+    built: Final = litellm.stream_chunk_builder(chunks=stream.chunks, logging_obj=logging_obj)
+
+    assert chunks
+    assert built is not None
+    assert built._hidden_params["response_cost"] == pytest.approx(0.05)

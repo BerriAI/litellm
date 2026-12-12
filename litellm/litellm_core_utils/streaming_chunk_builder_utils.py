@@ -1603,15 +1603,16 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+_PROVIDERS_COSTED_FROM_THEIR_CHUNKS: Final = frozenset({LlmProviders.OPENCODE_GO.value, LlmProviders.STAV.value})
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
-        # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
-        reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
-            for chunk in reversed(chunks)
-        )
+    provider: Final = _logged_provider(logging_obj)
+    if provider in _PROVIDERS_COSTED_FROM_THEIR_CHUNKS and isinstance(provider, str):
+        # usage.opencode and Stav's usage.cost_usd only survive on the chunks, the assembled Usage keeps declared fields
+        reported: Final = (provider_reported_usage_cost(chunk_usage(chunk), provider) for chunk in reversed(chunks))
         return next((cost for cost in reported if cost is not None), None)
     if logging_obj is not None:
         return None
