@@ -12341,6 +12341,55 @@ async def test_update_team_clears_explicitly_null_member_model_budget_and_evicts
 
 
 @pytest.mark.asyncio
+async def test_update_team_alias_rename_evicts_the_old_alias(disable_audit_logging_for_mocked_team):
+    from fastapi import Request
+
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import update_team
+    from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.redis.stores.auth_cache_double import shared_cache
+
+    existing: Final = _existing_team_with_model_caps({})
+    existing.team_alias = "old-alias"
+    existing.metadata = {}
+    existing.members_with_roles = []
+    existing.model_dump.return_value.update({"team_alias": "old-alias", "metadata": {}, "members_with_roles": []})
+    updated: Final = _existing_team_with_model_caps({})
+    updated.team_alias = "new-alias"
+    updated.metadata = {}
+    updated.model_dump.return_value.update({"team_alias": "new-alias", "metadata": {}, "members_with_roles": []})
+    updated.litellm_model_table = None
+    cache, _fake = shared_cache()
+    old_alias: Final = AuthObject.team_alias("old-alias")
+    await cache.async_set_cache(key=old_alias, value=LiteLLM_TeamTable(team_id="standalone-team-123"))
+    prisma: Final = MagicMock()
+    prisma.tx.return_value.__aenter__.return_value = prisma.db
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    prisma.db.litellm_customermembertable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_customerteamtable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_customerorganizationtable.find_many = AsyncMock(return_value=[])
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing)
+        prisma.db.litellm_teamtable.find_first = AsyncMock(return_value=None)
+        prisma.jsonify_team_object = lambda db_data: db_data
+        prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated)
+
+        await update_team(
+            data=UpdateTeamRequest(team_id="standalone-team-123", team_alias="new-alias"),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+    assert cache.get_cache(old_alias) is None
+
+
+@pytest.mark.asyncio
 async def test_update_team_persists_member_model_budget_to_default_budget_row(
     disable_audit_logging_for_mocked_team,
 ):

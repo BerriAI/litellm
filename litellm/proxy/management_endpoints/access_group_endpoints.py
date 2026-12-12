@@ -10,7 +10,6 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.proxy._types import (
@@ -26,14 +25,11 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _cache_team_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _get_team_object_from_cache,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     cache_access_object,
-    cache_key_object,
-    cache_team_object,
-    get_team_object_from_cache,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
-from litellm.proxy.management_helpers.access_group_team_sync import AccessGroupSyncTx, invalidate_access_group_cache
+from litellm.proxy.management_helpers.access_group_team_sync import AccessGroupSyncTx
 from litellm.proxy.management_helpers.resource_display_names import (
     agent_display_names,
     key_display_names,
@@ -41,7 +37,7 @@ from litellm.proxy.management_helpers.resource_display_names import (
     vector_store_display_names,
 )
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-from litellm.proxy.utils import PrismaClient, ProxyLogging, get_prisma_client_or_throw
+from litellm.proxy.utils import PrismaClient, get_prisma_client_or_throw
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.table_repositories import TeamRepository
@@ -538,113 +534,28 @@ def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_gr
         )
 
 
-# ---------------------------------------------------------------------------
-# Cache patch helpers
-# ---------------------------------------------------------------------------
-
-
-async def _patch_team_caches_add_access_group(
-    team_ids: list[str],
-    access_group_id: str,
-    user_api_key_cache: UserApiKeyCache,
-    proxy_logging_obj: ProxyLogging,
+async def _evict_cached_assignments(
+    prisma_client: PrismaClient,
+    team_ids: Sequence[str],
+    key_tokens: Sequence[str],
+    group_keys: Sequence[str] = (),
 ) -> None:
-    """Patch cached team objects to include access_group_id."""
-    for team_id in team_ids:
-        cached_team = await get_team_object_from_cache(
-            key=AuthObject.team(team_id),
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=None,
-        )
-        if cached_team is None:
-            continue
-        if cached_team.access_group_ids is None:
-            cached_team.access_group_ids = [access_group_id]
-        elif access_group_id not in cached_team.access_group_ids:
-            cached_team.access_group_ids = list(cached_team.access_group_ids) + [access_group_id]
-        else:
-            continue
-        await cache_team_object(
-            team_id=team_id,
-            team_table=cached_team,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        )
+    from litellm.proxy.proxy_server import user_api_key_cache
 
-
-async def _patch_team_caches_remove_access_group(
-    team_ids: list[str],
-    access_group_id: str,
-    user_api_key_cache: UserApiKeyCache,
-    proxy_logging_obj: ProxyLogging,
-) -> None:
-    """Patch cached team objects to remove access_group_id."""
-    for team_id in team_ids:
-        cached_team = await get_team_object_from_cache(
-            key=AuthObject.team(team_id),
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=None,
-        )
-        if cached_team is not None and cached_team.access_group_ids:
-            cached_team.access_group_ids = [ag for ag in cached_team.access_group_ids if ag != access_group_id]
-            await cache_team_object(
-                team_id=team_id,
-                team_table=cached_team,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-            )
-
-
-@with_service_target(AUTH_OBJECTS_TARGET)
-async def _patch_key_caches_add_access_group(
-    key_tokens: list[str],
-    access_group_id: str,
-    user_api_key_cache: UserApiKeyCache,
-    proxy_logging_obj: ProxyLogging,
-) -> None:
-    """Patch cached key objects to include access_group_id."""
-    for token in key_tokens:
-        cached_key = await user_api_key_cache.async_get_cache(
-            key=AuthObject.virtual_key(token),
-            model_type=UserAPIKeyAuth,
-        )
-        if cached_key is None:
-            continue
-        if cached_key.access_group_ids is None:
-            cached_key.access_group_ids = [access_group_id]
-        elif access_group_id not in cached_key.access_group_ids:
-            cached_key.access_group_ids = list(cached_key.access_group_ids) + [access_group_id]
-        else:
-            continue
-        await cache_key_object(
-            hashed_token=token,
-            user_api_key_obj=cached_key,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        )
-
-
-@with_service_target(AUTH_OBJECTS_TARGET)
-async def _patch_key_caches_remove_access_group(
-    key_tokens: list[str],
-    access_group_id: str,
-    user_api_key_cache: UserApiKeyCache,
-    proxy_logging_obj: ProxyLogging,
-) -> None:
-    """Patch cached key objects to remove access_group_id."""
-    for token in key_tokens:
-        cached_key = await user_api_key_cache.async_get_cache(
-            key=AuthObject.virtual_key(token),
-            model_type=UserAPIKeyAuth,
-        )
-        if cached_key is not None and cached_key.access_group_ids:
-            cached_key.access_group_ids = [ag for ag in cached_key.access_group_ids if ag != access_group_id]
-            await cache_key_object(
-                hashed_token=token,
-                user_api_key_obj=cached_key,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-            )
+    teams: Final = (
+        await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": list(team_ids)}})
+        if team_ids
+        else ()
+    )
+    await evict_and_broadcast(
+        cache_keys=(
+            *group_keys,
+            *(AuthObject.team(team_id).key for team_id in team_ids),
+            *(AuthObject.team_alias(team.team_alias).key for team in teams if team.team_alias),
+            *(AuthObject.virtual_key(token).key for token in key_tokens),
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -710,21 +621,8 @@ async def create_access_group(
             )
         raise
 
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
     await _cache_access_group_record(record)
-    await _patch_team_caches_add_access_group(
-        data.assigned_team_ids or [],
-        record.access_group_id,
-        user_api_key_cache,
-        proxy_logging_obj,
-    )
-    await _patch_key_caches_add_access_group(
-        data.assigned_key_ids or [],
-        record.access_group_id,
-        user_api_key_cache,
-        proxy_logging_obj,
-    )
+    await _evict_cached_assignments(prisma_client, data.assigned_team_ids or (), data.assigned_key_ids or ())
 
     return await _response_for(prisma_client, record)
 
@@ -835,17 +733,14 @@ async def update_access_group(
             )
         raise
 
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
     if record is None:
         raise AttributeError("'NoneType' object has no attribute 'dict'", name="dict", obj=None)
-    await _cache_access_group_record(record)
-    await _patch_team_caches_add_access_group(teams_to_add, access_group_id, user_api_key_cache, proxy_logging_obj)
-    await _patch_team_caches_remove_access_group(
-        teams_to_remove, access_group_id, user_api_key_cache, proxy_logging_obj
+    await _evict_cached_assignments(
+        prisma_client,
+        (*teams_to_add, *teams_to_remove),
+        (*keys_to_add, *keys_to_remove),
+        (AuthObject.access_group(access_group_id).key,),
     )
-    await _patch_key_caches_add_access_group(keys_to_add, access_group_id, user_api_key_cache, proxy_logging_obj)
-    await _patch_key_caches_remove_access_group(keys_to_remove, access_group_id, user_api_key_cache, proxy_logging_obj)
 
     return await _response_for(prisma_client, record)
 
@@ -885,15 +780,9 @@ async def delete_access_group(
 
             await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
 
-        from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
-        await invalidate_access_group_cache(access_group_id)
         _detach_access_group_from_agent_registry(detached_agent_ids, access_group_id)
-        await _patch_team_caches_remove_access_group(
-            affected_team_ids, access_group_id, user_api_key_cache, proxy_logging_obj
-        )
-        await _patch_key_caches_remove_access_group(
-            affected_key_tokens, access_group_id, user_api_key_cache, proxy_logging_obj
+        await _evict_cached_assignments(
+            prisma_client, affected_team_ids, affected_key_tokens, (AuthObject.access_group(access_group_id).key,)
         )
 
     except HTTPException:

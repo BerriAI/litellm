@@ -3249,6 +3249,11 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
+            await evict_and_broadcast(
+                cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
+                user_api_key_cache=user_api_key_cache,
+            )
 
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(
