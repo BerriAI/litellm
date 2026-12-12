@@ -2619,8 +2619,16 @@ async def test_project_token_limit_reserves_a_voyage_content_part_as_media(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info"),
+    [
+        ({"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}),
+        ({"model": "voyage/voyage-multimodal-3.5"}, {"base_model": "voyage-multimodal-3"}),
+    ],
+    ids=["bare_model_with_custom_llm_provider", "bare_base_model"],
+)
 async def test_project_token_limit_reserves_a_voyage_photo_as_media_when_the_provider_is_set_apart(
-    limit_field: str,
+    limit_field: str, litellm_params: dict[str, str], model_info: dict[str, str]
 ) -> None:
     from litellm import Router
     from litellm.proxy.hooks.parallel_request_limiter_v3 import _resolve_media_models
@@ -2629,7 +2637,8 @@ async def test_project_token_limit_reserves_a_voyage_photo_as_media_when_the_pro
         model_list=[
             {
                 "model_name": "photos",
-                "litellm_params": {"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage", "api_key": "k"},
+                "litellm_params": {**litellm_params, "api_key": "k"},
+                "model_info": {"id": "v1", **model_info},
             }
         ]
     )

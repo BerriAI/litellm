@@ -4,6 +4,8 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
+import litellm
+
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 _STR_KEYED: Final = TypeAdapter(dict[str, object])
 
@@ -30,9 +32,21 @@ def deployment_backend_model(deployment: object) -> str:
 
 
 def provider_qualified_model(backend: str, model: object, provider: object) -> str:
-    if not isinstance(provider, str) or not provider or backend != model:
+    named_provider: Final = _deployment_provider(model, provider)
+    if not named_provider or backend.startswith(f"{named_provider}/"):
         return backend
-    return backend if backend.startswith(f"{provider}/") else f"{provider}/{backend}"
+    qualified: Final = f"{named_provider}/{backend}"
+    return qualified if _cost_map_mode(qualified) == "embedding" else backend
+
+
+def _cost_map_mode(model: str) -> object:
+    return str_keyed(litellm.model_cost.get(model)).get("mode")  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # loaded untyped
+
+
+def _deployment_provider(model: object, provider: object) -> str:
+    if isinstance(provider, str) and provider:
+        return provider
+    return model.partition("/")[0] if isinstance(model, str) and "/" in model else ""
 
 
 def _deployment_media_model(deployment: object) -> str:
