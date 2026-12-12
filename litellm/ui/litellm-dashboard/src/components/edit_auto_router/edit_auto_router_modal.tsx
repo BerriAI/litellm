@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
 import DecisionModelSelect from "../add_model/DecisionModelSelect";
 import { AutoRouterAvailabilityContext, useAutoRouterAvailability } from "../add_model/AutoRouterAvailability";
@@ -470,6 +471,7 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
   };
 
   const saveValues = async (values: EditAutoRouterFormValues) => {
+    const isSameSession = captureProxySession();
     if (routerAvailability.saveBlockedReason) {
       toast.fromError(routerAvailability.saveBlockedReason);
       return;
@@ -557,6 +559,10 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
         keywordMatching,
       );
       const serverVerdict = await validateAutoRouterConfig(accessToken, updatedConfig, modelData?.model_info?.team_id);
+      if (!isSameSession()) {
+        toast.fromError(t("controlPlane.dataplaneChanged"));
+        return;
+      }
       const dryRunError = dryRunRejection(serverVerdict);
       if (dryRunError) {
         setShowValidationErrors(true);

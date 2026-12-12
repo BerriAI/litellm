@@ -7,31 +7,51 @@ import os
 import re
 import socket
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain, count, repeat
 from typing import Final, TypeAlias, cast
+from unittest.mock import Mock
 
 import httpx
 import pytest
 import respx
 from openai import AsyncOpenAI, OpenAI
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 import litellm
+from litellm import _redis
+from litellm.caching import redis_cache
+from litellm.caching.caching import Cache
+from litellm.caching.redis_cache import RedisCache
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     KUBERNETES_POD_ROUTING_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
-from litellm.router import CustomRoutingStrategyBase, Router
+from litellm.exceptions import MidStreamFallbackError
+from litellm.google_genai.streaming_iterator import AsyncGoogleGenAIGenerateContentStreamingIterator
+from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.litellm_core_utils.hidden_params import served_from_cache
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.redis.store_settings import RedisBreakerSettings
+from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
+from litellm.redis.stores.router_usage import UsageCounter
+from litellm.responses.streaming_iterator import SyncResponsesAPIStreamingIterator
+from litellm.router import CustomRoutingStrategyBase, Router, router_arguments
+from litellm.router_config import build_router_config
+from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
 from litellm.router_utils.kubernetes_pod_discovery import (
     KubernetesPodDiscovery,
     async_resolve_pods_after_bound,
     resolve_pods_after_bound,
 )
+from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, UsageHost
 
 _SERVICE_URL: Final = "http://vllm-headless.ns.svc.cluster.local:8000/v1"
 _THREE_POD_CHAT_PATTERN: Final = re.compile(r"http://(?:10\.0\.0\.1|10\.0\.0\.2|10\.0\.0\.3):8000/v1/chat/completions")
+_THREE_POD_RESPONSES_PATTERN: Final = re.compile(r"http://10\.0\.0\.[123]:8000/v1/responses")
 _SocketAddress: TypeAlias = tuple[str, int] | tuple[str, int, int, int]
 _AddrInfo: TypeAlias = tuple[socket.AddressFamily, socket.SocketKind, int, str, _SocketAddress]
 _NO_POD_ERRNOS: Final = tuple(sorted((socket.EAI_NONAME, socket.EAI_NODATA)))
@@ -51,11 +71,18 @@ _CHAT_RESPONSE: Final = {
 }
 
 
-def _deployment(api_base: str = _SERVICE_URL, kubernetes_pod_discovery: bool | None = True) -> dict[str, object]:
+def _deployment(
+    api_base: str = _SERVICE_URL,
+    kubernetes_pod_discovery: bool | None = True,
+    *,
+    model: str = "openai/my-model",
+    rpm: int | None = None,
+) -> dict[str, object]:
     params: Final = {
-        "model": "openai/my-model",
+        "model": model,
         "api_base": api_base,
         "api_key": "fake",
+        **({"rpm": rpm} if rpm is not None else {}),
         **({"kubernetes_pod_discovery": kubernetes_pod_discovery} if kubernetes_pod_discovery is not None else {}),
     }
     return {
@@ -383,6 +410,24 @@ def test_session_affinity_keeps_its_pod_ranking_when_blake2b_is_refused_for_secu
         )
 
     assert {session_id: hosts(session_id) for session_id in session_ids} == expected
+
+
+def test_session_hash_ranking_hashes_the_prefix_once_per_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    ips: Final = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+    session: Final = "session-é" * 1024
+    expected: Final = _ranked_session_ips(session)[0]
+    _stub_sync_dns(monkeypatch, *ips)
+    discovery: Final = KubernetesPodDiscovery(proxy_environment=_empty_proxy_environment)
+    blake2b: Final = Mock(wraps=hashlib.blake2b)
+    monkeypatch.setattr(hashlib, "blake2b", blake2b)
+
+    resolved, reservation = discovery.resolve_attempt(
+        _deployment(), {"metadata": {"session_id": session}}, "attempt", None
+    )
+
+    assert reservation is not None
+    assert httpx.URL(_api_base(resolved)).host == expected
+    assert [entry.args for entry in blake2b.call_args_list] == [(f"{session}\x00".encode(),)] * 2
 
 
 def _request_body(content: bytes) -> Mapping[str, object]:
@@ -1449,6 +1494,746 @@ async def test_router_session_requests_stick_to_one_pod_for_sync_and_async(
     assert len(set(hosts[6:])) == 1
     assert next(async_lookups) == 1
     assert next(sync_lookups) == 1
+
+
+@pytest.mark.asyncio
+async def test_router_new_sessions_avoid_busy_pods_without_moving_existing_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop: Final = asyncio.get_running_loop()
+    started: Final = asyncio.Event()
+    unblocked: Final = asyncio.Event()
+    primary: Final = _ranked_session_ips("busy")[0]
+    same_primary: Final = tuple(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)
+    fresh, after_release = same_primary[:2]
+    hosts: Final[list[str]] = []  # mutable-ok: capture request arrival order before responses finish
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if not started.is_set():
+            started.set()
+            await unblocked.wait()
+        return httpx.Response(200, json=_CHAT_RESPONSE, request=request)
+
+    monkeypatch.setattr(loop, "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as mock_transport:
+        _ = mock_transport.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=respond)
+        router: Final = Router(model_list=[_deployment()])
+        task: Final = asyncio.create_task(_router_acompletion(router, metadata={"session_id": "busy"}))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await _router_acompletion(router, metadata={"session_id": fresh})
+            await _router_acompletion(router, metadata={"session_id": "busy"})
+            await _router_acompletion(router, metadata={"session_id": fresh})
+        finally:
+            unblocked.set()
+            await task
+        await _router_acompletion(router, metadata={"session_id": after_release})
+
+    alternative: Final = _ranked_session_ips(fresh)[1]
+    assert tuple(hosts) == (primary, alternative, primary, alternative, primary)
+
+
+class _GeminiPodStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}\n\n'
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ("close", "exhaustion"))
+async def test_async_generate_content_counts_until_the_stream_ends(monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    loop: Final = asyncio.get_running_loop()
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh, after = tuple(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)[:2]
+    body: Final = _GeminiPodStream()
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(loop, "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    gemini: Final = {
+        "model_name": "gemini-group",
+        "litellm_params": {
+            "model": "gemini/gemini-2.0-flash",
+            "api_base": _SERVICE_URL,
+            "api_key": "fake",
+            "kubernetes_pod_discovery": True,
+        },
+        "model_info": {"id": "gemini-id"},
+    }
+    router: Final = Router(model_list=[_deployment(), gemini], num_retries=0)
+    with respx.mock(assert_all_called=True) as transport:
+        generate: Final = transport.post(url__regex=r"http://10\.0\.0\.[123]:8000/.*:streamGenerateContent").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+        )
+        chat: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        stream: Final = await router.agenerate_content_stream(
+            model="gemini-group", contents=[{"parts": [{"text": "hi"}]}], litellm_metadata={"session_id": "held"}
+        )
+        assert isinstance(stream, AsyncGoogleGenAIGenerateContentStreamingIterator)
+        try:
+            await _router_acompletion(router, metadata={"session_id": fresh})
+            if end == "exhaustion":
+                assert len([frame async for frame in stream]) == 1
+            else:
+                await aclose_if_supported(stream)
+            await _router_acompletion(router, metadata={"session_id": after})
+        finally:
+            await aclose_if_supported(stream)
+
+    assert tuple(call.request.url.host for call in (*generate.calls, *chat.calls)) == (
+        primary,
+        _ranked_session_ips(fresh)[1],
+        primary,
+    )
+    assert body.closed
+
+
+@pytest.mark.parametrize("end", ("close", "exhaustion", "failure"))
+def test_sync_responses_counts_until_the_stream_ends(monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh, after = tuple(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)[:2]
+    finished: Final = json.dumps(
+        {
+            "type": "response.completed",
+            "sequence_number": 0,
+            "response": {"id": "resp-1", "object": "response", "created_at": 1, "model": "my-model", "output": []},
+        }
+    )
+
+    def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    with respx.mock(assert_all_called=True) as transport:
+        responses: Final = transport.post(url__regex=_THREE_POD_RESPONSES_PATTERN).respond(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {finished}\n\ndata: [DONE]\n\n" if end == "exhaustion" else "data: [DONE]\n\n",
+        )
+        chat: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        stream: Final = router.responses(model="gpu-model", input="hello", stream=True, metadata={"session_id": "held"})
+        assert isinstance(stream, SyncResponsesAPIStreamingIterator)
+        try:
+            _router_completion(router, metadata={"session_id": fresh})
+            if end == "exhaustion":
+                assert [event.type for event in stream] == ["response.completed"]
+            elif end == "failure":
+                with pytest.raises(MidStreamFallbackError) as error:
+                    next(stream)
+                assert "before any terminal event" in str(error.value.original_exception)
+            else:
+                stream.close()
+            _router_completion(router, metadata={"session_id": after})
+        finally:
+            stream.close()
+    assert tuple(call.request.url.host for call in (*responses.calls, *chat.calls)) == (
+        primary,
+        _ranked_session_ips(fresh)[1],
+        primary,
+    )
+
+
+class _DrainingResponsesBody(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.waiting: Final = asyncio.Event()
+        self.finish: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield (
+            b'data: {"type":"response.output_text.delta","sequence_number":0,'
+            b'"item_id":"msg","output_index":0,"content_index":0,"delta":"hi"}\n\n'
+        )
+        self.waiting.set()
+        await self.finish.wait()
+        yield (
+            b'data: {"type":"response.completed","sequence_number":1,"response":'
+            b'{"id":"resp-1","object":"response","created_at":1,"model":"my-model","output":[]}}\n\n'
+        )
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+class _PendingImageBody(httpx.AsyncByteStream):
+    def __init__(self, completed: bytes) -> None:
+        self.completed: Final = completed
+        self.reading: Final = asyncio.Event()
+        self.finish: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.reading.set()
+        await self.finish.wait()
+        yield self.completed
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_async", "end"),
+    ((True, "close"), (False, "close"), (True, "exhaustion"), (False, "exhaustion"), (True, "cancel")),
+)
+async def test_routed_image_stream_preserves_its_type_and_lease(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, end: str
+) -> None:
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh, after = tuple(session for i in range(50) if _ranked_session_ips(session := f"image-{i}")[0] == primary)[:2]
+    completed: Final = (
+        b'data: {"type":"image_generation.completed","created_at":1,"size":"1024x1024",'
+        b'"quality":"low","background":"opaque","output_format":"png","b64_json":"AQ=="}\n\n'
+    )
+    body: Final = _PendingImageBody(completed)
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if _request_body(request.content).get("stream") is True:
+            if end == "cancel":
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=completed,
+            )
+        return httpx.Response(200, json={"created": 1, "data": [{"b64_json": "AQ=="}]})
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment(model="openai/gpt-image-1")], num_retries=0)
+    image_path: Final = re.compile(r"http://10\.0\.0\.[123]:8000/v1/images/generations")
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post(url__regex=image_path).mock(side_effect=respond)
+        if is_async:
+            stream: Final = await router.aimage_generation(
+                model="gpu-model", prompt="A red circle", stream=True, metadata={"session_id": "held"}
+            )
+            assert isinstance(stream, AsyncImageStream)
+            _ = await router.aimage_generation(model="gpu-model", prompt="A red circle", metadata={"session_id": fresh})
+            if end == "close":
+                await stream.aclose()
+            elif end == "cancel":
+                pending: Final = asyncio.create_task(anext(stream))
+                await asyncio.wait_for(body.reading.wait(), 5)
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                assert not body.closed.is_set()
+                body.finish.set()
+                await stream.aclose()
+                assert body.closed.is_set()
+            else:
+                assert len([event async for event in stream]) == 1
+            _ = await router.aimage_generation(model="gpu-model", prompt="A red circle", metadata={"session_id": after})
+        else:
+            sync_stream: Final = router.image_generation(
+                model="gpu-model", prompt="A red circle", stream=True, metadata={"session_id": "held"}
+            )
+            assert isinstance(sync_stream, ImageStream)
+            _ = router.image_generation(model="gpu-model", prompt="A red circle", metadata={"session_id": fresh})
+            if end == "close":
+                sync_stream.close()
+            else:
+                assert len(tuple(sync_stream)) == 1
+            _ = router.image_generation(model="gpu-model", prompt="A red circle", metadata={"session_id": after})
+    assert tuple(call.request.url.host for call in route.calls) == (primary, _ranked_session_ips(fresh)[1], primary)
+
+
+class _HandoffUsageHandle(FakeUsageHandle):
+    def __init__(self, cancel: bool) -> None:
+        super().__init__(redis={})
+        self.reading: Final = asyncio.Event()
+        self._cancel: Final = cancel
+
+    def get_many(self, counters: Sequence[UsageCounter]) -> asyncio.Future[list[float | None]]:
+        if self.reading.is_set():
+            return super().get_many(counters)
+        self.reading.set()
+        pending: Final = asyncio.get_running_loop().create_future()
+        if not self._cancel:
+            pending.set_exception(RuntimeError("usage read failed"))
+        return pending
+
+
+class _SyncHandoffUsageHandle(FakeUsageHandle):
+    _failed: bool = False
+
+    def increment_deployment_sync(
+        self, deployment_id: str, model: str | None, minute: str, tokens: float, requests: int
+    ) -> None:
+        self.increment_sync(UsageCounter("global_router", deployment_id, model, minute, "tpm"), tokens, 60)
+        self.increment_sync(UsageCounter("global_router", deployment_id, model, minute, "rpm"), requests, 60)
+
+    def get_many_sync(self, counters: Sequence[UsageCounter]) -> list[float | None]:
+        if not self._failed:
+            self._failed = True
+            raise RuntimeError("usage read failed")
+        return super().get_many_sync(counters)
+
+
+_CHAT_FIRST_CHUNK: Final = (
+    b'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"my-model",'
+    b'"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
+)
+
+
+class _SyncChatBody(httpx.SyncByteStream):
+    closed: bool = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield _CHAT_FIRST_CHUNK
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _AsyncChatBody(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _CHAT_FIRST_CHUNK
+        await self.closed.wait()
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (True, False), ids=("async-close", "sync-aclose"))
+async def test_routed_chat_cross_mode_close_releases_its_lease(monkeypatch: pytest.MonkeyPatch, is_async: bool) -> None:
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh: Final = next(session for i in range(50) if _ranked_session_ips(session := f"chat-close-{i}")[0] == primary)
+    async_body: Final = _AsyncChatBody()
+    sync_body: Final = _SyncChatBody()
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=[
+                httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, stream=async_body if is_async else sync_body
+                ),
+                httpx.Response(200, json=_CHAT_RESPONSE),
+            ]
+        )
+        request: Final = {
+            "model": "gpu-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": True,
+            "metadata": {"session_id": "held"},
+        }
+        if is_async:
+            stream: Final = await router.acompletion(**request)
+            assert isinstance(stream, CustomStreamWrapper)
+            stream.close()
+            await stream.aclose()
+            await _router_acompletion(router, metadata={"session_id": fresh})
+            assert async_body.closed.is_set()
+        else:
+            sync_stream: Final = router.completion(**request)
+            assert isinstance(sync_stream, CustomStreamWrapper)
+            await sync_stream.aclose()
+            _router_completion(router, metadata={"session_id": fresh})
+            assert sync_body.closed
+    assert tuple(call.request.url.host for call in route.calls) == (primary, primary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (True, False), ids=("async", "sync"))
+@pytest.mark.parametrize("stream", (True, False), ids=("stream", "buffered"))
+async def test_cached_chat_replay_does_not_hold_a_pod_reservation(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool
+) -> None:
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    cache: Final = Cache()
+    monkeypatch.setattr(litellm, "cache", cache)
+    key: Final = "cached-chat-replay"
+    cache.add_cache(_CHAT_RESPONSE, cache_key=key)
+    router: Final = Router(model_list=[_deployment()], num_retries=0, cache_responses=True)
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh: Final = next(session for i in range(50) if _ranked_session_ips(session := f"cache-{i}")[0] == primary)
+    request: Final = {
+        "model": "gpu-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "cache_key": key,
+        "stream": stream,
+        "metadata": {"session_id": "held"},
+    }
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        replay: Final = await router.acompletion(**request) if is_async else router.completion(**request)
+        try:
+            assert served_from_cache(replay)
+            assert isinstance(replay, CustomStreamWrapper) is stream
+            assert not route.calls
+            if is_async:
+                await _router_acompletion(router, metadata={"session_id": fresh})
+            else:
+                _router_completion(router, metadata={"session_id": fresh})
+        finally:
+            if isinstance(replay, CustomStreamWrapper):
+                if is_async:
+                    await replay.aclose()
+                else:
+                    replay.close()
+    assert tuple(call.request.url.host for call in route.calls) == (primary,)
+
+
+def test_sync_stream_is_closed_when_router_cannot_finish_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    body: Final = _SyncChatBody()
+    usage: Final = _SyncHandoffUsageHandle()
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh: Final = next(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)
+    _stub_sync_dns(monkeypatch, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+    _clear_proxy_environment(monkeypatch)
+    arguments: Final = router_arguments(model_list=[_deployment(rpm=100)], num_retries=0)
+    router: Final = Router.from_config(build_router_config(arguments), UsageHost(usage))
+    with respx.mock(assert_all_called=True) as transport:
+        chat: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=[
+                httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body),
+                httpx.Response(200, json=_CHAT_RESPONSE),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="usage read failed"):
+            _router_completion(router, stream=True, metadata={"session_id": "held"})
+        assert body.closed
+        _router_completion(router, metadata={"session_id": fresh})
+    assert tuple(call.request.url.host for call in chat.calls) == (primary, primary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", (True, False), ids=("cancel", "error"))
+async def test_async_stream_is_closed_when_router_cannot_finish_handoff(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    body: Final = _DrainingResponsesBody()
+    usage: Final = _HandoffUsageHandle(cancel)
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh: Final = next(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    arguments: Final = router_arguments(model_list=[_deployment(rpm=100)], num_retries=0)
+    router: Final = Router.from_config(build_router_config(arguments), UsageHost(usage))
+    with respx.mock(assert_all_called=True) as transport:
+        responses: Final = transport.post(url__regex=_THREE_POD_RESPONSES_PATTERN).mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+        )
+        chat: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        pending: Final = asyncio.ensure_future(
+            router.aresponses(model="gpu-model", input="hello", stream=True, metadata={"session_id": "held"})
+        )
+        if cancel:
+            await asyncio.wait_for(usage.reading.wait(), 5)
+            assert len(responses.calls) == 1 and not body.closed.is_set()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        else:
+            with pytest.raises(RuntimeError, match="usage read failed"):
+                await pending
+        assert body.closed.is_set()
+        await _router_acompletion(router, metadata={"session_id": fresh})
+    assert tuple(call.request.url.host for call in (*responses.calls, *chat.calls)) == (primary, primary)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", (False, True), ids=("before-read", "cancelled-read"))
+async def test_async_responses_counts_until_disconnect_drain_closes_upstream(
+    monkeypatch: pytest.MonkeyPatch, started: bool
+) -> None:
+    body: Final = _DrainingResponsesBody()
+    primary: Final = _ranked_session_ips("held")[0]
+    fresh, after = tuple(session for i in range(50) if _ranked_session_ips(session := f"new-{i}")[0] == primary)[:2]
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    with respx.mock(assert_all_called=True) as transport:
+        responses: Final = transport.post(url__regex=_THREE_POD_RESPONSES_PATTERN).mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+        )
+        chat: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        stream: Final = await router.aresponses(
+            model="gpu-model", input="hello", stream=True, metadata={"session_id": "held"}
+        )
+        assert isinstance(stream, FallbackResponsesStreamWrapper)
+        stream.outlive_consumer_until_settled()
+        try:
+            if started:
+                _ = await anext(stream)
+                pending: Final = asyncio.ensure_future(anext(stream))
+                await asyncio.wait_for(body.waiting.wait(), 5)
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            await stream.aclose()
+            assert not body.closed.is_set()
+            await _router_acompletion(router, metadata={"session_id": fresh})
+            body.finish.set()
+            assert await stream.settle_after_consumer_left(drain=True)
+            assert body.closed.is_set()
+            await _router_acompletion(router, metadata={"session_id": after})
+        finally:
+            await stream.settle_after_consumer_left(drain=False)
+    assert tuple(call.request.url.host for call in (*responses.calls, *chat.calls)) == (
+        primary,
+        _ranked_session_ips(fresh)[1],
+        primary,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("asynchronous", "cross_mode"),
+    ((False, False), (False, True), (True, False)),
+    ids=("sync", "sync-aclose", "async"),
+)
+async def test_text_completion_stream_counts_until_closed(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, cross_mode: bool
+) -> None:
+    from litellm.litellm_core_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    session: Final = "text-stream"
+    primary: Final = _ranked_session_ips(session)[0]
+    fresh, released = tuple(s for i in range(50) if _ranked_session_ips(s := f"text-{i}")[0] == primary)[:2]
+    pattern: Final = re.compile(r"http://10\.0\.0\.[123]:8000/v1/(?:chat/)?completions")
+
+    def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    async def async_dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return dns()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if _request_body(request.content).get("stream") is not True:
+            return httpx.Response(200, json=_CHAT_RESPONSE)
+        chunk: Final = {
+            "id": "cmpl-test",
+            "object": "text_completion",
+            "created": 1,
+            "model": "my-model",
+            "choices": [{"index": 0, "text": "part", "finish_reason": None}],
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n", headers={"Content-Type": "text/event-stream"})
+
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", async_dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post(url__regex=pattern).mock(side_effect=respond)
+        if asynchronous:
+            stream: Final = await router.atext_completion(
+                model="gpu-model", prompt="hello", stream=True, metadata={"session_id": session}
+            )
+            assert isinstance(stream, HiddenParamsAsyncIteratorWrapper)
+            try:
+                assert isinstance(await anext(stream), litellm.TextCompletionResponse)
+                await _router_acompletion(router, metadata={"session_id": fresh})
+            finally:
+                await stream.aclose()
+            await _router_acompletion(router, metadata={"session_id": released})
+        else:
+            sync_stream: Final = router.text_completion(
+                model="gpu-model",
+                prompt="hello",
+                stream=True,
+                custom_llm_provider="openai",
+                metadata={"session_id": session},
+            )
+            assert isinstance(sync_stream, TextCompletionStreamWrapper)
+            try:
+                assert next(sync_stream).choices[0].text == "part"
+                _router_completion(router, metadata={"session_id": fresh})
+            finally:
+                if cross_mode:
+                    await sync_stream.aclose()
+                else:
+                    sync_stream.close()
+            _router_completion(router, metadata={"session_id": released})
+    assert tuple(call.request.url.host for call in route.calls) == (primary, _ranked_session_ips(fresh)[1], primary)
+
+
+class _RedisWithoutScripts:
+    def info(self) -> Mapping[str, str]:
+        return {"redis_version": "7.0"}
+
+
+class _RedisWithBrokenScripts:
+    def __init__(self, result: object) -> None:
+        self._result: Final = result
+
+    def info(self) -> Mapping[str, str]:
+        return _RedisWithoutScripts().info()
+
+    def eval(self, script: str, numkeys: int, *args: str | int) -> object:
+        if isinstance(self._result, RedisConnectionError):
+            raise self._result
+        return self._result
+
+
+@pytest.mark.parametrize(
+    ("client", "reason"),
+    (
+        (_RedisWithBrokenScripts(RedisConnectionError("unavailable")), "ConnectionError"),
+        (_RedisWithoutScripts(), "Redis client does not support scripts"),
+        (_RedisWithBrokenScripts(True), "Invalid Kubernetes pod reservation result"),
+        (_RedisWithBrokenScripts(9), "Invalid Kubernetes pod reservation result"),
+    ),
+)
+def test_redis_reservation_error_still_serves_via_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    client: _RedisWithoutScripts | _RedisWithBrokenScripts,
+    reason: str,
+) -> None:
+    def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    monkeypatch.setattr(_redis, "get_redis_client", lambda **kwargs: client)
+    _clear_proxy_environment(monkeypatch)
+    router: Final = Router(model_list=[_deployment()], num_retries=0)
+    monkeypatch.setattr(router.cache, "redis_cache", RedisCache(host="unused"))
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).respond(200, json=_CHAT_RESPONSE)
+        _router_completion(router, metadata={"session_id": "fail-open"})
+    assert tuple(call.request.url.host for call in route.calls) == (_ranked_session_ips("fail-open")[0],)
+    assert tuple(
+        record.getMessage().rsplit(": ", 1)[-1]
+        for record in caplog.records
+        if "Kubernetes pod reservation failed" in record.getMessage()
+    ) == (reason,)
+
+
+def test_open_redis_breaker_skips_both_sync_pod_scripts(monkeypatch: pytest.MonkeyPatch) -> None:
+    eval_script: Final = Mock(side_effect=(0, RedisConnectionError("unavailable")))
+    client: Final = _RedisWithBrokenScripts(0)
+    monkeypatch.setattr(client, "eval", eval_script)
+    monkeypatch.setattr(_redis, "get_redis_client", lambda **kwargs: client)
+    monkeypatch.setattr(
+        redis_cache,
+        "breaker_settings",
+        lambda: RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0),
+    )
+    cache: Final = RedisCache(host="pod-script-breaker.invalid")
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("10.0.0.1",)
+    reserved: Final = store.reserve("pool", "session", pods, 0, "first", cache)
+    assert isinstance(reserved, PodReservation)
+    assert store.reserve("pool", "session", pods, 0, "second", cache) == PodReservationFailure("ConnectionError")
+    assert store.reserve("pool", "session", pods, 0, "third", cache) == PodReservationFailure(
+        "RedisCircuitBreakerOpenError"
+    )
+    assert store.release(reserved) == PodReservationFailure("RedisCircuitBreakerOpenError")
+    assert eval_script.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ("failure", "cancel", "stream"))
+async def test_router_releases_pod_reservation_when_attempt_ends(monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    started: Final = asyncio.Event()
+    never_finishes: Final = asyncio.Event()
+    hosts: Final[list[str]] = []  # mutable-ok: capture requests whose response callback can be cancelled
+
+    async def dns(*args: object, **kwargs: object) -> list[_AddrInfo]:
+        return _records("10.0.0.1", "10.0.0.2", "10.0.0.3")
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        body: Final = json.loads(request.content)
+        if body["messages"][0]["content"] != "first":
+            return httpx.Response(200, json=_CHAT_RESPONSE)
+        started.set()
+        if end == "cancel":
+            await never_finishes.wait()
+        if end == "failure":
+            return httpx.Response(400, json={"error": {"message": "rejected"}})
+        chunk: Final = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "my-model",
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+        }
+        return httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n", headers={"Content-Type": "text/event-stream"})
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", dns)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _clear_proxy_environment(monkeypatch)
+    session: Final = "attempt-end"
+    primary: Final = _ranked_session_ips(session)[0]
+    fresh: Final = next(f"next-{i}" for i in range(50) if _ranked_session_ips(f"next-{i}")[0] == primary)
+    with respx.mock(assert_all_called=True) as transport:
+        _ = transport.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(side_effect=respond)
+        router: Final = Router(model_list=[_deployment()], num_retries=0)
+        pending: Final = asyncio.create_task(
+            router.acompletion(
+                model="gpu-model",
+                messages=[{"role": "user", "content": "first"}],
+                metadata={"session_id": session},
+                stream=end == "stream",
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        if end == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        elif end == "failure":
+            with pytest.raises(litellm.BadRequestError, match="rejected"):
+                await pending
+        else:
+            stream: Final = await pending
+            await stream.aclose()
+        await _router_acompletion(router, metadata={"session_id": fresh})
+    assert tuple(hosts) == (primary, primary)
 
 
 @pytest.mark.asyncio
