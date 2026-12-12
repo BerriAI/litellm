@@ -187,11 +187,7 @@ async def test_count_leaves_out_the_instructions_a_drop_setting_strips_from_gene
     [
         ({}, {"instructions": OVER_CAP_RULES}, "Be brief."),
         ({}, {"extra_body": {"instructions": OVER_CAP_RULES}}, "Be brief."),
-        ({}, {"instructions": OVER_CAP_RULES, "truncation": "auto"}, "Be brief."),
-        ({}, {"instructions": OVER_CAP_RULES[1:], "truncation": "auto"}, "Be brief."),
         ({"instructions": OVER_CAP_RULES}, {}, None),
-        (DROPS_INSTRUCTIONS, {"instructions": OVER_CAP_RULES, "truncation": "auto"}, "Be brief."),
-        (DROPS_INSTRUCTIONS, {"instructions": OVER_CAP_RULES[1:], "truncation": "auto"}, "Be brief."),
         pytest.param(DROPS_INSTRUCTIONS, {"truncation": "auto"}, OVER_CAP_RULES, id="over_cap_system_prompt"),
     ],
 )

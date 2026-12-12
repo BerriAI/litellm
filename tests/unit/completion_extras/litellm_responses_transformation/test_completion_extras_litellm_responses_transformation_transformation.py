@@ -7850,17 +7850,27 @@ def test_auto_truncation_keeps_system_prompt_in_instructions(location: str) -> N
     assert request["input"] == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
 
 
-@pytest.mark.parametrize("continuation", [{}, {"truncation": "auto"}])
-def test_explicit_instructions_are_preserved(continuation: dict[str, str]) -> None:
+@pytest.mark.parametrize(
+    ("model", "provider", "with_system_prompt", "truncation", "expected_instructions"),
+    [
+        ("gpt-6.2-sol", "openai", True, {"truncation": "auto"}, "Be brief."),
+        ("grok-4.7", "xai", True, {}, "Be brief."),
+        ("gpt-6.2-sol", "openai", True, {}, "Caller instructions"),
+        ("gpt-6.2-sol", "openai", False, {"truncation": "auto"}, "Caller instructions"),
+        ("grok-4.7", "xai", False, {}, "Caller instructions"),
+    ],
+)
+def test_caller_instructions_reach_the_provider_only_when_no_system_prompt_is_sent_as_instructions(
+    model: str, provider: str, with_system_prompt: bool, truncation: dict[str, str], expected_instructions: str
+) -> None:
+    system: Final = [{"role": "system", "content": "Be brief."}] if with_system_prompt else []
     request: Final = _bridged_transform_request(
-        "gpt-6.2-sol",
-        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
-        {"custom_llm_provider": "openai"},
-        {"instructions": "Caller instructions", **continuation},
+        model,
+        [*system, {"role": "user", "content": "hi"}],
+        {"custom_llm_provider": provider},
+        {"instructions": "Caller instructions", **truncation},
     )
-    assert request["instructions"] == ("Be brief.\nCaller instructions" if continuation else "Caller instructions")
-    if not continuation:
-        assert request["input"][0] == _system_input_item("Be brief.")
+    assert request["instructions"] == expected_instructions
 
 
 def test_mid_conversation_system_string_stays_in_input_after_a_user_turn():

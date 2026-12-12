@@ -98,32 +98,47 @@ def test_auto_truncation_keeps_system_prompt_in_instructions(nested: bool) -> No
 
 
 @pytest.mark.parametrize(
-    "request_params",
-    [{}, {"conversation": "conv_prior"}, {"truncation": "auto"}],
+    ("system", "request_params", "expected_instructions"),
+    [
+        ("Be brief.", {"truncation": "auto"}, "Be brief."),
+        ("Be brief.", {"conversation": "conv_prior"}, "Be brief."),
+        ("Be brief.", {}, "Caller instructions"),
+        (None, {"truncation": "auto"}, "Caller instructions"),
+    ],
 )
-@pytest.mark.parametrize("nested", [False, True])
-def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
-    request_params: dict[str, str], nested: bool
+def test_caller_instructions_reach_the_provider_only_when_no_system_prompt_is_sent_as_instructions(
+    system: str | None, request_params: dict[str, str], expected_instructions: str
 ) -> None:
-    caller: Final = {"instructions": "Caller instructions"}
-    forwarded: Final = {"extra_body": caller} if nested else caller
+    kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model="openai/gpt-6.2-sol",
+        system=system,
+        extra_kwargs={
+            "custom_llm_provider": "openai",
+            "store": False,
+            "instructions": "Caller instructions",
+            **request_params,
+        },
+    )
+    assert kwargs["instructions"] == expected_instructions
+
+
+def test_extra_body_instructions_are_sent_as_given_beside_the_system_prompt() -> None:
     kwargs: Final = _build_responses_kwargs(
         max_tokens=1024,
         messages=MESSAGES,
         model="openai/gpt-6.2-sol",
         system="Be brief.",
-        extra_kwargs={"custom_llm_provider": "openai", "store": False, **forwarded, **request_params},
+        extra_kwargs={
+            "custom_llm_provider": "openai",
+            "store": False,
+            "truncation": "auto",
+            "extra_body": {"instructions": "Caller instructions"},
+        },
     )
-    instructions: Final = kwargs["extra_body"]["instructions"] if nested else kwargs["instructions"]
-    assert instructions == ("Be brief.\nCaller instructions" if request_params else "Caller instructions")
-    assert kwargs["input"] == [
-        *(
-            []
-            if request_params
-            else [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Be brief."}]}]
-        ),
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-    ]
+    assert kwargs["instructions"] == "Be brief."
+    assert kwargs["extra_body"] == {"instructions": "Caller instructions"}
 
 
 OK_RESPONSE: Final = {
@@ -147,12 +162,12 @@ OK_RESPONSE: Final = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("caller", "moved"),
-    [("r" * RESPONSES_INSTRUCTIONS_MAX_LENGTH, True), ("Caller rule: answer in plain words.", False)],
-    ids=["joined_over_the_length_cap", "joined_under_the_length_cap"],
+    ("system", "moved"),
+    [("r" * (RESPONSES_INSTRUCTIONS_MAX_LENGTH + 1), True), ("Reply exactly OK.", False)],
+    ids=["system_over_the_length_cap", "system_under_the_length_cap"],
 )
-async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap_left_in_instructions(
-    caller: str, moved: bool, monkeypatch: pytest.MonkeyPatch
+async def test_dropping_instructions_removes_only_the_system_text_the_length_cap_left_in_instructions(
+    system: str, moved: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock(assert_all_called=True) as router:
@@ -162,24 +177,19 @@ async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap
         await litellm.anthropic.messages.acreate(
             model="openai/responses/gpt-6.2-sol",
             max_tokens=16,
-            system="Reply exactly OK.",
+            system=system,
             messages=[{"role": "user", "content": "hi"}],
             api_key="<API_KEY>",
             cache={"no-cache": True},
-            instructions=caller,
             truncation="auto",
             additional_drop_params=["instructions"],
         )
     sent: Final = json.loads(upstream.calls.last.request.content)
-    joined: Final = {
-        "type": "message",
-        "role": "system",
-        "content": [{"type": "input_text", "text": f"Reply exactly OK.\n{caller}"}],
-    }
+    system_turn: Final = {"type": "message", "role": "system", "content": [{"type": "input_text", "text": system}]}
     user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
 
     assert "instructions" not in sent
-    assert sent["input"] == ([joined, user_turn] if moved else [user_turn])
+    assert sent["input"] == ([system_turn, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:

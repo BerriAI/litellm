@@ -246,11 +246,11 @@ def caller_instructions(request_params: Mapping[str, object]) -> str | None:
     return instructions if isinstance(instructions, str) else None
 
 
-def joined_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
-    caller: Final = caller_instructions(request_params)
-    if system_instructions is None:
-        return caller
-    return f"{system_instructions}\n{caller}" if caller else system_instructions
+def sent_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    if system_instructions is None or "instructions" in extra_body:
+        return caller_instructions(request_params)
+    return system_instructions
 
 
 def instructions_survive_drop(request_params: Mapping[str, object]) -> bool:
@@ -259,9 +259,9 @@ def instructions_survive_drop(request_params: Mapping[str, object]) -> bool:
 
 
 def reached_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
-    joined: Final = joined_instructions(system_instructions, request_params)
-    moved: Final = "instructions" not in with_long_instructions_in_input({"input": [], "instructions": joined})
-    return joined if moved or instructions_survive_drop(request_params) else None
+    sent: Final = sent_instructions(system_instructions, request_params)
+    moved: Final = "instructions" not in with_long_instructions_in_input({"input": [], "instructions": sent})
+    return sent if moved or instructions_survive_drop(request_params) else None
 
 
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
@@ -704,14 +704,6 @@ def _build_responses_kwargs(
             deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
         ),
     )
-
-    caller_extra_body: Final = as_str_mapping(forwarded_kwargs.get("extra_body")) or {}
-    system_instructions: Final = responses_kwargs.get("instructions")
-    if isinstance(system_instructions, str) and caller_instructions(forwarded_kwargs) is not None:
-        combined_instructions: Final = joined_instructions(system_instructions, forwarded_kwargs)
-        responses_kwargs["instructions"] = combined_instructions
-        if "instructions" in caller_extra_body:
-            responses_kwargs["extra_body"] = {**caller_extra_body, "instructions": combined_instructions}
 
     provider_hint: Final = forwarded_kwargs.get("custom_llm_provider")
     provider: Final = provider_hint if isinstance(provider_hint, str) else None

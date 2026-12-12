@@ -21,8 +21,8 @@ from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_
 from litellm.llms.anthropic.messages.responses_adapters.handler import (
     count_messages_as_sent,
     instructions_survive_drop,
-    joined_instructions,
     preserves_system_instructions,
+    sent_instructions,
     sent_system,
 )
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
@@ -169,9 +169,7 @@ def _chat_bridge_request_parts(
     if not system_instructions:
         return OpenAICountTokensConfig.count_request_parts(input_items, caller, tools, text)
     if _chat_bridge_keeps_system_in_instructions(request_params):
-        return OpenAICountTokensConfig.count_request_parts(
-            input_items, f"{system_instructions}\n{caller}" if caller else system_instructions, tools, text
-        )
+        return parts
     system_item: Final = {
         "type": "message",
         "role": "system",
@@ -246,7 +244,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                     )
                 )
                 return _sent_request_parts(
-                    (sent_input, joined_instructions(system_instructions, request_params), sent_tools, text),
+                    (sent_input, sent_instructions(system_instructions, request_params), sent_tools, text),
                     keeps_instructions=instructions_survive_drop(request_params),
                 )
             case "openai":

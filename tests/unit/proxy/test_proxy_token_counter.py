@@ -9782,7 +9782,7 @@ async def test_azure_responses_count_keeps_instructions_the_length_cap_moves_int
 ) -> None:
     model: Final = "azure/gpt-5.1-codex-2025-11-13"
     model_info: Final = {"deferred_tools": "native"}
-    requested: Final[Mapping[str, JsonValue]] = {"instructions": _AZURE_OVER_CAP_RULES}
+    requested: Final[Mapping[str, JsonValue]] = {"system": _AZURE_OVER_CAP_RULES}
     kept: Final = _azure_deployment(model, model_info, {"truncation": "auto"})
     dropped: Final = _azure_deployment(
         model, model_info, {"truncation": "auto", "additional_drop_params": ["instructions"]}
