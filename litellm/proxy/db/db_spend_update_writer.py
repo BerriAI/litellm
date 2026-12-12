@@ -93,6 +93,7 @@ from litellm.proxy.spend_tracking.compression_savings import (
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.proxy.spend_tracking.organization_budget_alerts import record_organization_budget_alerts
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
     extract_cache_creation_tokens,
@@ -380,6 +381,8 @@ class SpendBatchManager(Protocol):
 
 class _SpendTransaction(Protocol):
     def batch_(self) -> SpendBatchManager: ...
+
+    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
 
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
@@ -2721,6 +2724,7 @@ class DBSpendUpdateWriter:
                                     where={"organization_id": org_id},
                                     data={"spend": {"increment": response_cost}},
                                 )
+                        await record_organization_budget_alerts(transaction, org_list_transactions, proxy_logging_obj)
                     break
                 except Exception as e:
                     if outer_transaction is not None:

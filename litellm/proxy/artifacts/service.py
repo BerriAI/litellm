@@ -244,7 +244,7 @@ class Sharing:
 
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
-    if general_settings.get("artifacts_enabled", True) is not True:
+    if general_settings.get("artifacts_enabled") is not True:
         return None
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
@@ -255,6 +255,45 @@ def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSe
         problems: Final = error.errors(include_input=False, include_context=False, include_url=False)
         verbose_proxy_logger.error("Ignoring invalid %s, artifacts stay disabled: %s", ARTIFACT_SETTINGS_KEY, problems)
         return None
+
+
+class ArtifactSettingsError(Enum):
+    DISABLED = "artifacts_disabled"
+    DISABLED_BY_CONFIG = "artifacts_disabled_by_config"
+    INVALID = "invalid_artifact_settings"
+    UNAVAILABLE = "artifact_settings_unavailable"
+
+    @property
+    def message(self) -> str:
+        if self is ArtifactSettingsError.UNAVAILABLE:
+            return "Unable to verify gateway settings. Please retry."
+        if self is ArtifactSettingsError.INVALID:
+            return "Ask your gateway admin to check the Artifacts configuration."
+        return "Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on."
+
+
+async def resolve_artifact_settings(
+    prisma_client: "PrismaClient", config: Mapping[str, object]
+) -> ArtifactSettings | ArtifactSettingsError:
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
+
+    configured: Final = (
+        config.owned_by_config("artifacts_enabled")
+        if isinstance(config, SettingsStore)
+        else "artifacts_enabled" in config
+    )
+    if configured:
+        if config.get("artifacts_enabled") is not True:
+            return ArtifactSettingsError.DISABLED_BY_CONFIG
+    else:
+        try:
+            enabled: Final = await ui_setting_from_primary(prisma_client, "artifacts_enabled")
+        except Exception:  # noqa: BLE001  # database errors can contain private connection details
+            return ArtifactSettingsError.UNAVAILABLE
+        if enabled is not True:
+            return ArtifactSettingsError.DISABLED
+    return load_artifact_settings({**config, "artifacts_enabled": True}) or ArtifactSettingsError.INVALID
 
 
 async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer | None:
