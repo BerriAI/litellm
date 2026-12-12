@@ -9,6 +9,7 @@ tool results Jev judges no longer relevant.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Final, Literal
@@ -149,6 +150,11 @@ def _protected_indices(messages: Sequence[Mapping[str, object]]) -> frozenset[in
 
 
 class TypeSafeGuardrail(CustomGuardrail):
+    _provider_id: str = "typesafe"
+    _provider_label: str = "TypeSafe"
+    _dropped_result_text: str = DROPPED_RESULT_TEXT
+    _serialize_state_as_json_string: bool = False
+
     def __init__(
         self,
         api_base: str | None = None,
@@ -197,12 +203,13 @@ class TypeSafeGuardrail(CustomGuardrail):
         """fail_open logs and returns; fail_closed raises a generic 502 (upstream bodies stay in server logs)."""
         if self.unreachable_fallback == "fail_open":
             verbose_proxy_logger.warning(
-                "TypeSafe: %s; fail_open configured, forwarding request uncompacted. detail=%s",
+                "%s: %s; fail_open configured, forwarding request uncompacted. detail=%s",
+                self._provider_label,
                 error,
                 log_detail,
             )
             return
-        verbose_proxy_logger.error("TypeSafe: %s. detail=%s", error, log_detail)
+        verbose_proxy_logger.error("%s: %s. detail=%s", self._provider_label, error, log_detail)
         raise HTTPException(status_code=502, detail={"error": error})
 
     def _candidate_exchanges(self, messages: Sequence[dict[str, object]]) -> tuple[tuple[int, ...], ...]:
@@ -257,7 +264,7 @@ class TypeSafeGuardrail(CustomGuardrail):
         """Returns the response, or None when the service failed and fail_open applies."""
         payload: Final[dict[str, object]] = {  # mutable-ok: serialized to JSON by httpx
             "model": self.jev_model,
-            "state": state,
+            "state": json.dumps(state) if self._serialize_state_as_json_string else state,
             "questions": {
                 question_id: {
                     "type": "noul",
@@ -289,11 +296,11 @@ class TypeSafeGuardrail(CustomGuardrail):
                 if isinstance(e, httpx.HTTPStatusError)
                 else {"error_type": type(e).__name__, "detail": str(e)}
             )
-            self._handle_failure("TypeSafe evaluation service request failed", detail)
+            self._handle_failure(f"{self._provider_label} evaluation service request failed", detail)
             return None
         if not 200 <= raw_response.status_code < 300:
             self._handle_failure(
-                "TypeSafe evaluation service returned an error",
+                f"{self._provider_label} evaluation service returned an error",
                 {
                     "status_code": raw_response.status_code,
                     "body": _safe_response_text(raw_response),
@@ -304,7 +311,7 @@ class TypeSafeGuardrail(CustomGuardrail):
             body: Final[object] = raw_response.json()  # pyright: ignore[reportAny]  # httpx Response.json() is untyped
         except (ValueError, httpx.DecodingError, RecursionError):
             self._handle_failure(
-                "TypeSafe evaluation service returned an unreadable response",
+                f"{self._provider_label} evaluation service returned an unreadable response",
                 {"body": _safe_response_text(raw_response)},
             )
             return None
@@ -312,7 +319,7 @@ class TypeSafeGuardrail(CustomGuardrail):
             return _JEV_RESPONSE_ADAPTER.validate_python(body)
         except ValidationError:
             self._handle_failure(
-                "TypeSafe evaluation service returned unexpected response shape",
+                f"{self._provider_label} evaluation service returned unexpected response shape",
                 {"body": _safe_response_text(raw_response)},
             )
             return None
@@ -338,7 +345,7 @@ class TypeSafeGuardrail(CustomGuardrail):
 
         candidates: Final = self._candidate_exchanges(messages)
         if not candidates:
-            verbose_proxy_logger.debug("TypeSafe: no completed tool exchanges eligible for evaluation")
+            verbose_proxy_logger.debug("%s: no completed tool exchanges eligible for evaluation", self._provider_label)
             return inputs
 
         question_ids: Final = tuple(f"e{ordinal}" for ordinal in range(len(candidates)))
@@ -350,12 +357,12 @@ class TypeSafeGuardrail(CustomGuardrail):
         if response is None:
             self.add_standard_logging_guardrail_information_to_request_data(  # pyright: ignore[reportUnknownMemberType]  # untyped base helper
                 guardrail_json_response={
-                    "error": "TypeSafe evaluation unavailable; request forwarded uncompacted",
+                    "error": f"{self._provider_label} evaluation unavailable; request forwarded uncompacted",
                     "model": self.jev_model,
                 },
                 request_data=request_data,
                 guardrail_status="guardrail_failed_to_respond",
-                guardrail_provider="typesafe",
+                guardrail_provider=self._provider_id,
                 start_time=start_time,
                 end_time=end_time,
                 duration=end_time - start_time,
@@ -374,20 +381,21 @@ class TypeSafeGuardrail(CustomGuardrail):
             if messages[index].get("role") in ("tool", "function")
         )
         if not dropped_tool_indices:
-            verbose_proxy_logger.debug("TypeSafe: all evaluated exchanges still relevant; request unchanged")
+            verbose_proxy_logger.debug("%s: all evaluated exchanges still relevant; request unchanged", self._provider_label)
             return inputs
 
         compacted_messages: Final = [
-            {**message, "content": DROPPED_RESULT_TEXT} if index in dropped_tool_indices else message
+            {**message, "content": self._dropped_result_text} if index in dropped_tool_indices else message
             for index, message in enumerate(messages)
         ]
         chars_removed: Final = sum(
-            len(content_to_text(messages[index].get("content"))) - len(DROPPED_RESULT_TEXT)
+            len(content_to_text(messages[index].get("content"))) - len(self._dropped_result_text)
             for index in dropped_tool_indices
         )
         exchanges_dropped: Final = len(dropped_ordinals)
         verbose_proxy_logger.info(
-            "TypeSafe: evaluated %s tool exchange(s), dropped %s, ~%s chars removed",
+            "%s: evaluated %s tool exchange(s), dropped %s, ~%s chars removed",
+            self._provider_label,
             len(candidates),
             exchanges_dropped,
             chars_removed,
@@ -401,7 +409,7 @@ class TypeSafeGuardrail(CustomGuardrail):
             },
             request_data=request_data,
             guardrail_status="success",
-            guardrail_provider="typesafe",
+            guardrail_provider=self._provider_id,
             start_time=start_time,
             end_time=end_time,
             duration=end_time - start_time,

@@ -16,6 +16,7 @@ const providerDescriptions: Record<OssClassifierProvider, ParseKeys> = {
   laya: "addModel.jevClassifierConfig.providerDescriptions.laya",
   bespoke: "addModel.jevClassifierConfig.providerDescriptions.bespoke",
   databricks: "addModel.jevClassifierConfig.providerDescriptions.databricks",
+  bivia: "addModel.jevClassifierConfig.providerDescriptions.bivia",
 };
 
 export default function JevClassifierConfig({

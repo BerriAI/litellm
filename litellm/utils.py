@@ -11309,6 +11309,8 @@ class ProviderConfigManager:
             return litellm.LayaDecisionsConfig()
         if provider == LlmProviders.BESPOKE:
             return litellm.BespokeDecisionsConfig()
+        if provider == LlmProviders.BIVIA:
+            return litellm.BiviaDecisionsConfig()
         if provider in (
             LlmProviders.EMPIRIOLABS,
             LlmProviders.OPENAI,

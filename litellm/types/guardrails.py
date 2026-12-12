@@ -74,6 +74,9 @@ from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
 from litellm.types.proxy.guardrails.guardrail_hooks.typesafe import (
     TypeSafeGuardrailConfigModel,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.bivia import (
+    BiviaGuardrailConfigModel,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.vigil_guard import (
     VigilGuardGuardrailConfigModel,
 )
@@ -154,6 +157,7 @@ class SupportedGuardrailIntegrations(Enum):
     HEADROOM = "headroom"
     COMPRESR = "compresr"
     TYPESAFE = "typesafe"
+    BIVIA = "bivia"
     STRAIKER = "straiker"
     ALICE = "alice"
     RECO = "reco"
@@ -1439,6 +1443,7 @@ class LitellmParams(  # pyright: ignore[reportIncompatibleVariableOverride]  # o
     HeadroomGuardrailConfigModel,
     CompresrGuardrailConfigModel,
     TypeSafeGuardrailConfigModel,
+    BiviaGuardrailConfigModel,
     RepelloAIGuardrailConfigModel,
     LassoGuardrailConfigModel,
     DeepKeepGuardrailConfigModel,
