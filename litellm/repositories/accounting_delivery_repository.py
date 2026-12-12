@@ -165,10 +165,6 @@ UPDATE "LiteLLM_SpendLogDelivery" AS delivery
 SET next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => 10 * (0.5 + random())), last_error = $2
 FROM deferred
 WHERE delivery.delivery_id = deferred.delivery_id"""
-_RETAKE: Final = """SELECT delivery_id, attempts FROM "LiteLLM_SpendLogDelivery"
-WHERE delivery_id = $1 AND attempts = $2::integer AND state = 'pending'
-  AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
-FOR UPDATE SKIP LOCKED"""
 _CONTENDED_GROUP_LIMIT: Final = 2
 _SPLIT_SECONDS: Final = 5.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
@@ -204,6 +200,14 @@ class GroupLockTimeout(Exception):
         self.group: Final = group
 
 
+@dataclass(frozen=True, slots=True)
+class _Halving(Generic[_Applied]):
+    apply: _Apply[_Applied]
+    max_attempts: int
+    lock_group: LockGroup
+    deadline: float
+
+
 def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
     try:
         return DeliveryProjection(_PAYLOAD.validate_json(delivery.accounting_payload))
@@ -233,10 +237,18 @@ def _is_unavailable(error: Exception) -> bool:
     return PrismaDBExceptionHandler.is_database_service_unavailable_error(error)
 
 
-def _is_contention(error: Exception) -> bool:
+def _is_database_down(error: Exception) -> bool:
+    return _is_unavailable(error) and not _is_contention(error)
+
+
+def _is_transaction_expired(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-    return _is_lock_timeout(error) or PrismaDBExceptionHandler.is_transaction_expired_error(error)
+    return PrismaDBExceptionHandler.is_transaction_expired_error(error)
+
+
+def _is_contention(error: Exception) -> bool:
+    return _is_lock_timeout(error) or _is_transaction_expired(error)
 
 
 def _error_label(error: Exception) -> str:
@@ -258,10 +270,8 @@ def _lock_groups(claimed: tuple[_Claim, ...], lock_group: LockGroup) -> tuple[tu
     )
 
 
-def _claim_lost(result: DeliveryBatchResult[object]) -> bool:
-    """A single retake that claimed its delivery reports it applied, failed or deferred, so reporting none of them
-    means another worker had already taken, applied or rescheduled it."""
-    return not (result.applied or result.failed or result.deferred)
+def _settled(results: Sequence[DeliveryBatchResult[object]]) -> int:
+    return sum(result.applied + result.failed + result.deferred for result in results)
 
 
 def _combined(results: tuple[DeliveryBatchResult[_Applied], ...]) -> DeliveryBatchResult[_Applied]:
@@ -399,7 +409,7 @@ class AccountingDeliveryRepository:
             if not claimed:
                 raise
             if len(claimed) > 1 and all(row.attempts for row, _ in claimed):
-                return await self._apply_retries_singly(
+                return await self._apply_retries_halved(
                     claimed, apply, max_attempts, lock_group, error, apply_without_waiting
                 )
             groups: Final = _lock_groups(claimed, lock_group) if _is_contention(error) else ()
@@ -454,7 +464,7 @@ class AccountingDeliveryRepository:
         except Exception as error:  # noqa: BLE001  # earlier groups committed and still need their cache refresh
             return DeliveryBatchResult(deferred=len(group), error=_error_label(error))
 
-    async def _apply_retries_singly(
+    async def _apply_retries_halved(
         self,
         claimed: tuple[_Claim, ...],
         apply: _Apply[_Applied],
@@ -463,32 +473,98 @@ class AccountingDeliveryRepository:
         error: Exception,
         apply_without_waiting: _Apply[_Applied] | None,
     ) -> DeliveryBatchResult[_Applied]:
-        """Retries a failed batch of retries one delivery at a time, so each delivery succeeds, backs off or parks on
-        its own outcome exactly as a single claimed retry would. When a lock group's lock timed out, its deliveries
-        back off without waiting on it again, and the rest first get one batch that gives up on any held lock at
-        once. An unavailable database retries only the first delivery. The pass stops when time runs out or a
-        snapshot claim is no longer available. Deliveries left untried stay untouched."""
+        """Settles a failed batch of retries by halving it. Each half is tried as its own batch and only a half that
+        fails is halved again, so the deliveries that can apply do, and one that fails on its own data or waits on a
+        locked row ends up alone and backs off or parks as a single claimed retry would. Only a delivery that fails
+        alone is charged an attempt. A lock group's lock that timed out says nothing about the other groups, so its
+        deliveries back off without waiting on it again and the rest get one batch of their own, which gives up on any
+        held lock at once when the caller can apply without waiting. A batch that fails as an unavailable database
+        does first retries one delivery alone. If that fails too the pass ends there, so a database that is down
+        costs one more transaction, and if it applies the rest is halved, so an error that only looks like an outage
+        cannot hold its neighbours back. The pass also stops when time runs out or the drain slots are taken. A half
+        that failed with no time left to halve it waits without an attempt, so the next flush does not start on the
+        same failure, and deliveries left untried stay untouched. A batch whose transaction expired past
+        that time retries its first delivery alone, so each pass still settles something."""
         held: Final = error.group if isinstance(error, GroupLockTimeout) else None
         needs_held: Final = tuple(held is not None and held in lock_group(projection) for _, projection in claimed)
         aside: Final = tuple(claim for claim, needs in zip(claimed, needs_held) if needs)
         rest: Final = tuple(claim for claim, needs in zip(claimed, needs_held) if not needs)
         deferred: Final = (await self._defer(aside, error),) if aside else ()
         outcome: Final = (
-            await self._apply_at_once(rest, apply_without_waiting)
-            if held is not None and rest and apply_without_waiting is not None
+            await self._apply_at_once(rest, apply_without_waiting or apply)
+            if held is not None and rest and (aside or apply_without_waiting is not None)
             else error
         )
         if isinstance(outcome, DeliveryBatchResult):
             return _combined((*deferred, outcome))
-        deadline: Final = self._clock() + _SPLIT_SECONDS
-        alone: Final = rest[:1] if _is_unavailable(outcome) and not _is_contention(outcome) else rest
-        tried: Final = tuple([result async for result in self._retry_singly(alone, apply, max_attempts, deadline)])
-        lost: Final = bool(tried) and _claim_lost(tried[-1])
+        halving: Final = _Halving(apply, max_attempts, lock_group, self._clock() + _SPLIT_SECONDS)
+        settled: Final = tuple([result async for result in self._halve(rest, outcome, halving)])
         untried: Final[DeliveryBatchResult[Never]] = DeliveryBatchResult(
-            deferred=len(rest) - len(tried),
-            error=_CLAIM_LOST if lost else _SPLIT_LIMIT_REACHED if len(tried) < len(alone) else _error_label(error),
+            deferred=len(rest) - _settled(settled),
+            error=_SPLIT_LIMIT_REACHED if _settled(settled) < len(rest) else None,
         )
-        return _combined((*deferred, *tried, untried))
+        return _combined((*deferred, *settled, untried))
+
+    async def _halve(
+        self, failed: tuple[_Claim, ...], error: Exception, halving: _Halving[_Applied]
+    ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
+        if isinstance(error, GroupLockTimeout):
+            async for result in self._without_held_group(failed, error, halving):
+                yield result
+            return
+        if len(failed) == 1:
+            yield await self._back_off(failed, error, halving.max_attempts)
+            return
+        out_of_time: Final = self._clock() >= halving.deadline
+        if out_of_time and not _is_transaction_expired(error):
+            yield await self._back_off(failed, error, halving.max_attempts, out_of_time=True)
+            return
+        down: Final = _is_database_down(error)
+        middle: Final = 1 if out_of_time else len(failed) // 2
+        parts: Final = (failed[:1], failed[1:middle], failed[middle:]) if down else (failed[:middle], failed[middle:])
+        for part in filter(None, parts):
+            if self._clock() >= halving.deadline and not (out_of_time and part is parts[0]):
+                return
+            outcome = await self._apply_at_once(part, halving.apply)
+            results = (
+                (outcome,)
+                if isinstance(outcome, DeliveryBatchResult)
+                else tuple([result async for result in self._halve(part, outcome, halving)])
+            )
+            for result in results:
+                yield result
+            database_is_down = down and isinstance(outcome, Exception)
+            if database_is_down or _settled(results) < len(part) or results[-1].error == _DRAIN_SLOTS_BUSY:
+                return
+
+    async def _without_held_group(
+        self, failed: tuple[_Claim, ...], error: GroupLockTimeout, halving: _Halving[_Applied]
+    ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
+        needs_held: Final = tuple(error.group in halving.lock_group(projection) for _, projection in failed)
+        aside: Final = tuple(claim for claim, needs in zip(failed, needs_held) if needs)
+        rest: Final = tuple(claim for claim, needs in zip(failed, needs_held) if not needs)
+        if not aside or not rest:
+            yield await self._back_off(failed, error, halving.max_attempts)
+            return
+        yield await self._back_off(aside, error, halving.max_attempts)
+        if self._clock() >= halving.deadline:
+            return
+        outcome: Final = await self._apply_at_once(rest, halving.apply)
+        if isinstance(outcome, DeliveryBatchResult):
+            yield outcome
+            return
+        async for result in self._halve(rest, outcome, halving):
+            yield result
+
+    async def _back_off(
+        self, failed: tuple[_Claim, ...], error: Exception, max_attempts: int, *, out_of_time: bool = False
+    ) -> DeliveryBatchResult[Never]:
+        try:
+            if len(failed) > 1 or out_of_time or _is_lock_timeout(error):
+                return await self._defer(failed, error)
+            return await self._record_failure(tuple(row for row, _ in failed), error, max_attempts)
+        except Exception as unrecorded:  # noqa: BLE001  # halves already settled in this pass keep their outcome
+            return DeliveryBatchResult(deferred=len(failed), error=_error_label(unrecorded))
 
     async def _apply_at_once(
         self, claims: tuple[_Claim, ...], apply: _Apply[_Applied]
@@ -501,39 +577,14 @@ class AccountingDeliveryRepository:
                 )
                 reclaimed: Final = tuple((row, projections[row.delivery_id]) for row in rows)
                 committed: Final = await _apply(transaction, reclaimed, apply) if reclaimed else ()
-            return DeliveryBatchResult(applied=len(reclaimed), committed=committed)
-        except Exception as failure:  # noqa: BLE001  # the one-at-a-time pass settles each delivery on its own outcome
-            return failure
-
-    async def _retry_singly(
-        self, alone: tuple[_Claim, ...], apply: _Apply[_Applied], max_attempts: int, deadline: float
-    ) -> AsyncIterator[DeliveryBatchResult[_Applied]]:
-        for claim in alone:
-            if self._clock() >= deadline:
-                return
-            result = await self._apply_one(claim, apply, max_attempts)
-            if result is None:
-                yield DeliveryBatchResult(deferred=1, error=_DRAIN_SLOTS_BUSY)
-                return
-            yield result
-            if _claim_lost(result):
-                return
-
-    async def _apply_one(
-        self, claim: _Claim, apply: _Apply[_Applied], max_attempts: int
-    ) -> DeliveryBatchResult[_Applied] | None:
-        snapshot, projection = claim
-
-        async def retake(transaction: LedgerTransaction) -> tuple[tuple[_Claim, ...], tuple[str, ...]]:
-            rows: Final = _DELIVERIES.validate_python(
-                await transaction.query_raw(_RETAKE, snapshot.delivery_id, snapshot.attempts)
+            return DeliveryBatchResult(
+                applied=len(reclaimed),
+                deferred=len(claims) - len(reclaimed),
+                error=_CLAIM_LOST if len(reclaimed) < len(claims) else None,
+                committed=committed,
             )
-            return tuple((row, projection) for row in rows), ()
-
-        try:
-            return await self._apply_claimed(retake, apply, max_attempts, _one_lock_group)
-        except Exception as error:  # noqa: BLE001  # deliveries already retried in this pass keep their outcome
-            return DeliveryBatchResult(deferred=1, error=_error_label(error))
+        except Exception as failure:  # noqa: BLE001  # the caller halves the batch or backs it off on this failure
+            return failure
 
     async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:

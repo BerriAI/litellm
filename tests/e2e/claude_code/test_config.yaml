@@ -117,6 +117,11 @@ model_list:
       use_in_pass_through: true
       extra_headers:
         anthropic-beta: "context-1m-2025-08-07"
+  - model_name: claude-fable-5-2-vertex
+    litellm_params:
+      model: vertex_ai/claude-fable-5-2
+      vertex_project: os.environ/VERTEXAI_PROJECT
+      vertex_location: global
 
   # ---- Microsoft Foundry (Anthropic deployments on Azure) ----
   - model_name: claude-haiku-5-5-azure
@@ -159,9 +164,9 @@ model_list:
     litellm_params:
       model: openai/gpt-6-luna
       api_key: os.environ/OPENAI_API_KEY
-  - model_name: gpt-6-2-astra-openai
+  - model_name: gpt-6-3-astra-openai
     litellm_params:
-      model: openai/gpt-6.2-astra
+      model: openai/gpt-6.3-astra
       api_key: os.environ/OPENAI_API_KEY
 
   # ---- Azure OpenAI (GPT-6) ----

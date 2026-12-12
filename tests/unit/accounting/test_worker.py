@@ -432,9 +432,6 @@ class _TeamLedger:
                 {"delivery_id": delivery_id, "attempts": self.retried, "accounting_payload": self._payload(delivery_id)}
                 for delivery_id in self._due()
             )
-        if query.startswith("SELECT delivery_id, attempts FROM"):
-            retaken: Final = {"delivery_id": args[0], "attempts": args[1]}
-            return (retaken,) if self._current(retaken) and args[0] not in self.deferred else ()
         if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
             if self.lost_team and any(delivery_id.startswith(self.lost_team) for delivery_id in _snapshot_ids(args[0])):
                 raise ConnectionError("database connection lost")
@@ -536,7 +533,7 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
     ("held_team", "locked_key", "retried", "waiting", "team_lock_waits"),
     [
         ("team", None, 8, {"team-a-1", "team-b-1", "team-a-2"}, 1),
-        (None, "team-b-key", 8, {"team-b-1"}, 4),
+        (None, "team-b-key", 8, {"team-b-1"}, 5),
         (None, "team-b-key", 0, {"team-a-1", "team-b-1", "team-a-2"}, 1),
     ],
     ids=["the-teams-lock", "one-key-row", "one-key-row-on-new-rows"],
@@ -611,16 +608,17 @@ async def test_a_split_under_two_held_teams_bills_the_free_team_and_backs_both_o
 
 
 @pytest.mark.asyncio
-async def test_retries_whose_batch_expired_go_one_at_a_time_instead_of_splitting_into_batches_that_can_expire() -> None:
-    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "b-1", "a-2", "b-2", retried=8)
+async def test_retries_whose_halves_expire_past_the_time_limit_retry_only_the_first_delivery_alone() -> None:
+    names: Final = tuple(f"{team}-{index}" for index in range(8) for team in "ab")
+    ledger: Final = _TeamLedger(None, _lock_timeout(), *names, retried=8)
     database: Final = _SlowDatabase()
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
 
-    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
+    result: Final = await repository.apply_pending(database.apply, retry_batch_size=16, lock_group=_team_of)
 
-    assert database.batches == (4, 1, 1)
-    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
-    assert ledger.pending == {"a-2", "b-2"}
+    assert database.batches == (16, 8, 1)
+    assert (result.applied, result.failed, result.deferred) == (1, 0, 15)
+    assert ledger.pending == set(names[1:])
     assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
 
 
@@ -649,7 +647,7 @@ async def test_retries_under_a_held_team_lock_bill_the_other_teams_together_in_o
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_still_get_the_whole_one_at_a_time_pass() -> (
+async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_are_still_halved() -> (
     None
 ):
     ledger: Final = _TeamLedger("c", _lock_timeout(), "a-1", "a-2", "b-1", "c-1", retried=8)
@@ -662,7 +660,7 @@ async def test_retries_under_a_held_team_lock_whose_other_teams_batch_expires_st
         database.apply, retry_batch_size=4, lock_group=_team_of, apply_without_waiting=database.apply
     )
 
-    assert database.batches == (4, 3, 1, 1)
+    assert database.batches == (4, 3, 1, 2, 1)
     assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
     assert ledger.pending == {"b-1", "c-1"}
     assert (ledger.deferred, ledger.attempts) == ({"c-1"}, {})
@@ -716,22 +714,22 @@ class _SlowDatabase:
         (
             ("alpha-hot-1", "alpha-hot-2", "alpha-cold-1", "beta-hot-1", "beta-hot-2", "gamma-cold-1"),
             1.0,
-            5,
-            {"alpha-hot-1", "alpha-hot-2", "beta-hot-1", "beta-hot-2"},
-            {"alpha-cold-1", "gamma-cold-1"},
+            6,
+            {"alpha-hot-1", "alpha-hot-2", "beta-hot-1", "beta-hot-2", "gamma-cold-1"},
+            {"alpha-cold-1"},
         ),
         (
             ("alpha-hot-1", "alpha-hot-2", "alpha-cold-1", "beta-hot-1", "beta-hot-2", "gamma-cold-1"),
             5.0,
             2,
-            {"alpha-hot-1"},
+            {"alpha-hot-1", "alpha-hot-2", "alpha-cold-1"},
             set(),
         ),
-        (("alpha-cold-1", "alpha-hot-1", "gamma-cold-1"), 5.0, 2, {"alpha-hot-1"}, {"alpha-cold-1"}),
+        (("alpha-cold-1", "alpha-hot-1", "gamma-cold-1"), 5.0, 2, {"alpha-hot-1", "gamma-cold-1"}, {"alpha-cold-1"}),
     ],
     ids=["one-second-lock-timeout", "five-second-lock-timeout", "free-key-before-locked-key-on-one-team"],
 )
-async def test_retries_that_hit_a_locked_key_row_go_one_at_a_time_and_bill_the_free_rows_reached_in_time(
+async def test_retries_that_hit_a_locked_key_row_are_halved_and_bill_the_free_rows_reached_in_time(
     names: tuple[str, ...], seconds_per_wait: float, waits: int, deferred: set[str], applied: set[str]
 ) -> None:
     ledger: Final = _TeamLedger(None, _lock_timeout(), *names, retried=8)
@@ -746,7 +744,7 @@ async def test_retries_that_hit_a_locked_key_row_go_one_at_a_time_and_bill_the_f
 
 
 @pytest.mark.asyncio
-async def test_retries_under_a_held_team_lock_each_settle_on_their_own_outcome_until_the_one_at_a_time_deadline() -> (
+async def test_retries_under_a_held_team_lock_each_settle_on_their_own_outcome_until_the_halving_deadline() -> (
     None
 ):
     names: Final = ("b-busy-1", "a-bad-1", "a-hot-1", "a-hot-2", "a-hot-3", "c-cold-1")
@@ -765,7 +763,7 @@ async def test_retries_under_a_held_team_lock_each_settle_on_their_own_outcome_u
 
     assert len(database.waits) == 3
     assert ledger.pending == set(names) - {"b-busy-1"}
-    assert (ledger.deferred, ledger.attempts) == ({"a-hot-1", "a-hot-2", "c-cold-1"}, {"a-bad-1": 1})
+    assert (ledger.deferred, ledger.attempts) == ({"a-hot-1", "c-cold-1"}, {"a-bad-1": 1})
 
 
 @pytest.mark.asyncio
@@ -789,7 +787,7 @@ async def test_a_free_key_retried_ahead_of_a_locked_key_on_its_team_is_billed_wh
     assert len(database.waits) == 1
     assert ledger.lock_wait_seconds == SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
     assert ledger.pending == set(names) - {"alpha-cold-1"}
-    assert (ledger.deferred, ledger.attempts) == ({"alpha-hot-1", "c-cold-1"}, {})
+    assert (ledger.deferred, ledger.attempts) == ({"alpha-hot-1", "c-cold-1", "gamma-cold-1"}, {})
 
 
 class _LockedKeyRows:
@@ -852,7 +850,8 @@ async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_al
 
 
 class _RetryLedger:
-    """Retried deliveries, all due, claimed in the given order. Retaking a delivery in ``lost`` loses the connection."""
+    """Retried deliveries, all due, claimed in the given order. Retaking a batch holding a delivery in ``lost`` loses
+    the connection."""
 
     def __init__(self, *delivery_ids: str, lost: frozenset[str] = frozenset()) -> None:
         self.order = delivery_ids
@@ -860,11 +859,12 @@ class _RetryLedger:
         self.pending = frozenset(delivery_ids)
         self.parked: frozenset[str] = frozenset()
         self.backed_off: frozenset[str] = frozenset()
-        self.retaken: tuple[str, ...] = ()
+        self.deferred: frozenset[str] = frozenset()
+        self.retaken: tuple[tuple[str, ...], ...] = ()
         self.attempts: Mapping[str, int] = MappingProxyType({delivery_id: 1 for delivery_id in delivery_ids})
 
     def _due(self, delivery_id: str) -> bool:
-        return delivery_id in self.pending and delivery_id not in self.backed_off
+        return delivery_id in self.pending and delivery_id not in self.backed_off | self.deferred
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
@@ -879,13 +879,16 @@ class _RetryLedger:
                 }
                 for delivery_id in due[: TypeAdapter(int).validate_python(args[0])]
             )
-        if query.startswith("SELECT delivery_id, attempts FROM"):
-            retaken: Final = str(args[0])
-            self.retaken = (*self.retaken, retaken)
-            if retaken in self.lost:
-                raise ConnectionError("database connection lost while retaking a retry")
-            current: Final = self._due(retaken) and self.attempts[retaken] == args[1]
-            return ({"delivery_id": retaken, "attempts": args[1]},) if current else ()
+        if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
+            retaken: Final = _CLAIMED_ROWS.validate_json(str(args[0]))
+            self.retaken = (*self.retaken, tuple(str(row["delivery_id"]) for row in retaken))
+            if self.lost & frozenset(self.retaken[-1]):
+                raise ConnectionError("database connection lost while retaking retries")
+            return tuple(
+                row
+                for row in retaken
+                if self._due(str(row["delivery_id"])) and self.attempts[str(row["delivery_id"])] == row["attempts"]
+            )
         if "SET attempts = attempts + 1" in query:
             failed: Final = tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(args[0])))
             self.attempts = MappingProxyType(
@@ -902,6 +905,9 @@ class _RetryLedger:
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
             return len(_ids(args[0]))
+        if query.lstrip().startswith("WITH deferred"):
+            self.deferred = self.deferred | frozenset(_snapshot_ids(args[0]))
+            return len(_snapshot_ids(args[0]))
         raise AssertionError(f"Unexpected ledger statement: {query}")
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -942,7 +948,7 @@ async def test_a_failed_batch_of_retries_applies_the_others_and_fails_only_the_d
 
     assert result.committed == (("r1",), ("r3",))
     assert (result.applied, result.failed, result.parked) == (2, 1, ("r2",) if parks else ())
-    assert ledger.retaken == ("r1", "r2", "r3"), "a delivery retaken and then failed does not stop the pass"
+    assert ledger.retaken == (("r1",), ("r2", "r3"), ("r2",), ("r3",)), "only the half that failed is halved again"
     assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
     assert ledger.pending == (frozenset() if parks else {"r2"})
 
@@ -981,7 +987,7 @@ async def test_a_batch_of_retries_that_lost_the_database_retries_only_its_first_
 
 
 @pytest.mark.asyncio
-async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_apply_over_later_flushes() -> None:
+async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_apply() -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
     apply: Final = _raising_for("r2", OSError("the apply callback hit a broken pipe for one delivery"))
@@ -990,8 +996,7 @@ async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_
         result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
         return result.applied, result.failed, result.deferred
 
-    assert await flush() == (1, 0, 2), "the first delivery is retried alone and the rest wait untouched"
-    assert await flush() == (0, 1, 1), "the delivery that raised backs off once on its own"
+    assert await flush() == (1, 1, 1), "the first delivery applied alone, so the rest is halved until one fails alone"
     assert await flush() == (1, 0, 0)
     assert await flush() == (0, 0, 0)
     assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
@@ -999,7 +1004,7 @@ async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_
 
 
 @pytest.mark.asyncio
-async def test_retries_applied_before_a_retake_loses_the_connection_stay_committed_for_cache_refresh() -> None:
+async def test_a_retry_applied_before_a_retake_loses_the_connection_stays_committed_and_the_pass_stops() -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3", lost=frozenset({"r2"}))
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
     batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
@@ -1013,18 +1018,18 @@ async def test_retries_applied_before_a_retake_loses_the_connection_stay_committ
 
     result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
 
-    assert result.committed == (("r1",), ("r3",)), "deliveries applied around the lost retake still refresh caches"
-    assert (result.applied, result.failed, result.deferred, result.error) == (2, 0, 1, "ConnectionError")
-    assert [batches.get_nowait() for _ in range(3)] == [("r1", "r2", "r3"), ("r1",), ("r3",)]
-    assert batches.empty(), "the delivery whose retake failed never reached the apply callback"
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1}
-    assert ledger.pending == {"r2"}
+    assert result.committed == (("r1",),), "the delivery applied before the lost retake still refreshes caches"
+    assert (result.applied, result.failed, result.deferred, result.error) == (1, 1, 1, "ConnectionError")
+    assert [batches.get_nowait() for _ in range(2)] == [("r1", "r2", "r3"), ("r1",)]
+    assert batches.empty(), "the deliveries whose retake failed never reached the apply callback"
+    assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
+    assert ledger.pending == {"r2", "r3"}
 
 
 @pytest.mark.asyncio
-async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_untouched() -> None:
+async def test_retries_left_when_the_halving_runs_out_of_time_stay_untouched() -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3")
-    ticks: Final = chain((0.0, 0.0), repeat(10.0))
+    ticks: Final = chain((0.0, 0.0, 0.0), repeat(10.0))
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
 
     result: Final = await repository.apply_pending(
@@ -1039,8 +1044,10 @@ async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_un
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"])
-async def test_a_retry_pass_stops_at_a_delivery_another_worker_took_and_a_later_flush_batches_the_rest(
+@pytest.mark.parametrize(
+    ("taken", "committed"), [("r1", (("r2", "r3"),)), ("r2", (("r1",), ("r3",)))], ids=["first-taken", "middle-taken"]
+)
+async def test_a_halved_retry_pass_skips_a_delivery_another_worker_took_and_applies_the_rest(
     taken: str, committed: tuple[tuple[str, ...], ...]
 ) -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3")
@@ -1055,19 +1062,12 @@ async def test_a_retry_pass_stops_at_a_delivery_another_worker_took_and_a_later_
             raise RuntimeError(f"the batch failed while another worker retried {taken}")
         return delivery_ids
 
-    first: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
+    result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
 
-    assert first.committed == committed
-    assert (first.applied, first.failed, first.error) == (len(committed), 0, "ClaimLost")
-    assert ledger.retaken == (*(ids[0] for ids in committed), taken), "no delivery is retaken after one was taken"
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}
-
-    remaining: Final = tuple(delivery_id for delivery_id in ("r1", "r2", "r3") if (delivery_id,) not in committed)
-    second: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
-
-    assert second.committed == (remaining,), "the untouched retries apply together on the next flush"
-    assert ledger.pending == frozenset()
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}
+    assert result.committed == committed
+    assert (result.applied, result.failed, result.deferred, result.error) == (2, 0, 1, "ClaimLost")
+    assert ledger.pending == {taken}
+    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}, "the delivery the other worker took is left to it"
 
 
 class _RetryBacklog:

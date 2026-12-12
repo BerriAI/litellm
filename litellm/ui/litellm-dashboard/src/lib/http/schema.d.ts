@@ -9055,6 +9055,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/key/fleet/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fleet Key List */
+        get: operations["fleet_key_list_key_fleet_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/key/generate": {
         parameters: {
             query?: never;
@@ -13644,7 +13661,13 @@ export interface paths {
          *     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
          *     - model_max_budget: *Optional[dict]* - Max budget for a specific model
          *     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-         *     - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+         *     - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+         *       `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+         *       when combined organization spend reaches each percentage of a positive max_budget.
+         *       Enable `email` in `general_settings.alerting` and configure an email provider.
+         *       LiteLLM queues one alert per recipient and threshold in each organization budget period.
+         *       Removing an address from a threshold cancels pending retries for that address.
+         *       New recipients only receive alerts for future crossings.
          *     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
          *     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -30092,6 +30115,11 @@ export interface components {
             has_more: boolean;
             /** Next Offset */
             next_offset?: number | null;
+            /**
+             * Recommend Object Storage
+             * @default false
+             */
+            recommend_object_storage: boolean;
         };
         /** ArtifactRecipient */
         ArtifactRecipient: {
@@ -48411,6 +48439,20 @@ export interface components {
             rpm_limit?: number | null;
             /** Tpm Limit */
             tpm_limit?: number | null;
+        };
+        /** RegionalFleetKeyPage */
+        RegionalFleetKeyPage: {
+            /** Keys */
+            keys: components["schemas"]["RegionalFleetKeyRef"][];
+            /** Next After */
+            next_after: string | null;
+        };
+        /** RegionalFleetKeyRef */
+        RegionalFleetKeyRef: {
+            /** Key Alias */
+            key_alias: string | null;
+            /** Key Id */
+            key_id: string;
         };
         /** RegionalFleetKeySelector */
         RegionalFleetKeySelector: {
@@ -72417,6 +72459,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RegionalFleetKey"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_list_key_fleet_list_get: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RegionalFleetKeyPage"];
                 };
             };
             /** @description Validation Error */
