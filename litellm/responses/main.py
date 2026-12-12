@@ -1933,6 +1933,7 @@ def responses(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": kwargs.get("proxy_server_request"),
                         }
                     ),
                     default_header=default_affinity_header,

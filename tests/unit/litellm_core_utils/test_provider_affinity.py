@@ -113,3 +113,51 @@ def test_add_provider_affinity_header_does_nothing_without_config_or_session():
         == {}
     )
 
+
+
+def test_add_provider_affinity_header_forwards_client_header_over_derived_session():
+    headers = add_provider_affinity_header(
+        headers={},
+        litellm_params={
+            "litellm_session_id": "ses_from_litellm_header",
+            "proxy_server_request": {"headers": {"x-opencode-session": "ses_client_own"}},
+        },
+        default_header="x-opencode-session",
+    )
+
+    assert headers == {"x-opencode-session": "ses_client_own"}
+
+
+def test_add_provider_affinity_header_forwards_client_header_without_litellm_session():
+    headers = add_provider_affinity_header(
+        headers={},
+        litellm_params={
+            "proxy_server_request": {"headers": {"X-OpenCode-Session": "ses_client_own"}},
+        },
+        default_header="x-opencode-session",
+    )
+
+    assert headers == {"x-opencode-session": "ses_client_own"}
+
+
+def test_add_provider_affinity_header_falls_back_to_derived_session_without_client_header():
+    headers = add_provider_affinity_header(
+        headers={},
+        litellm_params={
+            "litellm_session_id": "ses_from_litellm_header",
+            "proxy_server_request": {"headers": {"x-opencode-session": ""}},
+        },
+        default_header="x-opencode-session",
+    )
+
+    assert headers == {"x-opencode-session": "ses_from_litellm_header"}
+
+
+def test_add_provider_affinity_header_unchanged_without_client_header_or_session():
+    headers = add_provider_affinity_header(
+        headers={"Content-Type": "application/json"},
+        litellm_params={"proxy_server_request": {"headers": {"x-other": "value"}}},
+        default_header="x-opencode-session",
+    )
+
+    assert headers == {"Content-Type": "application/json"}
