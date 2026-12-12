@@ -26,7 +26,8 @@ class MappedKey(KeyTarget, frozen=True):
     revision: str
     desired: FleetKeyLimits | None
     updated_by: str
-    managed: bool
+    deleted: bool
+    retired: bool
     applied_revision: str | None
     attempted_revision: str | None
     last_error: str | None
@@ -46,11 +47,10 @@ TABLE: Final = FleetTable(
     targets=targets,
     link=targets.c.fleet_key_id,
     regional_id=targets.c.key_id,
-    query=select(keys.c.key_alias, keys.c.revision, keys.c.desired, keys.c.updated_by, *targets.c).select_from(
-        keys.join(targets)
-    ),
+    query=select(
+        keys.c.key_alias, keys.c.revision, keys.c.desired, keys.c.updated_by, keys.c.deleted, *targets.c
+    ).select_from(keys.join(targets)),
     parse=MappedKey.model_validate,
-    managed=targets.c.managed.is_(True),
 )
 
 
@@ -85,5 +85,5 @@ async def set_desired(
     await connection.execute(
         targets.update()
         .where(targets.c.fleet_key_id == fleet_key_id)
-        .values(managed=targets.c.dataplane_id.in_(selected))
+        .values(retired=targets.c.dataplane_id.not_in(selected))
     )

@@ -9018,6 +9018,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/key/fleet/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fleet Key Delete
+         * @description Delete the key with this stable ID, succeeding when it is already gone.
+         */
+        post: operations["fleet_key_delete_key_fleet_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/key/fleet/info": {
         parameters: {
             query?: never;
@@ -48340,6 +48360,11 @@ export interface components {
             /** Tpm Limit */
             tpm_limit?: number | null;
         };
+        /** RegionalFleetKeySelector */
+        RegionalFleetKeySelector: {
+            /** Key Id */
+            key_id: string;
+        };
         /**
          * RegisterGuardrailRequest
          * @description Request body for POST /guardrails/register. Follows Generic Guardrail API config.
@@ -72236,6 +72261,39 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fleet_key_delete_key_fleet_delete_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "litellm-changed-by"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegionalFleetKeySelector"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

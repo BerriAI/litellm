@@ -1,5 +1,6 @@
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 from typing import Final, Literal
 
@@ -90,6 +91,25 @@ def test_fleet_key_info_returns_only_limits_and_stable_id_for_an_exact_alias(gat
         assert gateway.get("/key/fleet/info", {"key_id": identity}) == expected
         partial: Final = gateway.request("GET", "/key/fleet/info", params={"key_alias": alias[:-1]})
         assert partial.status_code == 404, partial.text
+
+
+def test_fleet_key_delete_removes_the_key_by_stable_id_and_accepts_one_already_gone(gateway: Gateway) -> None:
+    alias: Final = f"fleet-{uuid.uuid4().hex}"
+    created: Final = gateway.request("POST", "/key/generate", {"key_alias": alias})
+    assert created.status_code == 200, created.text
+    key: Final = string_value(object_value(created.json())["key"])
+    with ExitStack() as cleanup:
+        cleanup.callback(delete_key_if_present, gateway, key)
+        [row] = read_rows('SELECT key_id FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,))
+        selector: Final = {"key_id": string_value(row["key_id"])}
+        refused: Final = gateway.request("POST", "/key/fleet/delete", selector, key=key)
+        assert refused.status_code == 401, refused.text
+        assert _verification_row(key) != []
+        deleted: Final = gateway.request("POST", "/key/fleet/delete", selector)
+        assert deleted.status_code == 204, deleted.text
+        assert _verification_row(key) == []
+        repeated: Final = gateway.request("POST", "/key/fleet/delete", selector)
+        assert repeated.status_code == 204, repeated.text
 
 
 def test_model_info_is_filtered_to_the_models_a_key_can_use(gateway: Gateway) -> None:

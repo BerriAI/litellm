@@ -264,7 +264,7 @@ from litellm.router import Router
 from litellm.secret_managers.base_secret_manager import raise_if_unsafe_secret_name
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits, RegionalFleetKey
+from litellm.types.proxy.control_plane.fleet_keys import FleetKeyLimits, RegionalFleetKey, RegionalFleetKeySelector
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     BULK_GENERATE_TEAM_ID_PLACEHOLDER,
     BULK_GENERATE_USER_ID_PLACEHOLDER,
@@ -4608,6 +4608,38 @@ async def fleet_key_info(
         rpm_limit=row.rpm_limit,
         max_budget=row.max_budget,
     )
+
+
+@router.post("/key/fleet/delete", include_in_schema=False, tags=["key management"], status_code=204)
+async def fleet_key_delete(
+    data: RegionalFleetKeySelector,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    litellm_changed_by: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Delete the key with this stable ID, succeeding when it is already gone."""
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can delete fleet keys.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    row: Final = await _writer_verification_token_table(prisma_client).find_unique(where={"key_id": data.key_id})
+    if row is None:
+        return Response(status_code=204)
+    deleted, keys_being_deleted = await delete_verification_tokens(
+        tokens=[row.token],
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+    )
+    await KeyManagementEventHooks.async_key_deleted_hook(
+        data=KeyRequest(keys=[row.token]),
+        keys_being_deleted=keys_being_deleted,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+        response=deleted or {},
+    )
+    return Response(status_code=204)
 
 
 async def _select_fleet_key(

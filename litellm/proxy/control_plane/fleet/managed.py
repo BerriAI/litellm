@@ -10,7 +10,12 @@ from litellm.constants import CONTROL_PLANE_FLEET_CONCURRENCY
 from litellm.proxy.control_plane.audit.log import AuditLog
 from litellm.proxy.control_plane.audit.pipeline import Reservation
 from litellm.proxy.control_plane.auth.rbac import Principal, Scope
-from litellm.proxy.control_plane.common.exceptions import ControlPlaneException, not_found, service_unavailable
+from litellm.proxy.control_plane.common.exceptions import (
+    ControlPlaneException,
+    error_body,
+    not_found,
+    service_unavailable,
+)
 from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
@@ -71,8 +76,12 @@ class _Attempt:
     audited: bool
 
 
-def managed_ids(linked: Iterable[MappedT]) -> tuple[str, ...]:
-    return tuple(target.dataplane_id for target in linked if target.managed)
+def target_ids(linked: Iterable[MappedT]) -> tuple[str, ...]:
+    return tuple(target.dataplane_id for target in linked if not target.retired)
+
+
+def _access_ids(linked: tuple[MappedT, ...]) -> tuple[str, ...]:
+    return target_ids(linked) or tuple(target.dataplane_id for target in linked)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,12 +106,23 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
     def _missing(self) -> ControlPlaneException:
         return ControlPlaneException(not_found(f"Fleet {self.kind.label} not found."))
 
+    def _reject_deleted(self, linked: tuple[MappedT, ...]) -> None:
+        if linked and linked[0].deleted:
+            raise ControlPlaneException(
+                error_body(
+                    "fleet-deleted",
+                    "Conflict",
+                    409,
+                    f"Fleet {self.kind.label} is deleted. Release it before reusing its ID.",
+                )
+            )
+
     async def _linked(
         self, transaction: PostgresTransaction, snapshot: Snapshot, fleet_id: str, principal: Principal, scope: Scope
     ) -> tuple[MappedT, ...]:
         require_scope(snapshot, principal, scope)
         linked: Final = await self.kind.table.mappings(transaction.connection, fleet_id)
-        if not linked or not can_access_targets(principal, managed_ids(linked)):
+        if not linked or not can_access_targets(principal, _access_ids(linked)):
             raise self._missing()
         return linked
 
@@ -171,6 +191,7 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
         principal: Principal,
     ) -> Adopted[MappedT]:
         linked: Final = await self._linked(transaction, snapshot, fleet_id, principal, Scope.FLEET_WRITE)
+        self._reject_deleted(linked)
         resource: Final = linked[0]
         by_dataplane: Final = {target.dataplane_id: target for target in linked}
         self.reject(
@@ -192,7 +213,13 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
 
     @asynccontextmanager
     async def revise(
-        self, fleet_id: str, dataplanes: tuple[str, ...], principal: Principal, *, creates: bool = False
+        self,
+        fleet_id: str,
+        dataplanes: tuple[str, ...],
+        principal: Principal,
+        *,
+        creates: bool = False,
+        deleting: bool = False,
     ) -> AsyncGenerator[Revising[MappedT]]:
         store, _ = runtime_storage(self.runtime)
         try:
@@ -200,8 +227,10 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
                 snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 authorize_targets(snapshot, principal, dataplanes)
                 linked: Final = await self.kind.table.mappings(transaction.connection, fleet_id)
-                if (not linked and not creates) or not can_access_targets(principal, managed_ids(linked)):
+                if (not linked and not creates) or not can_access_targets(principal, _access_ids(linked)):
                     raise self._missing()
+                if not deleting:
+                    self._reject_deleted(linked)
                 yield Revising(transaction, snapshot, linked)
         except STORE_ERRORS as error:
             raise ControlPlaneException(service_unavailable(f"Fleet {self.kind.label} persistence failed.")) from error
@@ -211,6 +240,31 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
     async def commit(self, fleet_id: str, principal: Principal) -> str:
         _, stream = runtime_storage(self.runtime)
         return await stream.append(Change(op=self.kind.op, name=fleet_id, actor=principal.subject))
+
+    async def delete(self, fleet_id: str, principal: Principal) -> None:
+        """Commit desired state absent on every target as a new revision, for reconciliation to delete."""
+        async with self.revise(fleet_id, (), principal, deleting=True) as revising:
+            if revising.linked[0].deleted:
+                return
+            revision: Final = await self.commit(fleet_id, principal)
+            await self.kind.table.delete(revising.transaction.connection, fleet_id, revision, principal.subject)
+
+    async def release(self, fleet_id: str, dataplanes: tuple[str, ...], principal: Principal) -> tuple[str, ...]:
+        """Stop managing targets without touching them, forgetting the fleet resource once none remain."""
+        async with self.revise(fleet_id, dataplanes, principal, deleting=True) as revising:
+            linked: Final = tuple(target.dataplane_id for target in revising.linked)
+            authorize_targets(revising.snapshot, principal, dataplanes or linked)
+            self.reject(
+                Conflict(target_id, f"No {self.kind.label} target on this dataplane.")
+                for target_id in dataplanes
+                if target_id not in linked
+            )
+            await self.kind.table.release(revising.transaction.connection, fleet_id, dataplanes)
+        return tuple(
+            target_id
+            for target_id in linked
+            if dataplanes and target_id not in dataplanes and principal.dataplanes.allows(target_id)
+        )
 
     async def read(self, fleet_id: str, principal: Principal) -> tuple[Snapshot, tuple[MappedT, ...]]:
         store, _ = runtime_storage(self.runtime)
@@ -228,21 +282,21 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
             async with store.transaction() as transaction:
                 snapshot: Final = await committed_snapshot(self.runtime, transaction)
                 require_scope(snapshot, principal, Scope.FLEET_READ)
-                resources: Final = await self.kind.table.resources_managed(transaction.connection)
+                resources: Final = await self.kind.table.listing(transaction.connection)
         except STORE_ERRORS as error:
             raise ControlPlaneException(service_unavailable(f"Fleet {self.kind.label}s unavailable.")) from error
-        return tuple(linked for linked in resources if can_access_targets(principal, managed_ids(linked)))
+        return tuple(linked for linked in resources if can_access_targets(principal, _access_ids(linked)))
 
     async def status(
         self, fleet_id: str, principal: Principal
     ) -> tuple[tuple[MappedT, ...], tuple[tuple[MappedT, Observation[ObservedT]], ...]]:
         snapshot, linked = await self.read(fleet_id, principal)
-        managed: Final = tuple(target for target in linked if target.managed)
-        observations: Final = await asyncio.gather(*(self.observe(snapshot, target) for target in managed))
-        return linked, tuple(zip(managed, observations, strict=True))
+        visible: Final = tuple(target for target in linked if principal.dataplanes.allows(target.dataplane_id))
+        observations: Final = await asyncio.gather(*(self.observe(snapshot, target) for target in visible))
+        return linked, tuple(zip(visible, observations, strict=True))
 
     async def observe(self, snapshot: Snapshot, target: MappedT) -> Observation[ObservedT]:
-        if target.desired is None or target.applied_revision != target.revision:
+        if target.retired or target.desired is None or target.applied_revision != target.revision:
             return None
         dataplane: Final = resolve_target(snapshot.registry, target.dataplane_id, target.dataplane_url)
         if isinstance(dataplane, Failure):
@@ -270,7 +324,11 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
         pin: Final = self.kind.pin(snapshot.registry, target)
         dataplane: Final = await self.kind.destination(self.client, snapshot.registry, target)
         observed: Final = (
-            dataplane if isinstance(dataplane, Failure) else await self.kind.read(self.client, dataplane, target)
+            dataplane
+            if isinstance(dataplane, Failure)
+            else None
+            if target.retired
+            else await self.kind.read(self.client, dataplane, target)
         )
         async with self.kind.table.claim(engine, key) as confirmed:
             if confirmed is None:
@@ -286,6 +344,8 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
                 if isinstance(observed, Failure)
                 else _Attempt(dataplane, audited=False)
                 if isinstance(dataplane, Failure)
+                else await self._remove(dataplane, current)
+                if current.retired or observed is None
                 else await self._converge(dataplane, current, observed)
             )
             if attempt.outcome is None and isinstance(dataplane, Dataplane) and dataplane.url != current.dataplane_url:
@@ -315,6 +375,17 @@ class FleetService(Generic[TargetT, MappedT, ObservedT, ChangeT]):
             entry: Final = self.kind.audit(target, change, outcome)
             if entry is not None:
                 self._record(target, entry, outcome, reservation)
+            return _Attempt(outcome, audited=True)
+        finally:
+            reservation.release()
+
+    async def _remove(self, dataplane: Dataplane, target: MappedT) -> _Attempt:
+        reservation: Final = self.audit.reserve()
+        if reservation is None:
+            return _Attempt(Failure("Audit sink backpressure."), audited=True)
+        try:
+            outcome: Final = await self.kind.delete(self.client, dataplane, target)
+            self._record(target, self.kind.deletion(target, outcome), outcome, reservation)
             return _Attempt(outcome, audited=True)
         finally:
             reservation.release()
@@ -353,13 +424,13 @@ class _Moved:
         return self.target.regional_id
 
 
-ProgressState: TypeAlias = Literal["pending", "unreachable", "applied", "drifted", "error"]
+ProgressState: TypeAlias = Literal["pending", "unreachable", "applied", "drifted", "error", "deleted"]
 
 
 def progress(
     target: Mapped, *, failure: Failure | None = None, drifted: bool | None = None
 ) -> tuple[str | None, str | None, ProgressState]:
-    desired: Final = target.revision if target.desired is not None else None
+    desired: Final = target.revision if target.desired is not None or target.retired else None
     error: Final = (
         failure.reason
         if failure is not None
@@ -375,8 +446,10 @@ def progress(
         if error is not None
         else "drifted"
         if drifted
-        else "applied"
-        if desired is not None and target.applied_revision == desired
         else "pending"
+        if desired is None or target.applied_revision != desired
+        else "deleted"
+        if target.retired
+        else "applied"
     )
     return desired, error, state

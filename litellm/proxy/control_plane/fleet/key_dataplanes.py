@@ -40,3 +40,8 @@ async def write_key(
 ) -> Failure | None:
     result: Final = await client.post(dataplane, "/key/update", SERVICE_CALLER, {**changes, "fleet_key_id": key_id})
     return None if isinstance(result, DataplaneReply) and result.status == 204 else regional_failure(result)
+
+
+async def delete_key(client: DataplaneClient, dataplane: Dataplane, key_id: str) -> Failure | None:
+    result: Final = await client.post(dataplane, "/key/fleet/delete", SERVICE_CALLER, {"key_id": key_id})
+    return None if isinstance(result, DataplaneReply) and result.status == 204 else regional_failure(result)
