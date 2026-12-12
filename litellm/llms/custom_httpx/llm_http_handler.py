@@ -2921,16 +2921,22 @@ class BaseLLMHTTPHandler:
         logging_obj: LiteLLMLoggingObj,
         request_body: Mapping[str, object],
     ) -> None:
+        from litellm.litellm_core_utils.litellm_logging import try_deepcopy_for_retry
+
         details: Final = logging_obj.model_call_details
         if "messages" in request_body and details.get("messages") is request_body["messages"]:
-            details.update({"messages": copy.deepcopy(request_body["messages"])})
+            copied_messages: Final = try_deepcopy_for_retry(request_body["messages"])
+            if copied_messages is not None:
+                details.update({"messages": copied_messages})
         additional_args: Final[object] = details.get("additional_args")
         if (
             isinstance(additional_args, dict)
             and "complete_input_dict" in additional_args
             and additional_args["complete_input_dict"] is request_body
         ):
-            additional_args["complete_input_dict"] = copy.deepcopy(request_body)
+            copied_body: Final = try_deepcopy_for_retry(request_body)
+            if copied_body is not None:
+                additional_args["complete_input_dict"] = copied_body
 
     def _record_anthropic_messages_recovery_attempt(
         self,

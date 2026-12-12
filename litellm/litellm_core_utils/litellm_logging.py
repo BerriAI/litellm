@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -999,6 +1000,40 @@ def _isolated_copy(value: _Isolated) -> _Isolated:
         return copy.copy(value)
 
 
+def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
+    try:
+        return copy.deepcopy(value)
+    except (
+        TypeError,
+        copy.Error,
+        pickle.PickleError,
+        AttributeError,
+        RecursionError,
+        NotImplementedError,
+    ) as exc:
+        verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
+        return None
+
+
+def _copy_mapping_for_retry(request_data: Mapping[str, _Isolated]) -> Mapping[str, _Isolated]:
+    copied: Final = try_deepcopy_for_retry(request_data)
+    if copied is not None:
+        return copied
+    return dict(request_data)
+
+
+def _copy_value_for_retry(value: object) -> object:
+    if value is None:
+        return None
+    copied: Final = try_deepcopy_for_retry(value)
+    if copied is not None:
+        return copied
+    mapping: Final = object_mapping(value)
+    if mapping is not None:
+        return dict(mapping)
+    return value
+
+
 def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
     return tuple(
         sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback, call_type))
@@ -1852,7 +1887,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if effective_retried_body is None
             else {
                 "recovered_provider_errors": recorded,
-                "retried_request_body": copy.deepcopy(effective_retried_body),
+                "retried_request_body": _copy_mapping_for_retry(effective_retried_body),
             }
         )
 
@@ -1867,7 +1902,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def _record_retry_pre_call(self, additional_args: Mapping[str, object], api_key: object = None) -> None:
         parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
         if parsed_body is not None:
-            self._pending_retried_request_body = copy.deepcopy(parsed_body)
+            self._pending_retried_request_body = _copy_mapping_for_retry(parsed_body)
         api_base: Final = additional_args.get("api_base")
         self.record_call_target(
             str(api_base) if api_base else None,
@@ -1886,7 +1921,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     pass
                 else:
                     if "complete_input_dict" in existing_map:
-                        self._retry_original_complete_input_dict = copy.deepcopy(existing_map["complete_input_dict"])
+                        self._retry_original_complete_input_dict = _copy_value_for_retry(
+                            existing_map["complete_input_dict"]
+                        )
                         self._has_retry_original_complete_input_dict = True
         previous: Final = self._in_retry_request
         self._in_retry_request = True
@@ -2662,7 +2699,7 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["api_key"] = api_key
             self.model_call_details["original_response"] = original_response
             if self._has_retry_original_complete_input_dict:
-                preserved_input: Final = copy.deepcopy(self._retry_original_complete_input_dict)
+                preserved_input: Final = _copy_value_for_retry(self._retry_original_complete_input_dict)
                 self.model_call_details["additional_args"] = (
                     {**additional_args, "complete_input_dict": preserved_input}
                     if isinstance(additional_args, Mapping)
