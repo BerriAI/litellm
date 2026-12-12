@@ -3646,6 +3646,8 @@ class AmazonConverseConfig(BaseConfig):
                         **existing_provider_fields,
                         JSON_MODE_PREAMBLE_TEXT_KEY: existing_content,
                     }
+                if "annotations" in chat_completion_message:
+                    del chat_completion_message["annotations"]  # rebind-ok: response is built in place
                 chat_completion_message["content"] = json_mode_content_str
             return None
 

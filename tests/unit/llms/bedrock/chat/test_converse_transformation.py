@@ -9262,6 +9262,31 @@ def test_transform_response_interleaved_citations_keep_cited_text_and_span_each_
     ]
 
 
+def test_bedrock_json_mode_drops_annotations_of_the_cited_preamble():
+    """Regression LIT-11832: when json_mode replaces content with the JSON tool arguments, the cited preamble
+    moves to provider_specific_fields, so annotations spanning it must not index into the JSON content."""
+    cited: Final = "The answer is documented"
+    citation: Final = _search_result_citation("The answer is documented.", 0, 0, 1)
+
+    message: Final = (
+        _transform_json_mode_content_blocks(
+            [
+                {"citationsContent": {"content": [{"text": cited}], "citations": [citation]}},
+                {"toolUse": {"toolUseId": "tooluse_json_002", "name": "json_tool_call", "input": {"answer": 42}}},
+            ]
+        )
+        .choices[0]
+        .message
+    )
+
+    assert message.content == '{"answer": 42}'
+    assert getattr(message, "annotations", None) is None
+    assert message.provider_specific_fields["json_mode_preamble_text"] == cited
+    assert message.provider_specific_fields["citationsContent"] == [
+        {"content": [{"text": cited}], "citations": [citation]}
+    ]
+
+
 def test_transform_response_web_citation_without_source_uses_location_url():
     cited: Final = "The grounded answer"
     content_blocks: Final = [
