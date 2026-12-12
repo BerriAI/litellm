@@ -761,7 +761,8 @@ def _rule_constraint(site: _Site) -> Finding | None:
                 "Makes an expression unique, which the previous version never enforced. Duplicate rows it writes are "
                 "now rejected; whether any are depends on the data.",
             )
-        written: Final = [name for name in inside_expressions if site.context.writes(site.table, name)]
+        named: Final = dict.fromkeys(_index_columns(site.statement) + inside_expressions)
+        written: Final = [name for name in named if site.context.writes(site.table, name)]
         if not written:
             return None
         return site.rate(
