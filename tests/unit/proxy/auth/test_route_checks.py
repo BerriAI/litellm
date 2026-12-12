@@ -21,7 +21,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
-from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.route_checks import RouteChecks, _includes_mcp_fields
 from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 
@@ -81,6 +81,15 @@ async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(
 
     assert denied.value.status_code == 403
     assert denied.value.detail == "This inference session does not allow MCP tools."
+
+
+@pytest.mark.parametrize(("tool_type", "includes_mcp"), [("function", False), ("mcp", True)])
+def test_tool_policy_checks_deep_namespaces(tool_type: str, includes_mcp: bool) -> None:
+    tool: dict[str, object] = {"type": tool_type}
+    for _ in range(1200):
+        tool = {"type": "namespace", "tools": [tool]}
+
+    assert _includes_mcp_fields({"tools": [tool]}) is includes_mcp
 
 
 @pytest.mark.parametrize(
