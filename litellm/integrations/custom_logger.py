@@ -1,6 +1,7 @@
 #### What this does ####
 #    On success, logs events to Promptlayer
 import re
+import sys
 import traceback
 from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, Sequence
 from datetime import datetime
@@ -12,23 +13,29 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
 from pydantic import BaseModel
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER, EMPTY_MAPPING
 from litellm.types.integrations.argilla import ArgillaItem
 from litellm.types.integrations.custom_logger import AgenticLoopPlan
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionRequest
-from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.utils import (
     AdapterCompletionStreamWrapper,
     CallTypes,
     CallTypesLiteral,
-    LLMResponseTypes,
     ModelResponse,
     StandardAuditLogPayload,
     StandardBatchLineItemsPayload,
     StandardCallbackDynamicParams,
     StandardLoggingPayload,
 )
+
+if TYPE_CHECKING:
+    import litellm.integrations.custom_logger as _lazy
+    from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
+    from litellm.types.prompts.init_prompts import PromptSpec as PromptSpec
+else:
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from fastapi import APIRouter, HTTPException
@@ -257,7 +264,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
         litellm_logging_obj: LiteLLMLoggingObj,
-        prompt_spec: PromptSpec | None = None,
+        prompt_spec: "_lazy.PromptSpec | None" = None,
         tools: list[dict] | None = None,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
@@ -280,7 +287,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         prompt_id: str | None,
         prompt_variables: dict[str, object] | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
-        prompt_spec: PromptSpec | None = None,
+        prompt_spec: "_lazy.PromptSpec | None" = None,
         prompt_label: str | None = None,
         prompt_version: int | None = None,
         ignore_prompt_manager_model: bool | None = False,
@@ -349,7 +356,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     async def async_post_call_success_deployment_hook(
         self,
         request_data: dict,
-        response: LLMResponseTypes,
+        response: "LLMResponseTypes",
         call_type: CallTypes | None,
     ) -> object:
         """
@@ -557,7 +564,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         self,
         data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        response: LLMResponseTypes,
+        response: "LLMResponseTypes",
     ) -> Any:
         pass
 
@@ -1226,3 +1233,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 def subclass_overrides_hook(cls: type, hook_name: str, base: type = CustomLogger) -> bool:
     below_base: Final = takewhile(lambda klass: klass is not base, cls.__mro__)
     return any(hook_name in vars(klass) for klass in below_base)
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

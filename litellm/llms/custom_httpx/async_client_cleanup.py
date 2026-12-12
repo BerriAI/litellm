@@ -3,8 +3,22 @@ Utility functions for cleaning up async HTTP clients to prevent resource leaks.
 """
 
 import asyncio
+import sys
 from collections.abc import Iterable
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
+
+if TYPE_CHECKING:
+    from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
+
+_AIOHTTP_HANDLER_MODULE: Final = "litellm.llms.custom_httpx.aiohttp_handler"
+
+
+def _loaded_aiohttp_handler_class() -> "type[BaseLLMAIOHTTPHandler] | None":
+    if _AIOHTTP_HANDLER_MODULE not in sys.modules:
+        return None
+    from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
+
+    return BaseLLMAIOHTTPHandler
 
 
 class _CachedClients(Protocol):
@@ -27,14 +41,19 @@ async def close_litellm_async_clients():
     # Import here to avoid circular import
     import litellm
     from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, require_attributes
-    from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
     from litellm.llms.custom_httpx.stream_close import SupportsAclose
 
     cache_dict: Final[object] = getattr(litellm.in_memory_llm_clients_cache, "cache_dict", {})
 
+    aiohttp_handler_class: Final = _loaded_aiohttp_handler_class()
+
     for handler in require_attributes(cache_dict, _CachedClients, "values").values():
         # Handle BaseLLMAIOHTTPHandler instances (aiohttp_openai provider)
-        if isinstance(handler, BaseLLMAIOHTTPHandler) and hasattr(handler, "close"):
+        if (
+            aiohttp_handler_class is not None
+            and isinstance(handler, aiohttp_handler_class)
+            and hasattr(handler, "close")
+        ):
             try:
                 await handler.close()
             except Exception:
@@ -77,14 +96,18 @@ async def close_litellm_async_clients():
 
     # Close the global base_llm_aiohttp_handler instance (issue #12443)
     # This is used by Gemini and other providers that use aiohttp
-    if hasattr(litellm, "base_llm_aiohttp_handler"):
-        base_handler: Final = getattr(litellm, "base_llm_aiohttp_handler", None)
-        if isinstance(base_handler, BaseLLMAIOHTTPHandler) and hasattr(base_handler, "close"):
-            try:
-                await base_handler.close()
-            except Exception:
-                # Silently ignore errors during cleanup
-                pass
+    base_handlers: Final = (
+        vars(module).get("base_llm_aiohttp_handler")
+        for module in (sys.modules.get("litellm.main"), sys.modules.get("litellm._providers"))
+        if module is not None
+    )
+    base_handler: Final[object] = next((handler for handler in base_handlers if handler is not None), None)
+    if aiohttp_handler_class is not None and isinstance(base_handler, aiohttp_handler_class):
+        try:
+            await base_handler.close()
+        except Exception:
+            # Silently ignore errors during cleanup
+            pass
 
 
 def register_async_client_cleanup():

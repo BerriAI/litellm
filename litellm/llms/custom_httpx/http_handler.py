@@ -1,6 +1,5 @@
 import asyncio
 import concurrent.futures
-import inspect
 import math
 import os
 import re
@@ -19,7 +18,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, Type
 import anyio
 import certifi
 import httpx
-from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
 from httpx._client import UseClientDefault
 from httpx._config import DEFAULT_LIMITS
@@ -51,12 +49,12 @@ from litellm.litellm_core_utils.request_timeout_resolver import (
 from litellm.llms.base_llm.auth.token_exchange import JwtBearerTokenExchangeEngine, default_token_exchange_engine
 from litellm.llms.base_llm.auth.types import MintedToken
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
-from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.types.llms.custom_http import *
 
 if TYPE_CHECKING:
+    from aiohttp import ClientSession
     from botocore.awsrequest import HTTPHeaders
 
     from litellm import LlmProviders
@@ -74,11 +72,6 @@ try:
 except Exception:
     version = "0.0.0"
 
-
-# aiohttp 3.10+ exposes a `socket_factory` kwarg on TCPConnector. Older
-# versions don't — detect once and skip the keep-alive wiring there.
-# https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.TCPConnector
-_AIOHTTP_SUPPORTS_SOCKET_FACTORY: Final = "socket_factory" in inspect.signature(TCPConnector.__init__).parameters
 
 _AddrInfo: TypeAlias = tuple[int | socket.AddressFamily, int | socket.SocketKind, int, str, tuple[object, ...]]
 
@@ -262,7 +255,11 @@ def build_aiohttp_keepalive_socket_factory() -> Callable[[_AddrInfo], socket.soc
 
     Returns None when AIOHTTP_SO_KEEPALIVE is disabled or aiohttp is too old.
     """
-    if not AIOHTTP_SO_KEEPALIVE or not _AIOHTTP_SUPPORTS_SOCKET_FACTORY:
+    if not AIOHTTP_SO_KEEPALIVE:
+        return None
+    from litellm.llms.custom_httpx import aiohttp_sessions
+
+    if not aiohttp_sessions.SUPPORTS_SOCKET_FACTORY:
         return None
 
     def factory(addr_info: _AddrInfo) -> socket.socket:
@@ -325,7 +322,11 @@ def default_cached_client_timeout() -> httpx.Timeout:
 _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER: Final = 2
 
 
-def _handler_may_close_client(client_refcount: int, owns_client: bool) -> bool:
+def _handler_may_close_client(
+    client_refcount: int,
+    owns_client: bool,
+    sole_referrer_refcount: int = _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER,
+) -> bool:
     """
     Whether a handler being finalized may close its client.
 
@@ -334,7 +335,7 @@ def _handler_may_close_client(client_refcount: int, owns_client: bool) -> bool:
     a cached handler may have handed to consumers that outlive it. Callers must read the
     refcount at the call site, since binding the client to a parameter would inflate it.
     """
-    return owns_client and client_refcount <= _CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER
+    return owns_client and client_refcount <= sole_referrer_refcount
 
 
 def _drop_streaming_anchor(_handler: object) -> None:
@@ -1532,6 +1533,7 @@ class AsyncHTTPHandler:
     def _aiohttp_session_bound_elsewhere(self, loop: asyncio.AbstractEventLoop) -> bool:
         """True when the wrapped aiohttp session is bound to a loop other than
         ``loop`` — awaiting ``aclose()`` here would touch that loop's internals."""
+        from litellm.llms.custom_httpx.aiohttp_sessions import open_client_session
         from litellm.llms.custom_httpx.aiohttp_transport import (
             LiteLLMAiohttpTransport,
         )
@@ -1539,10 +1541,8 @@ class AsyncHTTPHandler:
         transport: Final = getattr(self._client, "_transport", None)
         if not isinstance(transport, LiteLLMAiohttpTransport):
             return False
-        session: Final = transport.client
-        if not isinstance(session, ClientSession) or session.closed:
-            return False
-        return getattr(session, "_loop", None) is not loop
+        session: Final = open_client_session(transport.client)
+        return session is not None and getattr(session, "_loop", None) is not loop
 
     def _dispose_wrapped_aiohttp_session(self) -> None:
         """Dispose the wrapped aiohttp session when ``aclose()`` cannot run here.
@@ -1555,6 +1555,7 @@ class AsyncHTTPHandler:
         "Unclosed client session" / "Unclosed connector" warnings fire at
         garbage collection.
         """
+        from litellm.llms.custom_httpx.aiohttp_sessions import open_client_session
         from litellm.llms.custom_httpx.aiohttp_transport import (
             LiteLLMAiohttpTransport,
         )
@@ -1565,8 +1566,8 @@ class AsyncHTTPHandler:
         # A shared session (e.g. the proxy's) is never this handler's to close.
         if not getattr(transport, "_owns_session", False):
             return
-        session: Final = transport.client
-        if isinstance(session, ClientSession) and not session.closed:
+        session: Final = open_client_session(transport.client)
+        if session is not None:
             transport._close_recycled_session(session)  # pyright: ignore[reportPrivateUsage]  # deliberate reuse of the transport's lifecycle-aware disposal; an async close can never run in this context
 
     def __del__(self) -> None:
@@ -1727,6 +1728,7 @@ class AsyncHTTPHandler:
         - SSLContext: custom SSL context
         - False: disable SSL verification
         """
+        from litellm.llms.custom_httpx import aiohttp_sessions
         from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
         from litellm.secret_managers.main import str_to_bool
 
@@ -1773,13 +1775,8 @@ class AsyncHTTPHandler:
         if socket_factory is not None:
             transport_connector_kwargs["socket_factory"] = socket_factory
 
-        def session_factory() -> ClientSession:
-            return ClientSession(
-                connector=TCPConnector(**transport_connector_kwargs),
-                cookie_jar=DummyCookieJar(),
-                trust_env=trust_env,
-                trace_configs=[build_pool_wait_trace_config()],
-            )
+        def session_factory() -> "ClientSession":
+            return aiohttp_sessions.new_client_session(transport_connector_kwargs, trust_env)
 
         matched_session: Final = _select_matching_shared_session(
             shared_session=shared_session,
@@ -2281,9 +2278,14 @@ class HTTPHandler:
         except Exception as e:
             raise e
 
-    def __del__(self) -> None:
+    def __del__(
+        self,
+        may_close_client: Callable[[int, bool], bool] = _handler_may_close_client,
+        refcount: Callable[[object], int] = sys.getrefcount,
+    ) -> None:
+        """Takes its helpers as defaults, since a handler finalized at interpreter exit finds the module globals gone."""
         try:
-            if _handler_may_close_client(sys.getrefcount(self._client), self._owns_client):
+            if may_close_client(refcount(self._client), self._owns_client):
                 self._client.close()
         except Exception:
             pass
@@ -2448,3 +2450,9 @@ _get_httpx_client = get_httpx_client
 
 def handler_for_httpx_client(client: httpx.Client | httpx.AsyncClient) -> HTTPHandler | AsyncHTTPHandler:
     return AsyncHTTPHandler(client=client) if isinstance(client, httpx.AsyncClient) else HTTPHandler(client=client)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

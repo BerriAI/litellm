@@ -23,6 +23,9 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnl
 from litellm.llms.base_llm.responses.transformation import SUMMARY_ONLY_REASONING_FIELD_VALUES, ReasoningFieldValues
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, list_input_items_query_params
 from litellm.types.llms.openai import *
+from litellm.types.llms.openai_responses import (
+    ResponsesAPIResponse,
+)
 from litellm.types.responses.main import *
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders

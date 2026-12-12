@@ -11,10 +11,10 @@ from typing import Final, Literal
 
 from pydantic import JsonValue
 
+from litellm.litellm_core_utils.claude_targets import is_claude_model_target
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import (
     anthropic_message_objects,
-    is_claude_model_target,
     json_message_without_provider_specific_fields,
     strip_unsigned_thinking_from_anthropic_messages,
     tools_without_custom_field,

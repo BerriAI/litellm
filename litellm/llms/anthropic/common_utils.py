@@ -6,7 +6,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse
@@ -178,21 +178,6 @@ _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _CLAUDE_CODE_USER_AGENT_PREFIXES: Final = ("claude-cli/", "claude-code/")
 
 NATIVE_COMPACTION_PROVIDERS: Final = frozenset({"anthropic", "azure_ai", "vertex_ai"})
-
-
-def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
-    if custom_llm_provider == "anthropic":
-        return True
-    model_lower: Final = model.lower()
-    if custom_llm_provider == "bedrock":
-        return "claude" in model_lower or ("arn:" in model_lower and ":bedrock:" in model_lower)
-    if custom_llm_provider == "azure_ai" or custom_llm_provider == "vertex_ai":
-        return "claude" in model_lower
-    return False
-
-
-def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
-    return "claude" in model.lower() and is_claude_tool_target(custom_llm_provider, model)
 
 
 _UNSIGNED_THINKING_DOMAINS: Final = (
@@ -651,15 +636,6 @@ def is_anthropic_oauth_key(value: str | None) -> bool:
     return value.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
 
 
-ANTHROPIC_OAUTH_FORWARD_PROVIDERS: Final[frozenset[str]] = frozenset((LlmProviders.ANTHROPIC.value,))
-
-
-def resolve_used_client_oauth_token(client_sent_oauth_token: object, custom_llm_provider: str | None) -> bool | None:
-    if not isinstance(client_sent_oauth_token, bool):
-        return None
-    return client_sent_oauth_token and custom_llm_provider in ANTHROPIC_OAUTH_FORWARD_PROVIDERS
-
-
 def _beta_header_values(side: str | Sequence[str] | None) -> tuple[str, ...]:
     if not side:
         return ()
@@ -873,6 +849,13 @@ def _legacy_budget_tokens(budget_tokens: object, *, drop_params: bool) -> int | 
     if drop_params or litellm.drop_params is True:
         return DroppedThinkingBudget(budget_tokens)
     raise non_numeric_thinking_budget_error(budget_tokens)
+
+
+def _installed_then_bundled_model_cost() -> Iterator[Mapping[str, Mapping[str, object]]]:
+    from litellm.utils import get_bundled_model_cost_map
+
+    yield litellm.model_cost
+    yield get_bundled_model_cost_map()
 
 
 class AnthropicModelInfo(BaseLLMModelInfo):
@@ -1203,11 +1186,9 @@ class AnthropicModelInfo(BaseLLMModelInfo):
     def _get_model_capability(model: str, key: str) -> bool | None:
         """Read boolean capability ``key`` from the model map, or None when
         no entry declares it."""
-        from litellm.utils import get_bundled_model_cost_map
-
         try:
             candidates: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
-            for model_cost in (litellm.model_cost, get_bundled_model_cost_map()):
+            for model_cost in _installed_then_bundled_model_cost():
                 for cand in candidates:
                     value = model_cost.get(cand, {}).get(key)
                     if isinstance(value, bool):
@@ -3518,3 +3499,9 @@ def supports_per_turn_effort(model: str, custom_llm_provider: str, litellm_param
             return declared
         case _:
             return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_effort", custom_llm_provider)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

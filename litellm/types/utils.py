@@ -1,6 +1,7 @@
 import json
 import math
 import re
+import sys
 import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from pydantic.main import IncEx
 from pydantic_core import core_schema
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import INTERNAL_KWARG_PREFIX
@@ -79,15 +81,13 @@ from litellm.types.workload_identity import (
 from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason, process_response_headers
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
-from .agents import LiteLLMSendMessageResponse
-from .guardrails import GuardrailEventHooks
+from .guardrail_event_hooks import GuardrailEventHooks
 from .litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
     BEDROCK_BATCH_KWARG_NAMES,
     KWARG_ARTIFACTS,
     OWNED_KWARG_NAMES,
 )
-from .llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from .llms.base import HiddenParams
 from .llms.openai import (
     AllMessageValues,
@@ -101,17 +101,29 @@ from .llms.openai import (
     ChatCompletionToolParam,
     ChatCompletionUsageBlock,
     FileSearchTool,
-    FineTuningJob,
     ImageURLListItem,
     OpenAIChatCompletionChunk,
     OpenAIChatCompletionFinishReason,
-    OpenAIFileObject,
     OpenAIRealtimeStreamList,
-    ResponsesAPIResponse,
     WebSearchOptions,
     _JsonValue,
 )
 from .rerank import RerankResponse as RerankResponse
+
+if TYPE_CHECKING:
+    import litellm.types.utils as _lazy
+    from litellm.models.credentials import CreateCredentialItem as CreateCredentialItem
+    from litellm.models.credentials import CredentialBase as CredentialBase
+    from litellm.models.credentials import CredentialItem as CredentialItem
+    from litellm.types.fine_tuning_job import LiteLLMFineTuningJob as LiteLLMFineTuningJob
+    from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
+    from litellm.types.llms.anthropic_messages.anthropic_response import (
+        AnthropicMessagesResponse as AnthropicMessagesResponse,
+    )
+    from litellm.types.llms.openai import FineTuningJob as FineTuningJob
+    from litellm.types.llms.openai import ResponsesAPIResponse as ResponsesAPIResponse
+else:
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
 
 
 def _nested_selector(
@@ -5186,28 +5198,6 @@ class SelectTokenizerResponse(TypedDict):
     tokenizer: ReadOnly["Tokenizer"]
 
 
-class LiteLLMFineTuningJob(FineTuningJob):
-    _hidden_params: dict = {}
-
-    @property
-    def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
-        return self._hidden_params
-
-    @hidden_params.setter
-    def hidden_params(self, hidden_params: dict[str, object]) -> None:  # mutable-ok: API requires mutation
-        self._hidden_params = hidden_params
-
-    seed: int | None = None
-
-    def __init__(self, **kwargs) -> None:
-        if "error" in kwargs and kwargs["error"] is not None:
-            # check if error is all None - if so, set error to None
-            if all(value is None for value in kwargs["error"].values()):
-                kwargs["error"] = None
-        super().__init__(**kwargs)
-        self._hidden_params = kwargs.get("_hidden_params", {})
-
-
 class _BatchInputTokensDetails(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -5461,13 +5451,6 @@ class RawRequestTypedDict(TypedDict, total=False):
     error: str | None
 
 
-from litellm.models.credentials import (  # noqa: E402
-    CreateCredentialItem as CreateCredentialItem,
-)
-from litellm.models.credentials import CredentialBase as CredentialBase  # noqa: E402
-from litellm.models.credentials import CredentialItem as CredentialItem  # noqa: E402
-
-
 class ExtractedFileData(TypedDict):
     """
     TypedDict for storing processed file data
@@ -5531,19 +5514,6 @@ class DataResidency(Enum):
     US = "us"
     EU = "eu"
     FEDRAMP = "fedramp"
-
-
-LLMResponseTypes = (
-    ModelResponse
-    | EmbeddingResponse
-    | ImageResponse
-    | OpenAIFileObject
-    | LiteLLMBatch
-    | LiteLLMFineTuningJob
-    | AnthropicMessagesResponse
-    | ResponsesAPIResponse
-    | LiteLLMSendMessageResponse
-)
 
 
 class DynamicPromptManagementParamLiteral(str, Enum):
@@ -5682,3 +5652,7 @@ class ProviderRoutingHints(TypedDict, total=False):
 
 class BaseUrlRoutingHint(TypedDict, total=False):
     base_url: ReadOnly[str | None]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

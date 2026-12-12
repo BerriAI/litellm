@@ -113,7 +113,12 @@ def test_names_litellm_utils_exported_before_lazy_loading_still_import_from_it(n
     assert getattr(litellm.utils, name) is _declared(LAZY_ATTRIBUTES["litellm"][name])
 
 
-@pytest.mark.parametrize("name", sorted(LAZY_ATTRIBUTES["litellm"]))
+_NAMES_LITELLM_UTILS_BINDS_TO_ITS_OWN_OBJECT: Final = frozenset(
+    {"Field", "Function", "ModelInfo", "Protocol", "deployment_model_info", "print_verbose", "runtime_checkable"}
+)
+
+
+@pytest.mark.parametrize("name", sorted(set(LAZY_ATTRIBUTES["litellm"]) - _NAMES_LITELLM_UTILS_BINDS_TO_ITS_OWN_OBJECT))
 def test_litellm_lazy_attribute_resolves_from_litellm_utils(name: str):
     assert getattr(litellm.utils, name) is getattr(litellm, name)
 
@@ -128,7 +133,7 @@ def test_disable_lazy_loading_resolves_every_lazy_attribute_at_import():
         "    + [n for n in LAZY_ATTRIBUTES['litellm.utils'] if n not in vars(litellm.utils)]\n"
         ")))\n",
         env={**os.environ, "LITELLM_DISABLE_LAZY_LOADING": "1"},
-        timeout=180,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.splitlines()[-1]) == []
@@ -143,3 +148,232 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+_FIRST_USES_IN_A_FRESH_PROCESS: Final = {
+    "a litellm.utils name imported from litellm": (
+        "from litellm import get_supported_openai_params\n"
+        "print('temperature' in get_supported_openai_params('gpt-4o', custom_llm_provider='openai'))\n"
+    ),
+    "an interaction bridged to the Responses API": (
+        "from litellm.interactions.litellm_responses_transformation.handler import (\n"
+        "    LiteLLMResponsesInteractionsHandler,\n"
+        ")\n"
+        "response = LiteLLMResponsesInteractionsHandler().interactions_api_handler(\n"
+        "    model='gpt-4o-mini', input='hi', optional_params={}, mock_response='pong', api_key='unused'\n"
+        ")\n"
+        "print(response.outputs == [{'type': 'text', 'text': 'pong'}])\n"
+    ),
+    "litellm.utils without the gateway's JSON parser": (
+        "import sys\n"
+        "sys.modules['meteorjson'] = None\n"
+        "import litellm.utils\n"
+        "print(bool(litellm.utils.get_bundled_model_cost_map()))\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("script", _FIRST_USES_IN_A_FRESH_PROCESS.values(), ids=_FIRST_USES_IN_A_FRESH_PROCESS)
+def test_first_use_works_in_fresh_process(script: str):
+    result: Final = run_child_interpreter(
+        script, env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "True"
+
+
+_EVERY_LAZY_NAME_READ_AT_ONCE: Final = (
+    "import json, threading\n"
+    "import litellm\n"
+    "from litellm._lazy_imports import lazy_names\n"
+    "names = sorted(lazy_names('litellm'))\n"
+    "failed = {}\n"
+    "barrier = threading.Barrier(len(names))\n"
+    "def read(name):\n"
+    "    barrier.wait()\n"
+    "    try:\n"
+    "        getattr(litellm, name)\n"
+    "    except BaseException as error:\n"
+    "        failed[name] = f'{type(error).__name__}: {error}'\n"
+    "threads = [threading.Thread(target=read, args=(name,), daemon=True) for name in names]\n"
+    "for thread in threads:\n"
+    "    thread.start()\n"
+    "for thread in threads:\n"
+    "    thread.join(240)\n"
+    "stuck = sorted(name for name, thread in zip(names, threads) if thread.is_alive())\n"
+    "def loads_alone(name):\n"
+    "    try:\n"
+    "        getattr(litellm, name)\n"
+    "    except BaseException:\n"
+    "        return False\n"
+    "    return True\n"
+    "print(json.dumps({\n"
+    "    'threads': len(names),\n"
+    "    'stuck': stuck,\n"
+    "    'failed_only_under_threads': {} if stuck else {n: e for n, e in sorted(failed.items()) if loads_alone(n)},\n"
+    "}))\n"
+)
+
+
+@pytest.mark.parametrize("attempt", range(3))
+def test_threads_reading_every_lazy_name_for_the_first_time_at_once_all_get_it(attempt: int):
+    result: Final = run_child_interpreter(
+        _EVERY_LAZY_NAME_READ_AT_ONCE, env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
+    report: Final = json.loads(result.stdout.splitlines()[-1])
+    assert report["threads"] > 100, report
+    assert report["stuck"] == [], f"attempt {attempt}: threads never returned\n{result.stderr}"
+    assert report["failed_only_under_threads"] == {}, f"attempt {attempt}"
+
+
+_LAZY_NAME_READ_BY_A_MODULE_ANOTHER_THREAD_WAITS_FOR: Final = (
+    "import pathlib, sys, tempfile, threading\n"
+    "import litellm\n"
+    "from litellm._provider_install import import_on_first_use\n"
+    "folder = pathlib.Path(tempfile.mkdtemp())\n"
+    "(folder / 'reads_lazy_name.py').write_text(\n"
+    "    'import sys, time, litellm\\n'\n"
+    "    'sys.in_body.set()\\n'\n"
+    "    'sys.other_thread_started.wait(60)\\n'\n"
+    "    'time.sleep(1)\\n'\n"
+    "    'cost = litellm.completion_cost\\n'\n"
+    ")\n"
+    "(folder / 'waits_for_it.py').write_text(\n"
+    "    'import sys\\n'\n"
+    "    'sys.in_body.wait(60)\\n'\n"
+    "    'sys.other_thread_started.set()\\n'\n"
+    "    'import reads_lazy_name\\n'\n"
+    ")\n"
+    "sys.path.insert(0, str(folder))\n"
+    "sys.in_body = threading.Event()\n"
+    "sys.other_thread_started = threading.Event()\n"
+    "def plain_import():\n"
+    "    import reads_lazy_name\n"
+    "threads = [\n"
+    "    threading.Thread(target=plain_import, daemon=True),\n"
+    "    threading.Thread(target=import_on_first_use, args=('waits_for_it',), daemon=True),\n"
+    "]\n"
+    "for thread in threads:\n"
+    "    thread.start()\n"
+    "for thread in threads:\n"
+    "    thread.join(30)\n"
+    "print(not any(thread.is_alive() for thread in threads) and 'cost' in vars(sys.modules['reads_lazy_name']))\n"
+)
+
+
+def test_module_reading_a_lazy_name_while_a_lazy_import_waits_for_that_module_does_not_hang():
+    result: Final = run_child_interpreter(
+        _LAZY_NAME_READ_BY_A_MODULE_ANOTHER_THREAD_WAITS_FOR,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "True", result.stderr
+
+
+_FORK_WHILE_ANOTHER_THREAD_LOADS_A_LAZY_NAME: Final = (
+    "import os, pathlib, signal, sys, tempfile, threading\n"
+    "import litellm\n"
+    "from litellm._provider_install import import_on_first_use\n"
+    "folder = pathlib.Path(tempfile.mkdtemp())\n"
+    "(folder / 'still_loading.py').write_text('import sys\\nsys.in_body.set()\\nsys.forked.wait(60)\\n')\n"
+    "sys.path.insert(0, str(folder))\n"
+    "sys.in_body = threading.Event()\n"
+    "sys.forked = threading.Event()\n"
+    "threading.Thread(target=import_on_first_use, args=('still_loading',), daemon=True).start()\n"
+    "assert sys.in_body.wait(60)\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    signal.alarm(60)\n"
+    "    os._exit(0 if callable(litellm.completion_cost) else 1)\n"
+    "_, status = os.waitpid(pid, 0)\n"
+    "sys.forked.set()\n"
+    "print(status == 0)\n"
+)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_process_forked_while_another_thread_loads_a_lazy_name_can_load_lazy_names():
+    result: Final = run_child_interpreter(
+        _FORK_WHILE_ANOTHER_THREAD_LOADS_A_LAZY_NAME,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "True", result.stderr
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "origin"),
+    [
+        ("litellm.llms.openai.openai", "ResponsesAPIStreamEvents", "litellm.types.llms.openai"),
+        ("litellm.llms.openai.responses.transformation", "ResponsesAPIResponse", "litellm.types.llms.openai"),
+        ("litellm.llms.azure.responses.transformation", "ResponsesAPIResponse", "litellm.types.llms.openai"),
+        ("litellm.llms.azure.files.handler", "ResponsesAPIResponse", "litellm.types.llms.openai"),
+        ("litellm.assistants.main", "ResponsesAPIStreamEvents", "litellm.types.llms.openai"),
+        ("litellm.assistants.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.assistants.utils", "ResponsesAPIStreamEvents", "litellm.types.llms.openai"),
+        ("litellm.files.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.fine_tuning.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.rerank_api.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.llms.anthropic.common_utils", "is_claude_model_target", "litellm.litellm_core_utils.claude_targets"),
+        ("litellm.llms.anthropic.common_utils", "is_claude_tool_target", "litellm.litellm_core_utils.claude_targets"),
+        (
+            "litellm.llms.anthropic.common_utils",
+            "ANTHROPIC_OAUTH_FORWARD_PROVIDERS",
+            "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+        ),
+        (
+            "litellm.llms.anthropic.common_utils",
+            "resolve_used_client_oauth_token",
+            "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+        ),
+        (
+            "litellm.integrations.anthropic_cache_control_hook",
+            "supports_anthropic_cache_control",
+            "litellm.llms.anthropic.common_utils",
+        ),
+        (
+            "litellm.integrations.anthropic_cache_control_hook",
+            "is_claude_code_one_shot_subagent_request",
+            "litellm.llms.anthropic.common_utils",
+        ),
+        (
+            "litellm.integrations.anthropic_cache_control_hook",
+            "tool_call_is_rebuilt_as_server_tool_use",
+            "litellm.llms.anthropic.common_utils",
+        ),
+        ("litellm.llms.custom_httpx.http_handler", "TCPConnector", "aiohttp"),
+        ("litellm.llms.custom_httpx.http_handler", "ClientSession", "aiohttp"),
+        ("litellm.llms.custom_httpx.http_handler", "DummyCookieJar", "aiohttp"),
+        (
+            "litellm.llms.custom_httpx.http_handler",
+            "build_pool_wait_trace_config",
+            "litellm.llms.custom_httpx.aiohttp_pool_diagnostics",
+        ),
+    ],
+)
+def test_name_a_module_exposed_before_lazy_loading_is_still_the_object_its_origin_defines(
+    module: str, name: str, origin: str, monkeypatch: pytest.MonkeyPatch
+):
+    host: Final = importlib.import_module(module)
+    monkeypatch.delitem(vars(host), name, raising=False)
+
+    assert getattr(host, name) is getattr(importlib.import_module(origin), name)
+
+
+@pytest.mark.parametrize("module", ["litellm.files.main", "litellm.llms.anthropic.common_utils", "litellm.rust_bridge"])
+def test_module_that_forwards_names_raises_attribute_error_for_a_name_it_never_had(module: str):
+    with pytest.raises(AttributeError, match="no_such_name"):
+        _ = getattr(importlib.import_module(module), "no_such_name")
+
+
+def test_rust_bridge_submodule_is_an_attribute_of_the_package_without_importing_it_first(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm.rust_bridge
+
+    monkeypatch.delitem(vars(litellm.rust_bridge), "catalog", raising=False)
+
+    assert litellm.rust_bridge.catalog is importlib.import_module("litellm.rust_bridge.catalog")

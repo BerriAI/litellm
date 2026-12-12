@@ -3,6 +3,7 @@ import copy
 import inspect
 import json
 import ssl
+import sys
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -50,7 +51,9 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm._internal_context import internal_sub_call
+from litellm._lazy_imports import lazy_names, resolve_lazy_attribute
 from litellm._logging import redact_string, verbose_logger
+from litellm._providers import BoundProviders, provider_attribute
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
     update_headers_with_filtered_beta,
@@ -124,14 +127,8 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     warn_resending_without_rejected_reasoning,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
-from litellm.litellm_core_utils.realtime_errors import (
-    close_after_upstream_handshake_refusal,
-    realtime_error_event,
-    websocket_close_reason,
-)
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -178,7 +175,6 @@ from litellm.llms.base_llm.vector_store_files.transformation import (
     BaseVectorStoreFilesConfig,
 )
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
-from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS, run_aws_signing, run_off_loop_if_aws
 from litellm.llms.custom_httpx.container_handler import raise_for_error_status
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -277,6 +273,21 @@ from litellm.utils import (
     ProviderConfigManager,
     async_pre_call_deployment_hook,
 )
+
+if TYPE_CHECKING:
+    import litellm.llms.custom_httpx.llm_http_handler as _lazy
+    from litellm.litellm_core_utils.realtime_errors import (
+        close_after_upstream_handshake_refusal as close_after_upstream_handshake_refusal,
+    )
+    from litellm.litellm_core_utils.realtime_errors import realtime_error_event as realtime_error_event
+    from litellm.litellm_core_utils.realtime_errors import websocket_close_reason as websocket_close_reason
+else:
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def _merge_headers_case_insensitive(
@@ -1054,7 +1065,7 @@ def _merge_messages_header_sources(*sources: _HeaderItems | None) -> Mapping[str
         for name, value in entries
         if name.lower() == "anthropic-beta" and isinstance(value, str | Sequence)
     )
-    merged_beta: Final = reduce(merge_anthropic_beta_headers, beta_values, "")
+    merged_beta: Final = reduce(_providers.merge_anthropic_beta_headers, beta_values, "")
     return MappingProxyType(
         {name: value for name, value in entries if name.lower() != "anthropic-beta"}
         | ({"anthropic-beta": merged_beta} if merged_beta else {})
@@ -1430,8 +1441,8 @@ class BaseLLMHTTPHandler:
                     ),
                 )
                 signed_request: Final = await (
-                    run_aws_signing(sign_and_log, transformed)
-                    if isinstance(provider_config, SignsRequestsWithAWS)
+                    _providers.run_aws_signing(sign_and_log, transformed)
+                    if isinstance(provider_config, _providers.SignsRequestsWithAWS)
                     else asyncio.to_thread(sign_and_log, transformed)
                 )
                 return await dispatch_async(*signed_request)
@@ -2247,7 +2258,7 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
         )
         signed_headers, signed_body = (
-            await run_aws_signing(sign) if provider_config.signs_with_aws(api_base) else sign()
+            await _providers.run_aws_signing(sign) if provider_config.signs_with_aws(api_base) else sign()
         )
         async_httpx_client: Final = (
             client
@@ -2765,7 +2776,7 @@ class BaseLLMHTTPHandler:
             raise ValueError(f"No provider config found for provider: {custom_llm_provider}")
 
         # Validate environment and get headers
-        headers = await run_off_loop_if_aws(
+        headers = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.validate_environment,
             api_key=api_key,
@@ -2774,7 +2785,7 @@ class BaseLLMHTTPHandler:
         )
 
         # Transform the request first
-        data: Final[dict[str, object] | list[dict[str, object]]] = await run_off_loop_if_aws(
+        data: Final[dict[str, object] | list[dict[str, object]]] = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.transform_search_request,
             query=query,
@@ -2792,7 +2803,7 @@ class BaseLLMHTTPHandler:
             api_key=api_key,
         )
 
-        signed_headers, signed_json_body = await run_off_loop_if_aws(
+        signed_headers, signed_json_body = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.sign_request,
             headers=headers,
@@ -3040,7 +3051,7 @@ class BaseLLMHTTPHandler:
                 else:
                     provider_config.transform_anthropic_messages_request_on_http_error(e=e, request_data=request_body)
                     recovered_errors = (*recovered_errors, e)
-                headers, signed_json_body = await run_off_loop_if_aws(
+                headers, signed_json_body = await _providers.run_off_loop_if_aws(
                     provider_config,
                     provider_config.sign_request,
                     headers=headers,
@@ -3217,7 +3228,7 @@ class BaseLLMHTTPHandler:
         logging_obj.model_call_details.update(request_body)
 
         # Make the request
-        request_url: Final = await run_off_loop_if_aws(
+        request_url: Final = await _providers.run_off_loop_if_aws(
             anthropic_messages_provider_config,
             anthropic_messages_provider_config.get_complete_url,
             api_base=api_base,
@@ -3230,7 +3241,7 @@ class BaseLLMHTTPHandler:
             stream=stream,
         )
 
-        headers, signed_json_body = await run_off_loop_if_aws(
+        headers, signed_json_body = await _providers.run_off_loop_if_aws(
             anthropic_messages_provider_config,
             anthropic_messages_provider_config.sign_request,
             headers=headers,
@@ -3876,7 +3887,7 @@ class BaseLLMHTTPHandler:
         stream = response_api_optional_request_params.get("stream", False)
         caller_requested_stream: Final = bool(stream or (extra_body or {}).get("stream"))
 
-        api_base: Final = await run_off_loop_if_aws(
+        api_base: Final = await _providers.run_off_loop_if_aws(
             responses_api_provider_config,
             responses_api_provider_config.get_complete_url,
             api_base=litellm_params.api_base,
@@ -3922,7 +3933,7 @@ class BaseLLMHTTPHandler:
             )
 
         headers: dict[str, object]  # mutable-ok: the callee's own dict
-        headers, signed_body = await run_off_loop_if_aws(
+        headers, signed_body = await _providers.run_off_loop_if_aws(
             responses_api_provider_config,
             responses_api_provider_config.sign_request,
             headers=validated_headers,
@@ -4825,7 +4836,7 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
             api_key=api_key,
         )
-        complete_api_base: Final = await run_off_loop_if_aws(
+        complete_api_base: Final = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.get_complete_file_url,
             api_base=api_base,
@@ -4838,7 +4849,7 @@ class BaseLLMHTTPHandler:
         if not complete_api_base:
             raise ValueError("api_base is required for create_file")
         return await self.async_create_file(
-            transformed_request=await run_off_loop_if_aws(
+            transformed_request=await _providers.run_off_loop_if_aws(
                 provider_config,
                 provider_config.transform_create_file_request,
                 model="",
@@ -5283,7 +5294,7 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
             api_key=api_key,
         )
-        complete_api_base: Final = await run_off_loop_if_aws(
+        complete_api_base: Final = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.get_complete_batch_url,
             api_base=api_base,
@@ -5296,7 +5307,7 @@ class BaseLLMHTTPHandler:
         if not complete_api_base:
             raise ValueError("api_base is required for create_batch")
         return await self.async_create_batch(
-            transformed_request=await run_off_loop_if_aws(
+            transformed_request=await _providers.run_off_loop_if_aws(
                 provider_config,
                 provider_config.transform_create_batch_request,
                 model=model,
@@ -5757,7 +5768,7 @@ class BaseLLMHTTPHandler:
             _stored_response_request_headers, responses_api_provider_config, extra_headers, model, litellm_params
         )
 
-        api_base: Final = await run_off_loop_if_aws(
+        api_base: Final = await _providers.run_off_loop_if_aws(
             responses_api_provider_config,
             responses_api_provider_config.get_complete_url,
             api_base=litellm_params.api_base,
@@ -5778,7 +5789,7 @@ class BaseLLMHTTPHandler:
         data = BaseResponsesAPIConfig.normalize_responses_api_request_dict(data)
 
         headers: dict[str, object]  # mutable-ok: the callee's own dict
-        headers, signed_body = await run_off_loop_if_aws(
+        headers, signed_body = await _providers.run_off_loop_if_aws(
             responses_api_provider_config,
             responses_api_provider_config.sign_request,
             headers=validated_headers,
@@ -5906,7 +5917,7 @@ class BaseLLMHTTPHandler:
 
         # Get URL and params from provider config
         params: dict[str, object]  # mutable-ok: the callee's own dict
-        url, params = await run_off_loop_if_aws(
+        url, params = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.transform_retrieve_file_request,
             file_id=file_id,
@@ -6037,7 +6048,7 @@ class BaseLLMHTTPHandler:
 
         # Get URL and params from provider config
         params: dict[str, object]  # mutable-ok: the callee's own dict
-        url, params = await run_off_loop_if_aws(
+        url, params = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.transform_delete_file_request,
             file_id=file_id,
@@ -6166,7 +6177,7 @@ class BaseLLMHTTPHandler:
 
         # Get URL and params from provider config
         params: dict[str, object]  # mutable-ok: the callee's own dict
-        url, params = await run_off_loop_if_aws(
+        url, params = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.transform_list_files_request,
             purpose=purpose,
@@ -6252,7 +6263,7 @@ class BaseLLMHTTPHandler:
             )
             yield page_files[: MAX_FILE_LIST_LIMIT - listed_count]
             listed_count += len(page_files)
-            next_request = await run_off_loop_if_aws(
+            next_request = await _providers.run_off_loop_if_aws(
                 provider_config, self._next_listing_request, latest_page, provider_config, litellm_params, listed_count
             )
             if next_request is None:
@@ -6467,7 +6478,7 @@ class BaseLLMHTTPHandler:
         headers: dict[str, object],
         logging_obj: LiteLLMLoggingObj,
     ) -> "_PreparedFileContentRequest":
-        url, params = await run_off_loop_if_aws(
+        url, params = await _providers.run_off_loop_if_aws(
             provider_config,
             provider_config.transform_file_content_request,
             file_content_request=file_content_request,
@@ -7474,18 +7485,18 @@ class BaseLLMHTTPHandler:
 
         except websockets.exceptions.InvalidStatus as e:
             verbose_logger.exception("Error connecting to backend: %s", e)
-            await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
+            await _lazy.close_after_upstream_handshake_refusal(websocket, e.response.status_code)
         except Exception as e:
             verbose_logger.exception("Error connecting to backend: %s", e)
             redacted_error: Final = redact_string(str(e))
             try:
-                await websocket.send_text(realtime_error_event(redacted_error, error_type="server_error"))
+                await websocket.send_text(_lazy.realtime_error_event(redacted_error, error_type="server_error"))
             except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below
                 verbose_logger.debug("Could not send realtime error event to client; closing anyway")
             try:
                 await websocket.close(
                     code=1011,
-                    reason=websocket_close_reason(
+                    reason=_lazy.websocket_close_reason(
                         redact_string(f"Internal server error: {e}"),
                         fallback="Internal server error",
                     ),
@@ -7951,7 +7962,7 @@ class BaseLLMHTTPHandler:
 
         except websockets.exceptions.InvalidStatus as e:
             verbose_logger.exception("Error connecting to responses WS backend: %s", e)
-            await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
+            await _lazy.close_after_upstream_handshake_refusal(websocket, e.response.status_code)
         except Exception as e:
             verbose_logger.exception("Error in responses WS: %s", e)
             try:
@@ -11309,7 +11320,7 @@ class BaseLLMHTTPHandler:
         if extra_headers:
             headers.update(extra_headers)
 
-        api_base: Final = await run_off_loop_if_aws(
+        api_base: Final = await _providers.run_off_loop_if_aws(
             vector_store_provider_config,
             vector_store_provider_config.get_complete_url,
             api_base=litellm_params.api_base,
@@ -11371,7 +11382,7 @@ class BaseLLMHTTPHandler:
                     litellm_params=dict(litellm_params),
                     extra_body=extra_body,
                 )
-            signed_headers, signed_json_body = await run_off_loop_if_aws(
+            signed_headers, signed_json_body = await _providers.run_off_loop_if_aws(
                 vector_store_provider_config,
                 vector_store_provider_config.sign_request,
                 headers=headers,
@@ -15247,3 +15258,9 @@ class BaseLLMHTTPHandler:
             raw_response=response,
             logging_obj=logging_obj,
         )
+
+
+def __getattr__(name: str) -> object:
+    if name in lazy_names(__name__):
+        return resolve_lazy_attribute(__name__, name)
+    return provider_attribute(name)

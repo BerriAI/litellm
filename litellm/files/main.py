@@ -1144,3 +1144,9 @@ def file_content_streaming(
         return _await_and_wrap()
 
     return _wrap_streaming_result(response)
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

@@ -33,7 +33,7 @@ def helpers(module, *names: str):
 
 _str_to_bool, _coerces_to_true = helpers("_redis.py", "_str_to_bool", "_coerces_to_true")
 (str_to_bool,) = helpers("secret_managers/main.py", "str_to_bool")
-_, lax_bool = helpers("litellm_core_utils/core_helpers.py", "_LAX_BOOL", "lax_bool")
+_, lax_bool = helpers("litellm_core_utils/env_flags.py", "_LAX_BOOL", "lax_bool")
 
 TEXTS = [
     "",

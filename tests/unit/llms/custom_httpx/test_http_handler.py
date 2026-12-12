@@ -944,6 +944,24 @@ def fresh_llm_client_cache():
         litellm.in_memory_llm_clients_cache = previous
 
 
+def test_sync_handler_finalized_after_its_module_globals_were_cleared_closes_its_client(monkeypatch):
+    """At interpreter exit a cached handler is finalized after the module's globals are set to None."""
+    import gc
+
+    from litellm.llms.custom_httpx import http_handler
+
+    closed = []
+    monkeypatch.setattr(httpx.Client, "close", lambda self: closed.append(self))
+    handler = HTTPHandler()
+    for name in ("_handler_may_close_client", "_CLIENT_REFCOUNT_WHEN_HANDLER_IS_SOLE_REFERRER", "sys"):
+        monkeypatch.setattr(http_handler, name, None)
+
+    del handler
+    gc.collect()
+
+    assert len(closed) == 1
+
+
 def test_sole_referrer_handler_may_close_but_a_sharing_one_may_not():
     from litellm.llms.custom_httpx.http_handler import _handler_may_close_client
 

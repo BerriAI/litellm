@@ -9,7 +9,7 @@ from typing import Final, TypeAlias, TypeVar
 
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the untyped legacy kwargs without copying them
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.call import CallFacts
 from litellm.integrations.custom_logger_v2.dispatcher import (
@@ -28,6 +28,7 @@ from litellm.integrations.custom_logger_v2.outcomes import Abort, InvalidPatchEr
 from litellm.integrations.custom_logger_v2.patches import LiveFields
 from litellm.integrations.custom_logger_v2.planner import Entry, HookPlan, plan_hook
 from litellm.integrations.custom_logger_v2.selection import RequestSelection, Selection
+from litellm.litellm_core_utils.loaded_types import is_custom_guardrail
 
 ResultT = TypeVar("ResultT")
 
@@ -99,7 +100,7 @@ def _derived_subscriptions(cls: type, guardrail: bool, parallel: bool) -> Mappin
 
 class LegacyLogger(CustomLoggerV2):
     def __init__(self, inner: CustomLogger) -> None:
-        guardrail: Final = isinstance(inner, CustomGuardrail)
+        guardrail: Final = is_custom_guardrail(inner)
         self.parallel = guardrail and bool(getattr(inner, "run_in_parallel", False))
         self.serial: Final = next(_SERIALS)
         self._inner: Final = weakref.ref(inner)
@@ -434,3 +435,7 @@ def kwargs_after(result: HookResult) -> object:
             raise V2Outcome(terminal, result.patches)
         case _:
             return result.fields[Field.deprecated_kwargs]
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

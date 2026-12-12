@@ -1,9 +1,13 @@
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
 
 from pydantic import ValidationError
 
 import litellm
+from litellm._providers import BoundProviders, ProviderNotInstalledError
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import (
     NADIR_DEFAULT_API_BASE,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
@@ -14,12 +18,15 @@ from litellm.constants import (
 from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
 )
+from litellm.litellm_core_utils.litellm_proxy_default import should_use_litellm_proxy_by_default
 from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
-from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.llms.opencode.common_utils import is_opencode_api_base
 from litellm.secret_managers.main import get_secret, get_secret_str
+from litellm.types.generic_litellm_params import GenericLiteLLMParams, LiteLLM_Params
 
-from ..types.router import GenericLiteLLMParams, LiteLLM_Params
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def _get_together_ai_api_key() -> str | None:
@@ -247,9 +254,7 @@ def _get_llm_provider(
         if model is None:
             raise ValueError("model parameter is required but was None. Please provide a valid model name.")
 
-        if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default(
-            litellm_params=cast(LiteLLM_Params | None, litellm_params)
-        ):
+        if should_use_litellm_proxy_by_default(cast("LiteLLM_Params | None", litellm_params)):
             return litellm.LiteLLMProxyChatConfig.litellm_proxy_get_custom_llm_provider_info(
                 model=model, api_base=api_base, api_key=api_key
             )
@@ -293,7 +298,7 @@ def _get_llm_provider(
 
         # Check JSON-configured providers FIRST (before enum-based provider_list)
         provider_prefix: Final = model.split("/", 1)[0]
-        if len(model.split("/")) > 1 and JSONProviderRegistry.exists(provider_prefix):
+        if len(model.split("/")) > 1 and _providers.JSONProviderRegistry.exists(provider_prefix):
             return _get_openai_compatible_provider_info(
                 model=model,
                 api_base=api_base,
@@ -473,7 +478,7 @@ def _get_llm_provider(
                     elif endpoint == "https://gigachat.devices.sberbank.ru/api/v1":
                         custom_llm_provider = "gigachat"
                         dynamic_api_key = get_secret_str("GIGACHAT_API_KEY")
-                    elif (json_provider := JSONProviderRegistry.get_by_base_url(endpoint)) is not None:
+                    elif (json_provider := _providers.JSONProviderRegistry.get_by_base_url(endpoint)) is not None:
                         custom_llm_provider = json_provider.slug
                         dynamic_api_key = api_key if api_key is not None else json_provider.api_key_from(get_secret_str)
 
@@ -622,7 +627,7 @@ def _get_llm_provider(
             raise Exception(f"dynamic_api_key needs to be a string. dynamic_api_key={dynamic_api_key}")
         return model, custom_llm_provider, dynamic_api_key, api_base
     except Exception as e:
-        if isinstance(e, litellm.exceptions.BadRequestError):
+        if isinstance(e, (litellm.exceptions.BadRequestError, ProviderNotInstalledError)):
             raise e
         else:
             error_str = f"GetLLMProvider Exception - {e}\n\noriginal model: {model}"
@@ -820,7 +825,7 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
         ) = litellm.FireworksAIConfig().get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
     elif custom_llm_provider == "azure_ai":
-        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+        from litellm.litellm_core_utils.azure_entra_credentials import has_explicit_azure_entra_credentials
 
         (
             api_base,
@@ -1064,4 +1069,8 @@ def _get_openai_compatible_provider_info(
 
 
 def get_provider_affinity_header(api_base: str | None) -> str | None:
-    return "x-opencode-session" if is_opencode_api_base(api_base) else None
+    return (
+        "x-opencode-session"
+        if api_base and "opencode.ai" in api_base and _providers.is_opencode_api_base(api_base)
+        else None
+    )

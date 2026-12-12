@@ -2,17 +2,47 @@
 Utils used for litellm.ahealth_check()
 """
 
-from collections.abc import Mapping
-from typing import Final
+from collections.abc import Callable, Mapping
+from functools import cache
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
-from litellm.types.decisions import DecisionsCallParams
-from litellm.types.extraction import ExtractionCallParams
+from litellm._lazy_imports import resolve_lazy_attribute
 
-DECISIONS_CALL_PARAMS: Final[TypeAdapter[DecisionsCallParams]] = TypeAdapter(DecisionsCallParams)
-EXTRACTION_CALL_PARAMS: Final[TypeAdapter[ExtractionCallParams]] = TypeAdapter(ExtractionCallParams)
+if TYPE_CHECKING:
+    from litellm.types.decisions import DecisionsCallParams
+    from litellm.types.extraction import ExtractionCallParams
+
+    DECISIONS_CALL_PARAMS: TypeAdapter[DecisionsCallParams]
+    EXTRACTION_CALL_PARAMS: TypeAdapter[ExtractionCallParams]
+
 OPTIONAL_STR: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
+
+
+@cache
+def _decisions_call_params() -> "TypeAdapter[DecisionsCallParams]":
+    from litellm.types.decisions import DecisionsCallParams
+
+    return TypeAdapter(DecisionsCallParams)
+
+
+@cache
+def _extraction_call_params() -> "TypeAdapter[ExtractionCallParams]":
+    from litellm.types.extraction import ExtractionCallParams
+
+    return TypeAdapter(ExtractionCallParams)
+
+
+_ADAPTERS_BUILT_ON_FIRST_USE: Final[Mapping[str, Callable[[], object]]] = MappingProxyType(
+    {"DECISIONS_CALL_PARAMS": _decisions_call_params, "EXTRACTION_CALL_PARAMS": _extraction_call_params}
+)
+
+
+def __getattr__(name: str) -> object:
+    build: Final = _ADAPTERS_BUILT_ON_FIRST_USE.get(name)
+    return resolve_lazy_attribute(__name__, name) if build is None else build()
 
 
 def _filter_model_params(model_params: dict) -> dict:
