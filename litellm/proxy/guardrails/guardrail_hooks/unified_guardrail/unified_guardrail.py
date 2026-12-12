@@ -244,27 +244,29 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
     Returned as an object, not a serialized string: the A2A endpoint owns wire
     framing and serializes whatever the stream yields.
     """
-    detail: Final = as_str_mapping(exc.detail) or {"message": str(exc.detail)}
-    nested_error: Final = as_str_mapping(detail.get("error"))
-    fields: Final = (
-        detail
-        if nested_error is None
-        else {**nested_error, **{key: value for key, value in detail.items() if key != "error"}}
-    )
-    candidates: Final = (
-        (detail.get("error"), detail.get("message"))
-        if nested_error is None
-        else (nested_error.get("message"), detail.get("message"))
-    )
+    from litellm.proxy.common_request_processing import serialize_http_exception_detail
+
+    detail: Final = as_str_mapping(exc.detail)
+    message: Final = serialize_http_exception_detail(exc.detail if detail is None else dict(detail))[0]
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
             "code": -32000 if exc.status_code < 500 else -32603,
-            "message": next((value for value in candidates if isinstance(value, str)), str(exc.detail)),
-            "data": {k: v for k, v in fields.items() if k not in ("error", "message")},
+            "message": message,
+            "data": _a2a_jsonrpc_error_data(detail),
         },
     }
+
+
+def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None) -> Mapping[str, object]:
+    if detail is None:
+        return {}
+    nested_error: Final = as_str_mapping(detail.get("error"))
+    if nested_error is None:
+        return {key: value for key, value in detail.items() if key not in ("error", "message")}
+    top_level: Final = {key: value for key, value in detail.items() if key != "error"}
+    return {key: value for key, value in {**nested_error, **top_level}.items() if key != "message"}
 
 
 def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:

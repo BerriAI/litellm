@@ -7,8 +7,8 @@ import io
 import itertools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
-from types import SimpleNamespace
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
@@ -1242,8 +1242,14 @@ class TestStreamingTransform:
                     "guardrail_name": "g",
                 },
                 "Prompt blocked by policy",
-                {"errors": [], "category": "policy", "guardrail_name": "g"},
+                {"error": False, "errors": [], "category": "policy", "guardrail_name": "g"},
                 id="nested-object-with-its-own-error-flag",
+            ),
+            pytest.param(
+                {"error": {"error": "profile not found", "message": "Blocked"}},
+                "Blocked",
+                {"error": "profile not found"},
+                id="nested-object-with-its-own-error-text",
             ),
             pytest.param(
                 {"error": {"message": "Blocked", "guardrail_name": "inner"}, "guardrail_name": "g"},
@@ -1253,25 +1259,31 @@ class TestStreamingTransform:
             ),
             pytest.param(
                 {"error": {"category": "policy"}, "guardrail_name": "g"},
-                "{'error': {'category': 'policy'}, 'guardrail_name': 'g'}",
+                '{"error": {"category": "policy"}, "guardrail_name": "g"}',
                 {"category": "policy", "guardrail_name": "g"},
                 id="nested-object-without-message",
             ),
             pytest.param(
                 {"error": 7, "guardrail_name": "g"},
-                "{'error': 7, 'guardrail_name': 'g'}",
+                '{"error": 7, "guardrail_name": "g"}',
                 {"guardrail_name": "g"},
                 id="non-string-error",
             ),
             pytest.param({"error": None, "message": "Blocked"}, "Blocked", {}, id="null-error-beside-a-message"),
+            pytest.param(
+                MappingProxyType({"error": "Blocked", "guardrail_name": "g"}),
+                "Blocked",
+                {"guardrail_name": "g"},
+                id="read-only-mapping",
+            ),
         ],
     )
     async def test_emit_streaming_http_error_a2a_always_sends_a_string_message(
-        self, detail: dict[str, object], message: str, data: dict[str, object]
+        self, detail: Mapping[str, object], message: str, data: dict[str, object]
     ):
         """JSON-RPC requires a string `message`. A nested error object gives its own message, and its other
-        fields move into `data` next to the top-level ones, which keep their values on a clash. Otherwise a
-        string `error` or `message` is used, and any other shape falls back to the detail's text."""
+        fields, its own `error` included, move into `data` next to the top-level ones, which keep their values
+        on a clash. Any shape without a string message falls back to the detail as JSON text."""
         exc = unified_module.HTTPException(status_code=400, detail=detail)
 
         emitted = [
