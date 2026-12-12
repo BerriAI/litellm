@@ -87,7 +87,7 @@ from litellm.types.utils import (
     ModelResponseStream,
     chat_completion_tool_call_from_dict,
 )
-from litellm.utils import convert_to_model_response_object, declares_system_first
+from litellm.utils import convert_to_model_response_object, declares_system_first, without_litellm_only_params
 
 from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
@@ -798,7 +798,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         return {
             "model": model,
             "messages": transformed_messages,
-            **optional_params,
+            **without_litellm_only_params(cast(Mapping[str, object], optional_params)),  # cast-ok: inherited bare dict
             **self._sanitized_tools_update_for_openai(optional_params, litellm_params),
         }
 
