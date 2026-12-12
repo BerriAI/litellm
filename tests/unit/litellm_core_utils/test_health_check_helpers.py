@@ -4,13 +4,14 @@ import json
 import socket
 import struct
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastapi.encoders import jsonable_encoder
 import responses
 import respx
 
@@ -18,6 +19,7 @@ import litellm
 from litellm.constants import LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME
 from litellm.litellm_core_utils.health_check_helpers import (
     IMAGE_EDIT_HEALTH_CHECK_PROMPT,
+    WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT,
     HealthCheckHelpers,
     default_health_check_mode,
     native_health_check_mode,
@@ -2285,3 +2287,640 @@ async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
     response: Final = await litellm.acompletion(**deployment, messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "ok"
+
+
+def _register_catalog(monkeypatch: pytest.MonkeyPatch, provider: str, rows: Mapping[str, tuple[str, float]]) -> None:
+    for model, (mode, cost) in rows.items():
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model,
+            {"litellm_provider": provider, "mode": mode, "input_cost_per_token": cost, "output_cost_per_token": cost},
+        )
+    monkeypatch.setitem(litellm.models_by_provider, provider, tuple(rows))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+_OPENAI_EMBEDDINGS_URL: Final = "https://api.openai.com/v1/embeddings"
+_OPENAI_CHAT_URL: Final = "https://api.openai.com/v1/chat/completions"
+_OPENAI_RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
+
+
+def _sent_models(route: respx.Route) -> list[str]:
+    return [json.loads(call.request.content)["model"] for call in route.calls]
+
+
+def _embedding(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+            "model": json.loads(request.content)["model"],
+            "usage": {"prompt_tokens": 2, "total_tokens": 2},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_embedding_mode_wildcard_health_check_probes_the_cheapest_served_embedding_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "voyage",
+        {
+            "voyage/voyage-fixture-pricey": ("embedding", 3e-9),
+            "voyage/voyage-fixture-rerank": ("rerank", 1e-10),
+            "voyage/voyage-fixture-lite": ("embedding", 1e-9),
+        },
+    )
+    upstream: Final = respx_mock.post("https://api.voyageai.com/v1/embeddings").mock(side_effect=_embedding)
+
+    response: Final = await ahealth_check(
+        {"model": "voyage/voyage-fixture-*", "api_key": "fake-key"}, mode="embedding", input=["health check"]
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["voyage-fixture-lite"]
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["input"] == ["health check"]
+    assert "max_tokens" not in sent
+
+
+@pytest.fixture
+def openai_embedding_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {
+            "openai/gpt-fixture-nano": ("chat", 1e-10),
+            "openai/text-embedding-fixture-large": ("embedding", 3e-9),
+            "openai/text-embedding-fixture-medium": ("embedding", 2e-9),
+            "openai/text-embedding-fixture-small": ("embedding", 1e-9),
+        },
+    )
+
+
+_ALL_OPENAI_FIXTURE_EMBEDDING_MODELS: Final = (
+    "text-embedding-fixture-small",
+    "text-embedding-fixture-medium",
+    "text-embedding-fixture-large",
+)
+
+
+def _model_not_found(request: httpx.Request) -> httpx.Response:
+    model: Final = json.loads(request.content)["model"]
+    return httpx.Response(404, json={"error": {"message": f"{model} does not exist", "type": "invalid_request_error"}})
+
+
+def _embedding_from_the_large_model_only(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] != "text-embedding-fixture-large":
+        return _model_not_found(request)
+    return _embedding(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_tries_every_served_embedding_model_until_one_answers(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding_from_the_large_model_only)
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "error" not in response, response
+    assert tuple(_sent_models(upstream)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_stops_at_the_first_rejected_key(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
+        401, json={"error": {"message": "fixture key is invalid", "type": "invalid_request_error"}}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "fixture key is invalid" in response["error"], response
+    assert _sent_models(upstream) == ["text-embedding-fixture-small"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_that_fails_on_every_served_model_reports_the_embedding_error(
+    respx_mock: respx.MockRouter,
+) -> None:
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
+        403, json={"error": {"message": "fixture key lacks embedding access", "type": "invalid_request_error"}}
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "fixture key lacks embedding access" in response["error"], response
+    assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+    assert not chat_route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_wildcard_whose_served_models_do_not_exist_on_the_account_is_health_checked_with_a_chat_model(
+    respx_mock: respx.MockRouter,
+) -> None:
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_model_not_found)
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "error" not in response, response
+    assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+
+
+def _bad_request_after_the_first_model(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS[0]:
+        return _model_not_found(request)
+    return httpx.Response(
+        400, json={"error": {"message": "fixture dimensions are invalid", "type": "invalid_request_error"}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_wildcard_with_an_existing_model_that_rejects_the_request_reports_the_embedding_error(
+    respx_mock: respx.MockRouter,
+) -> None:
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(
+        side_effect=_bad_request_after_the_first_model
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert f"{_ALL_OPENAI_FIXTURE_EMBEDDING_MODELS[0]} does not exist" in response["error"], response
+    assert tuple(_sent_models(embeddings_route)) == _ALL_OPENAI_FIXTURE_EMBEDDING_MODELS
+    assert not chat_route.called
+
+
+@pytest.mark.asyncio
+async def test_failing_embedding_wildcard_health_check_tries_a_bounded_number_of_models_and_reports_the_first_models_error_and_request(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    served_models: Final = tuple(
+        f"text-embedding-fixture-{rank}" for rank in range(1, WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT + 3)
+    )
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {f"openai/{model}": ("embedding", rank * 1e-9) for rank, model in enumerate(served_models, start=1)},
+    )
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_model_not_found)
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert tuple(_sent_models(upstream)) == served_models[:WILDCARD_HEALTH_CHECK_MODE_MODEL_COUNT]
+    assert f"{served_models[0]} does not exist" in response["error"], response
+    assert response["raw_request_typed_dict"]["raw_request_body"]["model"] == served_models[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_embedding_mode_wildcard_health_check_stops_at_the_first_exhausted_quota(
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).respond(
+        429, json={"error": {"message": "fixture quota exceeded", "type": "insufficient_quota"}}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "fixture quota exceeded" in response["error"], response
+    assert set(_sent_models(upstream)) == {"text-embedding-fixture-small"}
+
+
+@pytest.mark.asyncio
+async def test_embedding_mode_wildcard_health_check_probes_a_released_model_before_cheaper_preview_ones(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {
+            "openai/text-embedding-fixture-preview-0409": ("embedding", 1e-10),
+            "openai/text-embedding-fixture-exp-03-07": ("embedding", 2e-10),
+            "openai/text-embedding-fixture-experimental": ("embedding", 3e-10),
+            "openai/text-embedding-fixture-released": ("embedding", 1e-9),
+        },
+    )
+    upstream: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding)
+
+    response: Final = await ahealth_check(
+        {"model": "openai/text-embedding-fixture-*", "api_key": "fake-key"}, mode="embedding"
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["text-embedding-fixture-released"]
+
+
+@pytest.mark.asyncio
+async def test_embedding_mode_wildcard_health_check_probes_a_plain_model_id_before_cheaper_nested_price_rows(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "voyage",
+        {
+            "voyage/eu/voyage-fixture-lite": ("embedding", 1e-10),
+            "voyage/add-on/voyage-fixture-keyterms": ("embedding", 2e-10),
+            "voyage/voyage-fixture-lite": ("embedding", 1e-9),
+        },
+    )
+    upstream: Final = respx_mock.post("https://api.voyageai.com/v1/embeddings").mock(side_effect=_embedding)
+
+    response: Final = await ahealth_check({"model": "voyage/*", "api_key": "fake-key"}, mode="embedding")
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["voyage-fixture-lite"]
+
+
+@pytest.mark.asyncio
+async def test_failed_transcription_wildcard_health_check_returns_a_json_serializable_raw_request(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(monkeypatch, "deepgram", {"deepgram/fixture-nova": ("audio_transcription", 1e-6)})
+    upstream: Final = respx_mock.post(url__startswith="https://api.deepgram.com/v1/listen").respond(
+        401, json={"err_code": "INVALID_AUTH", "err_msg": "Invalid credentials."}
+    )
+
+    response: Final = await ahealth_check({"model": "deepgram/*", "api_key": "fake-key"}, mode="audio_transcription")
+    encoded: Final = json.loads(json.dumps(jsonable_encoder(response)))
+
+    assert upstream.call_count == 1
+    assert "Invalid credentials" in encoded["error"]
+    assert encoded["raw_request_typed_dict"]["raw_request_api_base"].startswith("https://api.deepgram.com/v1/listen")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["image_generation", "image_edit", "video_generation"])
+async def test_media_generation_mode_wildcard_health_check_keeps_the_chat_probe(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mode: str
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {
+            "openai/gpt-fixture-nano": ("chat", 1e-10),
+            "openai/media-fixture-image": ("image_generation", 1e-11),
+            "openai/media-fixture-edit": ("image_edit", 1e-11),
+            "openai/media-fixture-video": ("video_generation", 1e-11),
+        },
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check({"model": "openai/media-fixture-*", "api_key": "fake-key"}, mode=mode)
+
+    assert response == {}
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_embedding_catalog")
+async def test_wildcard_without_its_own_mode_keeps_the_chat_probe_when_a_sibling_set_a_mode_on_its_cost_map_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "openai/*", {"litellm_provider": "openai", "mode": "embedding"})
+    embeddings_route: Final = respx_mock.post(_OPENAI_EMBEDDINGS_URL).mock(side_effect=_embedding)
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+    litellm_params: Final[dict[str, object]] = {"model": "openai/*", "api_key": "fake-key"}
+
+    response: Final = await ahealth_check(
+        update_litellm_params_for_health_check({}, dict(litellm_params)),
+        mode=resolve_health_check_mode({}, litellm_params),
+    )
+
+    assert response == {}
+    assert _sent_models(chat_route) == ["gpt-fixture-nano"]
+    assert not embeddings_route.called
+
+
+def _answers_only_the_tier_priced_model(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] == "gpt-fixture-tiered":
+        return httpx.Response(200, json=dict(CHAT_COMPLETION_BODY))
+    return _model_not_found(request)
+
+
+@pytest.mark.asyncio
+async def test_chat_wildcard_health_check_reaches_a_tier_priced_model_when_cheaper_flat_priced_ones_are_denied(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    denied_rows: Final = {f"openai/gpt-fixture-denied-{index}": ("chat", 1e-12) for index in range(5)}
+    _register_catalog(monkeypatch, "openai", denied_rows)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/gpt-fixture-tiered",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "tiered_pricing": [{"input_cost_per_token": 1e-9, "output_cost_per_token": 1e-9, "range": [0, 1000]}],
+        },
+    )
+    monkeypatch.setitem(litellm.models_by_provider, "openai", (*denied_rows, "openai/gpt-fixture-tiered"))
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).mock(side_effect=_answers_only_the_tier_priced_model)
+    litellm_params: Final[dict[str, object]] = {"model": "openai/*", "api_key": "fake-key"}
+
+    response: Final = await ahealth_check(
+        update_litellm_params_for_health_check({}, dict(litellm_params)),
+        mode=resolve_health_check_mode({}, litellm_params),
+    )
+
+    assert response == {}
+    assert _sent_models(chat_route) == ["gpt-fixture-tiered"]
+
+
+@pytest.mark.asyncio
+async def test_wildcard_health_check_with_no_cost_map_model_of_its_mode_or_chat_names_both_in_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_catalog(monkeypatch, "voyage", {"voyage/voyage-fixture-rerank": ("rerank", 1e-9)})
+
+    response: Final = await ahealth_check({"model": "voyage/voyage-fixture-*", "api_key": "fake-key"}, mode="embedding")
+
+    assert "the cost map has no embedding or chat model for this provider" in response["error"], response
+
+
+@pytest.mark.asyncio
+async def test_rerank_mode_wildcard_health_check_probes_a_served_rerank_model_on_the_rerank_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "cohere",
+        {
+            "rerank-fixture-pro": ("rerank", 2e-9),
+            "rerank-fixture-fast": ("rerank", 1e-9),
+            "embed-fixture": ("embedding", 1e-10),
+        },
+    )
+    upstream: Final = respx_mock.post("https://api.cohere.com/v2/rerank").respond(
+        json={
+            "id": "rerank-health",
+            "results": [{"index": 0, "relevance_score": 0.7}],
+            "meta": {"billed_units": {"search_units": 1}},
+        }
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "cohere/rerank-fixture-*", "api_key": "fake-key"}, mode="rerank", prompt="health check"
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["rerank-fixture-fast"]
+    assert json.loads(upstream.calls.last.request.content)["query"] == "health check"
+
+
+@pytest.mark.asyncio
+async def test_rerank_mode_wildcard_health_check_tries_query_priced_models_cheapest_first_and_unpriced_ones_last(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    rows: Final = {
+        "rerank-fixture-a": {"input_cost_per_query": 2e-3},
+        "rerank-fixture-b": {},
+        "rerank-fixture-c": {"input_cost_per_query": 1e-3},
+        "rerank-fixture-d": {"tiered_pricing": [{"input_cost_per_query": 3e-3, "max_results_range": [0, 10]}]},
+        "rerank-fixture-e": {"tiered_pricing": [{"max_results_range": [0, 10]}]},
+    }
+    for model, prices in rows.items():
+        monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "cohere", "mode": "rerank", **prices})
+    monkeypatch.setitem(litellm.models_by_provider, "cohere", tuple(rows))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.cohere.com/v2/rerank").respond(
+        404, json={"message": "fixture model not found"}
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "cohere/rerank-fixture-*", "api_key": "fake-key"}, mode="rerank", prompt="health check"
+    )
+
+    assert "error" in response, response
+    assert _sent_models(upstream) == [
+        "rerank-fixture-c",
+        "rerank-fixture-a",
+        "rerank-fixture-d",
+        "rerank-fixture-b",
+        "rerank-fixture-e",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_decisions_mode_wildcard_health_check_probes_legacy_evaluation_rows_on_the_decisions_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "perplexity",
+        {
+            "perplexity/pplx-decider-fixture-pro": ("decisions", 2e-9),
+            "perplexity/pplx-decider-fixture-lite": ("evaluation", 1e-9),
+            "perplexity/sonar-fixture": ("chat", 1e-10),
+        },
+    )
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(
+        json={
+            "model": "perplexity/pplx-decider-fixture-lite",
+            "answers": {"reachable": {"type": "noul", "noul": 1.0}},
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+    )
+    chat_route: Final = respx_mock.post("https://api.perplexity.ai/chat/completions").respond(
+        json=dict(CHAT_COMPLETION_BODY)
+    )
+
+    response: Final = await ahealth_check(
+        {"model": "perplexity/pplx-decider-fixture-*", "api_key": "fake-key"}, mode="decisions"
+    )
+
+    assert "error" not in response, response
+    assert _sent_models(upstream) == ["pplx-decider-fixture-lite"]
+    assert chat_route.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("wildcard_catalog")
+@pytest.mark.parametrize("mode", ["embedding", "moderation"])
+async def test_wildcard_health_check_without_a_served_model_of_its_mode_keeps_the_chat_probe(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, mode: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(f"{_DATABRICKS_FIXTURE_API_BASE}/chat/completions").respond(
+        json=dict(CHAT_COMPLETION_BODY)
+    )
+
+    response: Final = await ahealth_check(
+        {
+            "model": "databricks/databricks-claude-*",
+            "api_key": "fake-key",
+            "api_base": _DATABRICKS_FIXTURE_API_BASE,
+            "messages": [{"role": "user", "content": "What is 1 + 1?"}],
+        },
+        mode=mode,
+    )
+
+    assert response == {}
+    assert _sent_models(upstream) == ["databricks-claude-fixture-a"]
+
+
+_RESPONSES_API_BODY: Final = MappingProxyType(
+    {
+        "id": "resp_health",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "completed",
+        "model": "gpt-fixture-mini",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_health",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "2", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+    }
+)
+_TEXT_COMPLETION_BODY: Final = MappingProxyType(
+    {
+        "id": "cmpl-health",
+        "object": "text_completion",
+        "created": 1700000000,
+        "model": "gpt-fixture-mini",
+        "choices": [{"text": "2", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_responses_mode_wildcard_health_check_probes_the_chat_probe_model_over_a_cheaper_first_price_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    first_tier_costs: Final = {"openai/gpt-fixture-flash": 5e-9, "openai/gpt-fixture-thinking-flash": 1e-9}
+    for model, first_tier_cost in first_tier_costs.items():
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model,
+            {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "tiered_pricing": [
+                    {"input_cost_per_token": first_tier_cost, "output_cost_per_token": first_tier_cost, "range": [0, 1]}
+                ],
+            },
+        )
+    monkeypatch.setitem(litellm.models_by_provider, "openai", tuple(first_tier_costs))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+    responses_route: Final = respx_mock.post(_OPENAI_RESPONSES_URL).respond(json=dict(_RESPONSES_API_BODY))
+
+    chat_response: Final = await ahealth_check({"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode="chat")
+    responses_response: Final = await ahealth_check(
+        {"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode="responses"
+    )
+
+    assert "error" not in chat_response, chat_response
+    assert "error" not in responses_response, responses_response
+    assert _sent_models(responses_route) == _sent_models(chat_route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "url", "body", "token_cap_param"),
+    [
+        ("responses", _OPENAI_RESPONSES_URL, _RESPONSES_API_BODY, "max_output_tokens"),
+        ("completion", "https://api.openai.com/v1/completions", _TEXT_COMPLETION_BODY, "max_tokens"),
+    ],
+)
+async def test_text_generating_mode_wildcard_health_check_caps_the_probe_output_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    mode: str,
+    url: str,
+    body: Mapping[str, object],
+    token_cap_param: str,
+) -> None:
+    _register_catalog(monkeypatch, "openai", {"openai/gpt-fixture-mini": (mode, 1e-9)})
+    upstream: Final = respx_mock.post(url).respond(json=dict(body))
+
+    response: Final = await ahealth_check({"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode=mode)
+
+    assert "error" not in response, response
+    assert json.loads(upstream.calls.last.request.content)[token_cap_param] == 16
+
+
+def _text_completion_from_the_fallback_model_only(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] != "gpt-fixture-fallback":
+        return _model_not_found(request)
+    return httpx.Response(200, json=dict(_TEXT_COMPLETION_BODY))
+
+
+@pytest.mark.asyncio
+async def test_text_completion_wildcard_health_check_reports_its_own_model_whatever_the_deployment_fallbacks(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(monkeypatch, "openai", {"openai/gpt-fixture-mini": ("completion", 1e-9)})
+    completions_route: Final = respx_mock.post("https://api.openai.com/v1/completions").mock(
+        side_effect=_text_completion_from_the_fallback_model_only
+    )
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check(
+        {
+            "model": "openai/gpt-fixture-*",
+            "api_key": "fake-key",
+            "fallbacks": [{"model": "openai/gpt-fixture-fallback", "api_key": "fake-key"}],
+        },
+        mode="completion",
+    )
+
+    assert "gpt-fixture-mini does not exist" in response.get("error", ""), response
+    assert _sent_models(completions_route) == ["gpt-fixture-mini"]
+    assert not chat_route.called
+
+
+@pytest.mark.asyncio
+async def test_responses_mode_wildcard_health_check_probes_a_cheaper_served_chat_model_on_the_responses_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _register_catalog(
+        monkeypatch,
+        "openai",
+        {"openai/gpt-fixture-deep-research": ("responses", 2e-9), "openai/gpt-fixture-nano": ("chat", 1e-9)},
+    )
+    responses_route: Final = respx_mock.post(_OPENAI_RESPONSES_URL).respond(json=dict(_RESPONSES_API_BODY))
+    chat_route: Final = respx_mock.post(_OPENAI_CHAT_URL).respond(json=dict(CHAT_COMPLETION_BODY))
+
+    response: Final = await ahealth_check({"model": "openai/gpt-fixture-*", "api_key": "fake-key"}, mode="responses")
+
+    assert "error" not in response, response
+    assert _sent_models(responses_route) == ["gpt-fixture-nano"]
+    assert chat_route.call_count == 0

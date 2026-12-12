@@ -11854,6 +11854,25 @@ def test_pre_call_masks_the_vertex_labels_header_in_logs_but_not_on_the_wire(log
     assert outbound_headers["X-Vertex-AI-Labels"] == labels
 
 
+def test_pre_call_logs_a_json_byte_request_body_as_the_json_object(logging_obj):
+    logging_obj.model_call_details["litellm_params"] = {"metadata": {}}
+    logging_obj.log_raw_request_response = True
+
+    logging_obj.pre_call(
+        input="",
+        api_key="",
+        additional_args={
+            "api_base": "https://api.deepgram.com/v1/listen",
+            "headers": {},
+            "complete_input_dict": b'{"url": "https://example.com/audio.wav"}',
+        },
+    )
+
+    assert logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"] == {
+        "url": "https://example.com/audio.wav"
+    }
+
+
 _PRIVATE_RAW_REQUEST_ARGS: Final = {
     "api_base": "https://api.openai.com/v1/chat/completions",
     "headers": {},

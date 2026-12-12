@@ -10433,6 +10433,9 @@ async def ahealth_check(
                     custom_llm_provider=custom_llm_provider,
                     model_params=model_params,
                     litellm_logging_obj=litellm_logging_obj,
+                    mode=mode,
+                    prompt=prompt,
+                    input=input,
                 )
 
         mode_handlers: Final = HealthCheckHelpers.get_mode_handlers(

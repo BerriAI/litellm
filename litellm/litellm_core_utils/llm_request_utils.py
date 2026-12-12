@@ -1,6 +1,7 @@
-from collections.abc import Iterable, Iterator, Mapping
+import math
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -9,6 +10,9 @@ import litellm
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
+
+if TYPE_CHECKING:
+    from litellm.types.utils import ModelInfo
 
 
 def _form_field_value(value: object) -> str:
@@ -160,22 +164,35 @@ def pick_cheapest_chat_models_from_llm_provider(custom_llm_provider: str, n: int
 
 
 @dataclass(frozen=True, slots=True)
-class RankedChatModel:
+class RankedModel:
     model: str
     route_rank: int
     cost: float
     is_past_deprecation_date: bool
 
 
-def rank_chat_models_from_llm_provider(custom_llm_provider: str) -> tuple[RankedChatModel, ...]:
+_CHAT_MODES: Final = frozenset({"chat"})
+
+
+def rank_chat_models_from_llm_provider(
+    custom_llm_provider: str, modes: frozenset[str] = _CHAT_MODES
+) -> tuple[RankedModel, ...]:
+    return _rank_models(custom_llm_provider, modes, _token_price)
+
+
+def rank_models_from_llm_provider(custom_llm_provider: str, modes: frozenset[str]) -> tuple[RankedModel, ...]:
+    return _rank_models(custom_llm_provider, modes, _listed_price)
+
+
+def _rank_models(
+    custom_llm_provider: str, modes: frozenset[str], price: Callable[["ModelInfo"], float]
+) -> tuple[RankedModel, ...]:
     from litellm.utils import bundled_provider_models
 
     known_models: Final = bundled_provider_models(custom_llm_provider)
     ranked_models: Final = (
-        RankedChatModel(
-            model=model, route_rank=route_rank, cost=cost, is_past_deprecation_date=is_past_deprecation_date
-        )
-        for model, cost, is_past_deprecation_date in _chat_row_costs(known_models, custom_llm_provider)
+        RankedModel(model=model, route_rank=route_rank, cost=cost, is_past_deprecation_date=is_past_deprecation_date)
+        for model, cost, is_past_deprecation_date in _row_costs(known_models, custom_llm_provider, modes, price)
         if (route_rank := _route_rank(model, custom_llm_provider)) is not None
     )
     return tuple(sorted(ranked_models, key=lambda ranked_model: (ranked_model.route_rank, ranked_model.cost)))
@@ -200,19 +217,70 @@ def is_cost_map_model_past_deprecation_date(cost_map_key: str) -> bool:
     )
 
 
-def _chat_row_costs(models: Iterable[str], custom_llm_provider: str) -> Iterator[tuple[str, float, bool]]:
+def _row_costs(
+    models: Iterable[str], custom_llm_provider: str, modes: frozenset[str], price: Callable[["ModelInfo"], float]
+) -> Iterator[tuple[str, float, bool]]:
     for model in models:
         try:
             model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
         except Exception:
             continue
-        if model_info.get("mode") != "chat":
+        if model_info.get("mode") not in modes:
             continue
-        yield (
-            model,
-            (model_info.get("input_cost_per_token") or 0.0) + (model_info.get("output_cost_per_token") or 0.0),
-            is_cost_map_model_past_deprecation_date(model_info["key"]),
-        )
+        yield (model, price(model_info), is_cost_map_model_past_deprecation_date(model_info["key"]))
+
+
+_TOKEN_PRICE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_UNIT_PRICE_FIELDS: Final = (
+    "input_cost_per_query",
+    "input_cost_per_second",
+    "output_cost_per_second",
+    "input_cost_per_character",
+    "input_cost_per_image",
+    "ocr_cost_per_page",
+)
+_PRICE_FIELDS: Final = (*_TOKEN_PRICE_FIELDS, *_UNIT_PRICE_FIELDS)
+
+
+class _CostMapTier(TypedDict):
+    input_cost_per_token: NotRequired[ReadOnly[float | None]]
+    output_cost_per_token: NotRequired[ReadOnly[float | None]]
+    input_cost_per_query: NotRequired[ReadOnly[float | None]]
+    input_cost_per_second: NotRequired[ReadOnly[float | None]]
+    output_cost_per_second: NotRequired[ReadOnly[float | None]]
+    input_cost_per_character: NotRequired[ReadOnly[float | None]]
+    input_cost_per_image: NotRequired[ReadOnly[float | None]]
+    ocr_cost_per_page: NotRequired[ReadOnly[float | None]]
+
+
+class _CostMapTiers(TypedDict):
+    tiered_pricing: NotRequired[ReadOnly[tuple[_CostMapTier, ...] | None]]
+
+
+_COST_MAP_ROW: Final = TypeAdapter(Mapping[str, object])
+_COST_MAP_TIERS: Final = TypeAdapter(_CostMapTiers)
+_UNTIERED: Final[_CostMapTier] = {}
+
+
+def _token_price(model_info: "ModelInfo") -> float:
+    return sum(model_info.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
+
+
+def _listed_price(model_info: "ModelInfo") -> float:
+    cost_map_row: Final = _COST_MAP_ROW.validate_python(
+        litellm.model_cost.get(model_info["key"]) or {}  # pyright: ignore[reportUnknownMemberType]  # untyped cost map JSON
+    )
+    first_tier: Final = next(iter(_COST_MAP_TIERS.validate_python(cost_map_row).get("tiered_pricing") or ()), _UNTIERED)
+    price: Final = (
+        _token_price(model_info)
+        or sum(model_info.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
+        or sum(first_tier.get(field) or 0.0 for field in _TOKEN_PRICE_FIELDS)
+        or sum(first_tier.get(field) or 0.0 for field in _UNIT_PRICE_FIELDS)
+    )
+    is_listed: Final = any(cost_map_row.get(field) is not None for field in _PRICE_FIELDS) or any(
+        first_tier.get(field) is not None for field in _PRICE_FIELDS
+    )
+    return price if price or is_listed else math.inf
 
 
 def _route_rank(model: str, custom_llm_provider: str) -> int | None:
