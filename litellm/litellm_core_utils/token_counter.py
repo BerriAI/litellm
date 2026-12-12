@@ -2263,7 +2263,7 @@ def _count_anthropic_content(
     )
     tokens = 0
 
-    skip_fields: Final = {"type", "id", "tool_use_id", "cache_control", "is_error"}
+    skip_fields: Final = {"type", "id", "tool_use_id", "cache_control", "citations", "is_error"}
 
     for field_name in fields:
         if field_name in skip_fields:
