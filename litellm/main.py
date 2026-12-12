@@ -1613,6 +1613,7 @@ from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the o
     _resolve_openai_api_base as _resolve_openai_api_base,  # pyright: ignore[reportPrivateUsage]  # noqa: PLC0414  # re-export of moved helper
 )
 from litellm.responses.bridge_check import (
+    bridge_params_without_strings_openai_responses_refuses,
     bridge_reasoning_effort,
     drop_refused_extra_body_reasoning,
     serves_only_responses,
@@ -6102,19 +6103,24 @@ def _responses_bridge_optional_params(
         and bool(chat_name)
         and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
     )
-    optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        _bridge_params_without_dropped_reasoning_fields(
-            {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
-            if keeps_named_bedrock_choice
-            else mapped_params,
-            routing_kwargs,
+    optional_params: Final = bridge_params_without_strings_openai_responses_refuses(
+        _bridge_params_without_unretrievable_background_run(
+            _bridge_params_without_dropped_reasoning_fields(
+                {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
+                if keeps_named_bedrock_choice
+                else mapped_params,
+                routing_kwargs,
+            ),
+            streams_upstream=streams_upstream,
+            routing_kwargs=routing_kwargs,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            api_base=reached_api_base,
+            deployment_model_info=deployment_model_info,
         ),
-        streams_upstream=streams_upstream,
-        routing_kwargs=routing_kwargs,
-        model=model,
         custom_llm_provider=custom_llm_provider,
-        api_base=reached_api_base,
-        deployment_model_info=deployment_model_info,
+        api_base=reached_api_base or api_base,
+        drop_params=drop_params,
     )
     if isinstance(requested, dict):
         from litellm.responses.utils import (
@@ -7055,6 +7061,10 @@ def completion(
                 api_base=api_base,
                 deployment_model_info=typed_deployment_model_info,
                 base_model=deployment_base_model,
+                drop_params=drop_unsupported_reasoning,
+                additional_drop_params=routing_kwargs.get("additional_drop_params"),
+                chat_params=optional_params,
+                reached_api_base=reached_api_base,
             )
             if (
                 responses_api_model_info.get("mode") == "responses"

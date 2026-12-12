@@ -1,3 +1,4 @@
+import json
 from typing import Final
 
 import pytest
@@ -204,6 +205,54 @@ def test_overlay_drops_logged_token_data_only_when_it_rewrites_the_choice_text(
     assert isinstance(choices, list)
     assert (RAW_TOKEN_IDS in _choice_token_ids(choices[0])) is keeps_token_data
     assert (choices[0].get("logprobs") == RAW_LOGPROBS) is keeps_token_data
+
+
+RAW_REFUSAL: Final = "I'm sorry, but I can't assist with that request."
+MASKED_REFUSAL: Final = "I'm [KEYWORD_REDACTED], but I can't [KEYWORD_REDACTED] with that request."
+
+
+def _refusal_response(refusal: str, content: str | None) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                message=Message(content=content, refusal=refusal, role="assistant"),
+                logprobs={"refusal": [{"token": refusal, "logprob": -0.1, "bytes": None, "top_logprobs": []}]},
+            )
+        ]
+    )
+
+
+def _refusal_chunk(refusal: str, content: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=content, refusal=refusal))])
+
+
+def _overlaid_message(logged: ModelResponse, served_texts: object) -> dict[str, object]:
+    overlaid: Final = overlay_served_output_texts(logged.model_dump(), served_texts)
+    assert isinstance(overlaid, dict)
+    assert RAW_REFUSAL not in json.dumps(overlaid, default=str)
+    choices: Final = overlaid["choices"]
+    assert isinstance(choices, list)
+    return choices[0]["message"]
+
+
+@pytest.mark.parametrize("content", ("", None))
+def test_overlay_logs_the_refusal_a_guardrail_rewrote_without_its_raw_tokens(content: str | None) -> None:
+    served: Final = served_output_texts(_refusal_response(MASKED_REFUSAL, content))
+    message: Final = _overlaid_message(_refusal_response(RAW_REFUSAL, content), served)
+    assert message["refusal"] == MASKED_REFUSAL
+    assert message["content"] == content
+
+
+def test_overlay_logs_the_whole_streamed_refusal_a_guardrail_rewrote() -> None:
+    chunks: Final = (_refusal_chunk(MASKED_REFUSAL[:5]), _refusal_chunk(MASKED_REFUSAL[5:]))
+    message: Final = _overlaid_message(_refusal_response(RAW_REFUSAL, None), served_stream_output_texts(chunks))
+    assert message["refusal"] == MASKED_REFUSAL
+    assert message["content"] is None
+
+
+def test_empty_streamed_refusal_deltas_leave_the_served_text_plain() -> None:
+    assert served_stream_output_texts((_refusal_chunk("", content=MASKED), _refusal_chunk(""))) == (MASKED,)
 
 
 def test_overlay_leaves_unreadable_inputs_untouched():
