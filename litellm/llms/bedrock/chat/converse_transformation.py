@@ -82,6 +82,13 @@ from litellm.llms.anthropic.chat.transformation import (
     without_malformed_thinking_blocks,
 )
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+from litellm.llms.base_llm.base_utils import (
+    ResponseFormatSchema,
+    answer_object_or_encoded_object,
+    decoded_answer_object,
+    response_format_answer_json,
+    response_format_schema,
+)
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
@@ -231,6 +238,39 @@ class _ToolCallInContent(TypedDict):
 
 
 _TOOL_CALL_IN_CONTENT: Final = TypeAdapter(_ToolCallInContent)
+
+
+def _response_format_schema_as_sent(tools: Sequence[Mapping[str, object]] | None) -> ResponseFormatSchema | None:
+    functions: Final = (as_str_mapping(tool.get("function")) for tool in tools or ())
+    json_tool: Final = next(
+        (
+            function
+            for function in functions
+            if function is not None and function.get("name") == RESPONSE_FORMAT_TOOL_NAME
+        ),
+        None,
+    )
+    return None if json_tool is None else response_format_schema(json_tool.get("parameters"))
+
+
+def _answer_written_as_json_tool_call(text: str) -> str | None:
+    envelope: Final = decoded_answer_object(text) or {}
+    answers: Final = (answer_object_or_encoded_object(envelope.get(key)) for key in ("arguments", "parameters"))
+    payload: Final = next((answer for answer in answers if answer is not None), None)
+    return None if payload is None else response_format_answer_json(payload)
+
+
+def _wraps_only_properties(json_object: Mapping[str, object]) -> bool:
+    return len(json_object) == 1 and "properties" in json_object
+
+
+def _answers_with_its_properties_field(schema: ResponseFormatSchema | None, wrapped: object) -> bool:
+    if schema is None or "properties" not in schema.declared_names or not schema.required_names <= {"properties"}:
+        return False
+    inner: Final = as_json_object(wrapped)
+    return inner is None or not schema.shape.holds(inner) or schema.properties_field_holds(inner)
+
+
 CLAUDE_ON_BEDROCK_INVOKE_REMEDY: Final = " This model runs tool search on Bedrock through `bedrock/invoke/<model>`."
 _DEPLOYMENT_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -1961,7 +2001,8 @@ class AmazonConverseConfig(BaseConfig):
         )
         if json_schema is not None and not streams_natively and non_default_params.get("stream", False) is True:
             optional_params["fake_stream"] = True
-        optional_params["json_mode"] = True
+        if json_schema is not None:
+            optional_params["json_mode"] = True
         return optional_params
 
     @staticmethod
@@ -3438,6 +3479,7 @@ class AmazonConverseConfig(BaseConfig):
         message: Message,
         tools: Sequence[Mapping[str, object]] | None = None,
         initial_finish_reason: str | None = None,
+        json_mode: bool = False,
     ) -> tuple[Message, str | None]:
         """
         Apply tool call transformation to a message.
@@ -3459,11 +3501,16 @@ class AmazonConverseConfig(BaseConfig):
                     and json_content.get("type") == "function"
                     and json_content.get("name") in tool_call_names
                 ):
-                    tool_calls: Final = [
-                        ChatCompletionMessageToolCall(
-                            function=Function(**_TOOL_CALL_IN_CONTENT.validate_python(json_content))
+                    if json_mode and json_content.get("name") == RESPONSE_FORMAT_TOOL_NAME:
+                        answer: Final = _answer_written_as_json_tool_call(message.content)
+                        if answer is None:
+                            return message, returned_finish_reason
+                        unwrapped: Final = self._unwrap_bedrock_properties(
+                            answer, _response_format_schema_as_sent(tools)
                         )
-                    ]
+                        return message.model_copy(update={"content": unwrapped}), returned_finish_reason
+                    function: Final = Function(**_TOOL_CALL_IN_CONTENT.validate_python(json_content))
+                    tool_calls: Final = [ChatCompletionMessageToolCall(function=function)]
 
                     message.tool_calls = tool_calls
                     message.content = None
@@ -3614,34 +3661,40 @@ class AmazonConverseConfig(BaseConfig):
         return citations_text, annotations or None
 
     @staticmethod
-    def _unwrap_bedrock_properties(json_str: str) -> str:
+    def _unwrap_bedrock_properties(json_str: str, response_format_schema: ResponseFormatSchema | None) -> str:
         """
         Unwrap Bedrock's response_format JSON structure.
 
-        If the JSON has a single "properties" key, extract its value.
-        Otherwise, return the original string.
+        If the JSON has a single "properties" key, extract its value unless that lone key already answers the
+        response schema (it declares a "properties" field and requires nothing else, and the value is not an
+        object that fits the schema as the whole answer but cannot fit the "properties" field). Otherwise, return
+        the original string.
 
         Args:
             json_str: JSON string to unwrap
+            response_format_schema: the caller's response schema, when the request sent one
 
         Returns:
             Unwrapped JSON string or original if unwrapping not needed
         """
         try:
-            response_data: Final = _JSON_VALUE.validate_python(json.loads(json_str))
+            json_object: Final = as_json_object(_JSON_VALUE.validate_python(json.loads(json_str)))
         except json.JSONDecodeError:
             return json_str
-        if isinstance(response_data, dict):
-            json_object: Final = _JSON_OBJECT.validate_python(response_data)
-            if "properties" in json_object and len(json_object) == 1:
-                return json.dumps(json_object["properties"])
-        return json_str
+        if (
+            json_object is None
+            or not _wraps_only_properties(json_object)
+            or _answers_with_its_properties_field(response_format_schema, json_object["properties"])
+        ):
+            return json_str
+        return json.dumps(json_object["properties"])
 
     @staticmethod
     def _filter_json_mode_tools(
         json_mode: bool | None,
         tools: list[ChatCompletionToolCallChunk],
         chat_completion_message: ChatCompletionResponseMessage,
+        response_format_schema: ResponseFormatSchema | None = None,
     ) -> list[ChatCompletionToolCallChunk] | None:
         """
         When json_mode is True, Bedrock may return the internal `json_tool_call`
@@ -3665,7 +3718,9 @@ class AmazonConverseConfig(BaseConfig):
             verbose_logger.debug("Processing JSON tool call response for response_format")
             json_mode_content_str: str | None = tools[0]["function"].get("arguments")
             if json_mode_content_str is not None:
-                json_mode_content_str = AmazonConverseConfig._unwrap_bedrock_properties(json_mode_content_str)
+                json_mode_content_str = AmazonConverseConfig._unwrap_bedrock_properties(
+                    json_mode_content_str, response_format_schema
+                )
                 message_fields: Final = as_str_mapping(chat_completion_message)
                 existing_content: Final = (message_fields or {}).get("content")
                 if isinstance(existing_content, str) and existing_content.strip():
@@ -3685,7 +3740,7 @@ class AmazonConverseConfig(BaseConfig):
         first_idx: Final = json_tool_indices[0]
         json_mode_args = tools[first_idx]["function"].get("arguments")
         if json_mode_args is not None:
-            json_mode_args = AmazonConverseConfig._unwrap_bedrock_properties(json_mode_args)
+            json_mode_args = AmazonConverseConfig._unwrap_bedrock_properties(json_mode_args, response_format_schema)
             existing: Final = chat_completion_message.get("content") or ""
             chat_completion_message["content"] = existing + json_mode_args if existing else json_mode_args
 
@@ -3809,10 +3864,13 @@ class AmazonConverseConfig(BaseConfig):
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
             chat_completion_message["thinking_blocks"] = self._transform_thinking_blocks(reasoningContentBlocks)
         chat_completion_message["content"] = content_str
+        sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
+        tools_as_sent: Final = None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools)
         filtered_tools: Final = self._filter_json_mode_tools(
             json_mode=resolved_json_mode,
             tools=tools,
             chat_completion_message=chat_completion_message,
+            response_format_schema=_response_format_schema_as_sent(tools_as_sent),
         )
         if filtered_tools:
             chat_completion_message["tool_calls"] = filtered_tools
@@ -3837,14 +3895,14 @@ class AmazonConverseConfig(BaseConfig):
             else mapped_finish_reason
         )
 
-        sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
         (
             returned_message,
             returned_finish_reason,
         ) = self.apply_tool_call_transformation_if_needed(
             message=_message,
-            tools=None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools),
+            tools=tools_as_sent,
             initial_finish_reason=initial_finish_reason,
+            json_mode=resolved_json_mode is True,
         )
         model_response.choices = [
             litellm.Choices(
