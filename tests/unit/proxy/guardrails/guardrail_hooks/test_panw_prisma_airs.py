@@ -10,6 +10,7 @@ This test file follows LiteLLM's testing patterns and covers:
 """
 
 import copy
+import itertools
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -2311,9 +2312,11 @@ class TestPanwAirsDuringCallMasking:
                 await handler.apply_guardrail(
                     inputs={
                         "texts": [message["content"] for message in data["messages"] if message.get("content")],
-                        "tool_calls": [
-                            tool_call for message in data["messages"] for tool_call in message.get("tool_calls") or ()
-                        ],
+                        "tool_calls": list(
+                            itertools.chain.from_iterable(
+                                message.get("tool_calls") or () for message in data["messages"]
+                            )
+                        ),
                     },
                     request_data=data,
                     input_type="request",
