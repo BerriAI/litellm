@@ -2054,7 +2054,9 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
 
 def _google_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    error: Final = google_error_body(error_status, proxy_exception_from_route_error(exc).message)
+    error: Final = google_error_body(
+        error_status, redact_internal_details_from_client_message(proxy_exception_from_route_error(exc).message)
+    )
     return (google_late_error_chunk(error).decode(),)
 
 

@@ -302,6 +302,16 @@ async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) 
     return httpx.Response(503, json={"error": {"message": "Overloaded", "status": "OVERLOADED"}}, request=request)
 
 
+async def _error_with_a_grpc_code_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(429, json={"error": {"code": 8, "message": "Quota exceeded"}}, request=request)
+
+
+async def _failure_naming_the_upstream_url_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    raise httpx.RemoteProtocolError(f"Invalid header token, url='{request.url}'", request=request)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "upstream_failure, expected_error",
@@ -312,6 +322,11 @@ async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) 
             _error_without_a_numeric_code_after_keepalive,
             {"code": 503, "status": "OVERLOADED", "message": "Overloaded"},
         ),
+        (
+            _error_with_a_grpc_code_after_keepalive,
+            {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"},
+        ),
+        (_failure_naming_the_upstream_url_after_keepalive, {"code": 500, "status": "INTERNAL"}),
     ],
 )
 async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with_one_bare_google_error_chunk(
@@ -344,6 +359,7 @@ async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with
     error: Final = json.loads(bare_chunk)["error"]
     assert {key: error[key] for key in expected_error} == expected_error, bare_chunk
     assert isinstance(error["message"], str) and error["message"], bare_chunk
+    assert "gemini-test-key" not in bare_chunk, bare_chunk
 
 
 class _DenyingFileAccessGuard:
