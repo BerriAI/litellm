@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.health_check_helpers import (
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
 from litellm.main import ahealth_check
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.health_check import resolve_health_check_mode, update_litellm_params_for_health_check
 from litellm.types.llms.base import HiddenParams
 from litellm.types.utils import (
     LIST_BATCHES_SUPPORTED_PROVIDERS,
@@ -1048,6 +1049,51 @@ async def test_ahealth_check_anthropic_messages_mode_keeps_caller_supplied_messa
     assert isinstance(sent.body, dict)
     assert sent.body["max_tokens"] == 4
     assert sent.body["messages"] == [{"role": "user", "content": "operator probe"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "expected_cap"),
+    (
+        ({"mode": "responses"}, {"max_output_tokens": 16}),
+        ({"mode": "responses", "health_check_max_tokens": 64}, {"max_output_tokens": 64}),
+        ({"mode": "responses", "health_check_max_tokens": 4}, {"max_output_tokens": 16}),
+        ({"mode": "responses", "health_check_params": {"max_output_tokens": 128}}, {"max_output_tokens": 128}),
+        ({"mode": "responses", "health_check_supports_max_tokens": False}, {}),
+    ),
+    ids=["default", "operator_override", "below_provider_minimum", "explicit_max_output_tokens", "cap_disabled"],
+)
+async def test_responses_health_check_sends_the_probe_cap_as_max_output_tokens(
+    model_info: dict[str, object],
+    expected_cap: dict[str, int],
+) -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(
+            body={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 1700000000,
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "model": "my-responses-model",
+                "output": [],
+                "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1},
+            }
+        )
+        litellm_params: Final[dict[str, object]] = {
+            "model": "openai/my-responses-model",
+            "api_base": f"{server.base_url}/v1",
+            "api_key": "test-key",
+        }
+        result: Final = await ahealth_check(
+            update_litellm_params_for_health_check(model_info, dict(litellm_params)),
+            mode=resolve_health_check_mode(model_info, litellm_params),
+        )
+
+        assert "error" not in result, result
+        assert [(sent.path, sent.body) for sent in server.requests] == [
+            ("/v1/responses", {"model": "my-responses-model", "input": "test", **expected_cap})
+        ]
 
 
 @pytest.mark.asyncio

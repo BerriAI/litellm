@@ -159,14 +159,14 @@ async def test_budget_alerts_soft_budget_with_alert_emails_bypasses_global(proxy
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_slack_failure_raises(proxy_logging):
+async def test_budget_alerts_slack_failure_is_reported_without_escaping_dispatch(proxy_logging, caplog):
     proxy_logging.alerting = ["slack"]
     proxy_logging.slack_alerting_instance = MagicMock(
         budget_alerts=AsyncMock(side_effect=ConnectionError("slack"))
     )
     proxy_logging.email_logging_instance = None
-    with pytest.raises(ConnectionError):
-        await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
+    await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
+    assert "Budget alert dispatch failed (ConnectionError)" in caplog.text
 
 
 # ---------------------------------------------------------------------------

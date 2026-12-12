@@ -25,6 +25,7 @@
     "gen:api": "node scripts/gen-api-types.mjs"
   },
   "dependencies": {
+    "@ai-sdk/react": "3.0.340",
     "@anthropic-ai/sdk": "0.92.0",
     "@base-ui/react": "^1.6.0",
     "@handlewithcare/react-prosemirror": "3.2.9",
@@ -37,6 +38,7 @@
     "@tanstack/react-table": "8.21.3",
     "@tanstack/react-virtual": "3.14.13",
     "@types/papaparse": "5.5.2",
+    "ai": "6.0.337",
     "class-variance-authority": "0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "1.1.1",
@@ -72,6 +74,7 @@
     "remark-gfm": "4.0.1",
     "sonner": "2.0.8",
     "tailwind-merge": "3.4.0",
+    "use-stick-to-bottom": "1.1.6",
     "usehooks-ts": "3.1.1",
     "uuid": "14.0.0",
     "zod": "4.6.6"
@@ -84,6 +87,7 @@
     "@testing-library/jest-dom": "6.9.1",
     "@testing-library/react": "16.3.2",
     "@testing-library/user-event": "14.6.1",
+    "@types/hast": "3.0.4",
     "@types/node": "20.19.37",
     "@types/react": "19.2.18",
     "@types/react-copy-to-clipboard": "5.0.7",
@@ -116,7 +120,7 @@
     "js-yaml": "4.3.2",
     "brace-expansion": "5.0.12",
     "glob": "13.0.0",
-    "minimatch": "11.0.9",
+    "minimatch": "11.0.10",
     "ws": "8.23.1",
     "braces": "3.0.3",
     "axios": "1.13.6",

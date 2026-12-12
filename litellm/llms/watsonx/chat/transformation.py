@@ -8,6 +8,9 @@ import copy
 from collections.abc import Mapping
 from typing import Final, Protocol
 
+from pydantic import StrictInt, TypeAdapter, ValidationError
+
+import litellm
 from litellm import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.secret_managers.main import get_secret_str
@@ -15,8 +18,13 @@ from litellm.types.llms.watsonx import (
     WatsonXAIEndpoint,
     WatsonXModelPattern,
 )
+from litellm.types.utils import LlmProviders
 
-from ....utils import remove_additional_properties, remove_strict_from_schema
+from ....utils import (
+    _get_model_cost_entry_for_provider_config,  # pyright: ignore[reportPrivateUsage]  # the typed cost map row lookup
+    remove_additional_properties,
+    remove_strict_from_schema,
+)
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
 from ..common_utils import IBMWatsonXMixin
 
@@ -25,11 +33,41 @@ class _HFTemplateFn(Protocol):
     def __call__(self, *, model: str, messages: list[dict[str, str]]) -> str: ...
 
 
+def _accepts_param(model: str, param: str) -> bool:
+    """Reads `supports_<param>` from the cost map. An unmapped `mistral-large-2512` answers 400 `extra_forbidden`."""
+    values: Final = (
+        _get_model_cost_entry_for_provider_config(key, LlmProviders.WATSONX).get(f"supports_{param}")
+        for key in (f"watsonx/{model}", model)
+    )
+    return next((value for value in values if isinstance(value, bool)), "mistral-large-2512" not in model)
+
+
+_INTEGER_LOGIT_BIAS: Final = TypeAdapter(dict[str | int, StrictInt])
+_MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
+
+
+def _is_integer_logit_bias(logit_bias: object) -> bool:
+    """IBM answers 400 `json_type_error` for a `logit_bias` value that is not an integer."""
+    try:
+        _INTEGER_LOGIT_BIAS.validate_python(logit_bias)
+    except ValidationError:
+        return False
+    return True
+
+
+def _without_a_logit_bias_to_drop(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
+    drops: Final = (drop_params or litellm.drop_params is True) and not _is_integer_logit_bias(
+        params.get("logit_bias", {})
+    )
+    return {param: value for param, value in params.items() if not (drops and param == "logit_bias")}
+
+
 class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
-        return [
+        params: Final = [
             "temperature",  # equivalent to temperature
             "max_tokens",  # equivalent to max_new_tokens
+            "max_completion_tokens",
             "top_p",  # equivalent to top_p
             "frequency_penalty",  # equivalent to repetition_penalty
             "stop",  # equivalent to stop_sequences
@@ -43,6 +81,12 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             "presence_penalty",
             "response_format",
             "reasoning_effort",
+            "logit_bias",
+        ]
+        return [
+            param
+            for param in params
+            if param not in ("max_completion_tokens", "logit_bias") or _accepts_param(model, param)
         ]
 
     def is_tool_choice_option(self, tool_choice: object) -> bool:
@@ -76,7 +120,14 @@ class IBMWatsonXChatConfig(IBMWatsonXMixin, OpenAIGPTConfig):
             optional_params["tool_choice_option"] = _tool_choice
         elif _tool_choice is not None:
             optional_params["tool_choice"] = _tool_choice
-        return super().map_openai_params(non_default_params, optional_params, model, drop_params)
+        return dict(
+            _without_a_logit_bias_to_drop(
+                _MAPPED_PARAMS.validate_python(
+                    super().map_openai_params(non_default_params, optional_params, model, drop_params)
+                ),
+                drop_params,
+            )
+        )
 
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None

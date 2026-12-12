@@ -16,21 +16,31 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
-from litellm.constants import CACHED_STREAMING_CHUNK_DELAY, CALLER_MESSAGE_COUNT_KEY, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
+    CACHED_STREAMING_CHUNK_DELAY,
+    CALLER_MESSAGE_COUNT_KEY,
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -39,6 +49,7 @@ from litellm.litellm_core_utils.model_param_helper import (
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
+from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
 
@@ -103,6 +114,7 @@ class _UnvalidatedCachedEmbedding(TypedDict):
     prompt_tokens_details: ReadOnly[Mapping[str, object] | None]
     format_version: ReadOnly[int]
     object: ReadOnly[object]
+    litellm_model_prefix: ReadOnly[str | None]
 
 
 def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
@@ -374,6 +386,65 @@ def with_caller_message_count(request_kwargs: Mapping[str, object], count: int |
 _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vertex_ai_beta"))
 
 
+@dataclass(frozen=True, slots=True)
+class SerializedResponse:
+    response: str | Mapping[str, object]
+    model_prefix: str | None
+
+
+def serialized_response(result: BaseModel) -> SerializedResponse:
+    return SerializedResponse(
+        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+    )
+
+
+def _stored_response_fields(result: object) -> Mapping[str, object]:
+    if not isinstance(result, SerializedResponse):
+        return {"response": result}
+    if result.model_prefix is None:
+        return {"response": result.response}
+    return {"response": result.response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
+
+
+def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
+    model_prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return {
+        **({LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix} if isinstance(model_prefix, str) else {}),
+        **({CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True} if entry.get(CACHE_ENTRY_PROMPT_FOLLOWS_KEY) is True else {}),
+    }
+
+
+def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
+    fields: Final = as_str_mapping(response)
+    stored: Final = _stored_entry_fields(entry)
+    if fields is None or not stored:
+        return response
+    return {**fields, **stored}
+
+
+_REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def prompt_is_filled_after_the_cache_lookup(model: object, request_kwargs: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.litellm_logging import prompt_management_hooks_will_run
+
+    if request_kwargs.get("litellm_system_prompt"):
+        return True
+    if prompt_management_applied(request_kwargs):
+        return False
+    raw_tools: Final = request_kwargs.get("tools")
+    try:
+        tools: Final = None if raw_tools is None else _REQUEST_TOOLS.validate_python(raw_tools)
+    except ValidationError:
+        return True
+    prompt_id: Final = request_kwargs.get("prompt_id")
+    return prompt_management_hooks_will_run(
+        non_default_params={**request_kwargs, "model": model},
+        prompt_id=prompt_id if isinstance(prompt_id, str) else None,
+        tools=tools,
+    )
+
+
 def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
     """Whether the call's ``extra_body`` holds a list its provider reads as one item per input."""
     model: Final = kwargs.get("model")
@@ -416,6 +487,14 @@ def _is_positive_finite_ttl(value: object) -> bool:
     except (ValueError, OverflowError):
         return False
     return math.isfinite(seconds) and seconds > 0
+
+
+def stamped_exact_cache_partition(request: object) -> str | None:
+    """The exact-cache partition the proxy stamped on ``request`` metadata, or ``None`` when none was stamped."""
+    fields: Final = as_str_mapping(request) or {}
+    buckets: Final = (as_str_mapping(fields.get(name)) for name in ("litellm_metadata", "metadata"))
+    partitions: Final = (bucket.get(EXACT_CACHE_PARTITION_METADATA_KEY) for bucket in buckets if bucket is not None)
+    return next((partition for partition in partitions if isinstance(partition, str)), None)
 
 
 class Cache:
@@ -689,6 +768,32 @@ class Cache:
 
     is_semantic_cache: Final = _is_semantic_cache
 
+    def derives_key_from_request(self, request_kwargs: Mapping[str, object]) -> bool:
+        return (
+            not self.is_semantic_cache()
+            and "cache_key" not in request_kwargs
+            and "get_cache_key" not in vars(self)
+            and type(self).get_cache_key is Cache.get_cache_key
+            and (
+                (preset_cache_key := self.get_preset_cache_key_from_kwargs(**request_kwargs)) is None
+                or self.scoped_cache_key(str(preset_cache_key), request_kwargs)
+                == self._hashed_request_cache_key(request_kwargs)
+            )
+        )
+
+    def _prompt_follows_cache_key(
+        self, cache_key: object, request_kwargs: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        from litellm.litellm_core_utils.redact_messages import asks_for_prompt_derived_fields
+
+        if not asks_for_prompt_derived_fields(request_kwargs):
+            return {}
+        if prompt_is_filled_after_the_cache_lookup(request_kwargs.get("model"), request_kwargs):
+            return {}
+        if cache_key != self._hashed_request_cache_key(request_kwargs):
+            return {}
+        return {CACHE_ENTRY_PROMPT_FOLLOWS_KEY: True}
+
     def _semantic_cache_scope_fields(self) -> tuple[str, ...]:
         if self.semantic_cache_scope == SemanticCacheScope.END_USER:
             return (*self._SEMANTIC_CACHE_TENANT_SCOPE_FIELDS, self._SEMANTIC_CACHE_END_USER_SCOPE_FIELD)
@@ -709,6 +814,28 @@ class Cache:
         )
         return "".join(f"{field}: {value}" for field, value in scope_values if value is not None)
 
+    def scoped_cache_key(self, cache_key: str, kwargs: Mapping[str, object]) -> str:
+        """Place ``cache_key`` inside the exact-cache partition stamped on ``kwargs``.
+
+        Every key in a partition ends with ``:<partition>``, so a key the caller chose, or one already scoped,
+        stays in the caller's own partition. Semantic caches and unstamped requests keep ``cache_key`` as is.
+        """
+        partition: Final = None if self._is_semantic_cache() else stamped_exact_cache_partition(kwargs)
+        if partition is None or cache_key.endswith(f":{partition}"):
+            return cache_key
+        return f"{cache_key}:{partition}"
+
+    def _exact_cache_withheld(self, kwargs: Mapping[str, object]) -> bool:
+        return stamped_exact_cache_partition(kwargs) == EXACT_CACHE_NO_PARTITION and not self._is_semantic_cache()
+
+    def resolve_cache_key(self, kwargs: Mapping[str, object]) -> object:
+        if self._exact_cache_withheld(kwargs):
+            return None
+        if "cache_key" not in kwargs:
+            return self.get_cache_key(**kwargs)
+        caller_key: Final = kwargs["cache_key"]
+        return caller_key if caller_key is None else self.scoped_cache_key(str(caller_key), kwargs)
+
     def get_cache_key(self, **kwargs: object) -> str:
         """
         Get the cache key for the given arguments.
@@ -722,17 +849,23 @@ class Cache:
         preset_cache_key: Final = self.get_preset_cache_key_from_kwargs(**kwargs)
         if preset_cache_key is not None:
             verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
-            return preset_cache_key
+            return self.scoped_cache_key(str(preset_cache_key), kwargs)
 
-        hashed_cache_key: Final = self._add_namespace_to_cache_key(
-            _hash_cache_key_fragments(self._cache_key_fragments(kwargs)), **kwargs
-        )
+        hashed_cache_key: Final = self._hashed_request_cache_key(kwargs)
         verbose_logger.debug("\nCreated cache key: %s", hashed_cache_key)
         # Remove preset_cache_key from kwargs to avoid "got multiple values" TypeError
         # when kwargs already contains preset_cache_key from upstream callers
         kwargs_for_preset: Final = {k: v for k, v in kwargs.items() if k != "preset_cache_key"}
         self._set_preset_cache_key_in_kwargs(preset_cache_key=hashed_cache_key, **kwargs_for_preset)
         return hashed_cache_key
+
+    def _hashed_request_cache_key(self, kwargs: Mapping[str, object]) -> str:
+        return self.scoped_cache_key(
+            self._add_namespace_to_cache_key(
+                _hash_cache_key_fragments(self._cache_key_fragments(dict(kwargs))), **kwargs
+            ),
+            kwargs,
+        )
 
     def _keyed_param_values(self, kwargs: dict[str, object], is_semantic_cache: bool) -> Iterator[tuple[str, object]]:
         combined_kwargs: Final = ModelParamHelper.get_all_llm_api_params()
@@ -742,7 +875,11 @@ class Cache:
         for param in kwargs:
             if param in scope_excluded_params:
                 continue
-            if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:
+            if (
+                param in combined_kwargs
+                or param in _ALWAYS_KEYED_PROVIDER_PARAMS
+                or ModelParamHelper.is_image_config_form_field(param)
+            ):
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (
                     param not in _ALWAYS_KEYED_PROVIDER_PARAMS or param_value
                 ):
@@ -954,7 +1091,7 @@ class Cache:
                     )  # Convert string to dictionary
             except Exception:
                 cached_response = _DECODED_LITERAL.validate_python(ast.literal_eval(cached_response))
-            return cached_response
+            return _with_stored_entry_fields(cached_response, cached_result)
         return cached_result
 
     _get_cache_logic = get_cache_logic
@@ -1031,10 +1168,7 @@ class Cache:
             if self.should_use_cache(**kwargs) is not True:
                 return
             with response_cache_phase("get"):
-                if "cache_key" in kwargs:
-                    cache_key = kwargs["cache_key"]
-                else:
-                    cache_key = self.get_cache_key(**kwargs)
+                cache_key = self.resolve_cache_key(kwargs)
                 if cache_key is not None:
                     max_age: Final = self.response_cache_max_age(kwargs, sync=True)
                     backend: Final[BaseCache] = self.cache if dynamic_cache_object is None else dynamic_cache_object
@@ -1063,10 +1197,7 @@ class Cache:
                 return
 
             with response_cache_phase("get"):
-                if "cache_key" in kwargs:
-                    cache_key = kwargs["cache_key"]
-                else:
-                    cache_key = self.get_cache_key(**kwargs)
+                cache_key = self.resolve_cache_key(kwargs)
                 if cache_key is not None:
                     max_age: Final = self.response_cache_max_age(kwargs)
                     backend: Final[BaseCache] = self.cache if dynamic_cache_object is None else dynamic_cache_object
@@ -1082,13 +1213,10 @@ class Cache:
         Common implementation across sync + async add_cache functions
         """
         try:
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self.resolve_cache_key(kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
-                    result = result.model_dump_json(exclude_unset=True)
+                    result = serialized_response(result)
 
                 ## DEFAULT TTL ##
                 if self.ttl is not None:
@@ -1103,7 +1231,8 @@ class Cache:
                 ttl: Final = response_cache_policy_ttl(kwargs)
                 cached_data: Final = {
                     "timestamp": time.time(),
-                    "response": result,
+                    **_stored_response_fields(result),
+                    **self._prompt_follows_cache_key(cache_key, kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
                 if ttl is not None:
@@ -1180,6 +1309,7 @@ class Cache:
         model: str | None,
         prompt_tokens: int | None = None,
         prompt_tokens_details: Mapping[str, object] | None = None,
+        model_prefix: str | None = None,
     ) -> _UnvalidatedCachedEmbedding:
         """
         Convert any embedding response into the standardized CachedEmbedding TypedDict format.
@@ -1194,6 +1324,7 @@ class Cache:
                 "prompt_tokens": prompt_tokens,
                 "prompt_tokens_details": prompt_tokens_details,
                 "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+                "litellm_model_prefix": model_prefix,
             }
             return cached
         except KeyError as e:
@@ -1306,6 +1437,7 @@ class Cache:
             model_name,
             prompt_tokens=prompt_tokens,
             prompt_tokens_details=prompt_tokens_details,
+            model_prefix=recorded_model_prefix(result),
         )
 
         _, cached_data, kwargs = self._add_cache_logic(
@@ -1370,6 +1502,8 @@ class Cache:
         If cache is default_off then this is only true when user has opted in to use cache
         Always False once the request carries more than `max_messages` messages
         """
+        if self._exact_cache_withheld(kwargs):
+            return False
         if self.max_messages is not None and _request_message_count(kwargs) > self.max_messages:
             return False
         policy: Final = semantic_cache_policy(kwargs)
@@ -1382,7 +1516,7 @@ class Cache:
 
         # when mode == default_off -> Cache is opt in only
         _cache: Final = as_str_mapping(kwargs.get("cache"))
-        verbose_logger.debug("should_use_cache: kwargs: %s; _cache: %s", kwargs, _cache)
+        verbose_logger.debug("should_use_cache: _cache: %s", _cache)
         if _cache is not None:
             if _cache.get("use-cache", False) is True:
                 return True

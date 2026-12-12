@@ -69,6 +69,30 @@ describe("AdminPanel", () => {
   });
 
   describe("Tabs", () => {
+    it.each([
+      { userRole: "Admin", isViewOnly: false, visible: true },
+      { userRole: "Admin", isViewOnly: true, visible: false },
+      { userRole: "Internal User", isViewOnly: false, visible: false },
+    ])(
+      "shows Lens Settings only to proxy admins ($userRole, read-only: $isViewOnly)",
+      ({ userRole, isViewOnly, visible }) => {
+        const authorizedUser = {
+          premiumUser: false,
+          accessToken: "test-token",
+          userId: "user-1",
+          userRole,
+          isViewOnly,
+        };
+        mockUseAuthorized.mockReturnValue(authorizedUser);
+        render(<AdminPanel />);
+        if (visible) {
+          expect(screen.getByRole("tab", { name: "Lens Settings" })).toBeVisible();
+        } else {
+          expect(screen.queryByRole("tab", { name: "Lens Settings" })).not.toBeInTheDocument();
+        }
+      },
+    );
+
     it("should render all tabs", () => {
       render(<AdminPanel />);
       expect(screen.getByRole("tab", { name: /sso settings/i })).toBeInTheDocument();

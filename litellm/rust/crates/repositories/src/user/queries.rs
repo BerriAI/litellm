@@ -753,6 +753,55 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    enum StampingWrite {
+        LinkNullSsoUserId,
+        SetSsoUserId,
+        BackfillUserEmail,
+    }
+
+    #[rstest]
+    #[case::link_null_sso_user_id(StampingWrite::LinkNullSsoUserId)]
+    #[case::set_sso_user_id(StampingWrite::SetSsoUserId)]
+    #[case::backfill_user_email(StampingWrite::BackfillUserEmail)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn sign_in_write_stamps_the_row_in_utc(
+        #[case] write: StampingWrite,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_user(&mut tx, "user-repository-stamp", None, None).await?;
+        leave_utc(&mut tx).await?;
+
+        match write {
+            StampingWrite::LinkNullSsoUserId => {
+                super::link_null_sso_user_id(&mut *tx, "user-repository-stamp", "sso-stamp")
+                    .await?;
+            }
+            StampingWrite::SetSsoUserId => {
+                super::set_sso_user_id(&mut *tx, "user-repository-stamp", "sso-stamp").await?;
+            }
+            StampingWrite::BackfillUserEmail => {
+                super::backfill_user_email(
+                    &mut *tx,
+                    "user-repository-stamp",
+                    "stamp@example.com",
+                    false,
+                )
+                .await?;
+            }
+        }
+
+        let (_, updated_at_drift) = seconds_from_utc_now(&mut tx, "user-repository-stamp").await?;
+        assert!(
+            updated_at_drift < 1.0,
+            "updated_at is {updated_at_drift}s from UTC now"
+        );
+        Ok(())
+    }
+
     fn sign_in(
         user_id: &str,
         sso_user_id: Option<&str>,

@@ -130,15 +130,15 @@ def _text_only_body(route: Route, model: str, marker: str, **extra: JsonValue) -
     return {"model": model, "input": _state(marker), "questions": _OPENAI_QUESTIONS, **extra}
 
 
-def _expected_response(route: Route, clef_name: str, marker: str) -> dict[str, JsonValue]:
+def _expected_response(route: Route, model: str, marker: str) -> dict[str, JsonValue]:
     if _speaks_system_one(route):
         return {
-            "model": clef_name,
+            "model": model,
             "answers": {"red": {"type": "noul", "noul": _probability(marker)}},
             "usage": {"input_tokens": _INPUT_TOKENS, "output_tokens": 0},
         }
     return {
-        "model": clef_name,
+        "model": model,
         "answers": [{"type": "predicate", "name": "red", "probability": _probability(marker)}],
         "usage": {
             "input_tokens": _INPUT_TOKENS,
@@ -229,7 +229,7 @@ def test_images_reach_clef_in_its_images_field_on_every_route_and_are_billed(gat
         model: Final = scenario.model(model=_CLEF, api_base=wire.url, api_key=_API_KEY)
         response: Final = _decide(gateway, route, model, marker, images)
         assert response.status_code == 200, response.text
-        assert response.json() == _expected_response(route, "clef", marker)
+        assert response.json() == _expected_response(route, model, marker)
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body("clef", _state(marker), images)
         _assert_billed(gateway, response, model, route, "cloudflare/@cf/cloudflare/clef")
@@ -248,7 +248,7 @@ def test_clef_flash_and_clef_omni_take_images_and_carry_their_own_price(
         model: Final = scenario.model(model=spelling, api_base=wire.url, api_key=_API_KEY)
         response: Final = _decide(gateway, "/v1/systemone", model, marker, [_PNG_DATA_URL])
         assert response.status_code == 200, response.text
-        assert response.json() == _expected_response("/v1/systemone", clef_name, marker)
+        assert response.json() == _expected_response("/v1/systemone", model, marker)
         (request,) = wire.drain()
         assert _upstream_body(request, clef_name) == _expected_upstream_body(clef_name, _state(marker), [_PNG_DATA_URL])
         _assert_billed(gateway, response, model, "/v1/systemone", spelling)
@@ -274,7 +274,7 @@ def test_an_image_only_message_reaches_clef_with_an_empty_state(gateway: Gateway
             {"model": model, "input": _openai_input("", [_PNG_DATA_URL]), "questions": _OPENAI_QUESTIONS},
         )
         assert response.status_code == 200, response.text
-        assert response.json() == _expected_response("/v1/decisions", "clef", marker)
+        assert response.json() == _expected_response("/v1/decisions", model, marker)
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body("clef", "", [_PNG_DATA_URL])
 
@@ -414,7 +414,7 @@ def test_a_malformed_input_image_is_refused_unless_the_deployment_drops_params(
         assert wire.drain() == (), label
         dropped: Final = _decide(gateway, "/v1/decisions", dropping, marker, [image_url, _PNG_DATA_URL])
         assert dropped.status_code == 200, (label, dropped.text)
-        assert dropped.json() == _expected_response("/v1/decisions", "clef", marker), label
+        assert dropped.json() == _expected_response("/v1/decisions", dropping, marker), label
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body("clef", _state(marker), [_PNG_DATA_URL]), label
 
@@ -432,7 +432,7 @@ def test_clef_gets_png_jpeg_and_webp_images_without_media_type_parameters(gatewa
         images: Final = [_PNG_DATA_URL_WITH_NAME, _JPEG_DATA_URL, _WEBP_DATA_URL]
         response: Final = _decide(gateway, route, model, marker, images)
         assert response.status_code == 200, response.text
-        assert response.json() == _expected_response(route, "clef", marker)
+        assert response.json() == _expected_response(route, model, marker)
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body(
             "clef", _state(marker), [_PNG_DATA_URL, _JPEG_DATA_URL, _WEBP_DATA_URL]
@@ -477,7 +477,7 @@ def test_an_image_type_clef_refuses_is_refused_unless_the_deployment_drops_param
         assert wire.drain() == (), label
         dropped: Final = _decide(gateway, route, dropping, marker, [image, _PNG_DATA_URL])
         assert dropped.status_code == 200, (label, dropped.text)
-        assert dropped.json() == _expected_response(route, "clef", marker), label
+        assert dropped.json() == _expected_response(route, dropping, marker), label
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body("clef", _state(marker), [_PNG_DATA_URL]), label
 
@@ -492,7 +492,7 @@ def test_an_image_clef_refuses_does_not_count_toward_its_limit_when_the_deployme
         dropping: Final = scenario.model(model=_CLEF, api_base=wire.url, api_key=_API_KEY, drop_params=True)
         accepted: Final = _decide(gateway, route, dropping, marker, [f"data:image/gif;base64,{_GIF_BASE64}", *four])
         assert accepted.status_code == 200, accepted.text
-        assert accepted.json() == _expected_response(route, "clef", marker)
+        assert accepted.json() == _expected_response(route, dropping, marker)
         (request,) = wire.drain()
         assert _upstream_body(request) == _expected_upstream_body("clef", _state(marker), four)
 
@@ -581,18 +581,15 @@ def test_images_next_to_input_are_refused_unless_params_are_dropped(gateway: Gat
         assert refused.status_code == 400, refused.text
         assert "images belongs to the System One format" in refused.text, refused.text
         assert wire.drain() == ()
-        for accepted in (
-            gateway.request(
-                "POST", "/v1/decisions", _text_only_body("/v1/decisions", dropping, marker, images=[_PNG_DATA_URL])
-            ),
-            gateway.request(
+        asking_to_drop: Final[dict[str, JsonValue]] = {"drop_params": True}
+        for model, extra in ((dropping, {}), (strict, asking_to_drop)):
+            accepted: Final = gateway.request(
                 "POST",
                 "/v1/decisions",
-                _text_only_body("/v1/decisions", strict, marker, images=[_PNG_DATA_URL], drop_params=True),
-            ),
-        ):
+                _text_only_body("/v1/decisions", model, marker, images=[_PNG_DATA_URL], **extra),
+            )
             assert accepted.status_code == 200, accepted.text
-            assert accepted.json() == _expected_response("/v1/decisions", "clef", marker)
+            assert accepted.json() == _expected_response("/v1/decisions", model, marker)
         assert [_upstream_body(request) for request in wire.drain()] == [
             _expected_upstream_body("clef", _state(marker))
         ] * 2
@@ -822,7 +819,7 @@ def test_an_allowlisted_remote_image_reaches_clef_as_bytes_while_callbacks_log_t
     responses: Final = tuple(_decide(allowlisted, route, _ALLOWLISTED_MODEL, marker, [image_url]) for _ in range(2))
     for response in responses:
         assert response.status_code == 200, response.text
-        assert response.json() == _expected_response(route, "clef", marker)
+        assert response.json() == _expected_response(route, _ALLOWLISTED_MODEL, marker)
     received: Final = wire.drain()
     posts: Final = tuple(request for request in received if request.method == "POST")
     assert {target for method, target in _routes(received) if method == "GET"} == {"/image.png"}, _routes(received)

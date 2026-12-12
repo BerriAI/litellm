@@ -222,6 +222,22 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
 
 
 @pytest.mark.asyncio
+async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_headers(monkeypatch: pytest.MonkeyPatch):
+    busy: Final = HTTPException(
+        status_code=429,
+        detail="busy, retry later",
+        headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
+    )
+
+    error: Final = await _rerank_failure(
+        busy, raised_before_routing=True, monkeypatch=monkeypatch, headers=((b"x-litellm-call-id", b"call-1"),)
+    )
+
+    assert error.code == "429"
+    assert error.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+
+
+@pytest.mark.asyncio
 async def test_a_rejection_raised_before_routing_keeps_its_own_status(monkeypatch: pytest.MonkeyPatch):
     """A ProxyException stores its status as the string ``code``, which the tail used to
     miss and rewrap as a 500 while keeping the 4xx type and param."""

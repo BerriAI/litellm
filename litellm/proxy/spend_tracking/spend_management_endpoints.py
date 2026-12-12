@@ -2452,8 +2452,8 @@ async def calculate_spend(request: SpendCalculateRequest):
     """
     try:
         from litellm import completion_cost
-        from litellm.cost_calculator import CostPerToken
         from litellm.proxy.proxy_server import llm_router
+        from litellm.utils import CostPerToken
 
         _cost = None
         if request.model is not None:

@@ -128,8 +128,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_dated_price(json!([{"effective_at": "2026-12-01", "source": "https://example.com", "input_cost_per_token": 2e-6}]), &[])]
-    #[case::not_a_list(json!({"effective_at": "2026-12-01"}), &["/scheduled_pricing"])]
+    #[case::a_dated_price(json!([{"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com", "input_cost_per_token": 2e-6}]), &[])]
+    #[case::not_a_list(json!({"effective_at": "2026-12-01T00:00:00Z"}), &["/scheduled_pricing"])]
     #[case::no_date(json!([{"input_cost_per_token": 2e-6}]), &["/scheduled_pricing"])]
     fn a_schedule_is_a_known_block_that_must_be_dated_entries(
         #[case] scheduled: Value,

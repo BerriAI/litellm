@@ -1015,7 +1015,7 @@ def test_a2a_task_methods_pass_through_verbatim_and_push_callbacks_are_validated
             (
                 "https://10.0.0.1/callback",
                 "URL targets a blocked address (10.0.0.1). If this is a legitimate internal service, "
-                "add the host to `user_url_allowed_hosts` in litellm_settings.",
+                "add the host to `user_url_allowed_hosts` in general_settings.",
             ),
         ):
             for params in (

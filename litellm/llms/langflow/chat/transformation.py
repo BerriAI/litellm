@@ -267,9 +267,10 @@ class LangFlowConfig(BaseConfig):
         model_response.model = model
 
         try:
+            from litellm.litellm_core_utils.token_counter import without_input_audio
             from litellm.utils import token_counter
 
-            prompt_tokens: Final = token_counter(model=model, messages=messages)
+            prompt_tokens: Final = token_counter(model=model, messages=without_input_audio(messages))
             completion_tokens: Final = token_counter(model=model, text=content, count_response_tokens=True)
             usage: Final = Usage(
                 prompt_tokens=prompt_tokens,

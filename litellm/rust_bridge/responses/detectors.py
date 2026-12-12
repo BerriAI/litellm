@@ -96,17 +96,18 @@ def input_rewrite(request: NativeCall) -> bool:
     from litellm.utils import responses_input_without_foreign_thought_signatures
 
     input_value: Final = request.resolved.get("input")
-    if not isinstance(input_value, list):
+    if not isinstance(input_value, list | tuple):
         return False
+    items: Final = list(cast("Sequence[object]", input_value))  # cast-ok: only items are compared
     unsigned: Final = responses_input_without_foreign_thought_signatures(
-        cast("ResponseInputParam", input_value),  # cast-ok: the handler accepts unvalidated input items
+        cast("ResponseInputParam", items),  # cast-ok: the handler accepts unvalidated input items
         *_model_and_provider(request),
     )
     config: Final = OpenAIResponsesAPIConfig()
     replayable: Final = config._drop_bridge_minted_reasoning_items(unsigned)  # pyright: ignore[reportPrivateUsage]  # use the handler's replay policy
     normalized: Final = config._validate_input_param(replayable)  # pyright: ignore[reportPrivateUsage]  # use the handler's normalization
     cleaned: Final = config._drop_foreign_tool_call_item_ids(normalized)  # pyright: ignore[reportPrivateUsage]  # use the handler's id cleanup
-    return config.strip_custom_tool_call_namespace_from_responses_input(cleaned) != input_value
+    return config.strip_custom_tool_call_namespace_from_responses_input(cleaned) != items
 
 
 def _children(value: object) -> tuple[object, ...]:

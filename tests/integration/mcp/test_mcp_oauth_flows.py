@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, generat
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     ENTRY_POINTS,
     INITIALIZE,
     EntryPoint,
@@ -720,6 +721,83 @@ def test_per_user_authorization_code_with_pkce_binds_the_token_to_the_authorizin
         )
 
 
+def _scopes_requested_upstream(auth: AuthorizationServer) -> tuple[str, ...]:
+    return tuple(
+        parse_qs(urlsplit(item.target).query)["scope"][0]
+        for item in auth.drain()
+        if item.target.startswith("/authorize")
+    )
+
+
+def test_reauthorization_requests_the_configured_scope_when_the_token_response_reported_another_form(
+    gateway: Gateway,
+) -> None:
+    with (
+        mcp_peer() as peer,
+        oauth_server(scopes=("read",), granted_scope=lambda requested: f"api://x/{requested}") as auth,
+        gateway.scenario() as scenario,
+    ):
+        alias: Final = "rs" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "rs-client", "client_secret": "rs-secret", "scopes": ["read"]},
+        )
+        user: Final = scenario.user()
+        owner: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        redeemed: Final = _redeem(gateway, alias, owner, client_id, code, pkce)
+        assert redeemed.status_code == 200, redeemed.text
+        stored: Final = read_rows(
+            'SELECT 1 FROM "LiteLLM_MCPUserCredentials" WHERE user_id = %s AND server_id = %s', (user, identity)
+        )
+        assert len(stored) == 1, stored
+        assert _scopes_requested_upstream(auth) == ("read",)
+        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        assert _scopes_requested_upstream(auth) == ("read",)
+
+
+def test_reauthorization_keeps_a_prior_scope_the_server_advertises_with_a_comma_in_its_name(
+    gateway: Gateway,
+) -> None:
+    advertised: Final = ("read", "user:read,write")
+    with mcp_peer() as peer, oauth_server(scopes=advertised) as auth, gateway.scenario() as scenario:
+        alias: Final = "cs" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "cs-client", "client_secret": "cs-secret", "scopes": list(advertised)},
+        )
+        user: Final = scenario.user()
+        owner: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope=" ".join(advertised))
+        redeemed: Final = _redeem(gateway, alias, owner, client_id, code, pkce)
+        assert redeemed.status_code == 200, redeemed.text
+        assert _scopes_requested_upstream(auth) == ("read user:read,write",)
+        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        assert _scopes_requested_upstream(auth) == ("read user:read,write",)
+
+
 URL_ELICITATION: Final = {
     "code": -32042,
     "message": "This request requires more information.",
@@ -1185,6 +1263,7 @@ def test_spec_client_discovers_the_aggregate_authorization_server_and_signs_in_t
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
@@ -1394,6 +1473,7 @@ def test_rotated_session_refresh_token_cannot_be_replayed_after_revocation(gatew
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
@@ -1943,6 +2023,9 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "refresh_token",
         "user_id",
         "team_id",
+        "user_role",
+        "user_email",
+        "user_alias",
         "issued_token_type",
     }, id_token_exchange.text
     assert id_token_exchange_body["token_type"] == "Bearer", id_token_exchange.text
@@ -1951,6 +2034,7 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
     )
     assert id_token_exchange_body["user_id"] == subject, id_token_exchange.text
     assert id_token_exchange_body["team_id"] is None, id_token_exchange.text
+    assert id_token_exchange_body["user_role"] == "internal_user", id_token_exchange.text
     assert isinstance(id_token_exchange_body["expires_in"], int) and id_token_exchange_body["expires_in"] > 0, (
         id_token_exchange.text
     )
@@ -1979,12 +2063,16 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "refresh_token",
         "user_id",
         "team_id",
+        "user_role",
+        "user_email",
+        "user_alias",
         "issued_token_type",
     }, exchanged.text
     assert exchanged_body["token_type"] == "Bearer", exchanged.text
     assert exchanged_body["issued_token_type"] == "urn:ietf:params:oauth:token-type:access_token", exchanged.text
     assert exchanged_body["user_id"] == subject, exchanged.text
     assert exchanged_body["team_id"] is None, exchanged.text
+    assert exchanged_body["user_role"] == "internal_user", exchanged.text
     assert isinstance(exchanged_body["expires_in"], int) and exchanged_body["expires_in"] > 0, exchanged.text
     assert str(exchanged_body["refresh_token"]).startswith("llm_srefresh_"), exchanged.text
     access_token: Final = str(exchanged_body["access_token"])
@@ -2749,8 +2837,15 @@ def test_expired_access_with_a_transient_refresh_failure_preserves_the_grant_and
         assert _user_credential_row_count(user_id, identity) == 1
 
 
-def test_rejected_access_with_dead_refresh_grant_is_invalidated_and_challenges_for_reauth(gateway: Gateway) -> None:
-    with oauth_server() as auth, _live_token_enforcing_peer(auth) as (peer, wire), gateway.scenario() as scenario:
+@pytest.mark.parametrize("invalid_grant_status", [400, 403])
+def test_rejected_access_with_dead_refresh_grant_is_invalidated_and_challenges_for_reauth(
+    gateway: Gateway, invalid_grant_status: int
+) -> None:
+    with (
+        oauth_server(invalid_grant_status=invalid_grant_status) as auth,
+        _live_token_enforcing_peer(auth) as (peer, wire),
+        gateway.scenario() as scenario,
+    ):
         alias: Final = "dead" + uuid.uuid4().hex[:8]
         user_id: Final = scenario.user()
         identity, key, issued = _complete_per_user_oauth(gateway, scenario, peer, auth, alias, user_id)

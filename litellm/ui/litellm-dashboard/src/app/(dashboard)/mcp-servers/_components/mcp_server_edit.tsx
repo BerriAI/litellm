@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -56,6 +57,7 @@ import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
 import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { toast } from "@/lib/toast";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { getEditToolPreview } from "./editToolPreview";
 import { useMcpOAuthFlow, type McpDcrCredentials } from "@/hooks/useMcpOAuthFlow";
 import {
@@ -112,6 +114,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const authTypeItems = mcpAuthTypeItems(t);
   const initialValues = React.useMemo(() => mapMcpEditDefaults(mcpServer), [mcpServer]);
   const { schema, registerValidation } = useMcpFormSchema();
@@ -422,7 +425,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
     setTools([]);
     setToolsError(null);
     setIsLoadingTools(false);
-    if (!accessToken || !mcpServer.server_id) return;
+    if (controlPlane || !accessToken || !mcpServer.server_id) return;
     if (toolPreview.kind === "incomplete") {
       setToolsError(toolPreview.message ?? t("mcpServers.serverEdit.tools.incompleteSettings"));
       return;
@@ -438,7 +441,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mcpServer, accessToken, userID, oauthTokenResponse?.access_token, toolPreviewKey]);
+  }, [mcpServer, accessToken, controlPlane, userID, oauthTokenResponse?.access_token, toolPreviewKey]);
 
   // Invalidate a token authorized in this edit session once any mint-relevant field diverges from the
   // identity it was minted against (url, auth_type, oauth_flow_type, client creds/scopes, or the
@@ -691,8 +694,13 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
   const submitForm = async () => {
     if (isOAuthPending) return;
+    const isSameSession = captureProxySession();
     const isValid = await form.trigger(mountedPaths(registry) as string[]);
     if (!isValid) {
+      return;
+    }
+    if (!isSameSession()) {
+      toast.error(t("controlPlane.dataplaneChanged"));
       return;
     }
     await handleSave(projectMountedValues(registry, form.getValues) as unknown as EditServerFormValues);
@@ -700,6 +708,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
 
   const handleSave = async (values: EditServerFormValues) => {
     if (!accessToken) return;
+    const isSameSession = captureProxySession();
     const duplicate = findDuplicateMcpServer(
       existingServers,
       values.server_name || mcpServer.server_name,
@@ -738,6 +747,7 @@ const MCPServerEdit: React.FC<MCPServerEditProps> = ({
       // client-forwarded modes (true_passthrough / oauth_delegate) keep it in sessionStorage and
       // never in the server row. M2M/static auth resolve server-side and need neither.
       if (oauthTokenResponse?.access_token) {
+        if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
         const oauthMode = getMcpOAuthMode({
           auth_type: values.auth_type,
           oauth2_flow: isM2MFlow ? MCP_OAUTH2_FLOW_M2M : null,
