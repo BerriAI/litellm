@@ -4,7 +4,7 @@ Translates from OpenAI's `/v1/audio/transcriptions` to Deepgram's `/v1/listen`
 
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Protocol, cast
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from httpx import Headers, Response
 from pydantic import ConfigDict, InstanceOf, TypeAdapter
@@ -216,8 +216,9 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         all_query_params: Final = {"model": model}
 
         # Add filtered optional parameters
+        api_base_query: Final = parse_qs(urlsplit(api_base).query)
         additional_params: Final = self._build_query_params(optional_params, model)
-        all_query_params.update(additional_params)
+        all_query_params.update({key: value for key, value in additional_params.items() if key not in api_base_query})
 
         # Construct URL with proper query string encoding
         base_url: Final = join_api_base(api_base, "listen")
