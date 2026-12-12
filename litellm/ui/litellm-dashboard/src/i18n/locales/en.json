@@ -2250,7 +2250,10 @@
       },
       "off": {
         "title": "Artifacts are off on this gateway",
-        "description": "A gateway admin can turn them on by setting artifacts_enabled to true (or removing artifacts_enabled: false) under general_settings in the proxy config."
+        "description": "Enable Artifacts for all users and existing MCP keys on this gateway. Anyone using a shared key can create and access artifacts with that key’s permissions.",
+        "askAdmin": "A gateway admin can enable Artifacts here.",
+        "config": "Artifacts are disabled in the gateway configuration.",
+        "enable": "Enable Artifacts"
       },
       "loadFailed": "Could not load artifacts"
     },
