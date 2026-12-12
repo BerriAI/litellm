@@ -11,7 +11,6 @@ import os
 import random
 import re
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -705,6 +704,11 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_token_count,
     rejected_token_count,
 )
+from litellm.proxy.common_utils.ui_theme_asset_store import (
+    ThemeAssetStore,
+    is_theme_asset_reference,
+    theme_asset_store,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import (
@@ -1291,9 +1295,9 @@ from fastapi.responses import (
 from fastapi.routing import APIRouter
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.security.api_key import APIKeyHeader
-from fastapi.staticfiles import StaticFiles
 
 from litellm.proxy.scalar_reference import mount_api_references
+from litellm.proxy.ui_static import mount_admin_ui
 
 # import enterprise folder
 enterprise_router = APIRouter()
@@ -2985,307 +2989,7 @@ def _get_cors_config(
 origins, allow_cors_credentials = _get_cors_config()
 
 
-def _restructure_ui_html_files(ui_root: str) -> None:
-    """Ensure each exported HTML route is available as <route>/index.html."""
-
-    for current_root, _, files in os.walk(ui_root):
-        rel_root = os.path.relpath(current_root, ui_root)
-        first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
-
-        # Ignore Next.js asset directories
-        if first_segment in {"_next", "litellm-asset-prefix"}:
-            continue
-
-        for filename in files:
-            if not filename.endswith(".html") or filename == "index.html":
-                continue
-
-            file_path = os.path.join(current_root, filename)
-            target_dir = os.path.splitext(file_path)[0]
-            target_path = os.path.join(target_dir, "index.html")
-
-            os.makedirs(target_dir, exist_ok=True)
-            try:
-                os.replace(file_path, target_path)
-            except FileNotFoundError:
-                # Another process may have already moved this file.
-                continue
-
-
-# get current directory
-try:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    packaged_ui_path: Final = os.path.join(current_dir, "_experimental", "out")
-    ui_path = packaged_ui_path
-    litellm_asset_prefix: Final = "/litellm-asset-prefix"
-
-    def _dir_has_content(path: str) -> bool:
-        try:
-            return os.path.isdir(path) and any(os.scandir(path))
-        except FileNotFoundError:
-            return False
-
-    def _validate_ui_directory(ui_path: str) -> bool:
-        """
-        Verify UI directory has minimum required structure.
-
-        Checks for:
-        - Directory exists
-        - Has index.html (main entry point)
-        - Has _next directory (Next.js assets)
-
-        Returns True if UI directory appears valid and servable.
-        """
-        if not os.path.isdir(ui_path):
-            return False
-
-        # Must have main index.html
-        if not os.path.exists(os.path.join(ui_path, "index.html")):
-            return False
-
-        # Must have _next directory with Next.js assets
-        next_dir: Final = os.path.join(ui_path, "_next")
-        if not os.path.isdir(next_dir):
-            return False
-
-        return True
-
-    def _is_ui_pre_restructured(ui_dir: str) -> bool:
-        """
-        Detect if UI directory is already pre-restructured and ready to serve.
-
-        Returns True if:
-        1. Marker file .litellm_ui_ready exists (created by Dockerfile), OR
-        2. Restructuring pattern detected (subdirectories with index.html inside)
-
-        This allows skipping copy/restructure operations on read-only filesystems.
-        """
-        if not os.path.isdir(ui_dir):
-            return False
-
-        # Primary signal: marker file created by Dockerfile
-        marker_file: Final = os.path.join(ui_dir, ".litellm_ui_ready")
-        if os.path.exists(marker_file):
-            verbose_proxy_logger.debug("Found UI ready marker: %s", marker_file)
-            return True
-
-        # Fallback signal: Detect restructuring pattern
-        # After restructuring, routes exist as directories with index.html inside
-        # (e.g., login/index.html instead of login.html)
-        # Check for main index.html first (basic UI structure requirement)
-        if not os.path.exists(os.path.join(ui_dir, "index.html")):
-            return False
-
-        # Look for ANY subdirectory with index.html (proves restructuring happened)
-        # Ignore directories starting with _ (Next.js internals like _next)
-        try:
-            for entry in os.scandir(ui_dir):
-                if entry.is_dir() and not entry.name.startswith("_"):
-                    index_path = os.path.join(entry.path, "index.html")
-                    if os.path.exists(index_path):
-                        # Found at least one restructured route - this proves the pattern
-                        verbose_proxy_logger.debug(
-                            "Detected restructured UI via pattern: found %s/index.html", entry.name
-                        )
-                        return True
-        except (PermissionError, OSError) as e:
-            verbose_proxy_logger.debug("Could not scan %s for restructuring detection: %s", ui_dir, e)
-            return False
-
-        # No restructured routes found
-        return False
-
-    def _try_populate_ui_directory(source_path: str, target_path: str) -> tuple[bool, str]:
-        """
-        Attempt to populate target UI directory from source.
-
-        Returns: (success: bool, error_message: str)
-        """
-        try:
-            os.makedirs(target_path, exist_ok=True)
-            if not _dir_has_content(target_path) and _dir_has_content(source_path):
-                shutil.copytree(
-                    source_path,
-                    target_path,
-                    dirs_exist_ok=True,
-                )
-                verbose_proxy_logger.info("Successfully populated UI at %s", target_path)
-                return True, ""
-            else:
-                return False, "Source or target directory state invalid"
-        except (PermissionError, OSError) as e:
-            return False, str(e)
-
-    # Use a writable runtime UI directory whenever possible.
-    # This prevents mutating the packaged UI directory (e.g. site-packages or the repo checkout)
-    # and ensures extensionless routes like /ui/login work via <route>/index.html.
-    is_non_root: Final = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-
-    # Determine runtime UI path
-    # Priority: LITELLM_UI_PATH env var > default path based on is_non_root
-    if is_non_root:
-        default_runtime_ui_path = "/var/lib/litellm/ui"
-    else:
-        default_runtime_ui_path = packaged_ui_path
-
-    runtime_ui_path: Final = os.getenv("LITELLM_UI_PATH", default_runtime_ui_path)
-
-    # Validate packaged UI before proceeding
-    if not _validate_ui_directory(packaged_ui_path):
-        verbose_proxy_logger.error(
-            "Packaged UI at %s is invalid or incomplete. UI may not function correctly.", packaged_ui_path
-        )
-
-    # Decision tree for UI path selection:
-    # 1. If runtime path == packaged path: use packaged UI directly
-    # 2. If runtime UI exists and is pre-restructured: use it
-    # 3. If runtime UI exists but not restructured: use it (will restructure later)
-    # 4. If runtime UI missing: try to populate from packaged UI
-    #    4a. If population succeeds: use runtime UI
-    #    4b. If population fails: fall back to packaged UI
-
-    should_use_runtime_path: Final = runtime_ui_path != packaged_ui_path
-
-    if should_use_runtime_path:
-        is_pre_restructured = _is_ui_pre_restructured(runtime_ui_path)
-        has_content: Final = _dir_has_content(runtime_ui_path)
-
-        # Case 2: Runtime UI exists and is ready
-        if has_content and is_pre_restructured:
-            verbose_proxy_logger.info("Using pre-restructured UI at %s", runtime_ui_path)
-            ui_path = runtime_ui_path
-
-        # Case 3: Runtime UI exists but needs restructuring
-        elif has_content and not is_pre_restructured:
-            verbose_proxy_logger.warning(
-                "UI at %s has content but is not properly restructured. Will attempt to restructure in place.",
-                runtime_ui_path,
-            )
-            ui_path = runtime_ui_path
-
-        # Case 4: Runtime UI missing - try to populate
-        else:
-            verbose_proxy_logger.info("UI not found at %s. Attempting to populate from packaged UI.", runtime_ui_path)
-
-            success, error = _try_populate_ui_directory(packaged_ui_path, runtime_ui_path)
-
-            if success:
-                # Case 4a: Population succeeded
-                ui_path = runtime_ui_path
-            else:
-                # Case 4b: Population failed - fall back to packaged UI
-                verbose_proxy_logger.warning(
-                    "Failed to populate UI at %s: %s. Falling back to packaged UI at %s. For read-only deployments, pre-build UI in Dockerfile or set LITELLM_UI_PATH to a writable emptyDir volume.",
-                    runtime_ui_path,
-                    error,
-                    packaged_ui_path,
-                )
-                ui_path = packaged_ui_path
-    else:
-        # Case 1: Using packaged UI directly (local development)
-        verbose_proxy_logger.info("Using packaged UI directory: %s", packaged_ui_path)
-        ui_path = packaged_ui_path
-
-    # Validate final UI path
-    if not _validate_ui_directory(ui_path):
-        verbose_proxy_logger.error("Selected UI path %s is invalid or incomplete. UI may not work correctly.", ui_path)
-
-    # Only modify files if a custom server root path is set AND filesystem is writable
-    if server_root_path and server_root_path != "/":
-        # Check if UI path is writable
-        is_writable = os.access(ui_path, os.W_OK)
-
-        if not is_writable:
-            verbose_proxy_logger.warning(
-                "Cannot apply server_root_path replacements to UI at %s: path is not writable. Ensure server_root_path is '/' or pre-process UI files in Dockerfile with custom server_root_path.",
-                ui_path,
-            )
-        else:
-            # Iterate through files in the UI directory
-            for root, dirs, files in os.walk(ui_path):
-                for filename in files:
-                    file_path = os.path.join(root, filename)
-                    # Skip binary files and files that don't need path replacement
-                    if filename.endswith(
-                        (
-                            ".png",
-                            ".jpg",
-                            ".jpeg",
-                            ".gif",
-                            ".ico",
-                            ".woff",
-                            ".woff2",
-                            ".ttf",
-                            ".eot",
-                        )
-                    ):
-                        continue
-                    try:
-                        with open(file_path, "r", encoding="utf-8") as f:
-                            content = f.read()
-
-                        # Replace the asset prefix with the server root path
-                        modified_content = content.replace(
-                            f"{litellm_asset_prefix}",
-                            f"{server_root_path}",
-                        )
-
-                        # Replace the /.well-known/litellm-ui-config with the server root path
-                        modified_content = modified_content.replace(
-                            "/litellm/.well-known/litellm-ui-config",
-                            f"{server_root_path}/.well-known/litellm-ui-config",
-                        )
-
-                        with open(file_path, "w", encoding="utf-8") as f:
-                            f.write(modified_content)
-                    except (UnicodeDecodeError, PermissionError, OSError):
-                        # Skip binary files or files we can't write to
-                        continue
-
-    # # Mount the _next directory at the root level
-    app.mount(
-        "/_next",
-        StaticFiles(directory=os.path.join(ui_path, "_next")),
-        name="next_static",
-    )
-    app.mount(
-        f"{litellm_asset_prefix}/_next",
-        StaticFiles(directory=os.path.join(ui_path, "_next")),
-        name="next_static",
-    )
-    # print(f"mounted _next at {server_root_path}/ui/_next")
-
-    app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
-
-    # Handle HTML file restructuring
-    # Only restructure if:
-    # 1. UI is not already pre-restructured
-    # 2. Filesystem is writable
-    try:
-        is_pre_restructured = _is_ui_pre_restructured(ui_path)
-        is_writable = os.access(ui_path, os.W_OK)
-
-        if is_pre_restructured:
-            verbose_proxy_logger.info("Skipping UI restructuring: %s is already pre-restructured", ui_path)
-        elif not is_writable:
-            verbose_proxy_logger.warning(
-                "Cannot restructure UI at %s: path is not writable. UI may not work correctly for extensionless routes. Pre-build and restructure UI in Dockerfile for read-only deployments.",
-                ui_path,
-            )
-        else:
-            _restructure_ui_html_files(ui_path)
-            verbose_proxy_logger.info("Restructured UI directory: %s", ui_path)
-    except PermissionError as e:
-        verbose_proxy_logger.exception("Permission error while restructuring UI directory %s: %s", ui_path, e)
-    except Exception as e:
-        verbose_proxy_logger.exception("Error while restructuring UI directory %s: %s", ui_path, e)
-
-except Exception:
-    pass
-current_dir = os.path.dirname(os.path.abspath(__file__))
-# ui_path = os.path.join(current_dir, "_experimental", "out")
-# # Mount this test directory instead
-# app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
+ui_path: Final = mount_admin_ui(app)
 
 
 def configured_max_request_size_mb() -> int | float | None:
@@ -12038,6 +11742,20 @@ class ProxyStartupEvent:
         )
 
         await cls._initialize_spend_tracking_background_jobs(scheduler=scheduler)
+
+        alerting: Final = as_object_list(general_settings.get("alerting")) or ()
+        if "email" in alerting and proxy_logging_obj.email_logging_instance is not None:
+            from litellm.proxy.spend_tracking.organization_budget_alerts import retry_organization_budget_alerts
+
+            scheduler.add_job(
+                traced_background_job("organization_budget_email_retry", retry_organization_budget_alerts),
+                "interval",
+                args=(prisma_client, proxy_logging_obj),
+                seconds=5,
+                id="organization_budget_email_retry",
+                replace_existing=True,
+                max_instances=1,
+            )
 
         from litellm.proxy.common_utils.ldap_sync import initialize_ldap_sync, ldap_sync_settings
 
@@ -21426,11 +21144,24 @@ def get_logo_url():
     return {"logo_url": ""}
 
 
-def _serve_custom_ui_logo(candidate: str) -> Response | None:
+async def _uploaded_theme_asset_response(reference: str, assets: ThemeAssetStore | None) -> Response | None:
+    asset: Final = await assets.load(reference) if assets is not None else None
+    if asset is None:
+        verbose_proxy_logger.warning(
+            "Uploaded UI theme image %r could not be read from the S3 logging bucket, falling back", reference
+        )
+        return None
+    return Response(content=asset.content, media_type=asset.media_type)
+
+
+async def _serve_custom_ui_logo(candidate: str, assets: ThemeAssetStore | None) -> Response | None:
     """Serve one admin-configured logo, or None when it is unusable so the caller falls back."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
     )
+
+    if is_theme_asset_reference(candidate):
+        return await _uploaded_theme_asset_response(candidate, assets)
 
     # Remote logo URLs are loaded by the browser. The proxy should not fetch
     # arbitrary admin-configured URLs server-side.
@@ -21453,6 +21184,7 @@ def _serve_custom_ui_logo(candidate: str) -> Response | None:
 async def get_image(
     theme: Literal["light", "dark"] | None = None,
     variant: Literal["full", "monogram"] = "full",
+    assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
 ):
     """Get logo to show on admin UI"""
 
@@ -21501,16 +21233,9 @@ async def get_image(
     )
     verbose_proxy_logger.debug("Custom logo candidates, in fallback order: %s", custom_logo_candidates)
 
-    custom_logo_response: Final = next(
-        (
-            response
-            for response in (_serve_custom_ui_logo(candidate) for candidate in custom_logo_candidates)
-            if response is not None
-        ),
-        None,
-    )
-    if custom_logo_response is not None:
-        return custom_logo_response
+    for candidate in custom_logo_candidates:
+        if (custom_logo_response := await _serve_custom_ui_logo(candidate, assets)) is not None:
+            return custom_logo_response
 
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -21525,7 +21250,7 @@ async def get_image(
 
 
 @app.get("/get_favicon", include_in_schema=False)
-async def get_favicon():
+async def get_favicon(assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None):
     """Get custom favicon for the admin UI."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -21539,6 +21264,11 @@ async def get_favicon():
         if os.path.exists(default_favicon):
             return FileResponse(default_favicon, media_type="image/x-icon")
         raise HTTPException(status_code=404, detail="Default favicon not found")
+
+    if is_theme_asset_reference(favicon_url):
+        uploaded_favicon: Final = await _uploaded_theme_asset_response(favicon_url, assets)
+        if uploaded_favicon is not None:
+            return uploaded_favicon
 
     if favicon_url.startswith(("http://", "https://")):
         return RedirectResponse(url=favicon_url)

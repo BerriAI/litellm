@@ -9,7 +9,7 @@ from typing import Final
 
 from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.cost.shared.provider_costs import get_additional_costs
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import Usage
 
 _NO_HIDDEN_PARAMS: Final[Mapping[str, str]] = MappingProxyType({})

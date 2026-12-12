@@ -36,9 +36,7 @@ class TestNoneMetadataHandling:
         _metadata.get("model_info") -> AttributeError
     """
 
-    def test_set_llm_deployment_success_metrics_with_none_metadata(
-        self, prometheus_logger
-    ):
+    def test_set_llm_deployment_success_metrics_with_none_metadata(self, prometheus_logger):
         """
         set_llm_deployment_success_metrics should not raise when
         litellm_params.metadata is None.
@@ -83,9 +81,7 @@ class TestNoneMetadataHandling:
             output_tokens=10.0,
         )
 
-    def test_set_llm_deployment_success_metrics_with_missing_litellm_params(
-        self, prometheus_logger
-    ):
+    def test_set_llm_deployment_success_metrics_with_missing_litellm_params(self, prometheus_logger):
         """
         set_llm_deployment_success_metrics should not raise when
         litellm_params is missing entirely.
@@ -126,9 +122,7 @@ class TestNoneMetadataHandling:
             output_tokens=10.0,
         )
 
-    def test_set_llm_deployment_success_metrics_with_litellm_metadata_key(
-        self, prometheus_logger
-    ):
+    def test_set_llm_deployment_success_metrics_with_litellm_metadata_key(self, prometheus_logger):
         """
         set_llm_deployment_success_metrics should pick up litellm_metadata
         when metadata is None, using get_litellm_metadata_from_kwargs.
@@ -180,7 +174,9 @@ def _requests_recorded() -> float:
     return sum(s.value for s in family.samples if s.name.endswith("_total")) if family is not None else 0.0
 
 
-@pytest.mark.parametrize("call_type", ["aget_interaction", "adelete_interaction", "avideo_content"])
+@pytest.mark.parametrize(
+    "call_type", ["aget_interaction", "adelete_interaction", "avideo_content", "adelete_responses"]
+)
 async def test_a_success_event_without_a_logging_payload_is_skipped(
     prometheus_logger: PrometheusLogger, call_type: str
 ):

@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
+from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
@@ -496,6 +497,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills/{name}/publish",
         "/skill-hub/skills/{name}/unpublish",
         "/skill-hub/skills/{name}/upload",
+        "/skill-hub/skills/{name}/refresh",
         "/skill-hub/submissions",
         "/skill-hub/submissions/{submission_id}",
         "/skill-hub/submissions/{submission_id}/archive",
@@ -2365,7 +2367,7 @@ class NewOrganizationRequest(LiteLLM_BudgetTable):
     organization_alias: str
     models: list = []
     budget_id: str | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     model_rpm_limit: dict[str, int] | None = None
     model_tpm_limit: dict[str, int] | None = None
 
@@ -3583,7 +3585,7 @@ class LiteLLM_OrganizationTableUpdate(LiteLLM_BudgetTable):
     organization_alias: str | None = None
     budget_id: str | None = None
     spend: float | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     models: list[str] | None = None
     updated_by: str | None = None
     object_permission: LiteLLM_ObjectPermissionBase | None = None
@@ -3616,7 +3618,7 @@ class OrganizationUpdateRequestV2(LiteLLMPydanticObjectBase):
 
     organization_alias: str | None = None
     models: list[str] | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
     max_budget: float | None = None
