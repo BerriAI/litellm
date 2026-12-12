@@ -4162,6 +4162,32 @@
         "generateContent": false
       }
     },
+    "bivia": {
+      "display_name": "Bivia (`bivia`)",
+      "url": "https://docs.articul8.ai/bivia/",
+      "endpoints": {
+        "chat_completions": false,
+        "responses": false,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": false,
+        "image_edits": false,
+        "audio_transcriptions": false,
+        "audio_speech": false,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": false,
+        "interactions": false,
+        "systemone": true,
+        "a2a": false,
+        "generateContent": false
+      }
+    },
     "strands_decider": {
       "display_name": "Strands Decider (`strands_decider`)",
       "url": "https://docs.litellm.ai/docs/providers",
