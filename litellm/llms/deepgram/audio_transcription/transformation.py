@@ -216,7 +216,9 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         all_query_params: Final = {"model": model}
 
         # Add filtered optional parameters
-        additional_params: Final = self._build_query_params(optional_params, model)
+        additional_params: Final = self._build_query_params(
+            optional_params, model, litellm_params=litellm_params
+        )
         all_query_params.update(additional_params)
 
         # Construct URL with proper query string encoding
@@ -240,13 +242,19 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             return str(value).lower()
         return str(value)
 
-    def _build_query_params(self, optional_params: Mapping[str, object], model: str) -> dict[str, str]:
+    def _build_query_params(
+        self,
+        optional_params: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object] | None = None,
+    ) -> dict[str, str]:
         """
         Builds a dictionary of query parameters from optional_params.
 
         Args:
             optional_params: Dictionary of optional parameters
             model: Model name
+            litellm_params: Optional deployment-level litellm parameters
 
         Returns:
             Dictionary of filtered and formatted query parameters
@@ -262,6 +270,12 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             # Format and add the parameter
             formatted_value = self._format_param_value(value)
             query_params[key] = formatted_value
+
+        language = optional_params.get("language")
+        if language is None and litellm_params is not None:
+            language = litellm_params.get("language")
+        if language is not None:
+            query_params["language"] = self._format_param_value(language)
 
         return query_params
 
