@@ -2379,13 +2379,13 @@ def _proxy_only_error_log_fields(
 def _attribution_to_the_deployment_that_answered(
     request_data: Mapping[str, object], standard_logging_object: object, answered_id: str | None
 ) -> Mapping[str, object]:
+    logged: Final = _as_str_mapping(standard_logging_object)
+    if answered_id is None or not logged or answered_id == logged.get("model_id"):
+        return _EMPTY_LIFT
     from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
     from litellm.proxy.proxy_server import llm_router
 
-    logged: Final = _as_str_mapping(standard_logging_object)
-    if llm_router is None or answered_id is None:
-        return _EMPTY_LIFT
-    if not logged or answered_id == logged.get("model_id"):
+    if llm_router is None:
         return _EMPTY_LIFT
     deployment: Final = llm_router.registry().deployment(answered_id)
     if deployment is None:
