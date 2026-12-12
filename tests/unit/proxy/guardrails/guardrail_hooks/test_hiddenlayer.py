@@ -1411,3 +1411,34 @@ async def test_a_note_hiddenlayer_redacts_to_null_is_emptied_and_the_answer_kept
 
     assert response.choices[0].message.content == '{"answer": 42}'
     assert "secret" not in str(response.choices[0].message.provider_specific_fields)
+
+
+@pytest.mark.parametrize("guardrail_cls", (HiddenlayerGuardrail, HiddenlayerGuardrailV2))
+@pytest.mark.parametrize(
+    ("content", "fields", "served_content", "served_fields"),
+    (
+        ("the secret answer", None, "", None),
+        (None, {"commentary": "checking secret B"}, None, {"commentary": ""}),
+    ),
+)
+async def test_a_lone_text_hiddenlayer_redacts_to_null_comes_back_empty(
+    guardrail_cls: type[HiddenlayerGuardrail] | type[HiddenlayerGuardrailV2],
+    content: str | None,
+    fields: dict[str, str] | None,
+    served_content: str | None,
+    served_fields: dict[str, str] | None,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    respx_mock.route(method="POST", host="my.hiddenlayer").mock(side_effect=_hiddenlayer_wiping_the_note)
+    guardrail: Final = guardrail_cls(api_base="https://my.hiddenlayer", guardrail_name="hiddenlayer")
+    response: Final = ModelResponse(
+        choices=[Choices(message=Message(content=content, provider_specific_fields=fields))]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+    assert response.choices[0].message.content == served_content
+    assert response.choices[0].message.provider_specific_fields == served_fields
