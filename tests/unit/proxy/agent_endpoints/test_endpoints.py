@@ -1208,21 +1208,20 @@ class TestCheckAgentUrlHealth:
     "base_url",
     ["http://0.0.0.0:4000/", "http://localhost:4000/", "https://api.example.com/"],
 )
-def test_merged_agent_card_url_has_no_double_slash_without_proxy_base_url(monkeypatch, base_url):
+def test_merged_agent_card_url_has_no_double_slash_without_proxy_base_url(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
     """Without PROXY_BASE_URL, request.base_url carries a trailing slash; the merged
     card's supportedInterfaces URL must still join cleanly (no `//a2a`)."""
-    from litellm.proxy.agent_endpoints.endpoints import _build_merged_agent_card
+    from litellm.proxy.agent_endpoints.endpoints import merged_agent_card
 
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
     monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
 
-    http_request = MagicMock()
-    http_request.base_url = base_url
-
-    merged = _build_merged_agent_card(
+    merged: Final = merged_agent_card(
         _sample_agent_card_params(),
         agent_id="agent-xyz",
-        http_request=http_request,
+        request_base_url=base_url,
         agent_name="Test Agent",
     )
 
@@ -1316,7 +1315,7 @@ def test_jwt_authentication_status_does_not_require_virtual_keys(
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": enabled})
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(agent_id_jwt_field=claim_field))
     agent: Final = _sample_agent_response()
-    response: Final = agent_endpoints._redact_sensitive_agent_fields(
+    response: Final = agent_endpoints.redact_sensitive_agent_fields(
         (agent,),
         is_admin=True,
         request_base_url="http://testserver",
