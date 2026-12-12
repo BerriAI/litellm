@@ -633,7 +633,66 @@ impl PythonHostCalls<Streaming> for StreamingBinding {
     }
 }
 
+/// Like [`StreamingBinding`], but exposes `chunk_bytes` so unix async calls use the socket pipe.
+pub struct PipedStreamingBinding;
+
+impl PythonBinding for PipedStreamingBinding {
+    type Protocol = Streaming;
+    type Failure = Classified;
+    type Decoded = ();
+
+    fn decode_request(
+        &mut self,
+        _: Python<'_>,
+        _: &Bound<'_, PyDict>,
+    ) -> Result<(), InvokeError<Error>> {
+        Ok(())
+    }
+
+    fn encode_stream_head(&mut self, py: Python<'_>, head: StreamingHead) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_stream_head(py, head)
+    }
+
+    fn encode_chunk(&mut self, py: Python<'_>, chunk: &'static str) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_chunk(py, chunk)
+    }
+
+    fn chunk_bytes(&self) -> Option<fn(&&'static str) -> bytes::Bytes> {
+        Some(|chunk| bytes::Bytes::from_static(chunk.as_bytes()))
+    }
+
+    fn encode_response(&mut self, py: Python<'_>, (): ()) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_response(py, ())
+    }
+
+    fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<Classified> {
+        StreamingBinding.map_error(py, error)
+    }
+
+    fn host_error(error: &PyErr) -> Error {
+        StreamingBinding::host_error(error)
+    }
+}
+
+impl PythonHostCalls<Streaming> for PipedStreamingBinding {
+    fn handle_host_call(
+        &mut self,
+        _: Python<'_>,
+        op: std::convert::Infallible,
+    ) -> Result<(), InvokeError<Error>> {
+        match op {}
+    }
+}
+
 impl PythonOwned for StreamingBinding {
+    fn close(&mut self, _: Python<'_>) {}
+
+    fn traverse(&self, _: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        Ok(())
+    }
+}
+
+impl PythonOwned for PipedStreamingBinding {
     fn close(&mut self, _: Python<'_>) {}
 
     fn traverse(&self, _: &PyVisit<'_>) -> Result<(), PyTraverseError> {

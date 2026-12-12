@@ -552,6 +552,89 @@ outcome = asyncio.run(read_then_cancel())
     });
 }
 
+#[cfg(unix)]
+#[rstest]
+#[case::not_draining(None)]
+#[case::limit_zero(Some(0))]
+fn a_piped_caller_cancelled_mid_read_aborts_immediately_without_detached_drain(
+    #[from(interpreter)] _python: Interpreter,
+    #[case] drain_limit: Option<usize>,
+) {
+    Python::attach(|py| {
+        let log = Log::default();
+        let opened = handed(
+            py,
+            run_call(
+                py,
+                move |_, _, request| {
+                    Ok(draining_streaming_machine_with_limit(
+                        drain_limit,
+                        std::time::Duration::from_secs(5),
+                        false,
+                    )(request))
+                },
+                support::PipedStreamingBinding,
+                hooks(&log, HookScript::Plain),
+                PyDict::new(py).unbind(),
+                call_options(true),
+            ),
+            true,
+        )
+        .unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("opened", opened).unwrap();
+        let started = std::time::Instant::now();
+        py.run(
+            c"
+import asyncio
+
+async def read_then_cancel():
+    stream = await opened
+    first = await stream.__anext__()
+    reading = asyncio.ensure_future(stream.__anext__())
+    await asyncio.sleep(0.05)
+    reading.cancel()
+    try:
+        await reading
+    except asyncio.CancelledError:
+        outcome = 'cancelled'
+    else:
+        outcome = 'read'
+    await stream.aclose()
+    return first, outcome
+
+first, outcome = asyncio.run(read_then_cancel())
+",
+            Some(&locals),
+            Some(&locals),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        let first: String = locals
+            .get_item("first")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        let actual: String = locals
+            .get_item("outcome")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(first, "first");
+        assert_eq!(actual, "cancelled");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "piped cancellation waited {elapsed:?} for stalled upstream"
+        );
+        assert_eq!(
+            log.entries(),
+            &["started", "begin", "opened", "delivered", "adapter.close"]
+        );
+    });
+}
+
 struct Classification {
     provider_fails: bool,
     op: OpScript,
