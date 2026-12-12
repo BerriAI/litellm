@@ -3453,6 +3453,26 @@ def test_forced_bare_root_unions_skip_anyof_merges_whose_enum_copies_pass_the_re
     assert "parameters" in converted[1]["function_declarations"][0]
 
 
+def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    region: Final[JsonValue] = {"type": "string", "enum": [f"region_{i:02d}".ljust(32, "x") for i in range(61)]}
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [
+            _tool("lookup", {"field": _OPTIONS_A_TYPE_LIST_DROPS}),
+            _tool("pick_region", {"region": region}),
+            _tool("set_mode", {"mode": {"const": "v2-strict".ljust(60, "x")}}),
+        ],
+        {},
+    )
+
+    declarations: Final = mapped[0]["function_declarations"]
+    branches: Final = declarations[0]["parameters"]["properties"]["field"]["items"]["anyOf"]
+    assert len(branches) == 16
+    assert all(branch["properties"]["name"] == {"type": "string"} for branch in branches)
+    assert declarations[2]["parameters"]["properties"]["mode"] == {"type": "string"}
+
+
 @pytest.mark.parametrize("object_type", ["object", ["object"], ["object", "null"]], ids=str)
 def test_build_vertex_schema_moves_fields_next_to_anyof_into_each_branch(object_type: str | list[str]):
     nullable: Final = {"nullable": True} if "null" in object_type else {}
