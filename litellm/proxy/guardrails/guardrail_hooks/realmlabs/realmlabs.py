@@ -7,6 +7,7 @@ from typing import Final, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
+from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
     HEADER_PRESENT_PLACEHOLDER,
@@ -32,8 +33,8 @@ class _RealmGuardVerdict(BaseModel):
 _CHECKED_TEXTS: Final = TypeAdapter(tuple[str, ...])
 
 
-def _has_text_to_check(payload: Mapping[str, object]) -> bool:
-    return any(_CHECKED_TEXTS.validate_python(payload.get("texts") or ()))
+def _known_app_runs_a_policy(payload: Mapping[str, object]) -> bool:
+    return payload.get("input_type") == "response" or any(_CHECKED_TEXTS.validate_python(payload.get("texts") or ()))
 
 
 def _ran_no_policy(response: httpx.Response) -> bool:
@@ -108,7 +109,7 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
         guardrail_request: GenericGuardrailAPIRequest,
         structured_messages: Sequence[AllMessageValues] | None,
     ) -> Mapping[str, object]:
-        if not _names_an_app(guardrail_request):
+        if self.fail_on_error and not _names_an_app(guardrail_request):
             raise GuardrailRaisedException(
                 guardrail_name=self.guardrail_name,
                 message=(
@@ -129,17 +130,24 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
         fresh: bool = False,
     ) -> httpx.Response:
         response: Final = await super()._post_check(payload, headers, retries_left, fresh)
-        if _has_text_to_check(payload) and _ran_no_policy(response):
-            raise GuardrailRaisedException(
-                guardrail_name=self.guardrail_name,
-                message=(
-                    f"Guardrail '{self.guardrail_name}' ran no RealmGuard policy for this request, so RealmGuard "
-                    f"does not know the app it was sent or that app has no policies. Check the {APP_ID_PARAM} in the "
-                    f"guardrail config, or the {APP_ID_HEADER} header or {APP_ID_PARAM} the caller sent"
-                ),
-                should_wrap_with_default_message=False,
+        if not (_known_app_runs_a_policy(payload) and _ran_no_policy(response)):
+            return response
+        if not self.fail_on_error:
+            verbose_proxy_logger.warning(
+                "Guardrail '%s' ran no RealmGuard policy for this request and lets it through because fail_on_error "
+                "is false",
+                self.guardrail_name,
             )
-        return response
+            return response
+        raise GuardrailRaisedException(
+            guardrail_name=self.guardrail_name,
+            message=(
+                f"Guardrail '{self.guardrail_name}' ran no RealmGuard policy for this request, so RealmGuard "
+                f"does not know the app it was sent or that app has no policies. Check the {APP_ID_PARAM} in the "
+                f"guardrail config, or the {APP_ID_HEADER} header or {APP_ID_PARAM} the caller sent"
+            ),
+            should_wrap_with_default_message=False,
+        )
 
     @staticmethod
     def get_config_model() -> type[RealmLabsGuardrailConfigModel] | None:

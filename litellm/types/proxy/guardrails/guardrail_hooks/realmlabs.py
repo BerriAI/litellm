@@ -71,7 +71,10 @@ class RealmLabsGuardrailConfigModel(GuardrailConfigModel[RealmLabsGuardrailConfi
     )
     fail_on_error: bool | None = Field(
         default=True,
-        description=("If False, allow requests when the guardrail returns an error other than an explicit block."),
+        description=(
+            "If False, allow requests when the guardrail returns an error other than an explicit block, including a "
+            "request that names no Realm Labs app or names one RealmGuard runs no policy for."
+        ),
     )
 
     @staticmethod

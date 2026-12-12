@@ -85,7 +85,7 @@ class _RealmLabsService:
         check: Final = json.loads(request.content)
         self.checks = (*self.checks, check)
         texts: Final[list[str]] = check["texts"] or []
-        if _app_named(check) != APP_ID or not any(texts):
+        if _app_named(check) != APP_ID or (check["input_type"] == "request" and not any(texts)):
             return httpx.Response(
                 HTTPStatus.OK, json={"action": "NONE", "enforcement_time_per_policy": [], "texts": texts}
             )
@@ -362,6 +362,41 @@ async def test_empty_prompt_for_a_known_app_reaches_the_model() -> None:
 
     assert checked["messages"] == request["messages"]
     assert len(service.checks) == 1
+
+
+async def test_reply_with_only_a_tool_call_for_an_app_the_service_runs_no_policy_for_is_refused() -> None:
+    _customer_guardrail(_RealmLabsService().respond, CUSTOMER_CONFIG.replace(APP_ID, UNKNOWN_APP_ID))
+    tool_call_reply: Final = _chat_reply(
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=[
+                {"id": "call_1", "type": "function", "function": {"name": "pay", "arguments": '{"invoice": "8841"}'}}
+            ],
+        ),
+        finish_reason="tool_calls",
+    )
+
+    with pytest.raises(
+        GuardrailRaisedException, match=r"^Guardrail 'realmguard' ran no RealmGuard policy for this request"
+    ):
+        await CHAT.post_call(CHAT.request(""), tool_call_reply)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(CONFIG_WITHOUT_APP_SETTINGS, id="no_app_settings"),
+        pytest.param(CUSTOMER_CONFIG.replace(APP_ID, UNKNOWN_APP_ID), id="mistyped_config_app"),
+    ],
+)
+async def test_fail_on_error_false_lets_a_request_through_when_no_known_app_checks_it(config: str) -> None:
+    _customer_guardrail(_RealmLabsService().respond, config + "  fail_on_error: false\n")
+    request: Final = CHAT.request("Is invoice 8841 paid?")
+
+    checked: Final = await CHAT.pre_call(request)
+
+    assert checked["messages"] == request["messages"]
 
 
 async def test_answer_that_lists_no_policy_timings_is_applied_as_usual() -> None:
