@@ -25,7 +25,8 @@ impl RustUserRepository {
         user_email=None,
         email_verified=None,
         links_any_user,
-        use_writer=false
+        use_writer=false,
+        read_only=false
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -40,6 +41,7 @@ impl RustUserRepository {
         email_verified: Option<bool>,
         links_any_user: bool,
         use_writer: bool,
+        read_only: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         let sign_in = SignIn {
@@ -53,13 +55,12 @@ impl RustUserRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                super::json(
-                    repository
-                        .resolve(&sign_in, side)
-                        .await
-                        .map_err(map_error)?
-                        .as_ref(),
-                )
+                let user = if read_only {
+                    repository.find(&sign_in, side).await
+                } else {
+                    repository.resolve(&sign_in, side).await
+                };
+                super::json(user.map_err(map_error)?.as_ref())
             })?,
         )
     }

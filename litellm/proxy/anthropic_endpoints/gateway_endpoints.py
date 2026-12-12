@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Annotated, Final
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -37,7 +37,13 @@ from litellm.constants import (
     CLI_SSO_SESSION_TTL_SECONDS,
     LITELLM_CLI_SOURCE_IDENTIFIER,
 )
-from litellm.proxy._types import CLAUDE_CODE_GATEWAY_PREFIX, LiteLLM_UserTable, LitellmUserRoles
+from litellm.proxy._types import (
+    CLAUDE_CODE_GATEWAY_PREFIX,
+    CLI_SSO_AUTO_ENROLL,
+    CLI_SSO_DEFAULT_TEAM_ID,
+    LiteLLM_UserTable,
+    LitellmUserRoles,
+)
 from litellm.proxy.anthropic_endpoints.endpoints import anthropic_response, count_tokens
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -49,6 +55,8 @@ from litellm.proxy.management_endpoints.ui_sso import (
     CLI_SSO_BROWSER_TEAM_CHOICE,
     CLI_SSO_CHOSEN_TEAM_ID,
     CliSsoTeamDetail,
+    cli_sso_default_team_access_message,
+    resolve_claude_sso_team,
 )
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     PROXY_API_AUDIENCE,
@@ -217,7 +225,7 @@ async def device_authorization(request: Request) -> JSONResponse:
         _normalize_cli_sso_user_code,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
         _set_cli_sso_flow,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
     )
-    from litellm.proxy.proxy_server import cli_sso_session_cache
+    from litellm.proxy.proxy_server import cli_sso_session_cache, proxy_config
     from litellm.proxy.utils import get_custom_url
 
     if not _is_gateway_enabled():
@@ -232,6 +240,7 @@ async def device_authorization(request: Request) -> JSONResponse:
     login_id: Final = f"cli-{secrets.token_urlsafe(24)}"
     poll_secret: Final = secrets.token_urlsafe(32)
     user_code: Final = _generate_cli_sso_user_code()
+    gateway_settings: Final = proxy_config.claude_code_gateway
     flow: Final = {
         "poll_secret_hash": _hash_cli_sso_secret(poll_secret),
         "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code(user_code)),
@@ -239,6 +248,14 @@ async def device_authorization(request: Request) -> JSONResponse:
         "user_code_verified": False,
         "session_data": None,
         CLI_SSO_BROWSER_TEAM_CHOICE: True,
+        **(
+            {
+                CLI_SSO_DEFAULT_TEAM_ID: gateway_settings.default_team_id,
+                CLI_SSO_AUTO_ENROLL: gateway_settings.auto_enroll,
+            }
+            if gateway_settings.default_team_id is not None
+            else {}
+        ),
     }
     _set_cli_sso_flow(login_id=login_id, cache=cli_sso_session_cache, flow=flow)
 
@@ -273,6 +290,16 @@ def _validate_login(flow: Mapping[str, object]) -> _GatewayLogin | _OAuthError:
 
     chosen: Final = flow.get(CLI_SSO_CHOSEN_TEAM_ID)
     chosen_team_id: Final = chosen if isinstance(chosen, str) else None
+    default_team_id: Final = flow.get(CLI_SSO_DEFAULT_TEAM_ID)
+    if default_team_id is not None:
+        if not isinstance(default_team_id, str):
+            return _OAuthError(status_code=400, error="invalid_grant", description="Start a new Claude gateway sign-in")
+        if default_team_id not in session_data.teams or chosen_team_id != default_team_id:
+            return _OAuthError(
+                status_code=400,
+                error="invalid_grant",
+                description=cli_sso_default_team_access_message(default_team_id),
+            )
     if chosen_team_id is not None and chosen_team_id not in session_data.teams:
         return _OAuthError(
             status_code=400,
@@ -294,6 +321,26 @@ def _validate_login(flow: Mapping[str, object]) -> _GatewayLogin | _OAuthError:
         models=session_data.models,
     )
     return _GatewayLogin(user_info=user_info, team_id=team_id, team=selected_team)
+
+
+async def _verify_default_team_membership(login: _GatewayLogin, default_team_id: object) -> _GatewayLogin | _OAuthError:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if not isinstance(default_team_id, str):
+        return login
+    if prisma_client is None:
+        return _OAuthError(status_code=503, error="temporarily_unavailable")
+    try:
+        team: Final = await resolve_claude_sso_team(
+            prisma_client=prisma_client, user_id=login.user_info.user_id, team_id=default_team_id
+        )
+    except HTTPException:
+        return _OAuthError(status_code=503, error="temporarily_unavailable")
+    if team is None:
+        return _OAuthError(
+            status_code=400, error="invalid_grant", description=cli_sso_default_team_access_message(default_team_id)
+        )
+    return _GatewayLogin(user_info=login.user_info, team_id=default_team_id, team=team)
 
 
 def _mint_access_token(login: _GatewayLogin) -> str:
@@ -359,14 +406,12 @@ def _proxy_credential_minter() -> MintProxyCredential:
 
 @with_service_target(CLI_SSO_SESSIONS_TARGET)
 async def _handle_device_code_grant(device_code: str | None) -> Response:
-    from fastapi import HTTPException
-
     from litellm.proxy.management_endpoints.ui_sso import (
         _get_cli_sso_flow_cache_key,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
         _get_cli_sso_flow_or_raise,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
         _verify_cli_sso_poll_secret,  # pyright: ignore[reportPrivateUsage]  # shared device-flow helper
     )
-    from litellm.proxy.proxy_server import cli_sso_session_cache, master_key
+    from litellm.proxy.proxy_server import cli_sso_session_cache, master_key, proxy_config
 
     if not device_code:
         return _oauth_error_response(
@@ -382,10 +427,19 @@ async def _handle_device_code_grant(device_code: str | None) -> Response:
     if not _verify_cli_sso_poll_secret(flow, poll_secret):
         return _oauth_error_response(_OAuthError(status_code=400, error="expired_token"))
 
+    if proxy_config.claude_code_gateway.default_team_id is not None and flow.get(CLI_SSO_DEFAULT_TEAM_ID) is None:
+        return _oauth_error_response(
+            _OAuthError(status_code=400, error="invalid_grant", description="Start a new Claude gateway sign-in")
+        )
+
     if not flow.get("sso_complete") or not flow.get("user_code_verified"):
         return _oauth_error_response(_OAuthError(status_code=400, error="authorization_pending"))
 
-    login: Final = _validate_login(flow)
+    cached_login: Final = _validate_login(flow)
+    if isinstance(cached_login, _OAuthError):
+        return _oauth_error_response(cached_login)
+
+    login: Final = await _verify_default_team_membership(cached_login, flow.get(CLI_SSO_DEFAULT_TEAM_ID))
     if isinstance(login, _OAuthError):
         return _oauth_error_response(login)
 

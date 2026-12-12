@@ -343,6 +343,7 @@ class FakeUserStore:
         email_verified: bool | None = None,
         links_any_user: bool,
         use_writer: bool = False,
+        read_only: bool = False,
     ) -> str | None:
         self.sign_ins.append(
             (
@@ -352,6 +353,7 @@ class FakeUserStore:
                     "user_email": user_email,
                     "email_verified": email_verified,
                     "links_any_user": links_any_user,
+                    **({"read_only": True} if read_only else {}),
                 },
                 use_writer,
             )

@@ -4818,6 +4818,55 @@ def test_rust_gateway_copy_of_db_settings_keys_matches_python(name: str, live: f
     assert live == pinned, _rust_db_settings_drift_message(name, live, pinned)
 
 
+def test_claude_gateway_settings_are_yaml_only_and_cleared_on_reload() -> None:
+    from fastapi import FastAPI
+    from pydantic import ValidationError
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
+
+    key: Final = "claude_code_gateway"
+    config: Final = proxy_server.ProxyConfig()
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    for invalid in (
+        "team-default",
+        {"default_team_id": ""},
+        {"default_team_id": " \t"},
+        {"default_team_id": 42},
+        {"default_team_id": ["team-default"]},
+        {"default_team_id": "team-default", "auto_enroll": "true"},
+        {"auto_enroll": True},
+        {"default_team_id": None, "auto_enroll": True},
+        {"default_team_id": "team-default", "enroll": True},
+    ):
+        with pytest.raises(ValidationError):
+            config._load_yaml_settings_stores({"general_settings": {key: invalid}})
+    config._load_yaml_settings_stores({"general_settings": {key: {"default_team_id": "team-default"}}})
+    config.settings.apply_db_row("general_settings", {key: {"default_team_id": "team-other", "auto_enroll": True}})
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": "team-default", "auto_enroll": False}
+    config._load_yaml_settings_stores({})
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+    config._load_yaml_settings_stores(
+        {"general_settings": {key: {"default_team_id": "team-default", "auto_enroll": True}}}
+    )
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": "team-default", "auto_enroll": True}
+    config._load_yaml_settings_stores({"general_settings": {key: None}})
+    assert config.claude_code_gateway.model_dump() == {"default_team_id": None, "auto_enroll": False}
+
+    app: Final = FastAPI()
+    app.add_api_route("/config/update", proxy_server.update_config, methods=["POST"])
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[proxy_server.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    with TestClient(app) as client:
+        response: Final = client.post(
+            "/config/update", json={"general_settings": {key: {"default_team_id": "team-default"}}}
+        )
+    assert response.status_code == 400, response.text
+    assert f"general_settings.{key} can only be set in the YAML config file" in response.text
+
+
 def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
     from fastapi import HTTPException
 
