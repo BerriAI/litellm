@@ -1,17 +1,29 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Share2 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useEffect } from "react";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
-import { openArtifact } from "@/app/(dashboard)/artifacts/api";
+import { ArtifactShareDialog } from "@/app/(dashboard)/artifacts/_components/ArtifactShareDialog";
+import {
+  Artifact,
+  ArtifactVisibility,
+  OpenedArtifact,
+  openArtifact,
+  updateArtifactSharing,
+} from "@/app/(dashboard)/artifacts/api";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { redirectToLogin } from "@/app/(dashboard)/hooks/redirectToLogin";
+import { Button } from "@/components/ui/button";
 import { useAuth } from "@/contexts/AuthContext";
 import { ApiError } from "@/lib/http/client";
+import { getRequestBaseUrl } from "@/lib/http/runtime";
+import { toast } from "@/lib/toast";
 import { clearTokenCookies } from "@/utils/cookieUtils";
 import { uiHref } from "@/utils/uiHref";
+import { MarkdownReader } from "./MarkdownReader";
 
 function Message({ title, body }: { title: string; body?: string }) {
   const { t } = useTranslation();
@@ -26,14 +38,109 @@ function Message({ title, body }: { title: string; body?: string }) {
   );
 }
 
+function ArtifactFrameView({
+  artifact,
+  scope,
+  artifactQueryKey,
+}: {
+  artifact: OpenedArtifact;
+  scope: string;
+  artifactQueryKey: readonly ["artifact", string, boolean];
+}) {
+  const { t } = useTranslation();
+  const [shareOpen, setShareOpen] = useState(false);
+  const queryClient = useQueryClient();
+  const shareMutation = useMutation({
+    mutationFn: (args: { visibility: ArtifactVisibility; shareWith: string[] }) => {
+      return updateArtifactSharing(artifact.artifact_id, {
+        visibility: args.visibility,
+        share_with: args.shareWith,
+        expected_updated_at: artifact.updated_at,
+      });
+    },
+    onSuccess: (updated: Artifact) => {
+      toast.success(t("artifacts.view.toasts.shared", { name: updated.title }));
+      setShareOpen(false);
+      queryClient.setQueryData<OpenedArtifact>(artifactQueryKey, (current) =>
+        current ? { ...current, ...updated } : current,
+      );
+    },
+    onError: (error: Error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        setShareOpen(false);
+        void queryClient.invalidateQueries({ queryKey: artifactQueryKey });
+      }
+      toast.error(t("artifacts.view.toasts.shareFailed", { error: error.message }));
+    },
+  });
+
+  const share = artifact.can_edit && (
+    <Button variant="outline" size="xs" onClick={() => setShareOpen(true)}>
+      <Share2 />
+      {t("artifacts.table.actions.share")}
+    </Button>
+  );
+  const owner = artifact.owner_user_email || artifact.owner_user_id;
+  const viewers: Record<OpenedArtifact["source"]["format"], (content: string) => ReactNode> = {
+    markdown: (content) => (
+      <MarkdownReader
+        key={artifact.content_hash}
+        source={content}
+        fingerprint={artifact.content_hash}
+        title={artifact.title}
+        notice={t("artifacts.reader.author", { owner })}
+        share={share}
+      />
+    ),
+    html: (content) => (
+      <div className="flex h-screen flex-col">
+        <div
+          role="note"
+          className="flex flex-none items-center justify-between gap-3 border-b bg-muted px-3 py-1.5 text-xs text-foreground"
+        >
+          <span>{t("artifacts.viewer.notice", { owner })}</span>
+          {share}
+        </div>
+        <iframe
+          title={t("artifacts.viewer.frameTitle", { title: artifact.title })}
+          className="min-h-0 w-full flex-1 border-0"
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          srcDoc={artifactFrameDocument(content)}
+        />
+      </div>
+    ),
+  };
+  return (
+    <>
+      {viewers[artifact.source.format](artifact.source.content)}
+      {artifact.can_edit && (
+        <ArtifactShareDialog
+          scope={scope}
+          key={shareOpen ? `${artifact.artifact_id}:${artifact.updated_at ?? ""}` : "closed"}
+          artifact={shareOpen ? artifact : null}
+          allowPublicLinks={artifact.allow_public_links ?? false}
+          allowSharingWithEveryone={artifact.allow_sharing_with_everyone ?? false}
+          isSaving={shareMutation.isPending}
+          onClose={() => setShareOpen(false)}
+          onSave={(visibility, shareWith) => {
+            shareMutation.mutate({ visibility, shareWith });
+          }}
+        />
+      )}
+    </>
+  );
+}
+
 function ArtifactViewer() {
   const { t } = useTranslation();
   const artifactId = useSearchParams()?.get("id") ?? "";
   // The session and the gateway's address (its root path, or another origin) are known once auth has loaded.
-  const { authLoading, token } = useAuth();
+  const { authLoading, token, userID = null, userRole = "" } = useAuth();
   const signedIn = !!token;
+  const artifactQueryKey = ["artifact", artifactId, signedIn] as const;
   const artifactQuery = {
-    queryKey: ["artifact", artifactId, signedIn],
+    queryKey: artifactQueryKey,
     queryFn: () => openArtifact(artifactId, signedIn),
     enabled: !!artifactId && !authLoading,
     retry: false,
@@ -57,20 +164,8 @@ function ArtifactViewer() {
   if (opened.isError || !opened.data) {
     return <Message title={t("artifacts.viewer.missingTitle")} body={t("artifacts.viewer.missingBody")} />;
   }
-  return (
-    <div className="flex h-screen flex-col">
-      <div role="note" className="flex-none border-b bg-muted px-3 py-1.5 text-xs text-foreground">
-        {t("artifacts.viewer.notice", { owner: opened.data.owner_user_id })}
-      </div>
-      <iframe
-        title={t("artifacts.viewer.frameTitle", { title: opened.data.title })}
-        className="min-h-0 w-full flex-1 border-0"
-        sandbox="allow-scripts"
-        referrerPolicy="no-referrer"
-        srcDoc={artifactFrameDocument(opened.data.html)}
-      />
-    </div>
-  );
+  const scope = JSON.stringify([getRequestBaseUrl(), userID, userRole]);
+  return <ArtifactFrameView artifact={opened.data} scope={scope} artifactQueryKey={artifactQueryKey} />;
 }
 
 export default function ArtifactPage() {

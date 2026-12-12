@@ -7,7 +7,7 @@ import time_machine
 
 import litellm
 from litellm.cost.dispatch import cost_per_token
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish, write
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
@@ -482,7 +482,9 @@ def test_registered_flat_input_applies_below_the_first_priced_tier(
     with time_machine.travel(_SWITCH - timedelta(hours=1), tick=False):
         litellm.register_model({_MODEL: {"input_cost_per_token": 7.0}})
     with time_machine.travel(_SWITCH, tick=False):
-        billed: Final = generic_cost_per_token(_MODEL, Usage(prompt_tokens=prompt_tokens), "openai", current_time=_SWITCH)
+        billed: Final = generic_cost_per_token(
+            _MODEL, Usage(prompt_tokens=prompt_tokens), "openai", current_time=_SWITCH
+        )
 
     assert billed == (7.0 * prompt_tokens, 0.0)
 
@@ -497,7 +499,12 @@ def test_registered_flat_input_applies_below_the_first_priced_tier(
         pytest.param({"output_cost_per_token": 3.0}, {}, {}, 3, 12.0, 0.0, id="inherits-output-from-lower-tier"),
         pytest.param({}, {"output_cost_per_token": 0.0}, {}, 5, 30.0, 0.0, id="inherits-zero-from-middle-tier"),
         pytest.param(
-            {}, {"output_cost_per_token": 2.0}, {"output_cost_per_token": False}, 5, 30.0, 0.0,
+            {},
+            {"output_cost_per_token": 2.0},
+            {"output_cost_per_token": False},
+            5,
+            30.0,
+            0.0,
             id="invalid-upper-tier-output-keeps-inherited-rate",
         ),
         pytest.param({}, {}, {}, 5, 30.0, 9.0, id="input-only-tiers"),

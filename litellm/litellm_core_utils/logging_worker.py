@@ -6,10 +6,11 @@ import atexit
 import contextvars
 import inspect
 import logging
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Final
 
-from typing_extensions import TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.constants import (
@@ -37,6 +38,10 @@ def optional_callback_budget(maximum: float, *, fraction: float = 0.25) -> float
     )
 
 
+async def _run_callback(coroutine: Coroutine[object, None, object]) -> object:
+    return await coroutine
+
+
 def _coroutine_name(coroutine: Coroutine[object, None, object]) -> str:
     return getattr(coroutine, "__qualname__", None) or getattr(coroutine, "__name__", None) or type(coroutine).__name__
 
@@ -49,6 +54,7 @@ class LoggingTask(TypedDict):
 
     coroutine: Coroutine[object, None, object]
     context: contextvars.Context
+    on_discard: ReadOnly[Callable[[], None] | None]
 
 
 class LoggingWorker:
@@ -76,6 +82,7 @@ class LoggingWorker:
         self._queue: asyncio.Queue[LoggingTask] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._running_tasks: set[asyncio.Task[None]] = set()
+        self._workers_clearing_their_queue: weakref.WeakSet[asyncio.Task[None]] = weakref.WeakSet()
         self._overflow_tasks: set[asyncio.Task[None]] = set()  # mutable-ok: done callbacks discard refs
         self._pending_enqueues: dict[int, LoggingTask] = {}  # mutable-ok: retries and shutdown share callback ownership
         self._retry_sleep = retry_sleep
@@ -132,7 +139,11 @@ class LoggingWorker:
     def _create_callback_task(self, task: LoggingTask) -> asyncio.Task[object]:
         context: Final = task["context"].copy()
         context.run(_CALLBACK_DEADLINE.set, asyncio.get_running_loop().time() + self.timeout)
-        return context.run(asyncio.create_task, task["coroutine"])
+        return context.run(asyncio.create_task, _run_callback(task["coroutine"]))
+
+    def _discard_if_unstarted(self, task: LoggingTask) -> None:
+        if inspect.getcoroutinestate(task["coroutine"]) == inspect.CORO_CREATED:
+            self._discard(task)
 
     @staticmethod
     def _drain_pending(queue: "asyncio.Queue[LoggingTask]") -> tuple[LoggingTask, ...]:
@@ -173,6 +184,7 @@ class LoggingWorker:
             else:
                 verbose_logger.debug("LoggingWorker: Event loop changed, reinitializing queue and worker")
             self._sem = None
+            self._cancel_worker_left_on_previous_loop()
             self._worker_task = None
             self._running_tasks.clear()
             self._overflow_tasks.clear()
@@ -185,6 +197,19 @@ class LoggingWorker:
         if self._queue is None:
             self._queue = asyncio.Queue(maxsize=self.max_queue_size)
             self._bound_loop = current_loop
+
+    def _cancel_worker_left_on_previous_loop(self) -> None:
+        worker_task: Final = self._worker_task
+        previous_loop: Final = self._bound_loop
+        if worker_task is None or worker_task.done():
+            return
+        if previous_loop is None or previous_loop.is_closed():
+            return
+        previous_loop.call_soon_threadsafe(self._cancel_worker_unless_clearing_its_queue, worker_task)
+
+    def _cancel_worker_unless_clearing_its_queue(self, worker_task: asyncio.Task[None]) -> None:
+        if worker_task not in self._workers_clearing_their_queue:
+            worker_task.cancel()
 
     def start(self) -> None:
         """Start the logging worker. Idempotent - safe to call multiple times."""
@@ -216,6 +241,7 @@ class LoggingWorker:
                 except Exception as e:
                     verbose_logger.exception("LoggingWorker error: %s", e)
                 finally:
+                    self._discard_if_unstarted(task)
                     self._untrack_dequeued(task)
                     queue.task_done()
         finally:
@@ -253,8 +279,8 @@ class LoggingWorker:
 
     async def _worker_loop(self) -> None:
         """Main worker loop that gets tasks and schedules them to run concurrently."""
+        queue: Final = self._queue
         try:
-            queue: Final = self._queue
             if queue is None or self._sem is None:
                 return
 
@@ -277,20 +303,41 @@ class LoggingWorker:
         except asyncio.CancelledError:
             verbose_logger.debug("LoggingWorker cancelled during shutdown")
             # Attempt to clear remaining items to prevent "never awaited" warnings
-            await self.clear_queue()
+            worker_task: Final = asyncio.current_task()
+            if worker_task is not None:
+                self._workers_clearing_their_queue.add(worker_task)
+            try:
+                await self.clear_queue(queue)
+            finally:
+                if worker_task is not None:
+                    self._workers_clearing_their_queue.discard(worker_task)
 
-    def enqueue(self, coroutine: Coroutine[object, None, object]) -> None:
+    def enqueue(self, coroutine: Coroutine[object, None, object], on_discard: Callable[[], None] | None = None) -> None:
         """
         Add a coroutine to the logging queue.
         Hot path: never blocks, aggressively clears queue if full.
         """
+        # Capture the current context when enqueueing
+        task: Final = LoggingTask(coroutine=coroutine, context=contextvars.copy_context(), on_discard=on_discard)
         if self._queue is None:
+            self._discard(task)
             return
 
-        # Capture the current context when enqueueing
-        task: Final = LoggingTask(coroutine=coroutine, context=contextvars.copy_context())
-
         self._enqueue_task(task)
+
+    @staticmethod
+    def _discard(task: LoggingTask) -> None:
+        task["coroutine"].close()
+        on_discard: Final = task["on_discard"]
+        if on_discard is not None:
+            on_discard()
+
+    def _discard_pending_enqueues(self) -> int:
+        rejected: Final = tuple(self._pending_enqueues.values())
+        self._pending_enqueues.clear()
+        for task in rejected:
+            self._discard(task)
+        return len(rejected)
 
     def _enqueue_task(self, task: LoggingTask) -> None:
         if self._queue is None:
@@ -390,7 +437,8 @@ class LoggingWorker:
             self._start_overflow_task(self._retry_enqueue_task(task, delay))
         except RuntimeError:
             # No event loop, drop the task as we can't schedule a retry
-            pass
+            self._pending_enqueues.pop(id(task), None)
+            self._discard(task)
 
     async def _retry_enqueue_task(self, task: LoggingTask, delay: float) -> None:
         """
@@ -462,15 +510,18 @@ class LoggingWorker:
             # Suppress errors during processing to ensure we keep going
             pass
         finally:
+            self._discard_if_unstarted(task)
             self._untrack_dequeued(task)
             self._queue.task_done()
 
-    def ensure_initialized_and_enqueue(self, async_coroutine: Coroutine[object, None, None]) -> None:
+    def ensure_initialized_and_enqueue(
+        self, async_coroutine: Coroutine[object, None, None], on_discard: Callable[[], None] | None = None
+    ) -> None:
         """
         Ensure the logging worker is initialized and enqueue the coroutine.
         """
         self.start()
-        self.enqueue(async_coroutine)
+        self.enqueue(async_coroutine, on_discard)
 
     @property
     def pending_count(self) -> int:
@@ -485,7 +536,7 @@ class LoggingWorker:
         if discard_pending and self._queue is not None:
             discarded: Final = self._drain_pending(self._queue)
             for task in discarded:
-                task["coroutine"].close()
+                self._discard(task)
                 self._queue.task_done()
             if discarded:
                 verbose_logger.warning("LoggingWorker shutdown: %d queued callbacks discarded", len(discarded))
@@ -495,12 +546,9 @@ class LoggingWorker:
         self._emit_timeout_summary()
 
         if discard_pending:
-            rejected: Final = tuple(self._pending_enqueues.values())
-            self._pending_enqueues.clear()
-            for task in rejected:
-                task["coroutine"].close()
+            rejected: Final = self._discard_pending_enqueues()
             if rejected:
-                verbose_logger.warning("LoggingWorker shutdown: %d overflow callbacks discarded", len(rejected))
+                verbose_logger.warning("LoggingWorker shutdown: %d overflow callbacks discarded", rejected)
 
         tasks_to_cancel: Final = (
             *self._running_tasks,
@@ -522,7 +570,7 @@ class LoggingWorker:
 
         if discard_pending and self._queue is not None:
             for task in self._unstarted_dequeued_tasks():
-                task["coroutine"].close()
+                self._discard(task)
                 self._untrack_dequeued(task)
                 self._queue.task_done()
         if self._worker_task is not None and self._worker_task.done():
@@ -550,11 +598,11 @@ class LoggingWorker:
             await asyncio.wait(tuple(self._overflow_tasks))
             await self._queue.join()
 
-    async def clear_queue(self):
+    async def clear_queue(self, worker_queue: asyncio.Queue[LoggingTask] | None = None) -> None:
         """
         Clear the queue with a maximum time limit.
         """
-        queue: Final = self._queue
+        queue: Final = worker_queue if worker_queue is not None else self._queue
         if queue is None:
             return
 
@@ -578,6 +626,7 @@ class LoggingWorker:
                     # Suppress errors during cleanup
                     pass
                 finally:
+                    self._discard_if_unstarted(task)
                     # Clear reference to prevent memory leaks
                     task = None
                 queue.task_done()
@@ -639,6 +688,7 @@ class LoggingWorker:
             self._safe_log("debug", "[LoggingWorker] atexit: No queue initialized")
             return
 
+        self._discard_pending_enqueues()
         unstarted_dequeued: Final = self._unstarted_dequeued_tasks()
         if self._queue.empty() and not unstarted_dequeued:
             self._safe_log("debug", "[LoggingWorker] atexit: Queue is empty")
@@ -695,6 +745,8 @@ class LoggingWorker:
                     finally:
                         # Clear reference to prevent memory leaks
                         task = None
+                for leftover in (*self._unstarted_dequeued_tasks(), *self._drain_pending(self._queue)):
+                    self._discard(leftover)
             finally:
                 logging.raiseExceptions = previous_raise_exceptions
 

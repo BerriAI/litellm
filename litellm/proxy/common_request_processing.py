@@ -42,7 +42,7 @@ from urllib.parse import urlparse
 
 import anyio
 import httpx
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -81,7 +81,10 @@ from litellm.cost.shared.guardrail_cost import (
     object_items,
     object_mapping,
 )
-from litellm.google_genai.streaming_iterator import BaseGoogleGenAIGenerateContentStreamingIterator
+from litellm.google_genai.streaming_iterator import (
+    AsyncCustomGenerateContentStreamingIterator,
+    BaseGoogleGenAIGenerateContentStreamingIterator,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -154,7 +157,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
@@ -178,6 +181,11 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
+from litellm.proxy.common_utils.google_error_payload import (
+    google_error_body,
+    google_late_body_chunk,
+    google_late_error_chunk,
+)
 from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     get_tags_from_request_body,
@@ -704,7 +712,9 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
             sanitize_for_log(logging_obj.litellm_call_id),
         )
         return await _dispatch_disconnect_billing_event(logging_obj, partial_responses_event)
-    if isinstance(response, BaseGoogleGenAIGenerateContentStreamingIterator):
+    if isinstance(
+        response, (BaseGoogleGenAIGenerateContentStreamingIterator, AsyncCustomGenerateContentStreamingIterator)
+    ):
         return await _log_google_genai_stream_on_disconnect(logging_obj, response)
     chunks: Final[object] = getattr(response, "chunks", None)
     chunk_source: Final[object] = chunks
@@ -958,7 +968,8 @@ async def _bill_in_flight_round_on_disconnect(request_data: Mapping[str, object]
 
 
 async def _log_google_genai_stream_on_disconnect(
-    logging_obj: LiteLLMLoggingObj, stream: BaseGoogleGenAIGenerateContentStreamingIterator
+    logging_obj: LiteLLMLoggingObj,
+    stream: BaseGoogleGenAIGenerateContentStreamingIterator | AsyncCustomGenerateContentStreamingIterator,
 ) -> bool:
     try:
         return await stream.log_collected_stream()
@@ -1020,6 +1031,31 @@ async def _cancel_pending_gather_tasks(tasks: Sequence["asyncio.Task[object]"]) 
             await task
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
             pass
+
+
+_UNCLAIMED_STREAM_CLOSES: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs until cleanup finishes
+
+
+def _close_completed_llm_stream_in_background(task: "asyncio.Task[object]") -> None:
+    if not task.done() or task.cancelled() or task.exception() is not None:
+        return
+    stream: Final = _unwrapped_stream(task.result())
+    if not isinstance(stream, (AsyncIterator, Iterator)):
+        return
+
+    async def close_stream() -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                if isinstance(stream, SupportsAclose):
+                    await stream.aclose()
+                elif isinstance(stream, SupportsClose):
+                    await asyncio.to_thread(stream.close)
+            except (asyncio.CancelledError, Exception) as error:  # noqa: BLE001  # best-effort stream cleanup
+                verbose_proxy_logger.debug("Closing an unclaimed LLM stream failed: %s", type(error).__name__)
+
+    closing: Final = asyncio.create_task(close_stream())
+    _UNCLAIMED_STREAM_CLOSES.add(closing)
+    closing.add_done_callback(_UNCLAIMED_STREAM_CLOSES.discard)
 
 
 _UNSENDABLE_HEADER_CHARACTERS: Final = frozenset("\x00\n\v\f\r")
@@ -1659,7 +1695,7 @@ async def _parse_event_data_for_error(
         if not json_str or json_str == "[DONE]":  # handle empty data or [DONE] message
             return None
         try:
-            data: Final = _DECODED_JSON.validate_python(orjson.loads(json_str))
+            data: Final = _DECODED_JSON.validate_python(meteorjson.loads(json_str))
             if isinstance(data, dict) and "error" in data and isinstance(data["error"], dict):
                 error_code_raw: Final = data["error"].get("code")
                 error_code: int | None = None
@@ -1680,7 +1716,7 @@ async def _parse_event_data_for_error(
                     return error_code
                 elif error_code_raw is not None:  # Log if original code was present but not valid
                     verbose_proxy_logger.warning("Error has invalid or non-convertible code: %s", error_code_raw)
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except (meteorjson.JSONDecodeError, json.JSONDecodeError):
             # not a known error chunk
             pass
     return None
@@ -1713,12 +1749,12 @@ def _extract_error_from_sse_chunk(
             return default_error
 
         try:
-            data: Final = _DECODED_JSON.validate_python(orjson.loads(json_str))
+            data: Final = _DECODED_JSON.validate_python(meteorjson.loads(json_str))
             if isinstance(data, dict) and "error" in data:
                 error_obj: Final = data["error"]
                 if isinstance(error_obj, dict):
                     return error_obj
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except (meteorjson.JSONDecodeError, json.JSONDecodeError):
             pass
 
     return default_error
@@ -1926,6 +1962,7 @@ class LateSseFraming:
 
     failure: Callable[[Exception], tuple[str, ...]]
     body: Callable[[object], tuple[bytes, ...]]
+    frames_error_status_streams: bool = False
 
 
 class _RenderedBody(Protocol):
@@ -2015,12 +2052,32 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
     return tuple(frame.encode() for frame in _responses_error_frames(with_status))
 
 
+def _google_late_failure_frames(exc: Exception) -> tuple[str, ...]:
+    error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
+    error: Final = google_error_body(
+        error_status, redact_internal_details_from_client_message(proxy_exception_from_route_error(exc).message)
+    )
+    return (google_late_error_chunk(error).decode(),)
+
+
+def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
+    return (
+        google_late_body_chunk(
+            require_attributes(produced, _CarriesStatusCode, "status_code").status_code,
+            bytes(require_attributes(produced, _RenderedBody, "body").body),
+        ),
+    )
+
+
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames
+)
+GOOGLE_LATE_SSE_FRAMING: Final = LateSseFraming(
+    failure=_google_late_failure_frames, body=_google_late_body_frames, frames_error_status_streams=True
 )
 
 
@@ -2283,6 +2340,10 @@ def _abandoned_producer_failure(produce_task: "asyncio.Future[_LateResponseT]") 
     return HTTPException(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL)
 
 
+def _encoded_chunk(chunk: str | bytes | memoryview) -> bytes:
+    return chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+
+
 async def _relay_late_response(produced: object, framing: LateSseFraming) -> AsyncGenerator[bytes, None]:
     """Replay a Response that was built after a keepalive had already opened the wire."""
     if not isinstance(produced, StreamingResponse):
@@ -2293,8 +2354,13 @@ async def _relay_late_response(produced: object, framing: LateSseFraming) -> Asy
         return
 
     try:
+        if framing.frames_error_status_streams and produced.status_code >= HTTPStatus.BAD_REQUEST:
+            error_body: Final = b"".join([_encoded_chunk(chunk) async for chunk in produced.body_iterator])
+            for frame in framing.body(Response(content=error_body, status_code=produced.status_code)):
+                yield frame
+            return
         async for chunk in produced.body_iterator:
-            yield chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+            yield _encoded_chunk(chunk)
     finally:
         # Starlette never called this response, so the cleanup its __call__ would
         # have run has to happen here or the upstream LLM connection leaks.
@@ -4576,9 +4642,12 @@ class ProxyBaseLLMRequestProcessing:
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
-                    except asyncio.CancelledError:
-                        if _total_timeout_expired():
-                            await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                    except BaseException as error:
+                        try:
+                            if isinstance(error, asyncio.CancelledError) and _total_timeout_expired():
+                                await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                        finally:
+                            _close_completed_llm_stream_in_background(llm_call_task)
                         raise
                 finally:
                     del llm_responses

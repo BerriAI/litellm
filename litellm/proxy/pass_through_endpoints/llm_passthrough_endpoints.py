@@ -139,6 +139,8 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy modul
     user_api_key_auth_websocket_for_model,
 )
 from litellm.proxy.common_request_processing import (
+    GOOGLE_LATE_SSE_FRAMING,
+    OPENAI_LATE_SSE_FRAMING,
     ProxyBaseLLMRequestProcessing,
     model_deployments_support_stream_options,
     open_sse_before_first_byte,
@@ -444,6 +446,8 @@ async def _json_request_body(request: Request) -> SupportsGet:
 
 
 _METADATA_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
+_OBJECT_TUPLE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
 def get_passthrough_router_request_metadata(
@@ -480,8 +484,21 @@ def get_passthrough_router_request_metadata(
     if request is not None:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     metadata: Final = _METADATA_ADAPTER.validate_python(request_data["litellm_metadata"])
+    ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
+    verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())
+    existing_tags: Final = metadata.get("tags")
     return {
         **metadata,
+        **(
+            {
+                "tags": [
+                    *(_OBJECT_TUPLE_ADAPTER.validate_python(existing_tags) if isinstance(existing_tags, list) else ()),
+                    *verified_tags,
+                ]
+            }
+            if verified_tags
+            else {}
+        ),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
     }
 
@@ -769,6 +786,9 @@ async def gemini_proxy_route(
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
+        late_sse_framing=(
+            GOOGLE_LATE_SSE_FRAMING if request.query_params.get("alt") == "sse" else OPENAI_LATE_SSE_FRAMING
+        ),
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,
@@ -3950,6 +3970,7 @@ async def _relay_vertex_call(
         upstream_request_filter=partial(
             _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)
         ),
+        late_sse_framing=(GOOGLE_LATE_SSE_FRAMING if "streamGenerateContent" in endpoint else OPENAI_LATE_SSE_FRAMING),
     )  # dynamically construct pass-through endpoint based on incoming path
 
     try:

@@ -40,6 +40,7 @@ from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
 from litellm.llms.minimax.common_utils import minimax_safety_error
+from litellm.llms.openai.common_utils import OpenAIRejectedResendError
 from litellm.types.utils import LlmProviders
 
 from ..exceptions import (
@@ -485,6 +486,17 @@ def _map_openai_exception(
         else normalized_message
     )
 
+    # A request the provider rejected twice is the caller's to fix, and cooling down the deployment
+    # over words the caller sent would fail other callers.
+    if isinstance(original_exception, OpenAIRejectedResendError):
+        raise BadRequestError(
+            message=f"{exception_provider} - {message}",
+            model=model,
+            llm_provider=custom_llm_provider,
+            response=response,
+            litellm_debug_info=extra_information,
+            body=body,
+        )
     if ExceptionCheckers.is_error_str_rate_limit(
         error_str, status_code=getattr(original_exception, "status_code", None)
     ):
@@ -2989,7 +3001,10 @@ def exception_type(
             #################### Start of Provider Exception mapping ####################
             ################################################################################
 
-            if (
+            # The text of a twice-rejected request echoes the caller, so it must not pick the error class.
+            echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
+
+            if not echoes_the_request and (
                 isinstance(original_exception, httpx.TimeoutException)
                 or "Request Timeout Error" in error_str
                 or "Request timed out" in error_str
@@ -3009,7 +3024,7 @@ def exception_type(
                 )
 
             if (
-                custom_llm_provider == "litellm_proxy"
+                custom_llm_provider == "litellm_proxy" and not echoes_the_request
             ):  # handle special case where calling litellm proxy + exception str contains error message
                 extract_and_raise_litellm_exception(
                     response=_without_credentials(_litellm_proxy_response(mappable_exception, custom_llm_provider)),
@@ -3019,7 +3034,8 @@ def exception_type(
                     body=getattr(mappable_exception, "body", None),
                 )
             if (
-                custom_llm_provider == "openai"
+                echoes_the_request
+                or custom_llm_provider == "openai"
                 or custom_llm_provider == "text-completion-openai"
                 or custom_llm_provider == "custom_openai"
                 or custom_llm_provider in litellm.openai_compatible_providers
