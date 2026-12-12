@@ -120,6 +120,8 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
             return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
+        if "set_config('statement_timeout'" in statement:
+            return ({"set_config": args[0]},)
         return await ledger.query(statement, *args)
 
     transaction: Final = MagicMock()
@@ -495,23 +497,8 @@ async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[Delivery
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
-@pytest.mark.parametrize(
-    ("failure", "held_attempts", "held_deferred", "held_error"),
-    [
-        (_lock_timeout(), 0, True, "LockTimeout"),
-        (
-            TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"),
-            1,
-            False,
-            "TransactionExpiredError",
-        ),
-    ],
-    ids=["lock-timeout", "transaction-expired"],
-)
-async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(
-    failure: Exception, held_attempts: int, held_deferred: bool, held_error: str, retried: int
-) -> None:
-    ledger: Final = _TeamLedger("held", failure, "held-1", "free-1", retried=retried)
+async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(retried: int) -> None:
+    ledger: Final = _TeamLedger("held", _lock_timeout(), "held-1", "free-1", retried=retried)
     deferred_before: Final = _deferred_total()
 
     await flush_accounting_deliveries(
@@ -522,10 +509,31 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
 
     assert ledger.pending == {"held-1"}
     assert ledger.spend == {"free-key": 0.25}
-    assert ledger.attempts.get("held-1", 0) == held_attempts
-    assert ("held-1" in ledger.deferred) is held_deferred
-    assert ledger.errors == {"held-1": held_error}
-    assert _deferred_total() == deferred_before + int(held_deferred)
+    assert ledger.attempts.get("held-1", 0) == 0, "waiting on a team's lock costs no attempt"
+    assert "held-1" in ledger.deferred
+    assert ledger.errors == {"held-1": "LockTimeout"}
+    assert _deferred_total() == deferred_before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_batch_whose_transaction_expires_is_not_split_by_team_and_every_delivery_in_it_is_charged_an_attempt() -> (
+    None
+):
+    ledger: Final = _TeamLedger(
+        "held", TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), "held-1", "free-1"
+    )
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending == {"held-1", "free-1"}
+    assert ledger.spend == {}
+    assert ledger.attempts == {"held-1": 1, "free-1": 1}
+    assert ledger.deferred == frozenset()
+    assert ledger.errors == {"held-1": "TransactionExpiredError", "free-1": "TransactionExpiredError"}
 
 
 @pytest.mark.asyncio
