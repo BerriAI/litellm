@@ -23,15 +23,16 @@ type modelInfoParams struct {
 }
 
 type modelInfoMeta struct {
-	ID          string `json:"id"`
-	DBModel     bool   `json:"db_model"`
-	BaseModel   string `json:"base_model"`
-	Tier        string `json:"tier"`
-	Mode        string `json:"mode"`
-	TeamID      string `json:"team_id"`
-	DisplayName string `json:"display_name"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	BatchEnqueuedTokenLimit *int   `json:"batch_enqueued_token_limit"`
+	ID                      string `json:"id"`
+	DBModel                 bool   `json:"db_model"`
+	BaseModel               string `json:"base_model"`
+	Tier                    string `json:"tier"`
+	Mode                    string `json:"mode"`
+	TeamID                  string `json:"team_id"`
+	DisplayName             string `json:"display_name"`
+	CreatedAt               string `json:"created_at"`
+	UpdatedAt               string `json:"updated_at"`
 }
 
 type modelInfoEntry struct {
@@ -117,6 +118,7 @@ func dataSourceLiteLLMModel() *schema.Resource {
 				Type:     schema.TypeString,
 				Computed: true,
 			},
+			"batch_enqueued_token_limit": {Type: schema.TypeInt, Computed: true},
 			"db_model": {
 				Type:     schema.TypeBool,
 				Computed: true,
@@ -167,6 +169,9 @@ func dataSourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("mode", entry.ModelInfo.Mode)
 	d.Set("team_id", entry.ModelInfo.TeamID)
 	d.Set("display_name", entry.ModelInfo.DisplayName)
+	if err := d.Set("batch_enqueued_token_limit", entry.ModelInfo.BatchEnqueuedTokenLimit); err != nil {
+		return err
+	}
 	d.Set("db_model", entry.ModelInfo.DBModel)
 
 	log.Printf("[INFO] Successfully read model with ID: %s", modelID)
@@ -194,17 +199,18 @@ func dataSourceLiteLLMModels() *schema.Resource {
 				Computed: true,
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
-						"id":                  {Type: schema.TypeString, Computed: true},
-						"model_name":          {Type: schema.TypeString, Computed: true},
-						"model":               {Type: schema.TypeString, Computed: true},
-						"custom_llm_provider": {Type: schema.TypeString, Computed: true},
-						"model_api_base":      {Type: schema.TypeString, Computed: true},
-						"base_model":          {Type: schema.TypeString, Computed: true},
-						"tier":                {Type: schema.TypeString, Computed: true},
-						"mode":                {Type: schema.TypeString, Computed: true},
-						"team_id":             {Type: schema.TypeString, Computed: true},
-						"display_name":        {Type: schema.TypeString, Computed: true},
-						"db_model":            {Type: schema.TypeBool, Computed: true},
+						"id":                         {Type: schema.TypeString, Computed: true},
+						"model_name":                 {Type: schema.TypeString, Computed: true},
+						"model":                      {Type: schema.TypeString, Computed: true},
+						"custom_llm_provider":        {Type: schema.TypeString, Computed: true},
+						"model_api_base":             {Type: schema.TypeString, Computed: true},
+						"base_model":                 {Type: schema.TypeString, Computed: true},
+						"tier":                       {Type: schema.TypeString, Computed: true},
+						"mode":                       {Type: schema.TypeString, Computed: true},
+						"team_id":                    {Type: schema.TypeString, Computed: true},
+						"display_name":               {Type: schema.TypeString, Computed: true},
+						"batch_enqueued_token_limit": {Type: schema.TypeInt, Computed: true},
+						"db_model":                   {Type: schema.TypeBool, Computed: true},
 					},
 				},
 			},
@@ -257,6 +263,9 @@ func dataSourceLiteLLMModelsRead(d *schema.ResourceData, m interface{}) error {
 			"display_name":        entry.ModelInfo.DisplayName,
 			"db_model":            entry.ModelInfo.DBModel,
 		})
+		if entry.ModelInfo.BatchEnqueuedTokenLimit != nil {
+			models[len(models)-1]["batch_enqueued_token_limit"] = *entry.ModelInfo.BatchEnqueuedTokenLimit
+		}
 	}
 
 	d.SetId(GetStringValue(d.Get("team_id").(string), "all"))

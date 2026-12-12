@@ -46,6 +46,8 @@ In addition to all arguments above, the following attributes are exported:
 * `display_name` - Human-readable name returned by `/v1/models`, if configured.
 * `db_model` - Whether the deployment is stored in the database (as opposed to config).
 
+* `batch_enqueued_token_limit` - Limit for the model's shared pool of enqueued batch tokens.
+
 ## Security Note
 
 Credential material inside `litellm_params` (such as `api_key`, `aws_secret_access_key`, and `vertex_credentials`) is never exported by this data source.

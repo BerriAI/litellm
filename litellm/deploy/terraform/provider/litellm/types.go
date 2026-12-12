@@ -52,6 +52,7 @@ type TeamInfoResponse struct {
 
 // TeamResponse represents a response from the API containing team information.
 type TeamResponse struct {
+	ObjectPermission         map[string]interface{} `json:"object_permission"`
 	TeamID                   string                 `json:"team_id,omitempty"`
 	TeamAlias                string                 `json:"team_alias,omitempty"`
 	OrganizationID           string                 `json:"organization_id,omitempty"`
@@ -91,6 +92,8 @@ type TeamMemberBudgetTable struct {
 
 // OrganizationResponse represents a response from the API containing organization information.
 type OrganizationResponse struct {
+	BudgetID          string                 `json:"budget_id"`
+	Budget            *organizationBudget    `json:"litellm_budget_table"`
 	OrganizationID    string                 `json:"organization_id,omitempty"`
 	OrganizationAlias string                 `json:"organization_alias,omitempty"`
 	Metadata          map[string]interface{} `json:"metadata,omitempty"`
@@ -133,17 +136,22 @@ type LiteLLMParams struct {
 
 // ModelInfo represents information about a model.
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DBModel     bool   `json:"db_model"`
-	BaseModel   string `json:"base_model,omitempty"`
-	Tier        string `json:"tier,omitempty"`
-	Mode        string `json:"mode"`
-	TeamID      string `json:"team_id,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
+	BatchEnqueuedTokenLimit *int   `json:"batch_enqueued_token_limit,omitempty"`
+	ID                      string `json:"id"`
+	DBModel                 bool   `json:"db_model"`
+	BaseModel               string `json:"base_model,omitempty"`
+	Tier                    string `json:"tier,omitempty"`
+	Mode                    string `json:"mode"`
+	TeamID                  string `json:"team_id,omitempty"`
+	DisplayName             string `json:"display_name,omitempty"`
 }
 
 // Key represents a LiteLLM API key.
 type Key struct {
+	ObjectPermission         map[string]interface{} `json:"object_permission,omitempty"`
+	LensEnabled              *bool                  `json:"-"`
+	UpdateLensEnabled        bool                   `json:"-"`
+	UpdateAllowedIPs         bool                   `json:"-"`
 	Key                      string                 `json:"key,omitempty"`
 	TokenID                  string                 `json:"token_id,omitempty"`
 	KeyType                  string                 `json:"key_type,omitempty"`
@@ -173,6 +181,7 @@ type Key struct {
 	BudgetID                 string                 `json:"budget_id,omitempty"`
 	EnforcedParams           []string               `json:"enforced_params,omitempty"`
 	AllowedRoutes            []string               `json:"allowed_routes,omitempty"`
+	AllowedIPs               []string               `json:"allowed_ips,omitempty"`
 	AllowedPassthroughRoutes []string               `json:"allowed_passthrough_routes,omitempty"`
 	RPMLimitType             string                 `json:"rpm_limit_type,omitempty"`
 	TPMLimitType             string                 `json:"tpm_limit_type,omitempty"`
@@ -226,6 +235,9 @@ type MCPServerRequest struct {
 	Audience              string `json:"audience,omitempty"`
 	SubjectTokenType      string `json:"subject_token_type,omitempty"`
 	TokenExchangeProfile  string `json:"token_exchange_profile,omitempty"`
+
+	ForwardClientMeta    bool                     `json:"forward_client_meta,omitempty"`
+	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding,omitempty"`
 }
 
 type MCPCredentials struct {
@@ -279,6 +291,9 @@ type MCPServerResponse struct {
 	Audience              string          `json:"audience,omitempty"`
 	SubjectTokenType      string          `json:"subject_token_type,omitempty"`
 	TokenExchangeProfile  string          `json:"token_exchange_profile,omitempty"`
+
+	ForwardClientMeta    *bool                    `json:"forward_client_meta"`
+	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding"`
 }
 
 // CredentialRequest represents a request to create or update a credential.

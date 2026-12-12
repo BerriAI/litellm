@@ -34,6 +34,7 @@ func dataSourceLiteLLMAgent() *schema.Resource {
 				Computed:    true,
 				Description: "Access control permissions as a JSON object string.",
 			},
+			"identity": {Type: schema.TypeString, Computed: true},
 			"extra_headers": {
 				Type:     schema.TypeList,
 				Computed: true,
@@ -104,6 +105,13 @@ func dataSourceLiteLLMAgentRead(d *schema.ResourceData, m interface{}) error {
 
 	d.SetId(agentResp.AgentID)
 	d.Set("agent_name", agentResp.AgentName)
+	identity, err := agentIdentityJSON(agentResp.Identity)
+	if err != nil {
+		return err
+	}
+	if err := d.Set("identity", identity); err != nil {
+		return err
+	}
 
 	if agentResp.AgentCardParams != nil {
 		cardJSON, err := json.Marshal(agentResp.AgentCardParams)
@@ -176,6 +184,7 @@ func dataSourceLiteLLMAgents() *schema.Resource {
 							Type:     schema.TypeString,
 							Computed: true,
 						},
+						"identity": {Type: schema.TypeString, Computed: true},
 						"tpm_limit": {
 							Type:     schema.TypeInt,
 							Computed: true,
@@ -258,6 +267,11 @@ func dataSourceLiteLLMAgentsRead(d *schema.ResourceData, m interface{}) error {
 		if agentResp.TPMLimit != nil {
 			agent["tpm_limit"] = *agentResp.TPMLimit
 		}
+		identity, err := agentIdentityJSON(agentResp.Identity)
+		if err != nil {
+			return err
+		}
+		agent["identity"] = identity
 		if agentResp.RPMLimit != nil {
 			agent["rpm_limit"] = *agentResp.RPMLimit
 		}

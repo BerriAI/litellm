@@ -222,6 +222,8 @@ The following arguments are supported:
   }
   ```
 
+* `batch_enqueued_token_limit` - (Optional) Positive integer limit for the model's shared pool of enqueued batch tokens.
+
 ### AWS-specific Configuration
 
 * `aws_access_key_id` - (Optional) string (Sensitive). AWS access key ID for AWS-based models.

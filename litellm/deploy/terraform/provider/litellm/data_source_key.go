@@ -22,6 +22,7 @@ type keyInfoDetail struct {
 	Spend               float64                `json:"spend"`
 	MaxBudget           *float64               `json:"max_budget"`
 	Models              []string               `json:"models"`
+	AllowedIPs          []string               `json:"allowed_ips"`
 	UserID              string                 `json:"user_id"`
 	TeamID              string                 `json:"team_id"`
 	OrgID               string                 `json:"org_id"`
@@ -74,6 +75,11 @@ func dataSourceLiteLLMKey() *schema.Resource {
 				Computed: true,
 			},
 			"models": {
+				Type:     schema.TypeList,
+				Computed: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"allowed_ips": {
 				Type:     schema.TypeList,
 				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
@@ -172,6 +178,7 @@ func dataSourceLiteLLMKeyRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("key_name", info.KeyName)
 	d.Set("key_alias", info.KeyAlias)
 	d.Set("models", info.Models)
+	d.Set("allowed_ips", info.AllowedIPs)
 	d.Set("spend", info.Spend)
 	if info.MaxBudget != nil {
 		d.Set("max_budget", *info.MaxBudget)
@@ -281,6 +288,7 @@ func dataSourceLiteLLMKeys() *schema.Resource {
 						"spend":           {Type: schema.TypeFloat, Computed: true},
 						"max_budget":      {Type: schema.TypeFloat, Computed: true},
 						"models":          {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+						"allowed_ips":     {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
 						"user_id":         {Type: schema.TypeString, Computed: true},
 						"team_id":         {Type: schema.TypeString, Computed: true},
 						"organization_id": {Type: schema.TypeString, Computed: true},
@@ -345,6 +353,7 @@ func dataSourceLiteLLMKeysRead(d *schema.ResourceData, m interface{}) error {
 			"spend":           k.Spend,
 			"max_budget":      keyDerefFloat(k.MaxBudget),
 			"models":          k.Models,
+			"allowed_ips":     k.AllowedIPs,
 			"user_id":         k.UserID,
 			"team_id":         k.TeamID,
 			"organization_id": k.OrgID,

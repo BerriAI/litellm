@@ -11,6 +11,28 @@ import (
 
 const testAgentCardJSON = `{"name": "Hello Agent", "url": "http://agent.local:9999/", "version": "1.0.0"}`
 
+func TestAgentIdentityRoundTrip(t *testing.T) {
+	const identity = `{"provider":"okta","issuer":"https://id.example.com","client_id":"example-app"}`
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMAgent().Schema, map[string]interface{}{
+		"agent_name": "example", "agent_card_params": testAgentCardJSON, "identity": identity,
+	})
+	payload, err := buildAgentData(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, ok := payload["identity"].(map[string]interface{})
+	if !ok || binding["issuer"] != "https://id.example.com" || binding["client_id"] != "example-app" {
+		t.Fatalf("identity payload = %#v", payload["identity"])
+	}
+	binding["required_scopes"] = []string{}
+	binding["active"] = true
+	binding["last_authenticated_at"] = "2026-01-01T00:00:00Z"
+	got, err := agentIdentityJSON(binding)
+	if err != nil || !agentIdentityEquivalent("", got, identity, d) {
+		t.Fatalf("read-back identity = %q, error = %v", got, err)
+	}
+}
+
 func newAgentTestResourceData(t *testing.T) *schema.ResourceData {
 	t.Helper()
 	return schema.TestResourceDataRaw(t, resourceLiteLLMAgent().Schema, map[string]interface{}{

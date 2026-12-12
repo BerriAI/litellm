@@ -54,7 +54,10 @@ func ResourceLiteLLMTeam() *schema.Resource {
 				Optional: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
-			loggingCallbackAttr: loggingCallbackSchema(),
+			"mcp_tool_search_ranking":         mcpToolSearchRankingSchema(),
+			batchTokenAllocations:             batchTokenAllocationsSchema(),
+			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
+			loggingCallbackAttr:               loggingCallbackSchema(),
 			"tpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
@@ -200,6 +203,9 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 
 	teamID := resolveTeamID(d)
 	teamData := buildTeamData(d, teamID)
+	if permission := mcpToolSearchPermission(d, false); permission != nil {
+		teamData["object_permission"] = permission
+	}
 
 	// Throughput limit types are only accepted by /team/new, not /team/update.
 	for _, key := range []string{"rpm_limit_type", "tpm_limit_type"} {
@@ -208,13 +214,18 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 		}
 	}
 
-	if len(d.Get(loggingCallbackAttr).([]interface{})) != 0 {
-		metadata := buildTeamMetadata(d)
+	_, hasAllocations := d.GetOk(batchTokenAllocations)
+	hasCallbacks := len(d.Get(loggingCallbackAttr).([]interface{})) != 0
+	if hasAllocations || hasCallbacks {
+		metadata, _ := teamData["metadata"].(map[string]interface{})
 		if metadata == nil {
 			metadata = map[string]interface{}{}
 		}
-		if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
-			return err
+		updateBatchTokenAllocations(d, metadata, false)
+		if hasCallbacks {
+			if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+				return err
+			}
 		}
 		teamData["metadata"] = metadata
 	}
@@ -254,12 +265,18 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("team_id", d.Id())
 	d.Set("team_alias", GetStringValue(teamResp.TeamAlias, d.Get("team_alias").(string)))
 	d.Set("organization_id", GetStringValue(teamResp.OrganizationID, d.Get("organization_id").(string)))
+	if err := readMCPToolSearchPermission(d, teamResp.ObjectPermission); err != nil {
+		return err
+	}
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
 	if _, declared := d.Get("metadata").(map[string]interface{})["logging"]; !declared {
 		delete(metadata, "logging")
 	}
 	d.Set("metadata", metadata)
+	if err := d.Set(batchTokenAllocations, teamResp.Metadata[batchTokenAllocations]); err != nil {
+		return err
+	}
 	if err := readLoggingCallbacks(d, teamResp.Metadata); err != nil {
 		return err
 	}
@@ -356,6 +373,9 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
 	teamData := buildTeamData(d, d.Id())
+	if permission := mcpToolSearchPermission(d, true); permission != nil {
+		teamData["object_permission"] = permission
+	}
 	declared, hasMetadata := teamData["metadata"].(map[string]interface{})
 	callbacksChanged := d.HasChange(loggingCallbackAttr)
 	if hasMetadata || callbacksChanged {
@@ -388,6 +408,7 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 			}
 		}
 		teamData["metadata"] = metadata
+		updateBatchTokenAllocations(d, metadata, true)
 	}
 
 	resp, err := MakeRequest(client, "POST", endpointTeamUpdate, teamData)
@@ -594,7 +615,7 @@ func mergeTeamMetadata(server, oldDeclared, newDeclared map[string]interface{}) 
 	owned := ResourceLiteLLMTeam().Schema
 	result := make(map[string]interface{}, len(server)+len(newDeclared))
 	for k, v := range server {
-		if _, ok := owned[k]; !ok {
+		if _, ok := owned[k]; !ok || k == batchTokenAllocations {
 			result[k] = v
 		}
 	}
@@ -616,7 +637,7 @@ func buildTeamMetadata(d *schema.ResourceData) map[string]interface{} {
 	if v, ok := d.GetOk("soft_budget_alerting_emails"); ok {
 		metadata["soft_budget_alerting_emails"] = v
 	}
-	if len(metadata) == 0 && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") {
+	if len(metadata) == 0 && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") && !d.HasChange(batchTokenAllocations) {
 		return nil
 	}
 	return metadata
