@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import itertools
 import json
+import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from queue import SimpleQueue
+from typing import Final, cast
 
 import anthropic
 import httpx
 import openai
 import pytest
 import yaml
+from anthropic.types import MessageParam, ToolUnionParam
+from openai.types.responses import ResponseInputParam
 from integration._support.anthropic_sse import delta_text, event_types, parse_sse, stream_reply
 from integration._support.client import Gateway, eventually, gateway_from_environment, object_value
 from integration._support.database import read_rows
@@ -30,7 +35,6 @@ _ENCRYPTED_PREFIX: Final = "litellm_encrypted_reasoning:"
 _ENCRYPTED_BLOB: Final = "gAAAAABsynthetic-encrypted-reasoning-blob"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _JSON_OBJECTS: Final = TypeAdapter(tuple[dict[str, JsonValue], ...])
-_JSON_LIST: Final = TypeAdapter(list[JsonValue])
 
 _WEB_SEARCH_REFUSAL_BODY: Final = json.dumps(
     {
@@ -149,9 +153,8 @@ class _SinkCollector:
         self._probe_events: tuple[dict[str, JsonValue], ...] = ()
 
     def generic_events(self) -> tuple[dict[str, JsonValue], ...]:
-        arrived: Final = tuple(
-            event for req in self._generic.drain() for event in _JSON_OBJECTS.validate_json(req.body)
-        )
+        batches: Final = tuple(_JSON_OBJECTS.validate_json(req.body) for req in self._generic.drain())
+        arrived: Final = tuple(itertools.chain.from_iterable(batches))
         self._generic_events = (*self._generic_events, *arrived)
         return self._generic_events
 
@@ -186,6 +189,7 @@ class _AuditRig:
     owned: OwnedProxy
     collector: _SinkCollector
     generic_status: list[int]  # mutable-ok: sad-path test toggles sink HTTP status for one call
+    generic_responses: SimpleQueue[tuple[int, tuple[str, ...]]]
 
     @property
     def gateway(self) -> Gateway:
@@ -200,9 +204,14 @@ class _AuditRig:
 def reporting_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_AuditRig]:
     directory: Final = tmp_path_factory.mktemp("recovered-400-reporting")
     generic_status: Final[list[int]] = [200]  # mutable-ok: single-slot status toggle for sink 403/404 cell
+    generic_responses: Final[SimpleQueue[tuple[int, tuple[str, ...]]]] = SimpleQueue()
 
-    def handle_generic(_request: Request) -> Reply:
-        return Reply(status=generic_status[0])
+    def handle_generic(request: Request) -> Reply:
+        status: Final = generic_status[0]
+        events: Final = _JSON_OBJECTS.validate_json(request.body)
+        call_ids: Final = tuple(str(ev["litellm_call_id"]) for ev in events if ev.get("litellm_call_id") is not None)
+        generic_responses.put((status, call_ids))
+        return Reply(status=status)
 
     with (
         wire_server(handle_generic) as generic_sink,
@@ -231,7 +240,10 @@ def reporting_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_AuditRi
             workers=2,
         ) as owned:
             yield _AuditRig(
-                owned=owned, collector=_SinkCollector(generic_sink, probe_sink), generic_status=generic_status
+                owned=owned,
+                collector=_SinkCollector(generic_sink, probe_sink),
+                generic_status=generic_status,
+                generic_responses=generic_responses,
             )
 
 
@@ -243,15 +255,19 @@ def _spend_rows(call_id: str) -> list[dict[str, JsonValue]]:
     )
 
 
-def _assert_warning_logged(log_path: Path, *, trigger: str, attempt: int = 1) -> None:
+def _assert_warning_logged(log_path: Path, *, offset: int, trigger: str, attempt: int = 1) -> None:
     expected_status: Final = "status=400"
     expected_trigger: Final = f"trigger={trigger}"
     expected_attempt: Final = f"attempt={attempt}"
-    eventually(
-        lambda: log_path.read_text(errors="replace"),
-        lambda text: expected_status in text and expected_trigger in text and expected_attempt in text,
-        seconds=10,
-    )
+
+    def has_matching_line() -> bool:
+        delta: Final = log_path.read_text(errors="replace")[offset:]
+        return any(
+            expected_status in line and expected_trigger in line and expected_attempt in line
+            for line in delta.splitlines()
+        )
+
+    eventually(has_matching_line, lambda found: found, seconds=10)
 
 
 def _assert_recovered_entries(
@@ -259,11 +275,13 @@ def _assert_recovered_entries(
 ) -> tuple[dict[str, JsonValue], ...]:
     assert isinstance(raw, list), f"expected recovered_provider_errors list, got {raw!r}"
     entries: Final = _JSON_OBJECTS.validate_python(raw)
-    actual: Final = tuple(
-        (int(entry["attempt"]), int(entry["status_code"]), str(entry["trigger"]))  # type: ignore[arg-type]
-        for entry in entries
-    )
-    assert actual == expected, entries
+    actual: Final[list[tuple[int, int, str]]] = []  # mutable-ok: validate entry field types before comparison
+    for entry in entries:
+        attempt: Final = entry["attempt"]
+        status_code: Final = entry["status_code"]
+        assert isinstance(attempt, int) and isinstance(status_code, int), entry
+        actual.append((attempt, status_code, str(entry["trigger"])))
+    assert tuple(actual) == expected, entries
     return entries
 
 
@@ -333,6 +351,7 @@ def test_h1_messages_responses_web_search_filters_drop_non_stream_httpx(reportin
         model: Final = scenario.model(
             model=f"openai/{_RESPONSES_MODEL}", api_base=upstream.url, api_key=_PROVIDER_KEY, drop_params=True
         )
+        log_offset: Final = len(reporting_rig.log_path.read_text(errors="replace"))
         response: Final = reporting_rig.gateway.request(
             "POST",
             "/v1/messages",
@@ -369,7 +388,7 @@ def test_h1_messages_responses_web_search_filters_drop_non_stream_httpx(reportin
 
         rows: Final = _spend_rows(str(generic_event["id"]))
         assert rows[0]["status"] == "success", rows
-        _assert_warning_logged(reporting_rig.log_path, trigger="web_search_filters_drop", attempt=1)
+        _assert_warning_logged(reporting_rig.log_path, offset=log_offset, trigger="web_search_filters_drop", attempt=1)
 
 
 def test_h2_messages_responses_web_search_filters_drop_stream_anthropic_sync_sdk(reporting_rig: _AuditRig) -> None:
@@ -392,7 +411,7 @@ def test_h2_messages_responses_web_search_filters_drop_stream_anthropic_sync_sdk
             model=model,
             max_tokens=64,
             stream=True,
-            tools=_web_search_tools(),  # type: ignore[arg-type]
+            tools=cast(list[ToolUnionParam], _web_search_tools()),
             messages=[{"role": "user", "content": f"Search stream {marker}"}],
         ) as stream_response:
             assert stream_response.status_code == 200
@@ -433,13 +452,14 @@ async def test_h3_messages_responses_reasoning_summary_drop_non_stream_anthropic
         model: Final = scenario.model(
             model=f"openai/{_RESPONSES_MODEL}", api_base=upstream.url, api_key=_PROVIDER_KEY, drop_params=True
         )
+        log_offset: Final = len(reporting_rig.log_path.read_text(errors="replace"))
         async with anthropic.AsyncAnthropic(
             base_url=str(reporting_rig.gateway.client.base_url), api_key=reporting_rig.gateway.key
         ) as client:
             raw: Final = await client.messages.with_raw_response.create(
                 model=model,
                 max_tokens=2048,
-                thinking={"type": "enabled", "budget_tokens": 1024, "display": "summarized"},  # type: ignore[arg-type]
+                extra_body={"thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"}},
                 messages=[{"role": "user", "content": f"Think {marker}"}],
             )
             assert raw.status_code == 200
@@ -458,7 +478,7 @@ async def test_h3_messages_responses_reasoning_summary_drop_non_stream_anthropic
         probe_event: Final = reporting_rig.collector.wait_probe(call_id)
         assert not _has_reasoning_summary(object_value(probe_event["retried_request_body"]))
         assert _has_reasoning_summary(object_value(probe_event["raw_request_body"]))
-        _assert_warning_logged(reporting_rig.log_path, trigger="reasoning_summary_drop", attempt=1)
+        _assert_warning_logged(reporting_rig.log_path, offset=log_offset, trigger="reasoning_summary_drop", attempt=1)
 
 
 def test_h4_messages_responses_reasoning_summary_drop_stream_httpx(reporting_rig: _AuditRig) -> None:
@@ -517,7 +537,7 @@ def test_h5_messages_responses_rejected_encrypted_reasoning_non_stream_anthropic
             model=model,
             max_tokens=2048,
             thinking={"type": "enabled", "budget_tokens": 1024},
-            messages=_thinking_history(marker),  # type: ignore[arg-type]
+            messages=cast(list[MessageParam], _thinking_history(marker)),
         )
         assert raw.status_code == 200
         assert raw.headers.get("x-litellm-recovered-provider-errors") == "1", dict(raw.headers)
@@ -560,7 +580,7 @@ async def test_h6_messages_responses_rejected_encrypted_reasoning_stream_anthrop
                 max_tokens=2048,
                 stream=True,
                 thinking={"type": "enabled", "budget_tokens": 1024},
-                messages=_thinking_history(marker),  # type: ignore[arg-type]
+                messages=cast(list[MessageParam], _thinking_history(marker)),
             ) as stream_response:
                 assert stream_response.status_code == 200
                 assert stream_response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(
@@ -590,6 +610,7 @@ def test_h7_messages_chat_tool_use_id_rename_non_stream_httpx(reporting_rig: _Au
 
     with wire_server(answering_model_discovery(respond)) as upstream, reporting_rig.gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"hosted_vllm/{_CHAT_MODEL}", api_base=upstream.url, api_key=_PROVIDER_KEY)
+        log_offset: Final = len(reporting_rig.log_path.read_text(errors="replace"))
         response: Final = reporting_rig.gateway.request(
             "POST",
             "/v1/messages",
@@ -615,7 +636,7 @@ def test_h7_messages_chat_tool_use_id_rename_non_stream_httpx(reporting_rig: _Au
         probe_event: Final = reporting_rig.collector.wait_probe(call_id)
         assert not _has_invalid_tool_call_id(object_value(probe_event["retried_request_body"]))
         assert _has_invalid_tool_call_id(object_value(probe_event["raw_request_body"]))
-        _assert_warning_logged(reporting_rig.log_path, trigger="tool_use_id_rename", attempt=1)
+        _assert_warning_logged(reporting_rig.log_path, offset=log_offset, trigger="tool_use_id_rename", attempt=1)
         assert _spend_rows(str(generic_event["id"]))[0]["status"] == "success"
 
 
@@ -638,7 +659,7 @@ def test_h8_messages_chat_tool_use_id_rename_stream_anthropic_sync_sdk(reporting
             max_tokens=64,
             stream=True,
             tools=[{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
-            messages=_invalid_tool_history(marker),  # type: ignore[arg-type]
+            messages=cast(list[MessageParam], _invalid_tool_history(marker)),
         ) as stream_response:
             assert stream_response.status_code == 200
             assert stream_response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(
@@ -680,8 +701,8 @@ async def test_h9_messages_chat_rejected_encrypted_reasoning_non_stream_anthropi
             raw: Final = await client.messages.with_raw_response.create(
                 model=model,
                 max_tokens=64,
-                tools=[{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],  # type: ignore[arg-type]
-                messages=_chat_thinking_history(marker),  # type: ignore[arg-type]
+                tools=[{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
+                messages=cast(list[MessageParam], _chat_thinking_history(marker)),
             )
             assert raw.status_code == 200
             assert raw.headers.get("x-litellm-recovered-provider-errors") == "1", dict(raw.headers)
@@ -760,10 +781,13 @@ def test_h11_responses_endpoint_rejected_encrypted_reasoning_non_stream_openai_s
         )
         raw: Final = client.responses.with_raw_response.create(
             model=model,
-            input=[
-                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": _ENCRYPTED_BLOB},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Hi {marker}"}]},
-            ],  # type: ignore[arg-type]
+            input=cast(
+                ResponseInputParam,
+                [
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": _ENCRYPTED_BLOB},
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Hi {marker}"}]},
+                ],
+            ),
         )
         assert raw.status_code == 200
         assert raw.headers.get("x-litellm-recovered-provider-errors") == "1", dict(raw.headers)
@@ -802,10 +826,17 @@ async def test_h12_responses_endpoint_rejected_encrypted_reasoning_stream_openai
             async with client.responses.with_streaming_response.create(
                 model=model,
                 stream=True,
-                input=[
-                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": _ENCRYPTED_BLOB},
-                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Hi {marker}"}]},
-                ],  # type: ignore[arg-type]
+                input=cast(
+                    ResponseInputParam,
+                    [
+                        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": _ENCRYPTED_BLOB},
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": f"Hi {marker}"}],
+                        },
+                    ],
+                ),
             ) as stream_response:
                 assert stream_response.status_code == 200
                 assert stream_response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(
@@ -837,6 +868,7 @@ def test_h13_messages_responses_chained_two_step_recovery(reporting_rig: _AuditR
         model: Final = scenario.model(
             model=f"openai/{_RESPONSES_MODEL}", api_base=upstream.url, api_key=_PROVIDER_KEY, drop_params=True
         )
+        log_offset: Final = len(reporting_rig.log_path.read_text(errors="replace"))
         response: Final = reporting_rig.gateway.request(
             "POST",
             "/v1/messages",
@@ -865,7 +897,7 @@ def test_h13_messages_responses_chained_two_step_recovery(reporting_rig: _AuditR
         assert _has_reasoning_summary(preserved) and _has_web_search_filters(preserved)
         retried: Final = object_value(probe_event["retried_request_body"])
         assert not _has_reasoning_summary(retried) and not _has_web_search_filters(retried)
-        _assert_warning_logged(reporting_rig.log_path, trigger="web_search_filters_drop", attempt=2)
+        _assert_warning_logged(reporting_rig.log_path, offset=log_offset, trigger="web_search_filters_drop", attempt=2)
 
 
 @pytest.mark.parametrize(
@@ -1088,6 +1120,16 @@ def test_s6_sink_403_404_does_not_break_caller_or_unrelated_key(reporting_rig: _
             )
             assert r1.status_code == 200, r1.text
             assert r1.headers.get("x-litellm-recovered-provider-errors") == "1", dict(r1.headers)
+            r1_call_id: Final = r1.headers["x-litellm-call-id"]
+
+            seen_responses: Final[list[tuple[int, tuple[str, ...]]]] = []  # mutable-ok: accumulate sink response codes
+
+            def r1_rejected() -> bool:
+                while not reporting_rig.generic_responses.empty():
+                    seen_responses.append(reporting_rig.generic_responses.get_nowait())
+                return any(code == sink_code and r1_call_id in ids for code, ids in seen_responses)
+
+            eventually(r1_rejected, lambda rejected: rejected, seconds=20)
 
             r2: Final = reporting_rig.gateway.request(
                 "POST",
@@ -1170,8 +1212,19 @@ def test_e3_multi_tool_use_blocks_rename_all_invalid_ids_on_recovery(reporting_r
         assert len(posted) == 2
         retry_wire: Final = _JSON_OBJECT.validate_json(posted[1].body)
         assert not _has_invalid_tool_call_id(retry_wire), retry_wire
-        retry_messages: Final = _JSON_LIST.validate_python(retry_wire["messages"])
-        assert len(retry_messages) >= 3
+        retry_messages: Final = _JSON_OBJECTS.validate_python(retry_wire["messages"])
+        assistant_messages: Final = tuple(msg for msg in retry_messages if msg.get("role") == "assistant")
+        assert len(assistant_messages) == 1, retry_messages
+        tool_calls: Final = _JSON_OBJECTS.validate_python(assistant_messages[0]["tool_calls"])
+        assert len(tool_calls) == len(bad_ids), tool_calls
+        renamed_ids: Final = tuple(str(tc["id"]) for tc in tool_calls)
+        assert len(set(renamed_ids)) == len(bad_ids), renamed_ids
+        assert all(re.fullmatch(r"[A-Za-z0-9_-]+", rid) and rid not in bad_ids for rid in renamed_ids), renamed_ids
+        tool_messages: Final = tuple(msg for msg in retry_messages if msg.get("role") == "tool")
+        assert tuple(str(msg["tool_call_id"]) for msg in tool_messages) == renamed_ids, (
+            renamed_ids,
+            tool_messages,
+        )
 
         generic_event: Final = reporting_rig.collector.wait_generic(call_id)
         _assert_recovered_entries(generic_event.get("recovered_provider_errors"), ((1, 400, "tool_use_id_rename"),))

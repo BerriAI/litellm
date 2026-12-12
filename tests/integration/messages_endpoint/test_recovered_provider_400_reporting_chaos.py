@@ -4,6 +4,7 @@ import json
 import threading
 import uuid
 from collections import Counter
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
@@ -201,6 +202,91 @@ def test_e2_redaction_mode_redacts_recovered_error_message_and_request_bodies(tm
         assert entry["error_message"] == "redacted-by-litellm", entry
 
 
+def _send_k1_burst_request(
+    client: httpx.Client,
+    headers: Mapping[str, str],
+    *,
+    index: int,
+    responses_model: str,
+    chat_model: str,
+) -> httpx.Response:
+    kind: Final = index % 4
+    if kind == 0:
+        return client.post(
+            "/v1/messages",
+            headers=headers,
+            json={
+                "model": responses_model,
+                "max_tokens": 32,
+                "tools": [
+                    {
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "allowed_domains": ["example.com"],
+                    }
+                ],
+                "messages": [{"role": "user", "content": f"burst-{index}"}],
+            },
+        )
+    if kind == 1:
+        stream_resp: Final = client.post(
+            "/v1/messages",
+            headers=headers,
+            json={
+                "model": responses_model,
+                "max_tokens": 32,
+                "stream": True,
+                "tools": [
+                    {
+                        "type": "web_search_20250305",
+                        "name": "web_search",
+                        "allowed_domains": ["example.com"],
+                    }
+                ],
+                "messages": [{"role": "user", "content": f"burst-stream-{index}"}],
+            },
+        )
+        assert event_types(parse_sse(stream_resp.text))[-1] == "message_stop", stream_resp.text
+        return stream_resp
+    if kind == 2:
+        return client.post(
+            "/v1/messages",
+            headers=headers,
+            json={
+                "model": chat_model,
+                "max_tokens": 32,
+                "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
+                "messages": [
+                    {"role": "user", "content": f"burst-chat-{index}"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "call.bad:1", "name": "lookup", "input": {}}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "call.bad:1", "content": "ok"}],
+                    },
+                ],
+            },
+        )
+    return client.post(
+        "/v1/responses",
+        headers=headers,
+        json={
+            "model": responses_model,
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "encrypted_content": _ENCRYPTED_BLOB,
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"burst-resp-{index}"}]},
+            ],
+        },
+    )
+
+
 def test_k1_sink_outage_mid_mixed_burst_preserves_caller_200s_and_recovers_after_restart(tmp_path: Path) -> None:
     sink_port: Final = allocate_port()
     config_path: Final = _proxy_config(tmp_path, name="chaos-outage.yaml")
@@ -232,89 +318,11 @@ def test_k1_sink_outage_mid_mixed_burst_preserves_caller_200s_and_recovers_after
         master_key: Final = owned.gateway.key
 
         def send_one(index: int) -> str:
-            kind: Final = index % 4
             with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client:
                 headers: Final = {"Authorization": f"Bearer {master_key}"}
-                if kind == 0:
-                    resp = client.post(
-                        "/v1/messages",
-                        headers=headers,
-                        json={
-                            "model": responses_model,
-                            "max_tokens": 32,
-                            "tools": [
-                                {
-                                    "type": "web_search_20250305",
-                                    "name": "web_search",
-                                    "allowed_domains": ["example.com"],
-                                }
-                            ],
-                            "messages": [{"role": "user", "content": f"burst-{index}"}],
-                        },
-                    )
-                elif kind == 1:
-                    resp = client.post(
-                        "/v1/messages",
-                        headers=headers,
-                        json={
-                            "model": responses_model,
-                            "max_tokens": 32,
-                            "stream": True,
-                            "tools": [
-                                {
-                                    "type": "web_search_20250305",
-                                    "name": "web_search",
-                                    "allowed_domains": ["example.com"],
-                                }
-                            ],
-                            "messages": [{"role": "user", "content": f"burst-stream-{index}"}],
-                        },
-                    )
-                    assert event_types(parse_sse(resp.text))[-1] == "message_stop", resp.text
-                elif kind == 2:
-                    resp = client.post(
-                        "/v1/messages",
-                        headers=headers,
-                        json={
-                            "model": chat_model,
-                            "max_tokens": 32,
-                            "tools": [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
-                            "messages": [
-                                {"role": "user", "content": f"burst-chat-{index}"},
-                                {
-                                    "role": "assistant",
-                                    "content": [
-                                        {"type": "tool_use", "id": "call.bad:1", "name": "lookup", "input": {}}
-                                    ],
-                                },
-                                {
-                                    "role": "user",
-                                    "content": [{"type": "tool_result", "tool_use_id": "call.bad:1", "content": "ok"}],
-                                },
-                            ],
-                        },
-                    )
-                else:
-                    resp = client.post(
-                        "/v1/responses",
-                        headers=headers,
-                        json={
-                            "model": responses_model,
-                            "input": [
-                                {
-                                    "type": "reasoning",
-                                    "id": "rs_1",
-                                    "summary": [],
-                                    "encrypted_content": _ENCRYPTED_BLOB,
-                                },
-                                {
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{"type": "input_text", "text": f"burst-resp-{index}"}],
-                                },
-                            ],
-                        },
-                    )
+                resp: Final = _send_k1_burst_request(
+                    client, headers, index=index, responses_model=responses_model, chat_model=chat_model
+                )
             assert resp.status_code == 200, (index, resp.text)
             assert resp.headers.get("x-litellm-recovered-provider-errors") == "1", (index, dict(resp.headers))
             return resp.headers["x-litellm-call-id"]
@@ -371,7 +379,7 @@ def test_k2_slow_sink_does_not_deadlock_or_duplicate_recovered_error_events(tmp_
     def slow_sink(_request: Request) -> Reply:
         if not first_hit.is_set():
             first_hit.set()
-            return Reply(gate_before_first=gate)
+            return Reply(chunks=(b"{}",), gate_before_first=gate)
         return Reply()
 
     with (
