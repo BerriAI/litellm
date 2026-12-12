@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
@@ -13,7 +14,7 @@ from litellm.proxy.guardrails.guardrail_registry import (
     InMemoryGuardrailHandler,
     _guardrail_path_error,
 )
-from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
+from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError, init_guardrails_v2
 from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.types.guardrails import Mode, SupportedGuardrailIntegrations
 
@@ -575,6 +576,84 @@ def test_init_guardrails_v2_keeps_guardrail_whose_env_values_are_blank():
     litellm_params = initialized["presidio_with_blank_env_values"]["litellm_params"]
     assert litellm_params.default_on is False
     assert litellm_params.mask_request_content is None
+
+
+_GUARDRAIL_WITH_AN_IGNORED_SETTING: Final = "presidio-with-an-ignored-setting"
+_SETTINGS_IGNORED_AT_CONFIG_LOAD: Final = (
+    pytest.param(
+        {"mode": "logging_only", "logging_only_scope": "both"}, "logging_only_scope", id="scope_not_input_or_output"
+    ),
+    pytest.param(
+        {"mode": "logging_only", "logging_only_continue_on_input_failure": "sometimes"},
+        "logging_only_continue_on_input_failure",
+        id="continue_flag_not_a_boolean",
+    ),
+    pytest.param(
+        {"mode": "pre_call", "logging_only_scope": "input"}, "logging_only_scope", id="scope_without_logging_only_mode"
+    ),
+    pytest.param(
+        {"mode": "logging_only", "logging_only_scope": "input"},
+        "logging_only_scope",
+        id="scope_on_a_guardrail_whose_logging_hook_scans_on_its_own",
+    ),
+    pytest.param(
+        {"mode": "pre_call", "logging_only_continue_on_input_failure": True},
+        "logging_only_continue_on_input_failure",
+        id="continue_flag_without_logging_only_mode",
+    ),
+    pytest.param(
+        {"mode": "post_call", "scan_tool_descriptions_as_text": True},
+        "scan_tool_descriptions_as_text",
+        id="tool_descriptions_without_a_request_scan",
+    ),
+)
+
+
+def _presidio_guardrail_with(settings: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "guardrail_name": _GUARDRAIL_WITH_AN_IGNORED_SETTING,
+        "litellm_params": {
+            "guardrail": SupportedGuardrailIntegrations.PRESIDIO.value,
+            "presidio_analyzer_api_base": "https://fakelink.com/v1/presidio/analyze",
+            "presidio_anonymizer_api_base": "https://fakelink.com/v1/presidio/anonymize",
+            **settings,
+        },
+    }
+
+
+@pytest.mark.parametrize(("settings", "setting_name"), _SETTINGS_IGNORED_AT_CONFIG_LOAD)
+def test_init_guardrails_v2_refuses_a_setting_it_would_ignore_when_failing_on_invalid_guardrails(
+    settings: Mapping[str, object], setting_name: str
+) -> None:
+    with pytest.raises(GuardrailInitializationError, match=f"'{_GUARDRAIL_WITH_AN_IGNORED_SETTING}'") as refused:
+        init_guardrails_v2(all_guardrails=[_presidio_guardrail_with(settings)], fail_on_invalid_guardrail=True)
+
+    assert isinstance(refused.value.__cause__, ValueError), f"got {refused.value.__cause__!r}"
+    assert setting_name in str(refused.value), f"the startup error must name {setting_name}: {refused.value}"
+
+
+@pytest.mark.parametrize(("settings", "setting_name"), _SETTINGS_IGNORED_AT_CONFIG_LOAD)
+def test_init_guardrails_v2_loads_the_guardrail_and_ignores_the_invalid_setting_by_default(
+    settings: Mapping[str, object], setting_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.clear()
+    IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.clear()
+
+    init_guardrails_v2(all_guardrails=[_presidio_guardrail_with(settings)])
+
+    loaded_ids: Final = {
+        guardrail["guardrail_name"]: guardrail["guardrail_id"]
+        for guardrail in IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.values()
+    }
+    assert _GUARDRAIL_WITH_AN_IGNORED_SETTING in loaded_ids, f"the guardrail must still load, loaded {loaded_ids}"
+    callback: Final = IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail[
+        loaded_ids[_GUARDRAIL_WITH_AN_IGNORED_SETTING]
+    ]
+    applied_value: Final = getattr(callback, setting_name)
+    assert not applied_value, f"{setting_name} must be ignored, got {applied_value!r}"
+    assert f"Ignoring {setting_name}" in caplog.text
 
 
 def test_init_guardrails_v2_stops_boot_when_a_custom_code_guardrail_does_not_compile():

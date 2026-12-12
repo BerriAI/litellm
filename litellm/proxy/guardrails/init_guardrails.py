@@ -40,6 +40,7 @@ def init_guardrails_v2(
                 config_file_path=config_file_path,
                 llm_router=llm_router,
                 source="config",
+                reject_invalid_logging_only_scope=fail_on_invalid_guardrail,
             )
         except (ValueError, TypeError) as init_error:
             if fail_on_invalid_guardrail:
