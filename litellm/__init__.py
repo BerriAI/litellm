@@ -1949,6 +1949,9 @@ if TYPE_CHECKING:
     from .llms.ollama.decisions.transformation import (
         OllamaDecisionsConfig as OllamaDecisionsConfig,
     )
+    from .llms.nvidia_nim.decisions.transformation import (
+        NvidiaNimDecisionsConfig as NvidiaNimDecisionsConfig,
+    )
     from .llms.laya.decisions.transformation import (
         LayaDecisionsConfig as LayaDecisionsConfig,
     )
