@@ -78,25 +78,20 @@ async def flush_accounting_deliveries(
 ) -> None:
     if not _applies_deliveries():
         return
-    transaction_timeout: Final = timedelta(
-        seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
-    )
+    started: Final = time.monotonic()
+    deadline: Final = started + _drain_seconds()
     repository: Final = AccountingDeliveryRepository(
         cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
             LedgerDatabase, prisma_client
         ),
         drain_lock=DrainLock(writer.pod_lock_manager.pod_id, timedelta(seconds=DEFAULT_CRON_JOB_LOCK_TTL_SECONDS)),
-        transaction_timeout=transaction_timeout,
+        transaction_timeout=timedelta(
+            seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))
+        ),
+        drain_deadline=deadline,
     )
-    started: Final = time.monotonic()
     try:
-        await _apply_pending_deliveries(
-            writer,
-            prisma_client,
-            proxy_logging_obj,
-            repository,
-            started + _drain_seconds(),
-        )
+        await _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj, repository, deadline)
     finally:
         await repository.release_drain_lock()
     await _clean_up_and_report(writer, repository, proxy_logging_obj, started)
