@@ -1116,24 +1116,23 @@ def _push_const_into_branches(schema: JsonValue) -> None:
     ]
 
 
-def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, pins: bool = True, depth: int = 0) -> None:
+def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int = 0) -> None:
     if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
         return
-    if pins:
-        _push_const_into_branches(schema)
+    _push_const_into_branches(schema)
     declared_type: Final = schema.get("type")
     const: Final = _const_as_declared(schema.get("const"), declared_type)
     unresolved: Final = _is_union(schema) or "$ref" in schema
-    pinnable: Final = pins and (const != "" or pins_empty_string)
-    json_type: Final = None if unresolved else _pinnable_type_of(const)
-    if pinnable and json_type is not None and _declared_type_holds(declared_type, json_type):
+    unpinned_empty_string: Final = const == "" and not pins_empty_string
+    json_type: Final = None if unresolved or unpinned_empty_string else _pinnable_type_of(const)
+    if json_type is not None and _declared_type_holds(declared_type, json_type):
         del schema["const"]  # rebind-ok: the schema builders edit their own copy in place
         schema["enum"] = [const]  # rebind-ok: the schema builders edit their own copy in place
         schema["type"] = declared_type if isinstance(declared_type, str) else json_type  # rebind-ok: same copy
-    elif json_type is not None and declared_type is None:
-        schema["type"] = json_type  # rebind-ok: the schema builders edit their own copy in place
+    if unpinned_empty_string and declared_type is None and not unresolved:
+        schema["type"] = "string"  # rebind-ok: the schema builders edit their own copy in place
     for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
-        _pin_scalar_consts(subschema, pins_empty_string=pins_empty_string, pins=pins, depth=depth + 1)
+        _pin_scalar_consts(subschema, pins_empty_string=pins_empty_string, depth=depth + 1)
 
 
 def build_vertex_schema(
@@ -1183,11 +1182,11 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs if isinstance(defs, dict) else {})
-    _pin_scalar_consts(
-        cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
-        pins_empty_string=False,
-        pins=pin_consts,
-    )
+    if pin_consts:
+        _pin_scalar_consts(
+            cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+            pins_empty_string=False,
+        )
 
     converted, budget_left = _convert_schema_types(parameters, merge_budget)
     converted_parameters: Final = dict(converted)
@@ -1576,7 +1575,7 @@ def add_object_type(schema):
     # Gemini requires all function parameters to be type OBJECT
     # Handle case where schema has no properties and no type (e.g. tools with no arguments)
     if "type" not in schema and "anyOf" not in schema and "oneOf" not in schema and "allOf" not in schema:
-        schema["type"] = "object"
+        schema["type"] = _pinnable_type_of(schema.get("const")) or "object"
 
     properties: Final = schema.get("properties", None)
     if properties is not None:

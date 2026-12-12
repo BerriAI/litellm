@@ -3461,7 +3461,14 @@ def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
         [
             _tool("lookup", {"field": _OPTIONS_A_TYPE_LIST_DROPS}),
             _tool("pick_region", {"region": region}),
-            _tool("set_mode", {"mode": {"const": "v2-strict".ljust(60, "x")}}),
+            _tool(
+                "set_mode",
+                {
+                    "mode": {"const": "v2-strict".ljust(60, "x")},
+                    "version": {"const": "a", "enum": ["a", 1]},
+                    "retries": {"const": 3},
+                },
+            ),
         ],
         {},
     )
@@ -3470,7 +3477,11 @@ def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
     branches: Final = declarations[0]["parameters"]["properties"]["field"]["items"]["anyOf"]
     assert len(branches) == 16
     assert all(branch["properties"]["name"] == {"type": "string"} for branch in branches)
-    assert declarations[2]["parameters"]["properties"]["mode"] == {"type": "string"}
+    assert declarations[2]["parameters"]["properties"] == {
+        "mode": {"type": "string"},
+        "version": {"type": "string"},
+        "retries": {"type": "integer"},
+    }
 
 
 @pytest.mark.parametrize("object_type", ["object", ["object"], ["object", "null"]], ids=str)
