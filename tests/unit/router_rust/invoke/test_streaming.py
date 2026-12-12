@@ -30,6 +30,7 @@ from litellm.interactions.streaming_iterator import (
 )
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
@@ -235,6 +236,58 @@ async def test_generic_async_iterator_owns_its_pod_lease(stream_attempt: StreamA
     after: Final = await store.async_reserve("pool", "after", pods, 0, "after")
     assert isinstance(after, PodReservation)
     assert after.ip == held.ip
+
+
+class _UsageRecordingSource:
+    def __init__(self) -> None:
+        self.recorded = False
+
+    @property
+    def has_streamed_usage_to_record(self) -> bool:
+        return True
+
+    def record_streamed_usage_for_failure(self) -> bool:
+        self.recorded = True
+        return True
+
+    @property
+    def streamed_from_cache(self) -> bool:
+        return True
+
+    def __iter__(self) -> "_UsageRecordingSource":
+        return self
+
+    def __next__(self) -> str:
+        raise StopIteration
+
+    def __aiter__(self) -> "_UsageRecordingSource":
+        return self
+
+    async def __anext__(self) -> str:
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("async", "sync"))
+async def test_a_pod_leased_stream_still_bills_its_partial_usage_when_refused(
+    stream_attempt: StreamAttempt, mode: str
+) -> None:
+    store: Final = RouterPodSessionStore()
+    held: Final = await store.async_reserve("pool", "held", ("first", "second"), 0, "held")
+    assert isinstance(held, PodReservation)
+    attempt: Final = replace(
+        stream_attempt, op="test_stream", kwargs=MappingProxyType({}), pod_lease=PodAttemptLease(store, held)
+    )
+    source: Final = _UsageRecordingSource()
+    stream: Final = (
+        await open_attempt_stream(attempt, source, None) if mode == "async" else open_attempt_stream_sync(attempt, source)
+    )
+    assert stream is not source
+    recorder: Final = partial_usage_recorder(stream)
+    assert recorder is not None
+    assert recorder.record_streamed_usage_for_failure()
+    assert source.recorded
+    assert stream_served_from_cache(stream)
 
 
 @pytest.mark.asyncio

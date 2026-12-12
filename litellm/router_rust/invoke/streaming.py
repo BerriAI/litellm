@@ -3182,6 +3182,10 @@ class _LeasedAsyncStream:
         value: Final[object] = getattr(self._source, name)
         return value
 
+    @property
+    def wrapped_stream(self) -> object:
+        return self._source
+
     def __aiter__(self) -> "_LeasedAsyncStream":
         return self
 
@@ -3240,6 +3244,10 @@ class _LeasedSyncStream:
     def __getattr__(self, name: str) -> object:
         value: Final[object] = getattr(self._source, name)
         return value
+
+    @property
+    def wrapped_stream(self) -> object:
+        return self._source
 
     def __iter__(self) -> "_LeasedSyncStream":
         return self
