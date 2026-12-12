@@ -29,6 +29,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.repositories.table_repositories import MCPServerRepository
+from litellm.types.proxy.management_endpoints.request_base import MCP_AUTH_PROFILES_FIELD
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -129,7 +130,7 @@ async def prepare_object_permission_upsert(
             *new_object_permission.items(),
             ("object_permission_id", object_permission_id),
         )
-        if can_grant_apps or key != "apps"
+        if key != MCP_AUTH_PROFILES_FIELD and (can_grant_apps or key != "apps")
     }
     record: Final[dict[str, object]] = {
         **merged,
@@ -248,7 +249,9 @@ async def set_object_permission(
 
     # Clean data: exclude None values and object_permission_id
     clean_data: Final[dict[str, object]] = {
-        k: v for k, v in permission_data.items() if v is not None and k != "object_permission_id"
+        k: v
+        for k, v in permission_data.items()
+        if v is not None and k not in {"object_permission_id", MCP_AUTH_PROFILES_FIELD}
     }
 
     reject_app_grant_change(clean_data.get("apps"), None, can_grant_apps)
