@@ -22,6 +22,7 @@ from litellm import in_memory_llm_clients_cache
 from litellm.accounting import metrics
 from litellm.accounting.application import apply_deliveries
 from litellm.accounting.worker import flush_accounting_deliveries
+from litellm.accounting.projection import Contribution
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
@@ -1149,6 +1150,63 @@ async def test_a_flush_applies_due_retries_together_up_to_the_configured_batch_s
     assert ledger.acknowledged == (("r1", "r2"), ("r3",)), "retries apply in batches of the configured size"
     assert ledger.pending == ()
     assert ledger.spend == 0.75
+
+
+class _SplitBacklog(_RetryBacklog):
+    """Due retries where any batch holding ``bad`` fails, and the drain time limit passes once a half has committed."""
+
+    def __init__(self, *delivery_ids: str) -> None:
+        super().__init__(*delivery_ids)
+        self.now = 0.0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
+            return tuple(
+                row for row in _CLAIMED_ROWS.validate_json(str(args[0])) if str(row["delivery_id"]) in self.pending
+            )
+        if "SET attempts = attempts + 1" in query:
+            return ()
+        return await super().query(query, *args)
+
+    async def execute(self, query: str, *args: object) -> int:
+        if "SET state = 'applied'" in query and "bad" in _ids(args[0]):
+            raise RuntimeError("this batch cannot be applied")
+        applied: Final = await super().execute(query, *args)
+        if self.acknowledged:
+            self.now = 31.0
+        return applied
+
+
+class _RefreshRecordingWriter(DBSpendUpdateWriter):
+    refreshed: tuple[int, ...] = ()
+
+    @staticmethod
+    async def invalidate_accounting_entities(
+        contributions: tuple[Contribution, ...], proxy_logging_obj: ProxyLogging
+    ) -> None:
+        _RefreshRecordingWriter.refreshed = (*_RefreshRecordingWriter.refreshed, len(contributions))
+        await DBSpendUpdateWriter.invalidate_accounting_entities(contributions, proxy_logging_obj)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_split_that_crosses_the_drain_time_limit_still_refreshes_caches_for_the_half_it_committed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "4")
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")
+    monkeypatch.setattr(_RefreshRecordingWriter, "refreshed", ())
+    ledger: Final = _SplitBacklog("r1", "r2", "bad", "r4")
+    monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: ledger.now))
+
+    await flush_accounting_deliveries(
+        _RefreshRecordingWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.acknowledged == (("r1", "r2"),), "the first half committed before the time limit passed"
+    assert ledger.pending == ("bad", "r4"), "the second half is not started past the time limit"
+    assert len(_RefreshRecordingWriter.refreshed) == 1, "the committed half reached the cache refresh"
 
 
 @pytest.mark.asyncio
