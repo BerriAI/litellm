@@ -446,7 +446,7 @@ async def test_task_that_does_not_succeed_is_logged_as_a_failure_with_its_consum
         _call_log("unfinished-task", [Observer()]),
         datetime(2026, 1, 1),
         PassThroughEndpointLogging().handle_logging,
-        {},
+        {"litellm_params": {"metadata": {"user_api_key_alias": "tripo-key"}}},
     )
     await asyncio.gather(*tuple(handler.pending))
 
@@ -457,6 +457,7 @@ async def test_task_that_does_not_succeed_is_logged_as_a_failure_with_its_consum
     assert final_status in str(payload["error_str"])
     assert (spend_row["status"], spend_row["spend"]) == ("failure", pytest.approx(0.2))
     assert final_status in str(spend_row["metadata"])
+    assert payload["metadata"]["user_api_key_alias"] == "tripo-key"
 
 
 @pytest.mark.asyncio

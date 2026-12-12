@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
 import httpx
@@ -15,7 +15,6 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_h
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.transcribe_passthrough_logging_handler import (
     PassThroughLogDispatch,
 )
-from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.passthrough_endpoints.tripo import (
     TRIPO_COST_MAP_KEY,
@@ -29,6 +28,9 @@ from litellm.types.passthrough_endpoints.tripo import (
     tripo_region_from_url,
 )
 from litellm.types.utils import StandardLoggingPayloadErrorInformation, StandardPassThroughResponseObject
+
+if TYPE_CHECKING:
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
 
 _MAPPING_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 TRIPO_UNKNOWN_OUTCOME_ERROR: Final = "Tripo task outcome unknown after polling stopped"
@@ -76,10 +78,16 @@ def _registered_cost_per_credit(model: str) -> float | None:
         return None
 
 
-def tripo_cost_per_credit(url: httpx.URL, credentials_router: PassthroughEndpointRouter) -> float | None:
+def tripo_cost_per_credit(url: httpx.URL, credentials_router: "PassthroughEndpointRouter") -> float | None:
     deployment_id: Final = credentials_router.get_proxy_wide_deployment_id("tripo", tripo_region_from_url(str(url)))
     deployment_price: Final = _registered_cost_per_credit(deployment_id) if deployment_id else None
     return deployment_price if deployment_price is not None else _registered_cost_per_credit(TRIPO_COST_MAP_KEY)
+
+
+def _proxy_credentials_router() -> "PassthroughEndpointRouter":
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+
+    return PassthroughEndpointRouter()
 
 
 def _tripo_poll_client() -> AsyncHTTPHandler:
@@ -145,12 +153,12 @@ class TripoPassthroughLoggingHandler:
         self,
         client_getter: Callable[[], AsyncHTTPHandler] = _tripo_poll_client,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        credentials_router: PassthroughEndpointRouter | None = None,
+        credentials_router: "PassthroughEndpointRouter | None" = None,
         release_request_slot: Callable[[LiteLLMLoggingObj], Awaitable[None]] = _release_request_parallel_slot,
     ) -> None:
         self.client_getter: Final = client_getter
         self.sleep: Final = sleep
-        self.credentials_router: Final = credentials_router or PassthroughEndpointRouter()
+        self.credentials_router: Final = credentials_router
         self.release_request_slot: Final = release_request_slot
         self.pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds running poll tasks until done
 
@@ -187,7 +195,7 @@ class TripoPassthroughLoggingHandler:
                 response.request.url,
                 next(iter(response.request.headers.get_list("authorization")), ""),
                 task.task_id,
-                tripo_cost_per_credit(response.request.url, self.credentials_router),
+                tripo_cost_per_credit(response.request.url, self.credentials_router or _proxy_credentials_router()),
                 logging_obj,
                 start_time,
                 dispatch,
