@@ -18,16 +18,12 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.rate_keys import get_modality_token_cost_key, uses_inclusive_token_thresholds
 from litellm.cost.shared.response_usage import normalize_service_tier
 from litellm.cost.shared.tiered_pricing import select_tier_for_input, tier_rate
-from litellm.cost.shared.utils import (
-    TokenRates,
-    get_modality_token_cost_key,
-    provider_writes_prompt_to_cache_unasked,
-    resolve_token_rates,
-    token_rate_uplift,
-    uses_inclusive_token_thresholds,
-)
+from litellm.cost.shared.token_cost import TokenRates, resolve_token_rates
+from litellm.cost.shared.token_details import provider_writes_prompt_to_cache_unasked
+from litellm.cost.shared.uplifts import token_rate_uplift
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook

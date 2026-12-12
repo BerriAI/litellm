@@ -6,7 +6,7 @@ Why separate file? Make it easy to see how transformation works
 
 import itertools
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence, Set
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias, cast
@@ -55,6 +55,19 @@ SUPPORTED_EMBEDDING_MIME_TYPES: Final = {
     "video/quicktime",
     "application/pdf",
 }
+VERTEX_AI_EMBEDDING_MIME_TYPES: Final = SUPPORTED_EMBEDDING_MIME_TYPES | {
+    "image/webp",
+    "image/bmp",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+}
+_EmbeddingProvider: TypeAlias = Literal["gemini", "vertex_ai"]
+_WIDEST_ALLOWLIST_PROVIDER: Final[_EmbeddingProvider] = "vertex_ai"
+
+
+def _supported_mime_types(custom_llm_provider: _EmbeddingProvider) -> Set[str]:
+    return VERTEX_AI_EMBEDDING_MIME_TYPES if custom_llm_provider == "vertex_ai" else SUPPORTED_EMBEDDING_MIME_TYPES
 
 
 _GEMINI_API_V1BETA: Final = GEMINI_FILES_API_URI_PREFIX.removesuffix("files/")
@@ -77,12 +90,13 @@ def _is_gcs_url(s: str) -> bool:
     return isinstance(s, str) and s.startswith("gs://")
 
 
-def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
+def _infer_mime_type_from_gcs_url(gcs_url: str, custom_llm_provider: _EmbeddingProvider = "gemini") -> str:
     """
     Infer MIME type from GCS URL file extension.
 
     Args:
         gcs_url: GCS URL like gs://bucket/path/to/file.png
+        custom_llm_provider: The Google platform the request goes to, which decides the supported types
 
     Returns:
         str: Inferred MIME type
@@ -94,6 +108,11 @@ def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+        ".avif": "image/avif",
         ".mp3": "audio/mpeg",
         ".wav": "audio/wav",
         ".mp4": "video/mp4",
@@ -101,24 +120,33 @@ def _infer_mime_type_from_gcs_url(gcs_url: str) -> str:
         ".pdf": "application/pdf",
     }
 
+    supported_mime_types: Final = _supported_mime_types(custom_llm_provider)
+    supported_extensions: Final = {
+        ext: mime_type for ext, mime_type in extension_to_mime.items() if mime_type in supported_mime_types
+    }
     gcs_url_lower: Final = gcs_url.lower()
-    for ext, mime_type in extension_to_mime.items():
+    for ext, mime_type in supported_extensions.items():
         if gcs_url_lower.endswith(ext):
             return mime_type
 
     raise ValueError(
         f"Unable to infer MIME type from GCS URL: {gcs_url}. "
-        f"Supported extensions: {', '.join(extension_to_mime.keys())}"
+        f"Supported extensions: {', '.join(supported_extensions.keys())}"
     )
 
 
-def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tuple[str, str]:
+def _parse_data_url(
+    data_url: str,
+    mime_type_override: str | None = None,
+    custom_llm_provider: _EmbeddingProvider = "gemini",
+) -> tuple[str, str]:
     """
     Parse a data URL to extract the media type and base64 data.
 
     Args:
         data_url: Data URL in format: data:image/jpeg;base64,/9j/4AAQ...
         mime_type_override: An explicit media type that replaces the declared one, skipping the allowlist
+        custom_llm_provider: The Google platform the request goes to, which decides the allowlist
 
     Returns:
         tuple: (media_type, base64_data)
@@ -140,10 +168,11 @@ def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tup
     if mime_type_override is not None:
         return mime_type_override, base64_data
 
-    if declared_media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
+    supported_mime_types: Final = _supported_mime_types(custom_llm_provider)
+    if declared_media_type not in supported_mime_types:
         raise ValueError(
             f"Unsupported MIME type for embedding: {declared_media_type}. "
-            f"Supported types: {', '.join(sorted(SUPPORTED_EMBEDDING_MIME_TYPES))}"
+            f"Supported types: {', '.join(sorted(supported_mime_types))}"
         )
 
     return declared_media_type, base64_data
@@ -348,12 +377,12 @@ def _source_mime_type(
         return mime_type_override
     if _is_data_url(source):
         try:
-            return _parse_data_url(source)[0]
+            return _parse_data_url(source, custom_llm_provider=_WIDEST_ALLOWLIST_PROVIDER)[0]
         except ValueError:
             return None
     if _is_gcs_url(source):
         try:
-            return _infer_mime_type_from_gcs_url(source)
+            return _infer_mime_type_from_gcs_url(source, _WIDEST_ALLOWLIST_PROVIDER)
         except ValueError:
             return None
     if is_file_reference(source):
@@ -366,9 +395,10 @@ def _media_part(
     source: str,
     mime_type_override: str | None,
     resolved_files: Mapping[str, Mapping[str, str]],
+    custom_llm_provider: _EmbeddingProvider,
 ) -> PartType:
     try:
-        return _parsed_media_part(source, mime_type_override, resolved_files)
+        return _parsed_media_part(source, mime_type_override, resolved_files, custom_llm_provider)
     except ValueError as error:
         raise _invalid_input(str(error)) from error
 
@@ -377,12 +407,13 @@ def _parsed_media_part(
     source: str,
     mime_type_override: str | None,
     resolved_files: Mapping[str, Mapping[str, str]],
+    custom_llm_provider: _EmbeddingProvider,
 ) -> PartType:
     if _is_data_url(source):
-        mime_type, base64_data = _parse_data_url(source, mime_type_override)
+        mime_type, base64_data = _parse_data_url(source, mime_type_override, custom_llm_provider)
         return PartType(inline_data=BlobType(mime_type=mime_type, data=base64_data))
     if _is_gcs_url(source):
-        gcs_mime_type: Final = mime_type_override or _infer_mime_type_from_gcs_url(source)
+        gcs_mime_type: Final = mime_type_override or _infer_mime_type_from_gcs_url(source, custom_llm_provider)
         return PartType(file_data=FileDataType(mime_type=gcs_mime_type, file_uri=source))
     if is_file_reference(source):
         file_info: Final = resolved_files.get(source)
@@ -474,6 +505,7 @@ def _build_part_for_input(
     resolved_files: Mapping[str, Mapping[str, str]] | None = None,
     drop_params: bool = False,
     audio_track_extraction: bool = False,
+    custom_llm_provider: _EmbeddingProvider = "gemini",
 ) -> PartType:
     """
     Build a single PartType for an input element, handling text, data URIs,
@@ -483,13 +515,15 @@ def _build_part_for_input(
     files: Final = resolved_files or {}
 
     if isinstance(element, str):
-        return _media_part(element, None, files) if _is_multimodal_element(element) else PartType(text=element)
+        if not _is_multimodal_element(element):
+            return PartType(text=element)
+        return _media_part(element, None, files, custom_llm_provider)
 
     text_block: Final = _parse_text_block(element, drop_params)
     if text_block is not None:
         return PartType(text=text_block.text)
     block: Final = _parse_file_block(element, drop_params)
-    part: Final = _media_part(_file_block_source(block), block.file.format, files)
+    part: Final = _media_part(_file_block_source(block), block.file.format, files, custom_llm_provider)
     if block.file.video_metadata is None:
         return part
     frame_error: Final = (
@@ -597,6 +631,7 @@ def _embed_content_request(
     input_params: Mapping[str, object],
     resolved_files: Mapping[str, Mapping[str, str]] | None,
     drop_params: bool,
+    custom_llm_provider: _EmbeddingProvider,
 ) -> Mapping[str, object]:
     audio_track_extraction: Final = audio_track_extraction_enabled(input_params)
     if isinstance(element, list) and not element:
@@ -608,6 +643,7 @@ def _embed_content_request(
             resolved_files=resolved_files,
             drop_params=drop_params,
             audio_track_extraction=audio_track_extraction,
+            custom_llm_provider=custom_llm_provider,
         )
         for sub in elements
     ]
@@ -660,6 +696,7 @@ def transform_openai_input_gemini_content(
             input_params={**optional_params, "extra_body": input_extra_body},
             resolved_files=resolved_files,
             drop_params=drop_params,
+            custom_llm_provider="gemini",
         )
         for element, input_extra_body in zip(input_list, input_extra_bodies)
     ]
@@ -716,6 +753,7 @@ def transform_openai_input_gemini_embed_content(
                 resolved_files=resolved_files,
                 drop_params=drop_params,
                 audio_track_extraction=extracts_audio_track,
+                custom_llm_provider="vertex_ai",
             )
         )
 

@@ -5,7 +5,7 @@ from collections.abc import Collection, Mapping
 from types import MappingProxyType, UnionType
 from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
 
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
 from pydantic import TypeAdapter, ValidationError
 from starlette._utils import get_route_path
@@ -235,7 +235,7 @@ _INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJS
 
 
 def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
-    """``orjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    """``meteorjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
     after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
     mask: Final = body.translate(_NUMBER_MASK)
     if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
@@ -244,8 +244,8 @@ def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
 
 
 def _decode_json_object(body: bytes) -> Mapping[str, object]:
-    """Only a body that may hold an integer ``orjson`` rounds is decoded a second time, by the exact stdlib parser."""
-    decoded: Final = _JSON_REQUEST_BODY.validate_python(orjson.loads(body))
+    """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
     if not _may_hold_an_integer_orjson_rounds(body):
         return decoded
     try:
@@ -258,7 +258,7 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
         return dict(_decode_json_object(body))
-    except (orjson.JSONDecodeError, ValidationError):
+    except (meteorjson.JSONDecodeError, ValidationError):
         pass
     return {}
 
@@ -417,7 +417,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             else:
                 try:
                     parsed_body = dict(_decode_json_object(body))
-                except orjson.JSONDecodeError as e:
+                except meteorjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
                     # Above the configured size, skip the repair and raise the 400 now.
@@ -487,7 +487,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
             param="request_body",
             code=status.HTTP_400_BAD_REQUEST,
         ) from e
-    except (json.JSONDecodeError, orjson.JSONDecodeError, ProxyException) as e:
+    except (json.JSONDecodeError, meteorjson.JSONDecodeError, ProxyException) as e:
         # Re-raise ProxyException as-is
         verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
         raise
@@ -628,10 +628,10 @@ def rewrite_request_model(
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
     try:
-        request._body = orjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
-    except orjson.JSONEncodeError:
+        request._body = meteorjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    except meteorjson.JSONEncodeError:
         exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: orjson cannot encode this body
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: meteorjson cannot encode this body
 
 
 def safe_get_request_headers(request: Request | None) -> dict[str, str]:

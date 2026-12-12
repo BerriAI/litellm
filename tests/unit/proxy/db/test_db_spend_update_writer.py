@@ -6478,6 +6478,7 @@ async def test_request_error_counts_survive_the_ledger_path_switch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_enabled", [False, True])
 @pytest.mark.parametrize("call_type", ["aresponses", "aget_responses", "acancel_responses"])
 @pytest.mark.parametrize(
     ("security_disabled", "status", "cost", "keep_read"),
@@ -6489,14 +6490,16 @@ async def test_request_error_counts_survive_the_ledger_path_switch(
         (True, "failure", 0.0, True),
     ],
 )
-async def test_unsecured_free_response_reads_leave_the_creation_spend_row_alone(
+async def test_unsecured_free_response_reads_count_without_touching_the_creation_spend_row(
     monkeypatch: pytest.MonkeyPatch,
+    ledger_enabled: bool,
     call_type: str,
     security_disabled: bool,
     status: str,
     cost: float | None,
     keep_read: bool,
 ) -> None:
+    from litellm.accounting.projection import project
     from litellm.proxy import proxy_server
 
     writer: Final = DBSpendUpdateWriter()
@@ -6504,7 +6507,11 @@ async def test_unsecured_free_response_reads_leave_the_creation_spend_row_alone(
     prisma.get_request_status.return_value = status
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    monkeypatch.setitem(proxy_server.general_settings, "disable_responses_id_security", security_disabled)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"disable_responses_id_security": security_disabled, "use_spend_logs_ledger": ledger_enabled},
+    )
     now: Final = datetime(2026, 11, 11, tzinfo=timezone.utc)
     assert await writer.update_database(
         token="test-token",
@@ -6525,7 +6532,31 @@ async def test_unsecured_free_response_reads_leave_the_creation_spend_row_alone(
     )
     await drain_logging_tasks()
     expected: Final = [call_type] if call_type == "aresponses" or keep_read else []
-    assert [row["call_type"] for row in prisma.spend_log_transactions] == expected
+    logged: Final = [row for row in prisma.spend_log_transactions if row.get("accounting_log_disabled") is not True]
+    assert [row["call_type"] for row in logged] == expected
+    assert [
+        row["call_type"]
+        for row in prisma.spend_log_transactions
+        if row.get("accounting_log_disabled") is True and row["request_id"] == "resp-shared"
+    ] == []
+    daily_user_requests: Final = (
+        [
+            dict(contribution.increments)["api_requests"]
+            for contribution in itertools.chain.from_iterable(
+                project(row["accounting_payload"]) for row in prisma.spend_log_transactions
+            )
+            if contribution.table == "LiteLLM_DailyUserSpend"
+        ]
+        if ledger_enabled
+        else [
+            row["api_requests"]
+            for row in itertools.chain.from_iterable(
+                update.values()
+                for update in await writer.daily_spend_update_queue.flush_all_updates_from_in_memory_queue()
+            )
+        ]
+    )
+    assert daily_user_requests == [1]
 
 
 class _SessionTotalsRedis:

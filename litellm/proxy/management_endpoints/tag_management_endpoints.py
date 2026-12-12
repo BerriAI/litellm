@@ -34,7 +34,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
     get_daily_activity,
 )
-from litellm.proxy.management_endpoints.common_utils import validate_finite_spend
+from litellm.proxy.management_endpoints.common_utils import validate_budget_duration, validate_finite_spend
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
@@ -296,6 +296,7 @@ async def new_tag(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
     if llm_router is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.no_llm_router.value)
+    validate_budget_duration(tag.budget_duration)
     try:
         # Check if tag already exists
         existing_tag: Final = await _table(TagRepository(prisma_client)).find_unique(where={"tag_name": tag.name})
@@ -472,6 +473,7 @@ async def update_tag(
         raise HTTPException(status_code=500, detail="Database not connected")
 
     validate_finite_spend(tag.spend)
+    validate_budget_duration(tag.budget_duration)
 
     try:
         # Check if tag exists
