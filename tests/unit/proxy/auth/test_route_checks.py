@@ -5542,3 +5542,42 @@ def test_member_can_reach_skill_history_visibility_checks(route: str) -> None:
         )
     except HTTPException as exc:
         pytest.fail(f"History visibility could not run: {exc.detail}")
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("/engines/gpt-4o/chat/completions", True),
+        ("/engines/openai/gpt-4o/chat/completions", True),
+        ("/engines/vertex_ai/projects/p/models/gemini/chat/completions", True),
+        ("/engines/openai/gpt-4o/completions", True),
+        ("/engines/openai/text-embedding-3-small/embeddings", True),
+        ("/engines/openai\ngpt-4o/chat/completions", True),
+        ("/openai/deployments/gpt-4o/chat/completions", True),
+        ("/openai/deployments/vertex_ai/gemini-1.5-flash/chat/completions", True),
+        ("/openai/deployments/a/b/c/completions", True),
+        ("/openai/deployments/a/b/embeddings", True),
+        ("/openai/deployments/a/b/images/generations", True),
+        ("/openai/deployments/a/b/images/edits", True),
+        ("/engines//unknown", False),
+        ("/engines/openai/gpt-4o/unknown", False),
+    ],
+)
+def test_engines_and_deployments_path_routes_classify_as_llm_api_routes(route: str, expected: bool) -> None:
+    assert RouteChecks.is_llm_api_route(route) is expected
+    assert RouteChecks._is_azure_openai_route(route) is expected
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("/engines/openai/gpt-4o/unknown", False),
+        ("/openai/deployments/a/b/unknown", False),
+        ("/engines/openai/gpt-4o/chat/completions\n", True),
+        ("/openai/deployments/a/b/chat/completions\n", True),
+    ],
+)
+def test_is_azure_openai_route_matches_starlette_end_anchor_and_rejects_unknown_suffixes(
+    route: str, expected: bool
+) -> None:
+    assert RouteChecks._is_azure_openai_route(route) is expected

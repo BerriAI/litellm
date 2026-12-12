@@ -671,9 +671,10 @@ class RouteChecks:
         # Ensure route is a string before attempting regex matching
         if not isinstance(route, str):
             return False
-        # Add support for deployment and engine model paths
-        deployment_pattern: Final = r"^/openai/deployments/[^/]+/[^/]+/chat/completions$"
-        engine_pattern: Final = r"^/engines/[^/]+/chat/completions$"
+        deployment_pattern: Final = (
+            r"^/openai/deployments/[\s\S]+/(chat/completions|completions|embeddings|images/generations|images/edits)$"
+        )
+        engine_pattern: Final = r"^/engines/[\s\S]+/(chat/completions|completions|embeddings)$"
 
         if re.match(deployment_pattern, route) or re.match(engine_pattern, route):
             return True
