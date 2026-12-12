@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import json as json_module
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -23,6 +23,7 @@ from botocore.awsrequest import AWSPreparedRequest, AWSResponse
 
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.upstream_proxy import upstream_proxy_scope
 from litellm.llms.bedrock.batches.handler import (  # noqa: E402
     BedrockBatchesHandler,
     _extract_job_id_from_arn,
@@ -1140,3 +1141,26 @@ def test_bedrock_file_upload_s3_region_survives_deployment_region_merge(monkeypa
     assert "s3.eu-central-1.amazonaws.com" in result["url"]
     assert captured["optional_params"]["aws_region_name"] == "eu-central-1"
     assert captured["optional_params"]["aws_access_key_id"] == "deployment-access-key"
+
+
+@pytest.mark.parametrize(
+    "call",
+    (
+        lambda: BedrockBatchesHandler.cancel_batch(batch_id=JOB_ARN),
+        lambda: BedrockBatchesHandler.handle_model_invocation_job_status(batch_id=JOB_ARN),
+    ),
+    ids=("cancel_batch", "handle_model_invocation_job_status"),
+)
+def test_upstream_proxy_refuses_boto3_batches_before_credentials_or_client(call: Callable[[], object]) -> None:
+    with (
+        upstream_proxy_scope("http://jp.invalid:3128", lambda: True),
+        patch("boto3.client") as boto_client_factory,
+        patch(
+            "litellm.llms.bedrock.batches.transformation.BedrockBatchesConfig.get_credentials"
+        ) as get_credentials,
+        pytest.raises(ValueError, match="upstream_proxy cannot be used with Bedrock batches"),
+    ):
+        call()
+
+    get_credentials.assert_not_called()
+    boto_client_factory.assert_not_called()

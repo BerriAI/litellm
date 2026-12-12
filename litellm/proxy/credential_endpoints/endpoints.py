@@ -31,6 +31,7 @@ from litellm.llms.anthropic.wif import (
     UnbuildableIdentitySource,
     anthropic_internal_issuer_jwks,
 )
+from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, is_upstream_proxy_name
 from litellm.models.credentials import (
     CredentialView,
     UpdateCredentialItem,
@@ -147,6 +148,30 @@ def _reject_non_admin_wif_fields(
         type=ProxyErrorTypes.auth_error.value,
         code=status.HTTP_403_FORBIDDEN,
         param=wif_fields[0],
+    )
+
+
+def _reject_non_admin_named_upstream_proxy(
+    incoming_values: Mapping[str, object],
+    stored_values: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """A credential hands its ``upstream_proxy`` to every deployment that references it, so naming a
+    proxy from Upstream Proxies here lends out the username and password stored on that proxy the
+    same way naming it on the deployment would."""
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    proxy_name: Final = incoming_values.get(UPSTREAM_PROXY_PARAM)
+    if not is_upstream_proxy_name(proxy_name) or stored_values.get(UPSTREAM_PROXY_PARAM) == proxy_name:
+        return
+    raise ProxyException(
+        message=(
+            f"Only proxy admins can attach a proxy from Upstream Proxies to a credential ({UPSTREAM_PROXY_PARAM!r}), "
+            "because the request then leaves with the credentials stored on that proxy. Set a proxy URL instead."
+        ),
+        type=ProxyErrorTypes.auth_error.value,
+        code=status.HTTP_403_FORBIDDEN,
+        param=UPSTREAM_PROXY_PARAM,
     )
 
 
@@ -376,6 +401,7 @@ async def create_credential(
             credential_info,
         )
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
+        _reject_non_admin_named_upstream_proxy(copilot_values, {}, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
@@ -1049,6 +1075,7 @@ async def update_credential(
             decrypted_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
                 decrypted_stored_credential.credential_values
             )
+            _reject_non_admin_named_upstream_proxy(requested_values, decrypted_values, user_api_key_dict)
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)

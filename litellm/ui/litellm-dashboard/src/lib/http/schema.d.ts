@@ -10131,24 +10131,6 @@ export interface paths {
         patch: operations["lens_request_lens__path__patch"];
         trace?: never;
     };
-    "/liteadmin/slack/connect/{token}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Connect Page */
-        get: operations["connect_page_liteadmin_slack_connect__token__get"];
-        put?: never;
-        /** Connect Account */
-        post: operations["connect_account_liteadmin_slack_connect__token__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/litellm/.well-known/litellm-ui-config": {
         parameters: {
             query?: never;
@@ -14721,7 +14703,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location --request DELETE 'http://0.0.0.0:4000/project/delete' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_ids": ["project-123", "project-456"]
@@ -14751,7 +14733,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/info?project_id=project-123' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     --header 'Authorization: Bearer sk-1234'
          *     ```
          */
         get: operations["project_info_project_info_get"];
@@ -14777,7 +14759,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/list' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
+         *     --header 'Authorization: Bearer sk-1234'
          *     ```
          */
         get: operations["list_projects_project_list_get"];
@@ -14830,7 +14812,7 @@ export interface paths {
          *
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/new' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_alias": "flight-search-assistant",
@@ -14857,7 +14839,7 @@ export interface paths {
          *
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/new' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_alias": "hotel-recommendations",
@@ -14911,7 +14893,7 @@ export interface paths {
          *     Example:
          *     ```bash
          *     curl --location 'http://0.0.0.0:4000/project/update' \
-         *     --header "Authorization: Bearer $LITELLM_MASTER_KEY" \
+         *     --header 'Authorization: Bearer sk-1234' \
          *     --header 'Content-Type: application/json' \
          *     --data '{
          *         "project_id": "project-123",
@@ -20912,6 +20894,45 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/upstream_proxies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Upstream Proxies */
+        get: operations["list_upstream_proxies_upstream_proxies_get"];
+        put?: never;
+        /**
+         * Create Upstream Proxy
+         * @description Registers a named upstream proxy that models and credentials can select by name.
+         */
+        post: operations["create_upstream_proxy_upstream_proxies_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/upstream_proxies/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Upstream Proxy */
+        delete: operations["delete_upstream_proxy_upstream_proxies__name__delete"];
+        options?: never;
+        head?: never;
+        /** Update Upstream Proxy */
+        patch: operations["update_upstream_proxy_upstream_proxies__name__patch"];
         trace?: never;
     };
     "/user/available_roles": {
@@ -35622,6 +35643,26 @@ export interface components {
         CreateSearchToolRequest: {
             search_tool: components["schemas"]["SearchTool"];
         };
+        /** CreateUpstreamProxy */
+        CreateUpstreamProxy: {
+            /** Description */
+            description?: string | null;
+            /** Host */
+            host: string;
+            /** Name */
+            name: string;
+            /** Password */
+            password?: string | null;
+            /** Port */
+            port: number;
+            /**
+             * Protocol
+             * @enum {string}
+             */
+            protocol: "http" | "https";
+            /** Username */
+            username?: string | null;
+        };
         /** CredentialItem */
         CredentialItem: {
             /** Credential Info */
@@ -36789,7 +36830,7 @@ export interface components {
          * EmailEvent
          * @enum {string}
          */
-        EmailEvent: "Model Deprecations" | "Performance Alerts" | "Virtual Key Created" | "New User Invitation" | "Virtual Key Rotated" | "Virtual Key Expiring" | "Soft Budget Crossed" | "Max Budget Alert";
+        EmailEvent: "Virtual Key Created" | "New User Invitation" | "Virtual Key Rotated" | "Soft Budget Crossed" | "Max Budget Alert";
         /** EmailEventSettings */
         EmailEventSettings: {
             /** Enabled */
@@ -40883,6 +40924,8 @@ export interface components {
             tpm?: number | null;
             /** Tpm Counts Cached Tokens */
             tpm_counts_cached_tokens?: boolean | null;
+            /** Upstream Proxy */
+            upstream_proxy?: string | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -56507,6 +56550,24 @@ export interface components {
             /** Tpm Limit */
             tpm_limit?: number | null;
         };
+        /**
+         * UpdateUpstreamProxy
+         * @description Fields left out keep their stored value; an empty `password` clears it.
+         */
+        UpdateUpstreamProxy: {
+            /** Description */
+            description?: string | null;
+            /** Host */
+            host?: string | null;
+            /** Password */
+            password?: string | null;
+            /** Port */
+            port?: number | null;
+            /** Protocol */
+            protocol?: ("http" | "https") | null;
+            /** Username */
+            username?: string | null;
+        };
         /** UpdateUsefulLinksRequest */
         UpdateUsefulLinksRequest: {
             /** Useful Links */
@@ -56786,6 +56847,35 @@ export interface components {
              * @default 1.0.0
              */
             version: string | null;
+        };
+        /** UpstreamProxyList */
+        UpstreamProxyList: {
+            /** Proxies */
+            proxies: components["schemas"]["UpstreamProxyView"][];
+        };
+        /** UpstreamProxyView */
+        UpstreamProxyView: {
+            /** Description */
+            description: string | null;
+            /** Has Password */
+            has_password: boolean;
+            /** Host */
+            host: string;
+            /** Name */
+            name: string;
+            /** Port */
+            port: number;
+            /**
+             * Protocol
+             * @enum {string}
+             */
+            protocol: "http" | "https";
+            /** Used By Credentials */
+            used_by_credentials: string[];
+            /** Used By Models */
+            used_by_models: string[];
+            /** Username */
+            username: string | null;
         };
         /** UsageChartPoint */
         UsageChartPoint: {
@@ -59027,6 +59117,8 @@ export interface components {
             tpm?: number | null;
             /** Tpm Counts Cached Tokens */
             tpm_counts_cached_tokens?: boolean | null;
+            /** Upstream Proxy */
+            upstream_proxy?: string | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -73893,68 +73985,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    connect_page_liteadmin_slack_connect__token__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                token: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    connect_account_liteadmin_slack_connect__token__post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                token: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "text/html": string;
                 };
             };
             /** @description Validation Error */
@@ -89443,6 +89473,125 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UIThemeAssetUploadResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_upstream_proxies_upstream_proxies_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamProxyList"];
+                };
+            };
+        };
+    };
+    create_upstream_proxy_upstream_proxies_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateUpstreamProxy"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamProxyList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_upstream_proxy_upstream_proxies__name__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamProxyList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_upstream_proxy_upstream_proxies__name__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateUpstreamProxy"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamProxyList"];
                 };
             };
             /** @description Validation Error */

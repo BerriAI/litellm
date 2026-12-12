@@ -98,6 +98,40 @@ def test_credentials_for_a_provider_route_still_include_a_team_deployment_key() 
     assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-team-a"
 
 
+def test_a_pass_through_deployment_refuses_an_upstream_proxy_it_would_never_apply() -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged_deployment(
+                "openai/gpt-4o",
+                api_key="sk-deployment",
+                api_base="https://keyed.example/v1",
+                upstream_proxy="http://127.0.0.1:18802",
+            )
+        ]
+    )
+
+    with pytest.raises(HTTPException, match="upstream_proxy cannot be used with use_in_pass_through") as refusal:
+        _passthrough_router(llm_router).get_credentials(custom_llm_provider="openai", region_name=None)
+    assert refusal.value.status_code == 500
+
+
+def test_a_pass_through_deployment_for_another_provider_does_not_trip_the_proxy_refusal() -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged_deployment(
+                "openai/gpt-4o",
+                api_key="sk-deployment",
+                upstream_proxy="http://127.0.0.1:18802",
+            ),
+            _flagged_deployment("anthropic/claude-sonnet-4-5", api_key="sk-anthropic"),
+        ]
+    )
+
+    assert _passthrough_router(llm_router).get_credentials(custom_llm_provider="anthropic", region_name=None) == (
+        "sk-anthropic"
+    )
+
+
 def test_proxy_wide_credentials_are_missing_without_a_deployment_or_env_key() -> None:
     passthrough_router: Final = _passthrough_router(litellm.Router(model_list=[]))
 

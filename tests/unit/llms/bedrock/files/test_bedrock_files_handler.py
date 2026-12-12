@@ -287,3 +287,28 @@ async def test_afile_content_builds_the_s3_client_with_the_s3_pair_when_it_diffe
     assert s3_client_kwargs["aws_secret_access_key"] == "s3-only-secret"
     assert s3_client_kwargs["aws_session_token"] is None, "the aws_* session token belongs to the Bedrock identity"
     assert response.content == b'{"custom_id": "req-1"}'
+
+
+@pytest.mark.asyncio
+async def test_upstream_proxy_refuses_the_s3_download_before_credentials_or_client() -> None:
+    import boto3
+
+    from litellm.llms.custom_httpx.upstream_proxy import upstream_proxy_scope
+
+    with (
+        upstream_proxy_scope("http://jp.invalid:3128", lambda: True),
+        patch(
+            "litellm.llms.bedrock.base_aws_llm.BaseAWSLLM.resolve_s3_credentials"
+        ) as resolve_s3_credentials,
+        patch.object(boto3, "client") as boto_client_factory,
+        pytest.raises(ValueError, match=r"upstream_proxy cannot be used with Bedrock files \(S3\)"),
+    ):
+        await BedrockFilesHandler().afile_content(
+            file_content_request={"file_id": "s3://safe-bucket/litellm-bedrock-files-model-id-abc.jsonl"},
+            optional_params={"s3_bucket_name": "safe-bucket", "aws_region_name": "us-east-1"},
+            timeout=10.0,
+            max_retries=None,
+        )
+
+    resolve_s3_credentials.assert_not_called()
+    boto_client_factory.assert_not_called()
