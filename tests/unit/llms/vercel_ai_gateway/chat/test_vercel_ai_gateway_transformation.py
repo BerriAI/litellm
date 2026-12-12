@@ -129,7 +129,11 @@ def _vercel_body(
         model=model,
         messages=messages,
         optional_params={"tools": tools} if tools is not None else {},
-        litellm_params={"drop_params": drop_params, "custom_llm_provider": "vercel_ai_gateway", "base_model": base_model},
+        litellm_params={
+            "drop_params": drop_params,
+            "custom_llm_provider": "vercel_ai_gateway",
+            "base_model": base_model,
+        },
         headers={},
     )
 
@@ -161,7 +165,10 @@ def test_vercel_claude_sends_prompt_cache_breakpoint_as_cache_control_on_the_mar
         {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": _EPHEMERAL}]},
         {
             "role": "user",
-            "content": [{"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}, {"type": "text", "text": "Bye"}],
+            "content": [
+                {"type": "text", "text": "Hello", "cache_control": _EPHEMERAL},
+                {"type": "text", "text": "Bye"},
+            ],
         },
         {"role": "assistant", "content": [{"type": "text", "text": "Hi."}]},
         {"role": "user", "content": "Go on."},
@@ -175,7 +182,11 @@ def test_vercel_claude_keeps_the_client_cache_control_on_parts_messages_and_tool
         {"role": "user", "content": "Hello", "cache_control": _EPHEMERAL},
     ]
     tools: Final = [
-        {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}, "cache_control": _EPHEMERAL}
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+            "cache_control": _EPHEMERAL,
+        }
     ]
 
     body: Final = _vercel_body(copy.deepcopy(messages), tools=copy.deepcopy(tools))
@@ -196,7 +207,9 @@ def test_vercel_claude_prompt_cache_breakpoint_ttl_needs_drop_params(
     assert error.value.status_code == 400
 
     body: Final = _vercel_body(messages, drop_params=True)
-    assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}]}]
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": _EPHEMERAL}]}
+    ]
 
 
 def test_vercel_claude_counts_a_client_tool_cache_control_toward_the_breakpoint_cap(
@@ -205,7 +218,11 @@ def test_vercel_claude_counts_a_client_tool_cache_control_toward_the_breakpoint_
     monkeypatch.setattr(litellm, "drop_params", False)
     messages: Final = [{"role": "user", "content": [_marked_text(f"part {index}") for index in range(4)]}]
     tools: Final = [
-        {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}, "cache_control": _EPHEMERAL}
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+            "cache_control": _EPHEMERAL,
+        }
     ]
 
     with pytest.raises(litellm.UnsupportedParamsError, match="this request has 5") as error:

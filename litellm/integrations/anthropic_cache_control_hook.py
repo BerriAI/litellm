@@ -665,7 +665,9 @@ def _builds_anthropic_messages(model: str, custom_llm_provider: str | None) -> b
             return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
 
 
-def _translates_prompt_cache_breakpoint(model: str, custom_llm_provider: str | None) -> bool:
+def _translates_prompt_cache_breakpoint(
+    model: str, custom_llm_provider: str | None, declared_base_models: tuple[str, ...]
+) -> bool:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -678,7 +680,9 @@ def _translates_prompt_cache_breakpoint(model: str, custom_llm_provider: str | N
         case None:
             return True
         case (served_model, OpenAIGPTConfig() as chat_config):
-            return chat_config.translates_prompt_cache_breakpoint_to_cache_control(served_model, MappingProxyType({}))
+            return chat_config.translates_prompt_cache_breakpoint_to_cache_control(
+                served_model, MappingProxyType({"base_model": declared_base_models[0]} if declared_base_models else {})
+            )
         case (_, chat_config):
             return isinstance(chat_config, AnthropicConfig)
 
@@ -909,7 +913,11 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         )
         processed_messages = copy.deepcopy(
             [without_prompt_cache_breakpoints(message) for message in message_dicts]
-            if not openai_dialect and message_points and _translates_prompt_cache_breakpoint(model, custom_llm_provider)
+            if not openai_dialect
+            and message_points
+            and _translates_prompt_cache_breakpoint(
+                model, custom_llm_provider, _DeclaredBaseModels.model_validate(request_params).names()
+            )
             else message_dicts
         )
         # A provisional message list defers every role-targeted point to the pass holding
@@ -1002,7 +1010,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             )
         )
         if hosted_flag is not None:
-            return hosted_flag and not _translates_prompt_cache_breakpoint(model, custom_llm_provider)
+            return hosted_flag and not _translates_prompt_cache_breakpoint(model, custom_llm_provider, ())
         if not supports_openai_prompt_cache_breakpoint(model, model_info=model_info):
             return False
         if (custom_llm_provider or AnthropicCacheControlHook._resolve_provider(model)) != "openai":
