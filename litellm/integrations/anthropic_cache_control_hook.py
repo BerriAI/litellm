@@ -314,6 +314,78 @@ def _served_provider_for_model(model: str, api_base: object = None) -> str | Non
     return provider
 
 
+def _openai_breakpoint_flag(entry: Mapping[str, object] | Mapping[object, object]) -> object:
+    flags: Final = (
+        entry.get("supports_openai_prompt_cache_breakpoint"),
+        entry.get("supports_prompt_cache_breakpoint"),
+    )
+    if any(flag is False for flag in flags):
+        return False
+    return next((flag for flag in flags if flag is not None), None)
+
+
+def _catalog_openai_breakpoint_flag(model: str, custom_llm_provider: str) -> bool | None:
+    import litellm
+    from litellm.utils import get_potential_model_names
+
+    cost_map: Final = cast(  # cast-ok: live catalog maps model keys to metadata dicts
+        Mapping[str, Mapping[object, object]], litellm.model_cost
+    )
+    exact_entry: Final = cost_map.get(model)
+    if isinstance(exact_entry, Mapping) and exact_entry.get("litellm_provider") == custom_llm_provider:
+        exact_flag: Final = _openai_breakpoint_flag(exact_entry)
+        if isinstance(exact_flag, bool):
+            return exact_flag
+    names: Final = get_potential_model_names(model, custom_llm_provider)
+    provider_candidates: Final = (
+        names["combined_model_name"],
+        names["region_free_combined_model_name"],
+        names["split_model"],
+        names["combined_stripped_model_name"],
+        names["stripped_model_name"],
+        names["provider_prefixed_model_name"],
+    )
+    for candidate in provider_candidates:
+        entry = cost_map.get(candidate)
+        if isinstance(entry, Mapping) and entry.get("litellm_provider") == custom_llm_provider:
+            flag = _openai_breakpoint_flag(entry)
+            if isinstance(flag, bool):
+                return flag
+    for key in (model, model.rsplit("/", 1)[-1]):
+        entry = cost_map.get(key)
+        if isinstance(entry, Mapping):
+            flag = _openai_breakpoint_flag(entry)
+            if isinstance(flag, bool):
+                return flag
+    return None
+
+
+def deployment_prompt_cache_breakpoint_support(
+    model: str, custom_llm_provider: str, litellm_params: object
+) -> bool | None:
+    """``openai_prompt_cache_breakpoint_support`` for a deployment, read from its declared model_info and base model first."""
+    params: Final = _validated_object_mapping(litellm_params) or {}
+    model_info: Final = _validated_object_mapping(params.get("model_info"))
+    if model_info is not None:
+        declared: Final = _openai_breakpoint_flag(model_info)
+        if isinstance(declared, bool):
+            return declared
+    base_candidates: Final = (
+        params.get("base_model"),
+        model_info.get("base_model") if model_info is not None else None,
+        model,
+    )
+    candidate_names: Final = tuple(dict.fromkeys(name for name in base_candidates if isinstance(name, str) and name))
+    for name in candidate_names:
+        catalog_flag = _catalog_openai_breakpoint_flag(name, custom_llm_provider)
+        if catalog_flag is not None:
+            return catalog_flag
+        support = openai_prompt_cache_breakpoint_support(name, custom_llm_provider)
+        if support is not None:
+            return support
+    return None
+
+
 def supports_openai_prompt_cache_breakpoint(model: str, custom_llm_provider: str | None = None) -> bool:
     return openai_prompt_cache_breakpoint_support(model, custom_llm_provider) is True
 
@@ -322,7 +394,9 @@ def openai_prompt_cache_breakpoint_support(model: str, custom_llm_provider: str 
     hosted_flag: Final = (
         None
         if custom_llm_provider is None
-        else _hosted_openai_dialect_flag(model, custom_llm_provider, _served_provider_for_model)
+        else _hosted_openai_dialect_flag(
+            model, custom_llm_provider, _served_provider_for_model, exclude_providers=frozenset()
+        )
     )
     if hosted_flag is not None:
         return hosted_flag
@@ -350,12 +424,12 @@ def _model_map_prompt_cache_breakpoint_flag(model: str) -> bool | None:
     import litellm
 
     entries: Final = (litellm.model_cost.get(key) for key in (model, model.rsplit("/", 1)[-1]))
-    flags: Final = (entry.get("supports_prompt_cache_breakpoint") for entry in entries if isinstance(entry, dict))
+    flags: Final = (_openai_breakpoint_flag(entry) for entry in entries if isinstance(entry, dict))
     return next((flag is True for flag in flags if flag is not None), None)
 
 
 def _hosted_entry_flag(entry: Mapping[str, object], resolve_provider: Callable[[], str | None]) -> bool | None:
-    flag: Final = entry.get("supports_prompt_cache_breakpoint")
+    flag: Final = _openai_breakpoint_flag(entry)
     entry_provider: Final = entry.get("litellm_provider")
     if flag is None or entry_provider is None or entry_provider == "openai":
         return None
@@ -367,6 +441,7 @@ def _hosted_openai_dialect_flag(
     custom_llm_provider: str | None,
     resolve_provider: Callable[[str], str | None],
     model_cost: Mapping[str, Mapping[str, object]] | None = None,
+    exclude_providers: frozenset[str] = frozenset({"bedrock"}),
 ) -> bool | None:
     """
     Explicit opt-in for an OpenAI-shaped deployment served by another provider.
@@ -395,7 +470,7 @@ def _hosted_openai_dialect_flag(
     if custom_llm_provider is None and (exact_provider == "openai" or ("/" not in model and exact_provider is None)):
         return None
     provider: Final = custom_llm_provider or resolve_provider(model)
-    if provider is None or provider == "openai":
+    if provider is None or provider == "openai" or provider in exclude_providers:
         return None
     if isinstance(exact_entry, Mapping) and exact_provider == provider:
         return _hosted_entry_flag(exact_entry, lambda: provider)
