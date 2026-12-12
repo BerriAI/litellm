@@ -14,7 +14,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import keyword_arguments
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -179,10 +179,16 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
             custom_endpoint=custom_endpoint,
         )
         model = model
+        extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
         data: Final = {
             "model": model,
             "input": input,
-            **{k: v for k, v in optional_params.items() if k != "extra_headers" and v not in (None, "")},
+            **{
+                k: v
+                for k, v in optional_params.items()
+                if k not in ("extra_headers", "extra_body") and v not in (None, "")
+            },
+            **extra_body,
         }
         extra_headers: Final = _extra_headers_as_text(
             _EXTRA_HEADERS_ADAPTER.validate_python(optional_params.get("extra_headers") or {}), model, drop_params

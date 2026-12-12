@@ -10,9 +10,7 @@ from typing import Final
 import pytest
 import respx
 
-sys.path.insert(
-    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
-)
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../..")))
 
 import litellm
 from litellm.llms.openai_like.dynamic_config import create_config_class
@@ -139,6 +137,28 @@ def test_empiriolabs_embeddings_post_to_v1_embeddings_with_the_bearer_key():
     assert request.headers["authorization"] == "Bearer empiriolabs-test-key"
     assert body["model"] == "text-embedding-v4"
     assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
+
+
+@pytest.mark.parametrize(
+    "embedding_kwargs",
+    [
+        {"input_type": "query"},
+        {"extra_body": {"input_type": "query"}},
+    ],
+)
+def test_empiriolabs_embeddings_merge_provider_params_into_the_body(embedding_kwargs: dict[str, object]) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{EMPIRIOLABS_BASE_URL}/embeddings").respond(200, json=EMBEDDING_RESPONSE)
+        litellm.embedding(
+            model="empiriolabs/text-embedding-v4",
+            input=["Say hello"],
+            api_key="empiriolabs-test-key",
+            **embedding_kwargs,
+        )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["input_type"] == "query"
+    assert "extra_body" not in body
 
 
 SEARCHED_CHAT_RESPONSE: Final = {
