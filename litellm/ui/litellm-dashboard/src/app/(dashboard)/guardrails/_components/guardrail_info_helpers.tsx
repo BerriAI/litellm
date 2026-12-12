@@ -11,6 +11,7 @@ import bedrockLogo from "../../../../../public/assets/logos/bedrock.svg";
 import catoNetworksLogo from "../../../../../public/assets/logos/cato_networks.svg";
 import collieaiLogo from "../../../../../public/assets/logos/collieai.svg";
 import ciscoLogo from "../../../../../public/assets/logos/cisco.png";
+import crowdstrikeLogo from "../../../../../public/assets/logos/crowdstrike.png";
 import deepkeepLogo from "../../../../../public/assets/logos/deepkeep.svg";
 import enkryptAiLogo from "../../../../../public/assets/logos/enkrypt_ai.avif";
 import googleLogo from "../../../../../public/assets/logos/google.svg";
@@ -337,6 +338,7 @@ export const guardrailLogoMap = {
   "Airia Guardrail": airiaLogo.src,
   CollieAi: collieaiLogo.src,
   Reco: recoLogo.src,
+  "CrowdStrike AIDR Guardrail": crowdstrikeLogo.src,
   "Decision Model": litellmLogo.src,
 } satisfies Record<string, string>;
 

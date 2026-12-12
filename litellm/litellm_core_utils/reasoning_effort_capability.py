@@ -500,10 +500,31 @@ def gpt_5_row_refuses_reasoning_effort(
     return declared is not None and level not in declared
 
 
+_ANTHROPIC_THINKING_PROVIDERS: Final = frozenset(
+    (
+        "anthropic",
+        "azure_ai",
+        "bedrock",
+        "bedrock_converse",
+        "bedrock_mantle",
+        "databricks",
+        "vertex_ai-anthropic_models",
+    )
+)
+
+
 def _supports_none_reasoning_effort(model_info: Mapping[str, object], flag: object) -> bool:
     """Opt-in only where a request path refuses the level. AzureOpenAIGPT5Config raises
     UnsupportedParamsError on reasoning_effort='none' without an explicit true, and it is selected
-    only for the gpt-5 family, so every other azure deployment keeps the opt-out default."""
+    only for the gpt-5 family, so every other azure deployment keeps the opt-out default. A model
+    that always thinks refuses the level too where LiteLLM maps it to Anthropic's thinking param,
+    unless it can fall back to between-tools thinking. Gateways that take the level as is keep it."""
+    if (
+        model_info.get("thinking_always_on") is True
+        and model_info.get("supports_between_tools_thinking") is not True
+        and model_info.get("litellm_provider") in _ANTHROPIC_THINKING_PROVIDERS
+    ):
+        return flag is True
     if model_info.get("litellm_provider") != "azure":
         return flag is not False
 

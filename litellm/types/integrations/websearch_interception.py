@@ -73,6 +73,14 @@ class SearchFailed:
 SearchOutcome: TypeAlias = SearchSucceeded | SearchFailed
 
 
+@dataclass(frozen=True, slots=True)
+class WebSearchDomainFilter:
+    """``allowed_domains`` / ``blocked_domains`` from the client's Anthropic ``web_search`` tool."""
+
+    allowed: tuple[str, ...]
+    blocked: tuple[str, ...]
+
+
 class WebSearchInterceptionConfig(TypedDict, total=False):
     """
     Configuration parameters for WebSearchInterceptionLogger.
@@ -86,7 +94,7 @@ class WebSearchInterceptionConfig(TypedDict, total=False):
     """
 
     enabled_providers: list[str]
-    """List of LLM provider names to enable interception for (e.g., ['bedrock', 'vertex_ai'])"""
+    """LLM provider names to enable interception for (e.g., ['bedrock', 'vertex_ai']). '*' enables every provider, and empty enables Bedrock only"""
 
     search_tool_name: str | None
     """Name of search tool configured in router's search_tools. If None, uses first available."""

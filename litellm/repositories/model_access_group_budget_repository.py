@@ -15,6 +15,7 @@ class ModelAccessGroupBudgetForAuth(NamedTuple):
     access_group_name: str
     spend: float
     max_budget: float | None
+    soft_budget: float | None
     has_budget_windows: bool
 
 

@@ -122,3 +122,4 @@ class AgenticLoopPlan(LiteLLMBaseModel):
     terminate: bool = False
     stop_reason: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    bills_every_round: bool = False

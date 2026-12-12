@@ -9,8 +9,8 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
-from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, Required, TypedDict
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 import litellm
 from litellm import verbose_logger
@@ -18,6 +18,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import new_event_id
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeSessionUpdateRejection
@@ -70,6 +71,7 @@ from litellm.types.realtime import (
     RealtimeResponseTransformInput,
     RealtimeResponseTypedDict,
 )
+from litellm.types.utils import Usage
 from litellm.utils import get_empty_usage
 
 from ..common_utils import encode_unserializable_types, get_api_key_from_env
@@ -86,6 +88,9 @@ MAP_GEMINI_FIELD_TO_OPENAI_EVENT: Final[dict[str, OpenAIRealtimeEventTypes | Res
 _KNOWN_GEMINI_TOP_LEVEL_KEYS: Final[set[str]] = {
     map_key.split(".", 1)[0] for map_key in MAP_GEMINI_FIELD_TO_OPENAI_EVENT
 }
+_CANCELLED_TURN_OUTPUT_KEYS: Final = frozenset(
+    {"modelTurn", "outputTranscription", "generationComplete", "interrupted", "turnComplete", "interactionStatus"}
+)
 _NO_COST_MAP_ROW: Final[Mapping[str, object]] = MappingProxyType({})
 _GEMINI_LIVE_RESPONSE_MODALITIES: Final = frozenset({"TEXT", "AUDIO"})
 _GEMINI_LIVE_AVATAR_RESPONSE_MODALITIES: Final = _GEMINI_LIVE_RESPONSE_MODALITIES | {"VIDEO"}
@@ -215,7 +220,55 @@ def _base64_decoded_byte_count(data: str) -> int:
 
 
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+class _ModalityTokenCount(TypedDict):
+    modality: ReadOnly[str]
+    tokenCount: NotRequired[ReadOnly[int]]
+
+
+_MODALITY_TOKEN_COUNTS: Final = TypeAdapter(tuple[_ModalityTokenCount, ...])
+
+
+def _modality_token_counts(value: object) -> Mapping[str, int] | None:
+    try:
+        details: Final = _MODALITY_TOKEN_COUNTS.validate_python(value)
+    except ValidationError:
+        return None
+    modalities: Final = tuple(dict.fromkeys(detail["modality"] for detail in details))
+    return {
+        modality: sum(detail.get("tokenCount", 0) for detail in details if detail["modality"] == modality)
+        for modality in modalities
+    }
+
+
+def _summed_usage_value(first: object, second: object) -> object:
+    if isinstance(first, int) and isinstance(second, int):
+        return first + second
+    first_counts: Final = _modality_token_counts(first)
+    second_counts: Final = _modality_token_counts(second)
+    if first_counts is None or second_counts is None:
+        return first if second is None else second
+    return [
+        {"modality": modality, "tokenCount": first_counts.get(modality, 0) + second_counts.get(modality, 0)}
+        for modality in {**first_counts, **second_counts}
+    ]
+
+
+def _starts_user_speech(frame: Mapping[str, object]) -> bool:
+    voice_activity: Final = as_str_mapping(frame.get("voiceActivity"))
+    return voice_activity is not None and voice_activity.get("type") == "ACTIVITY_START"
+
+
+def _carries_model_output(frame: Mapping[str, object]) -> bool:
+    server_content: Final = as_str_mapping(frame.get("serverContent")) or {}
+    return "toolCall" in frame or "modelTurn" in server_content or "outputTranscription" in server_content
+
+
+def _summed_usage_metadata(first: Mapping[str, object], second: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: _summed_usage_value(first.get(key), second.get(key)) for key in {**first, **second}}
 
 
 def _chat_completion_tool(tool: object) -> dict[str, object]:
@@ -241,8 +294,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         # Gemini Live sometimes emits usageMetadata in a standalone frame between
         # turns; buffer it here so the next response.done carries the token counts.
         self._pending_usage_metadata: dict[str, object] | None = None
+        self._carried_usage_metadata: Mapping[str, object] | None = None
+        self._in_progress_response_id: str | None = None
+        self._held_answer_started: bool = False
+        self._user_turn_in_thinking_pause: bool = False
+        self._hold_suspended_until_idle: bool = False
         self._cancelled_response_id: str | None = None
+        self._discarding_cancelled_turn: bool = False
+        self._awaiting_response: bool = False
+        self._carried_grounding_metadata: tuple[Mapping[str, object], ...] = ()
         self._closed_output_item_id: str | None = None
+        self._output_index: int = 0
+        self._response_output_count: int = 0
         self._unbilled_input_audio_bytes: int = 0
         self._manual_activity_open: bool = False
 
@@ -388,6 +451,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not self._manual_activity_open:
             return ()
         self._manual_activity_open = False
+        self._awaiting_response = True
+        self._note_user_turn()
         activity_end: Final[BidiGenerateContentRealtimeInput] = {"activityEnd": {}}
         return (json.dumps({"realtimeInput": activity_end}),)
 
@@ -488,11 +553,40 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 )
                 if speech_config:
                     optional_params["generationConfig"]["speechConfig"] = speech_config
-        if len(optional_params["generationConfig"]) == 0:
-            optional_params.pop("generationConfig")
         session: Final = cast(object, non_default_params)  # cast-ok: the inherited signature takes an untyped dict
-        avatar_config: Final = self._avatar_config(as_str_mapping(session) or {})
-        return {**optional_params, "avatarConfig": dict(avatar_config)} if avatar_config else optional_params
+        session_params: Final = as_str_mapping(session) or {}
+        thinking_level: Final = self._thinking_level(model, session_params.get("reasoning"))
+        generation_config: Final = {
+            **_JSON_OBJECT.validate_python(optional_params["generationConfig"]),
+            **({"thinkingConfig": {"thinkingLevel": thinking_level}} if thinking_level else {}),
+        }
+        avatar_config: Final = self._avatar_config(session_params)
+        return {
+            **{
+                key: value
+                for key, value in _JSON_OBJECT.validate_python(optional_params).items()
+                if key != "generationConfig"
+            },
+            **({"generationConfig": generation_config} if generation_config else {}),
+            **({"avatarConfig": dict(avatar_config)} if avatar_config else {}),
+        }
+
+    @staticmethod
+    def _requested_reasoning_effort(reasoning: object) -> object:
+        return (as_str_mapping(reasoning) or {}).get("effort")
+
+    @classmethod
+    def _thinking_level(cls, model: str, reasoning: object) -> str | None:
+        effort: Final = cls._requested_reasoning_effort(reasoning)
+        levels: Final = cls._declared_reasoning_levels(model)
+        if not isinstance(effort, str) or levels is None or effort not in levels:
+            return None
+        return effort.upper()
+
+    @classmethod
+    def _declared_reasoning_levels(cls, model: str) -> tuple[str, ...] | None:
+        own_provider: Final = cls._cost_map_provider_prefixes()[0]
+        return declared_reasoning_efforts_for_map_key(f"{own_provider}/{model.split('/', 1)[-1]}")
 
     def _avatar_config(self, session: Mapping[str, object]) -> Mapping[str, object]:
         if not self._supports_avatars():
@@ -667,6 +761,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             self._avatar_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
+            or self._reasoning_rejection(model, session)
         )
 
     def _avatar_rejection(self, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
@@ -698,6 +793,22 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 f"{', '.join(modality.lower() for modality in unsupported)} output. Set drop_params to drop it instead"
             ),
             param=f"session.{param}",
+        )
+
+    def _reasoning_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+        effort: Final = self._requested_reasoning_effort(session.get("reasoning"))
+        levels: Final = self._declared_reasoning_levels(model) or ()
+        if effort is None or effort in levels:
+            return None
+        reason: Final = (
+            f"{model} accepts {', '.join(levels)}, not {effort}"
+            if levels
+            else f"LiteLLM lists no reasoning effort levels for {model}"
+        )
+        return RealtimeSessionUpdateRejection(
+            code="invalid_value",
+            message=f"Invalid value for 'session.reasoning.effort': {reason}. Set drop_params to drop it instead",
+            param="session.reasoning.effort",
         )
 
     def _voice_rejection(self, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
@@ -889,6 +1000,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             function_response["name"] = function_name
 
         tool_response_message: Final = {"toolResponse": {"functionResponses": [function_response]}}
+        self._awaiting_response = True
 
         return [json.dumps(tool_response_message)]
 
@@ -900,6 +1012,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if not text:
             return []
 
+        self._awaiting_response = True
+        self._note_user_turn()
         client_content_message: Final = {
             "clientContent": {
                 "turns": [{"role": "user", "parts": [{"text": text}]}],
@@ -1012,7 +1126,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         conversation_id: str,
         delta_type: ALL_DELTA_TYPES,
         session_configuration_request: str | None = None,
+        create_response: bool = True,
     ) -> list[OpenAIRealtimeEvents]:
+        output_index: Final = self._response_output_count
+        self._output_index = output_index
+        self._response_output_count = output_index + 1
         session_configuration_request_dict: BidiGenerateContentSetup = {}
         if session_configuration_request is not None:
             try:
@@ -1042,14 +1160,16 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 "max_output_tokens": _max_output_tokens,
             },
         )
-        response_items.append(response_created)
+        if create_response:
+            self._awaiting_response = False
+            response_items.append(response_created)
 
         ## - return response.output_item.added
         response_output_item_added: Final = OpenAIRealtimeStreamResponseOutputItemAdded(
             type="response.output_item.added",
             event_id=f"event_{uuid.uuid4()}",
             response_id=response_id,
-            output_index=0,
+            output_index=output_index,
             item={
                 "id": output_item_id,
                 "object": "realtime.item",
@@ -1086,7 +1206,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         response_content_part_added: Final = OpenAIRealtimeResponseContentPartAdded(
             type="response.content_part.added",
             content_index=0,
-            output_index=0,
+            output_index=output_index,
             event_id=f"event_{uuid.uuid4()}",
             item_id=output_item_id,
             part=(
@@ -1128,7 +1248,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             content_index=0,
             event_id=f"event_{uuid.uuid4()}",
             item_id=output_item_id,
-            output_index=0,
+            output_index=self._output_index,
             response_id=response_id,
             delta=delta,
         )
@@ -1155,7 +1275,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             "event_id": new_event_id(),
             "response_id": response_id,
             "item_id": output_item_id,
-            "output_index": 0,
+            "output_index": self._output_index,
             "content_index": 0,
             "mime_type": mime_type,
             "delta": inline_data.get("data", "") if inline_data else "",
@@ -1174,7 +1294,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def transform_content_done_event(
         self,
-        delta_chunks: list[OpenAIRealtimeResponseDelta] | None,
+        delta_chunks: Sequence[OpenAIRealtimeResponseDelta] | None,
         current_output_item_id: str | None,
         current_response_id: str | None,
         delta_type: ALL_DELTA_TYPES,
@@ -1193,7 +1313,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 content_index=0,
                 event_id=f"event_{uuid.uuid4()}",
                 item_id=current_output_item_id,
-                output_index=0,
+                output_index=self._output_index,
                 response_id=current_response_id,
                 text=delta,
             )
@@ -1203,7 +1323,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 content_index=0,
                 event_id=f"event_{uuid.uuid4()}",
                 item_id=current_output_item_id,
-                output_index=0,
+                output_index=self._output_index,
                 response_id=current_response_id,
             )
 
@@ -1232,7 +1352,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             content_index=0,
             event_id=f"event_{uuid.uuid4()}",
             item_id=current_output_item_id,
-            output_index=0,
+            output_index=self._output_index,
             part=(
                 {"type": "text", "text": delta_done_event_text}
                 if delta_done_event_text and delta_type == "text"
@@ -1248,7 +1368,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         response_output_item_done: Final = OpenAIRealtimeOutputItemDone(
             type="response.output_item.done",
             event_id=f"event_{uuid.uuid4()}",
-            output_index=0,
+            output_index=self._output_index,
             response_id=current_response_id,
             item={
                 "id": current_output_item_id,
@@ -1271,25 +1391,187 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         returned_items.append(response_output_item_done)
         return returned_items
 
-    def _consume_usage_metadata_for_response_done(self, frame: dict[str, object]) -> dict[str, object] | None:
-        """Pop usageMetadata from the frame (authoritative) or drain the pending buffer.
+    def _consume_usage_metadata_for_response_done(self, frame: dict[str, object]) -> Mapping[str, object] | None:
+        """Pop usageMetadata from the frame (authoritative) or drain the pending buffer, plus
+        the usage of earlier turns of the same response that Gemini ended as IN_PROGRESS.
 
         Uses pop so a frame with both ``toolCall`` and ``turnComplete`` can't
         attribute the same counts to two response.done events.
         """
-        in_frame: Final = frame.pop("usageMetadata", None) if isinstance(frame, dict) else None
-        if isinstance(in_frame, dict):
-            self._pending_usage_metadata = None
-            return in_frame
-        buffered: Final = self._pending_usage_metadata
+        in_frame: Final = as_str_mapping(frame.pop("usageMetadata", None))
+        latest: Final = self._pending_usage_metadata if in_frame is None else in_frame
+        carried: Final = self._carried_usage_metadata
         self._pending_usage_metadata = None
-        return buffered
+        self._carried_usage_metadata = None
+        if carried is None:
+            return latest
+        return carried if latest is None else _summed_usage_metadata(carried, latest)
+
+    def _bill_grounding(self, usage: Usage, frame_grounding_metadata: Sequence[Mapping[str, object]]) -> None:
+        grounding_metadata: Final = (*self._carried_grounding_metadata, *frame_grounding_metadata)
+        self._carried_grounding_metadata = ()
+        if grounding_metadata:
+            VertexGeminiConfig.set_grounding_usage_counters(usage, grounding_metadata)
+
+    def _end_response(self) -> None:
+        self._in_progress_response_id = None
+        self._held_answer_started = False
+        self._user_turn_in_thinking_pause = False
+        self._output_index = 0
+        self._response_output_count = 0
+
+    def _holds_turn(self, turn_in_progress: bool, turn_cancelled: bool) -> bool:
+        return turn_in_progress and not turn_cancelled and not self._hold_suspended_until_idle
+
+    def cancel_response_locally(
+        self,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+        requested_response_id: str | None = None,
+    ) -> RealtimeResponseTypedDict | None:
+        response_id: Final = realtime_response_transform_input["current_response_id"]
+        if requested_response_id not in (None, response_id):
+            return {**realtime_response_transform_input, "response": []}
+        if response_id is None:
+            self._discarding_cancelled_turn = self._discarding_cancelled_turn or self._awaiting_response
+            self._awaiting_response = False
+            return {**realtime_response_transform_input, "response": []}
+        output_item_id: Final = realtime_response_transform_input["current_output_item_id"]
+        delta_type: Final = realtime_response_transform_input["current_delta_type"]
+        closed_item_events: Final = (
+            self._close_output_item_events(
+                realtime_response_transform_input["current_delta_chunks"],
+                output_item_id,
+                response_id,
+                delta_type,
+                "incomplete",
+            )
+            if output_item_id not in (None, self._closed_output_item_id) and delta_type is not None
+            else ()
+        )
+        response_done: Final = self.transform_response_done_event(
+            message=BidiGenerateContentServerMessage(),
+            current_response_id=response_id,
+            current_conversation_id=realtime_response_transform_input["current_conversation_id"],
+            output_items=None,
+            session_configuration_request=realtime_response_transform_input["session_configuration_request"],
+            cancel_reason="client_cancelled",
+        )
+        self._cancelled_response_id = None
+        self._end_response()
+        self._discarding_cancelled_turn = True
+        return {
+            **realtime_response_transform_input,
+            "response": [*closed_item_events, response_done],
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_delta_chunks": None,
+            "current_item_chunks": None,
+        }
+
+    def _without_cancelled_turn_output(self, message: str | bytes) -> str | bytes:
+        try:
+            frame: Final = as_str_mapping(json.loads(message))
+        except json.JSONDecodeError:
+            return message
+        if frame is None:
+            return message
+        if "toolCall" in frame:
+            self._discarding_cancelled_turn = False
+            return message
+        server_content: Final = as_str_mapping(frame.get("serverContent"))
+        if server_content is None:
+            return message
+        remaining_frame: Final = dict(frame)
+        self._carried_grounding_metadata = (
+            *self._carried_grounding_metadata,
+            *_grounding_metadata_from_frame(frame),
+        )
+        if "turnComplete" in server_content:
+            self._discarding_cancelled_turn = server_content.get("interactionStatus") == "IN_PROGRESS"
+            self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(remaining_frame)
+        avatar_parts: Final = self._model_turn_parts(
+            cast(BidiGenerateContentServerContent, server_content)  # cast-ok: a serverContent frame
+        )
+        is_avatar_video: Final = bool(avatar_parts) and all(
+            self._video_mime_type(part) is not None for part in avatar_parts
+        )
+        return json.dumps(
+            {
+                **remaining_frame,
+                "serverContent": {
+                    key: value
+                    for key, value in server_content.items()
+                    if (is_avatar_video and key == "modelTurn") or key not in _CANCELLED_TURN_OUTPUT_KEYS
+                },
+            }
+        )
+
+    @staticmethod
+    def _ends_turn_without_answer(server_content: Mapping[str, object]) -> bool:
+        return (
+            "turnComplete" in server_content
+            and "modelTurn" not in server_content
+            and server_content.get("interactionStatus") != "IN_PROGRESS"
+        )
+
+    def _note_user_turn(self) -> None:
+        if self._in_progress_response_id is not None and not self._held_answer_started:
+            self._user_turn_in_thinking_pause = True
+
+    def _held_response_done_for_new_user_turn(
+        self,
+        frame: Mapping[str, object],
+        current_conversation_id: str | None,
+        session_configuration_request: str | None,
+    ) -> OpenAIRealtimeDoneEvent | None:
+        if _starts_user_speech(frame):
+            self._note_user_turn()
+        if not self._user_turn_in_thinking_pause:
+            self._held_answer_started = self._held_answer_started or _carries_model_output(frame)
+            return None
+        held_response_id: Final = self._in_progress_response_id
+        self._end_response()
+        self._hold_suspended_until_idle = True
+        return self.transform_response_done_event(
+            message=BidiGenerateContentServerMessage(),
+            current_response_id=held_response_id,
+            current_conversation_id=current_conversation_id,
+            output_items=None,
+            session_configuration_request=session_configuration_request,
+        )
+
+    def _close_output_item_events(
+        self,
+        delta_chunks: Sequence[OpenAIRealtimeResponseDelta] | None,
+        output_item_id: str | None,
+        response_id: str | None,
+        delta_type: ALL_DELTA_TYPES,
+        item_status: Literal["completed", "incomplete"],
+    ) -> tuple[OpenAIRealtimeEvents, ...]:
+        content_done_event: Final = self.transform_content_done_event(
+            delta_chunks=delta_chunks,
+            current_output_item_id=output_item_id,
+            current_response_id=response_id,
+            delta_type=delta_type,
+        )
+        self._closed_output_item_id = output_item_id
+        return (
+            content_done_event,
+            *self.return_additional_content_done_events(
+                current_output_item_id=output_item_id,
+                current_response_id=response_id,
+                delta_done_event=content_done_event,
+                delta_type=delta_type,
+                item_status=item_status,
+            ),
+        )
 
     def transform_tool_call_events(
         self,
         tool_call_message: dict,
         response_id: str | None = None,
         output_item_id: str | None = None,
+        first_output_index: int = 0,
     ) -> list[OpenAIRealtimeFunctionCallArgumentsDone]:
         function_calls: Final = tool_call_message.get("functionCalls", [])
         resolved_response_id: Final = response_id or f"resp_{uuid.uuid4()}"
@@ -1314,7 +1596,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     event_id=f"event_{uuid.uuid4()}",
                     response_id=resolved_response_id,
                     item_id=f"{resolved_output_item_id}_tool_{idx}",
-                    output_index=idx,
+                    output_index=first_output_index + idx,
                     call_id=call_id,
                     name=name,
                     arguments=json.dumps(fc.get("args", {})),
@@ -1397,7 +1679,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         current_conversation_id: str | None,
         output_items: list[OpenAIRealtimeOutputItemDone] | None,
         session_configuration_request: str | None = None,
-        cancelled: bool = False,
+        cancel_reason: Literal["turn_detected", "client_cancelled"] | None = None,
     ) -> OpenAIRealtimeDoneEvent:
         if current_conversation_id is None:
             current_conversation_id = f"conv_{uuid.uuid4()}"
@@ -1414,7 +1696,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         max_output_tokens: Final = generation_config.get("maxOutputTokens")
         gemini_modalities: Final = generation_config.get("responseModalities", ["AUDIO"])
         _modalities: Final = [modality.lower() for modality in cast(list[str], gemini_modalities)]
-        resolved_usage_metadata: Final = self._consume_usage_metadata_for_response_done(cast(dict, message))
+        resolved_usage_metadata: Final = self._consume_usage_metadata_for_response_done(
+            cast(dict[str, object], message)
+        )
         if resolved_usage_metadata is not None:
             _chat_completion_usage = VertexGeminiConfig.calculate_usage(
                 completion_response=cast(
@@ -1422,11 +1706,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     {**cast(dict, message), "usageMetadata": resolved_usage_metadata},
                 ),
             )
-            grounding_metadata: Final = _grounding_metadata_from_frame(message)
-            if grounding_metadata:
-                VertexGeminiConfig._set_grounding_usage_counters(  # pyright: ignore[reportPrivateUsage]  # shared with the chat path; no public alias exists yet
-                    _chat_completion_usage, grounding_metadata
-                )
+            self._bill_grounding(_chat_completion_usage, _grounding_metadata_from_frame(message))
         else:
             _chat_completion_usage = get_empty_usage()
 
@@ -1447,8 +1727,8 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             response=OpenAIRealtimeResponseDoneObject(
                 object="realtime.response",
                 id=current_response_id,
-                status="cancelled" if cancelled else "completed",
-                status_details={"type": "cancelled", "reason": "turn_detected"} if cancelled else None,
+                status="completed" if cancel_reason is None else "cancelled",
+                status_details=None if cancel_reason is None else {"type": "cancelled", "reason": cancel_reason},
                 output=([output_item["item"] for output_item in output_items] if output_items else []),
                 conversation_id=current_conversation_id,
                 modalities=_modalities,
@@ -1480,6 +1760,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DELTA
             or openai_event == OpenAIRealtimeEventTypes.RESPONSE_AUDIO_DELTA
         ):
+            response_created: Final = current_response_id is not None
             current_response_id = current_response_id or f"resp_{uuid.uuid4()}"
             if not current_output_item_id:
                 # send the list of standard 'new' content.delta events
@@ -1491,6 +1772,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     output_item_id=current_output_item_id,
                     conversation_id=current_conversation_id,
                     delta_type=delta_type,
+                    create_response=not response_created,
                 )
 
             # send the list of standard 'new' content.delta events
@@ -1608,15 +1890,20 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
         cancelled_response_id: Final = self._cancelled_response_id
-        if self._pending_usage_metadata is None or cancelled_response_id is None:
+        unbilled_cancellation: Final = self._pending_usage_metadata is not None and (
+            cancelled_response_id is not None or self._discarding_cancelled_turn
+        )
+        if not unbilled_cancellation and self._carried_usage_metadata is None:
             return None
+        response_id: Final = cancelled_response_id or self._in_progress_response_id
         self._cancelled_response_id = None
+        self._end_response()
         return self.transform_response_done_event(
             message=BidiGenerateContentServerMessage(),
-            current_response_id=cancelled_response_id,
+            current_response_id=response_id,
             current_conversation_id=None,
             output_items=None,
-            cancelled=True,
+            cancel_reason="client_cancelled" if cancelled_response_id is None else "turn_detected",
         )
 
     def transform_realtime_response(
@@ -1630,7 +1917,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         Keep this state less - leave the state management (e.g. tracking current_output_item_id, current_response_id, current_conversation_id, current_delta_chunks) to the caller.
         """
         try:
-            json_message: Final = json.loads(message)
+            json_message: Final = json.loads(
+                self._without_cancelled_turn_output(message) if self._discarding_cancelled_turn else message
+            )
         except json.JSONDecodeError:
             if isinstance(message, bytes):
                 message_str = message.decode("utf-8", errors="replace")
@@ -1649,15 +1938,32 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
         logging_session_id: Final = logging_obj.litellm_trace_id
 
-        current_output_item_id = realtime_response_transform_input["current_output_item_id"]
-        current_response_id = realtime_response_transform_input["current_response_id"]
         current_conversation_id = realtime_response_transform_input["current_conversation_id"]
-        current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         session_configuration_request: Final = realtime_response_transform_input["session_configuration_request"]
+        server_frame: Final = as_str_mapping(json_message) or {}
+        held_response_done: Final = (
+            self._held_response_done_for_new_user_turn(
+                server_frame, current_conversation_id, session_configuration_request
+            )
+            if self._in_progress_response_id is not None
+            and realtime_response_transform_input["current_response_id"] == self._in_progress_response_id
+            else None
+        )
+        current_output_item_id = (
+            None if held_response_done is not None else realtime_response_transform_input["current_output_item_id"]
+        )
+        current_response_id = (
+            None if held_response_done is not None else realtime_response_transform_input["current_response_id"]
+        )
+        current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         current_item_chunks = realtime_response_transform_input["current_item_chunks"]
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
-        returned_message: Final[list[OpenAIRealtimeEvents]] = []
+        returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
 
+        if current_response_id is None and self._ends_turn_without_answer(
+            as_str_mapping(server_frame.get("serverContent")) or {}
+        ):
+            self._awaiting_response = False
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
             # Live Avatar video flows continuously, outside any turn: a video-only model
@@ -1689,6 +1995,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
             output_tx: Final = server_content.get("outputTranscription")
             if isinstance(output_tx, dict) and output_tx.get("text"):
+                transcript_response_created: Final = current_response_id is not None
                 if current_response_id is None:
                     current_response_id = f"resp_{uuid.uuid4()}"
                 if current_output_item_id is None:
@@ -1702,6 +2009,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             output_item_id=current_output_item_id,
                             conversation_id=current_conversation_id,
                             delta_type="audio",
+                            create_response=not transcript_response_created,
                         )
                     )
                 returned_message.append(
@@ -1713,7 +2021,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             "transcript": output_tx["text"],
                             "item_id": current_output_item_id,
                             "content_index": 0,
-                            "output_index": 0,
+                            "output_index": self._output_index,
                             "response_id": current_response_id,
                             "delta": output_tx["text"],
                         },
@@ -1723,7 +2031,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             # Transcription-only models emit generationComplete with no prior
             # modelTurn delta; there is no started OpenAI response to close, so
             # drop it and let siblings (turnComplete, usageMetadata) process.
-            if current_delta_type is None and "modelTurn" not in server_content:
+            if (
+                current_delta_type is None or current_output_item_id in (None, self._closed_output_item_id)
+            ) and "modelTurn" not in server_content:
                 server_content.pop("generationComplete", None)
 
             # Mark transcription-only serverContent as handled so the main loop
@@ -1789,7 +2099,14 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     )
                 ]
 
+                open_message_item_id = (
+                    current_output_item_id
+                    if current_output_item_id not in (None, self._closed_output_item_id)
+                    and current_delta_type is not None
+                    else None
+                )
                 if current_response_id is None:
+                    self._awaiting_response = False
                     current_response_id = f"resp_{uuid.uuid4()}"
                     current_output_item_id = f"item_{uuid.uuid4()}"
                     returned_message.append(
@@ -1810,10 +2127,22 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         }
                     )
 
+                if open_message_item_id is not None and current_delta_type is not None:
+                    returned_message.extend(
+                        self._close_output_item_events(
+                            current_delta_chunks,
+                            open_message_item_id,
+                            current_response_id,
+                            current_delta_type,
+                            "completed",
+                        )
+                    )
+                first_tool_output_index = self._response_output_count
                 tool_call_events = self.transform_tool_call_events(
                     value,
                     response_id=current_response_id,
                     output_item_id=current_output_item_id,
+                    first_output_index=first_tool_output_index,
                 )
                 for idx, tool_call in enumerate(tool_call_events):
                     item_id = tool_call["item_id"]
@@ -1831,7 +2160,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             type="response.output_item.added",
                             event_id=f"event_{uuid.uuid4()}",
                             response_id=current_response_id,
-                            output_index=idx,
+                            output_index=first_tool_output_index + idx,
                             item={
                                 **function_call_item,
                                 "status": "in_progress",
@@ -1867,7 +2196,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                                 "event_id": f"event_{uuid.uuid4()}",
                                 "response_id": current_response_id,
                                 "item_id": item_id,
-                                "output_index": idx,
+                                "output_index": first_tool_output_index + idx,
                                 "call_id": tool_call["call_id"],
                                 "delta": tool_call["arguments"],
                             },
@@ -1880,7 +2209,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             type="response.output_item.done",
                             event_id=f"event_{uuid.uuid4()}",
                             response_id=current_response_id,
-                            output_index=idx,
+                            output_index=first_tool_output_index + idx,
                             item={**function_call_item},
                         )
                     )
@@ -1896,6 +2225,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             },
                         ),
                     )
+                    self._bill_grounding(_tool_call_chat_completion_usage, ())
                 else:
                     _tool_call_chat_completion_usage = get_empty_usage()
                 tool_call_responses_api_usage = (
@@ -1939,37 +2269,31 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 returned_message.append(tool_call_done_event)
                 current_output_item_id = None
                 current_response_id = None
+                self._end_response()
             elif openai_event == OpenAIRealtimeEventTypes.RESPONSE_DONE:
-                if "interrupted" in json_message["serverContent"]:
+                turn_server_content = as_str_mapping(server_frame["serverContent"]) or {}
+                interrupted = "interrupted" in turn_server_content
+                turn_in_progress = not interrupted and turn_server_content.get("interactionStatus") == "IN_PROGRESS"
+                turn_ends_output_item = turn_in_progress or interrupted or "generationComplete" in turn_server_content
+                if "turnComplete" in turn_server_content and not turn_in_progress:
+                    self._hold_suspended_until_idle = False
+                if interrupted:
                     self._cancelled_response_id = current_response_id
                 if (
                     current_output_item_id not in (None, self._closed_output_item_id)
                     and current_delta_type is not None
-                    and any(flag in json_message["serverContent"] for flag in ("interrupted", "generationComplete"))
+                    and turn_ends_output_item
                 ):
-                    closing_content_done_event = self.transform_content_done_event(
-                        delta_chunks=current_delta_chunks,
-                        current_output_item_id=current_output_item_id,
-                        current_response_id=current_response_id,
-                        delta_type=current_delta_type,
-                    )
-                    returned_message.append(closing_content_done_event)
                     returned_message.extend(
-                        self.return_additional_content_done_events(
-                            current_output_item_id=current_output_item_id,
-                            current_response_id=current_response_id,
-                            delta_done_event=closing_content_done_event,
-                            delta_type=current_delta_type,
-                            item_status=(
-                                "incomplete" if "interrupted" in json_message["serverContent"] else "completed"
-                            ),
+                        self._close_output_item_events(
+                            current_delta_chunks,
+                            current_output_item_id,
+                            current_response_id,
+                            current_delta_type,
+                            "incomplete" if interrupted else "completed",
                         )
                     )
-                    self._closed_output_item_id = current_output_item_id
-                if (
-                    "interrupted" in json_message["serverContent"]
-                    and "turnComplete" not in json_message["serverContent"]
-                ):
+                if interrupted and "turnComplete" not in turn_server_content:
                     if "usageMetadata" in json_message:
                         self._pending_usage_metadata = json_message["usageMetadata"]
                     server_content_handled = True
@@ -1977,14 +2301,17 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 _has_pending_function_call = current_item_chunks and any(
                     chunk.get("item", {}).get("type") == "function_call" for chunk in current_item_chunks
                 )
-                if current_response_id is None and _has_pending_function_call:
-                    # Trailing bare turnComplete after a toolCall (Vertex emits ~5
-                    # bookkeeping tokens before the follow-up answer). Suppress the
-                    # empty response.done so collect_until("response.done") clients
-                    # don't stop prematurely; buffer usage for the next real turn.
-                    standalone_usage_metadata = json_message.get("usageMetadata")
-                    if isinstance(standalone_usage_metadata, dict):
-                        self._pending_usage_metadata = standalone_usage_metadata
+                # A trailing bare turnComplete after a toolCall gets no empty response.done, so
+                # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
+                # turn, its usage is billed on the next response.done.
+                turn_cancelled = current_response_id is not None and current_response_id == self._cancelled_response_id
+                if self._holds_turn(turn_in_progress, turn_cancelled) or (
+                    current_response_id is None and _has_pending_function_call
+                ):
+                    self._carried_usage_metadata = self._consume_usage_metadata_for_response_done(json_message)
+                    self._in_progress_response_id = current_response_id
+                    self._held_answer_started = False
+                    current_output_item_id = None
                     server_content_handled = True
                     continue
                 transformed_response_done_event = self.transform_response_done_event(
@@ -1993,12 +2320,13 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                     current_conversation_id=current_conversation_id,
                     session_configuration_request=session_configuration_request,
                     output_items=None,
-                    cancelled=current_response_id is not None and current_response_id == self._cancelled_response_id,
+                    cancel_reason="turn_detected" if turn_cancelled else None,
                 )
                 self._cancelled_response_id = None
                 returned_message.append(transformed_response_done_event)
                 current_output_item_id = None
                 current_response_id = None
+                self._end_response()
             elif (
                 openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DELTA
                 or openai_event == OpenAIRealtimeEventTypes.RESPONSE_TEXT_DONE

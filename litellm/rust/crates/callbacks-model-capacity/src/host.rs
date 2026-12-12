@@ -44,11 +44,13 @@ pub trait CounterStore: Send + Sync {
         skip_parallel_check: bool,
         ctx: Ctx<'a>,
     ) -> SeamFuture<'a, LimiterResponse>;
+    /// Apply the operations and return the ones only queued behind the request's response, which a counter read
+    /// made before that queue is sent does not include yet.
     fn apply<'a>(
         &'a self,
         operations: &'a [ReservationOp],
         redis: Option<&'a RequestRedis>,
-    ) -> SeamFuture<'a, ()>;
+    ) -> SeamFuture<'a, Vec<ReservationOp>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

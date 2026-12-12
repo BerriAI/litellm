@@ -3,6 +3,7 @@ import json
 import os
 from datetime import datetime, timezone
 import unittest.mock as mock
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
@@ -368,11 +369,21 @@ async def test_get_invitation_link(base_email_logger):
         async def mock_find_many_empty(*args, **kwargs):
             return []
 
+        @asynccontextmanager
+        async def transaction():
+            yield mock_prisma.db
+
         mock_prisma.db.litellm_invitationlink.find_many = mock_find_many_empty
+        mock_prisma.db.litellm_invitationlink.create = mock.AsyncMock(
+            return_value=SimpleNamespace(id="new-invitation-id")
+        )
+        mock_prisma.db.tx = transaction
         result = await base_email_logger._get_invitation_link(
             user_id="test-user", base_url="http://test.com"
         )
-        assert result == "http://test.com"
+        assert (
+            result == "http://test.com/ui/onboarding?invitation_id=new-invitation-id"
+        )
 
 
 def test_construct_invitation_link(base_email_logger):
@@ -645,6 +656,61 @@ async def test_get_email_params_default_templates(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["soft", "max", "threshold"])
+@pytest.mark.parametrize(
+    ("scope", "alias", "token", "identity"),
+    [
+        (Litellm_EntityType.KEY, "ops <west>", "a" * 64, "<b>Key alias:</b> ops &lt;west&gt;"),
+        (Litellm_EntityType.KEY, None, "a" * 64, "<b>Key hash prefix:</b> " + "a" * 12),
+        (Litellm_EntityType.KEY, None, "invalid-token", ""),
+        (Litellm_EntityType.USER, "request-key", "a" * 64, ""),
+    ],
+)
+async def test_key_identity_in_budget_email(
+    base_email_logger: BaseEmailLogger,
+    mock_send_email: mock.AsyncMock,
+    delivery: str,
+    scope: Litellm_EntityType,
+    alias: str | None,
+    token: str,
+    identity: str,
+) -> None:
+    recipient: Final = "alerts@example.com"
+    recipients: Final = [recipient, "finance@example.com"] if delivery == "threshold" else [recipient]
+    event: Final = WebhookEvent(
+        event="soft_budget_crossed" if delivery == "soft" else "max_budget_alert",
+        event_message="Budget update",
+        event_group=scope,
+        user_email=None if delivery == "threshold" else recipient,
+        key_alias=alias,
+        token=token,
+        soft_budget=50,
+        max_budget=100,
+        spend=90,
+    )
+    if delivery == "soft":
+        await base_email_logger.send_soft_budget_alert_email(event)
+    elif delivery == "threshold":
+        await base_email_logger.send_max_budget_alert_email(event, threshold_pct=90, recipient_emails=recipients)
+    else:
+        await base_email_logger.send_max_budget_alert_email(event)
+
+    mock_send_email.assert_awaited_once()
+    assert mock_send_email.await_args is not None
+    sent: Final = mock_send_email.await_args.kwargs
+    assert sent["to_email"] == recipients
+    assert sent["subject"] == "LiteLLM: Budget update"
+    body: Final = sent["html_body"]
+    greeting: Final = "Hi there," if delivery == "threshold" else f"Hi {recipient},"
+    assert greeting in body
+    assert token not in body
+    assert ("<b>Key alias:" in body) == ("Key alias:" in identity)
+    assert ("<b>Key hash prefix:" in body) == ("Key hash prefix:" in identity)
+    if identity:
+        assert identity + " <br />" in body
+
+
+@pytest.mark.asyncio
 async def test_send_soft_budget_alert_email(
     base_email_logger, mock_send_email, mock_lookup_user_email
 ):
@@ -755,6 +821,33 @@ async def test_budget_alerts_soft_budget_crossed(base_email_logger, mock_send_em
         )
         assert cache_call_args["value"] == 1
         assert cache_call_args["ttl"] == EMAIL_BUDGET_ALERT_TTL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_info",
+    [
+        CallInfo(spend=105.0, soft_budget=100.0, tag="tag-a", event_group=Litellm_EntityType.TAG),
+        CallInfo(
+            spend=105.0,
+            soft_budget=100.0,
+            model_access_group="group-a",
+            event_group=Litellm_EntityType.MODEL_ACCESS_GROUP,
+        ),
+    ],
+    ids=["tag", "model_access_group"],
+)
+async def test_budget_alerts_soft_budget_without_a_recipient_claims_no_send_slot(
+    base_email_logger, mock_send_email, user_info
+):
+    mock_cache = mock.AsyncMock()
+    mock_cache.async_increment_cache = mock.AsyncMock(return_value=1)
+    base_email_logger.internal_usage_cache = mock_cache
+
+    await base_email_logger.budget_alerts(type="soft_budget", user_info=user_info)
+
+    assert mock_cache.async_increment_cache.call_count == 0, "a tag or group alert has no one to email"
+    assert mock_send_email.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -1171,6 +1264,78 @@ async def test_team_budget_alert_names_the_team_and_goes_only_to_the_configured_
 
 
 @pytest.mark.asyncio
+async def test_organization_retries_only_the_refused_recipient(
+    base_email_logger: BaseEmailLogger,
+) -> None:
+    alert: Final = CallInfo(
+        event_group=Litellm_EntityType.ORGANIZATION,
+        organization_id="operations",
+        spend=100,
+        max_budget=100,
+        max_budget_alert_emails={"100": ["accounting@example.com", "finance@example.com"]},
+    )
+    attempts: Final[list[str]] = []  # mutable-ok: record attempts by the email provider
+
+    async def deliver(*, to_email: list[str], **_: str) -> None:
+        for recipient in to_email:
+            attempts.append(recipient)
+            if recipient == "finance@example.com" and attempts.count(recipient) == 1:
+                raise ValueError("temporary refusal")
+
+    with mock.patch.object(base_email_logger, "send_email_and_confirm", side_effect=deliver):
+        assert await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert) is False
+        assert sorted(attempts) == ["accounting@example.com", "finance@example.com"]
+        assert await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert) is True
+        assert sorted(attempts) == ["accounting@example.com", "finance@example.com", "finance@example.com"]
+        await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
+    assert sorted(attempts) == ["accounting@example.com", "finance@example.com", "finance@example.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget", "spend", "amount"), [(0.90, 0.18, "$0.18"), (0.35, 0.06 + 0.01, "$0.07"), (0.0005, 0.0001, "$0.0001")]
+)
+async def test_decimal_organization_threshold_alerts_at_the_exact_amount(
+    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock, budget: float, spend: float, amount: str
+) -> None:
+    alert: Final = CallInfo(
+        event_group=Litellm_EntityType.ORGANIZATION,
+        organization_id="research",
+        spend=spend - 0.00001,
+        max_budget=budget,
+        max_budget_alert_emails={"20": ["finance@example.com"]},
+    )
+    await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert)
+    mock_send_email.assert_not_called()
+    await base_email_logger.budget_alerts(type="max_budget_alert", user_info=alert.model_copy(update={"spend": spend}))
+    assert [c.kwargs["to_email"] for c in mock_send_email.call_args_list] == [["finance@example.com"]]
+    body = mock_send_email.call_args.kwargs["html_body"]
+    assert f"Spend at crossing:</b> {amount} <br" in body
+    assert f"Alert Threshold:</b> {amount} (20%)" in body
+
+
+@pytest.mark.asyncio
+async def test_organization_threshold_can_alert_again_after_budget_resets(
+    base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
+) -> None:
+    for month in (1, 1, 2, 2):
+        await base_email_logger.budget_alerts(
+            type="max_budget_alert",
+            user_info=CallInfo(
+                event_group=Litellm_EntityType.ORGANIZATION,
+                organization_id="research",
+                budget_reset_at=datetime(2030, month, 1, tzinfo=timezone.utc),
+                spend=90,
+                max_budget=100,
+                max_budget_alert_emails={"90": ["finance@example.com"]},
+            ),
+        )
+    assert [call.kwargs["to_email"] for call in mock_send_email.call_args_list] == [
+        ["finance@example.com"], ["finance@example.com"]
+    ]
+
+
+@pytest.mark.asyncio
 async def test_team_budget_alert_is_sent_once_per_team_and_threshold_across_rotating_keys(
     base_email_logger: BaseEmailLogger, mock_send_email: mock.AsyncMock
 ) -> None:
@@ -1393,6 +1558,10 @@ _BUDGET_ALERT_BRANCHES = [
         "send_soft_budget_alert_email",
         dict(soft_budget=50.0, spend=60.0),
     ),
+    (
+        "project_soft_budget", "soft_budget", "send_soft_budget_alert_email",
+        dict(soft_budget=50.0, spend=60.0, project_id="project-a"),
+    ),
 ]
 
 
@@ -1401,7 +1570,7 @@ def _budget_alert_user_info(extra: dict) -> CallInfo:
         token="hashed_key_1",
         user_id="test_user",
         user_email="owner@co.com",
-        event_group=Litellm_EntityType.KEY,
+        event_group=Litellm_EntityType.PROJECT if "project_id" in extra else Litellm_EntityType.KEY,
         **extra,
     )
 
@@ -1434,11 +1603,34 @@ async def test_budget_alert_no_duplicate_on_concurrent_crossing(
                     type=alert_type, user_info=_budget_alert_user_info(ci_kwargs)
                 ),
                 base_email_logger.budget_alerts(
-                    type=alert_type, user_info=_budget_alert_user_info(ci_kwargs)
+                    type=alert_type, user_info=_budget_alert_user_info(ci_kwargs).model_copy(
+                        update={"token": "other-key"} if "project_id" in ci_kwargs else {}
+                    )
                 ),
             )
 
     assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_project_soft_budget_emails_each_user_once(base_email_logger):
+    base_email_logger.internal_usage_cache = DualCache()
+    project = dict(soft_budget=50.0, spend=60.0, project_id="project-a")
+    emailed = []
+
+    async def record(event):
+        emailed.append(event.user_id)
+
+    with mock.patch.object(base_email_logger, "send_soft_budget_alert_email", side_effect=record):
+        for user in ("alice", "bob", "alice"):
+            await base_email_logger.budget_alerts(
+                type="soft_budget",
+                user_info=_budget_alert_user_info(project).model_copy(
+                    update={"user_id": user, "user_email": None, "token": f"key-{user}"}
+                ),
+            )
+
+    assert emailed == ["alice", "bob"]
 
 
 @pytest.mark.parametrize(
@@ -1568,7 +1760,7 @@ async def test_key_created_email_is_refused_for_a_user_the_database_does_not_kno
     assert email_logger.recipients == []
 
 
-class _ExpiryEmailTransport(BaseEmailLogger):
+class _CapturingEmailTransport(BaseEmailLogger):
     def __init__(self) -> None:
         super().__init__()
         self.deliveries: tuple[tuple[tuple[str, ...], str, str], ...] = ()
@@ -1582,7 +1774,7 @@ class _ExpiryEmailTransport(BaseEmailLogger):
 async def test_expiry_email_contains_alias_utc_expiry_and_dashboard_link_without_key(
     days_remaining: int, remaining_text: str
 ) -> None:
-    logger: Final = _ExpiryEmailTransport()
+    logger: Final = _CapturingEmailTransport()
     await logger.send_key_expiring_email(
         user_id="owner", user_email="owner@example.com", key_display="build <key>",
         expires=datetime(2026, 1, 8, 12, tzinfo=timezone.utc), days_remaining=days_remaining,
@@ -1630,3 +1822,74 @@ async def test_team_percentage_emails_survive_mixed_webhook_routing_at_hard_limi
         "LiteLLM: Team Budget Alert - 90% of Team Budget Reached",
     }
     assert sorted(delivered[0]["to_email"]) == ["finance@co.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["INVITATION", "KEY_CREATED", "KEY_ROTATED"])
+@pytest.mark.parametrize(
+    ("message", "instructions", "premium"),
+    [
+        ("Welcome <PMI> {key_token}", None, True),
+        (None, "First step\nhttps://docs.example/guide", True),
+        ("Welcome <PMI> {key_token}", "First step\nhttps://docs.example/guide", True),
+        ("  ", "", True),
+        ("Enterprise message", "Enterprise instructions", False),
+    ],
+)
+async def test_event_email_copy(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, message: str | None, instructions: str | None, premium: bool
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", premium)
+    monkeypatch.setenv("EMAIL_INCLUDE_API_KEY", "False")
+    logger: Final = _CapturingEmailTransport()
+    common: Final = dict(
+        user_id="recipient",
+        user_email="recipient@example.com",
+        spend=0,
+        event_group=Litellm_EntityType.USER,
+        event_message="Test event",
+    )
+    for other in ("INVITATION", "KEY_CREATED", "KEY_ROTATED"):
+        for field, value in (("MESSAGE", message), ("INSTRUCTIONS", instructions)):
+            if other != suffix:
+                monkeypatch.setenv(f"EMAIL_{field}_{other}", "different event's copy")
+            elif value is None:
+                monkeypatch.delenv(f"EMAIL_{field}_{other}", raising=False)
+            else:
+                monkeypatch.setenv(f"EMAIL_{field}_{other}", value)
+
+    if suffix == "INVITATION":
+        monkeypatch.setenv("PROXY_BASE_URL", "https://proxy.example")
+        database: Final = mock.MagicMock()
+        database.db.litellm_invitationlink.find_many = mock.AsyncMock(return_value=[SimpleNamespace(id="example-id")])
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", database)
+        await logger.send_user_invitation_email(WebhookEvent(**common, event="internal_user_created"))
+    elif suffix == "KEY_CREATED":
+        await logger.send_key_created_email(
+            SendKeyCreatedEmailEvent(**common, event="key_created", virtual_key="private-key", max_budget=10)
+        )
+    else:
+        await logger.send_key_rotated_email(
+            SendKeyRotatedEmailEvent(**common, event="key_rotated", virtual_key="private-key", max_budget=10)
+        )
+    default_intro: Final = {
+        "INVITATION": "LiteLLM allows you",
+        "KEY_CREATED": "Great news!",
+        "KEY_ROTATED": "Your LiteLLM API key has been rotated",
+    }[suffix]
+    body: Final = logger.deliveries[0][2]
+    custom_message: Final = premium and bool(message and message.strip())
+    custom_instructions: Final = premium and bool(instructions and instructions.strip())
+    assert (default_intro in body) == (not custom_message)
+    assert ("https://docs.litellm.ai/docs/proxy/user_keys" in body) == (not custom_instructions)
+    assert ("Welcome &lt;PMI&gt; {key_token}" in body) == custom_message
+    assert ("First step<br>https://docs.example/guide" in body) == custom_instructions
+    assert "different event" not in body
+    assert "Enterprise message" not in body and "Enterprise instructions" not in body
+    if suffix == "INVITATION":
+        assert 'href="https://proxy.example/ui/onboarding?invitation_id=example-id"' in body
+    else:
+        assert "private-key" not in body
+        assert "[Key hidden for security" in body and "$10" in body
+    if suffix == "KEY_ROTATED":
+        assert "Your previous API key has been deactivated" in body

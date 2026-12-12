@@ -12,6 +12,23 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
 
+use crate::registry::Registry;
+
+pub(crate) fn fallback_lookup_groups<'a>(
+    groups: impl IntoIterator<Item = &'a str>,
+    aliases: Option<&'a Registry>,
+) -> Vec<&'a str> {
+    let mut lookup = Vec::new();
+    for group in groups.into_iter().flat_map(|group| {
+        std::iter::once(group).chain(aliases.and_then(|registry| registry.alias_of(group)))
+    }) {
+        if !lookup.contains(&group) {
+            lookup.push(group);
+        }
+    }
+    lookup
+}
+
 /// One item of a fallback list, kept as Python holds it.
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
@@ -88,6 +105,11 @@ impl FallbackTarget {
     }
 
     /// The params a dict target merges into the request (`kwargs.update(target)`).
+    /// `_target_order` of a dict target: the order level of its group the hop picks from.
+    pub fn target_order(&self) -> Option<i64> {
+        self.params()?.get("_target_order")?.as_i64()
+    }
+
     pub fn params(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Params(dict) => Some(dict),

@@ -740,7 +740,47 @@
         "label": "Azure API Key",
         "placeholder": null,
         "tooltip": null,
-        "required": true,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "azure_ad_token",
+        "label": "Azure AD Token",
+        "placeholder": "Enter your Azure AD Token",
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "tenant_id",
+        "label": "Tenant ID",
+        "placeholder": "Enter your Azure AD tenant ID",
+        "tooltip": "Entra ID (Service Principal) auth. Provide tenant id, client id, and client secret together as an alternative to api key.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "client_id",
+        "label": "Client ID",
+        "placeholder": "Enter your Service Principal client ID",
+        "tooltip": "Entra ID (Service Principal) auth. Provide tenant id, client id, and client secret together as an alternative to api key.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "client_secret",
+        "label": "Client Secret",
+        "placeholder": "Enter your Service Principal client secret",
+        "tooltip": "Entra ID (Service Principal) auth. Provide tenant id, client id, and client secret together as an alternative to api key.",
+        "required": false,
         "field_type": "password",
         "options": null,
         "default_value": null
@@ -3808,6 +3848,34 @@
     "default_model_placeholder": "huawei_maas/glm-5.3"
   },
   {
+    "provider": "LYCEUM",
+    "provider_display_name": "Lyceum",
+    "litellm_provider": "lyceum",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.lyceum.technology/openai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "lyceum/z-ai/glm-5.3-flash"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",
@@ -4664,6 +4732,24 @@
       }
     ],
     "default_model_placeholder": "zerogpu/gpt-oss-120b"
+  },
+  {
+    "provider": "ZOOM_AI",
+    "provider_display_name": "Zoom AI Services",
+    "litellm_provider": "zoom_ai",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "Zoom AI Services API Key",
+        "placeholder": null,
+        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "zoom_ai/zoom-scribe-en"
   },
   {
     "provider": "CURSOR",

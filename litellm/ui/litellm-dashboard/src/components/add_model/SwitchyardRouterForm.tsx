@@ -10,7 +10,11 @@ import { fetchAvailableModels } from "@/components/llm_calls/fetch_models";
 import { modelPatchUpdateCall } from "@/components/networking";
 import { emptySwitchyardConfig, isDecisionModelMode, type SwitchyardConfig } from "./switchyard_config";
 import SwitchyardConfigFields from "./SwitchyardConfigFields";
-import { handleAddSwitchyardSubmit, type SwitchyardModelInfo } from "./handle_add_auto_router_submit";
+import {
+  type AutoRouterCreated,
+  handleAddSwitchyardSubmit,
+  type SwitchyardModelInfo,
+} from "./handle_add_auto_router_submit";
 import { useTranslation } from "react-i18next";
 import { switchyardEditDefaults, toSwitchyardEditPayload } from "./switchyard-edit/mapper";
 import { switchyardEditSchema } from "./switchyard-edit/schema";
@@ -93,7 +97,7 @@ export function useSwitchyardOption(accessToken: string, routerName: string, ena
             ),
           }
         : undefined,
-    submit: (name: string, modelInfo: SwitchyardModelInfo, resetForm: () => void, onSuccess: () => void) => {
+    submit: (name: string, modelInfo: SwitchyardModelInfo, resetForm: () => void, onSuccess: AutoRouterCreated) => {
       const draft = { name, config, toolSemanticsError, modelInfo };
       return handleAddSwitchyardSubmit(draft, accessToken, resetForm, onSuccess);
     },

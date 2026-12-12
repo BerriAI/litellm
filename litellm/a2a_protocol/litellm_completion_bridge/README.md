@@ -74,3 +74,26 @@ The proxy then normalizes the client-facing response to the agent's pinned `prot
 - `A2ACompletionBridgeTransformation` - Static methods for message format conversion
 - `A2ACompletionBridgeHandler` - Static methods for handling requests (streaming/non-streaming)
 
+
+### Forward a verified caller token to an AgentCore agent
+
+For AgentCore A2A messages signed with IAM, a proxy operator can allow a runtime to receive the end user's bearer token. Set the runtime ARN in the proxy YAML and restart the proxy.
+
+```yaml
+general_settings:
+  agentcore_caller_token_runtime_arns:
+    - arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/example-AbC123
+```
+
+In your existing custom auth function, after verifying the end user's bearer token, attach that token to the current request before returning the authenticated identity.
+
+```python
+from pydantic import SecretStr
+from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import set_agentcore_caller_token
+
+set_agentcore_caller_token(request, SecretStr(verified_bearer_token))
+```
+
+Supply the token value without its `Bearer ` prefix. On the AWS runtime, allow the header names `X-Amzn-Bedrock-AgentCore-Runtime-Custom-Gateway-Token-0` through `X-Amzn-Bedrock-AgentCore-Runtime-Custom-Gateway-Token-7`. Agent code can join the values in numeric order. Each part holds up to 4,000 characters, with a total maximum of 32,000.
+
+The default allowlist is empty. The proxy sends token parts only on approved IAM-signed agent invocations through the AWS endpoint. Use a runtime you trust to receive the caller's credentials.

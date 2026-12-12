@@ -722,11 +722,12 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
             tools=_MESSAGES.validate_python(owned.get("tools") or []),
         )
         drop_paths: Final = TypeAdapter(tuple[str, ...]).validate_python(owned.get("additional_drop_params") or ())
+        drop_params: Final = owned.get("drop_params") is True
         options: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             {**owned, "system": system},
             model=resolved_model,
             custom_llm_provider="anthropic",
-            drop_params=owned.get("drop_params") is True,
+            drop_params=drop_params,
             additional_drop_params=drop_paths,
         )
         filtered: Final = reduce(delete_nested_value, drop_paths, dict(options))
@@ -736,7 +737,7 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
                 model=resolved_model,
                 messages=strip_provider_specific_fields_from_anthropic_messages(messages),
                 anthropic_messages_optional_request_params=filtered,
-                litellm_params=GenericLiteLLMParams(),
+                litellm_params=GenericLiteLLMParams(drop_params=drop_params),
                 headers=config.finalize_messages_headers({}, dict(filtered), list(messages)),  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes and returns bare dicts
             )
         return MappingProxyType(_JSON_OBJECT.validate_python(body))

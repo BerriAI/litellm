@@ -27,7 +27,7 @@ STRANDS_DECIDER_2B_HOBSON_V19_TEST_CASE: Final = TranslationTestCase(
         "latency_ms": 140.03,
     },
     expected_litellm_response={
-        "model": "strands-decider-2B-hobson-v19",
+        "model": "strands_decider/strands-decider-2B-hobson-v19",
         "answers": [{"type": "predicate", "name": "is_urgent", "probability": 0.8277}],
         "usage": {
             "input_tokens": 86,
@@ -61,7 +61,7 @@ STRANDS_DECIDER_2B_HOBSON_V19_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "latency_ms": 140.03,
     },
     expected_litellm_response={
-        "model": "strands-decider-2B-hobson-v19",
+        "model": "strands_decider/strands-decider-2B-hobson-v19",
         "answers": {"is_urgent": {"type": "noul", "noul": 0.8277}},
         "usage": {"input_tokens": 86, "output_tokens": 1},
         "latency_ms": 140.03,

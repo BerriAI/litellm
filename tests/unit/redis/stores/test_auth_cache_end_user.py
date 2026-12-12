@@ -58,7 +58,9 @@ FULL_ENTRY: Final = (
     r' "mcp_servers": ["server"], "mcp_access_groups": ["group"], "mcp_tool_permissions": {"server": ["tool"]},'
     r' "vector_stores": ["store"], "agents": ["agent"], "agent_access_groups": ["agents"], "models": ["claude"],'
     r' "mcp_toolsets": ["toolset"], "blocked_tools": ["shell"], "search_tools": ["search"],'
-    r' "mcp_tool_search_enabled": true, "skills": ["skill"], "apps": null}}'
+    r' "mcp_tool_search_enabled": true,'
+    r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
+    r' "skills": ["skill"], "apps": null}}'
 )
 BARE_PERMISSION_ROW: Final = (
     r'{"user_id":"bare_permission","alias":null,"spend":0.0,"allowed_model_region":null,'
@@ -75,7 +77,9 @@ BARE_PERMISSION_ENTRY: Final = (
     r' "object_permission": {"object_permission_id": "bare", "mcp_servers": [],'
     r' "mcp_access_groups": [], "mcp_tool_permissions": null, "vector_stores": [],'
     r' "agents": [], "agent_access_groups": [], "models": [], "mcp_toolsets": [],'
-    r' "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null, "skills": [],'
+    r' "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,'
+    r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
+    r' "skills": [],'
     r' "apps": null}}'
 )
 MERGED_ENTRY: Final = (

@@ -1,14 +1,17 @@
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
 
+from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.vertex_ai_partner_models.llama.transformation import (
     VertexAILlama3Config,
     VertexAILlama3StreamingHandler,
 )
+from litellm.types.utils import ModelResponse
 
 
 OPENAI_PLATFORM_PARAMS = (
@@ -134,6 +137,75 @@ class TestVertexAILlama3Config:
             drop_params=True,
         )
         assert mapped == {"prompt_cache_key": "session-lit8592", "max_tokens": 10}
+
+    @pytest.mark.parametrize(
+        ("error_code", "expected_status"),
+        [(400, 400), (429, 429), (503, 503), (200, 500), ("400", 500), (None, 500)],
+    )
+    def test_transform_response_raises_provider_error_sent_with_http_200(
+        self, error_code: object, expected_status: int
+    ) -> None:
+        provider_message: Final = "Requested token count exceeds the model's maximum context length of 1048576 tokens."
+        raw_response: Final = httpx.Response(
+            status_code=200,
+            json={
+                "code": error_code,
+                "id": "6b6c7551-022e-43ad-9fe1-4b3b3d1a7f4f",
+                "message": provider_message,
+                "model": "deepseek-ai/deepseek-v4.1-flash-maas",
+                "object": "error",
+                "param": None,
+                "type": "BadRequestError",
+            },
+            headers={"x-vertex-ai-llm-request-type": "shared"},
+            request=httpx.Request("POST", "https://aiplatform.googleapis.com/v1/chat/completions"),
+        )
+
+        with pytest.raises(VertexAIError) as exc_info:
+            VertexAILlama3Config().transform_response(
+                model="deepseek-ai/deepseek-v4.1-flash-maas",
+                raw_response=raw_response,
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=[{"role": "user", "content": "Reply with just: ok"}],
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+
+        assert exc_info.value.status_code == expected_status
+        assert provider_message in exc_info.value.message
+        assert exc_info.value.headers["x-vertex-ai-llm-request-type"] == "shared"
+
+    def test_transform_response_returns_completion_sent_with_http_200(self) -> None:
+        raw_response: Final = httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1764792000,
+                "model": "deepseek-ai/deepseek-v4.1-flash-maas",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+            },
+            request=httpx.Request("POST", "https://aiplatform.googleapis.com/v1/chat/completions"),
+        )
+
+        response: Final = VertexAILlama3Config().transform_response(
+            model="deepseek-ai/deepseek-v4.1-flash-maas",
+            raw_response=raw_response,
+            model_response=ModelResponse(),
+            logging_obj=MagicMock(),
+            request_data={},
+            messages=[{"role": "user", "content": "Reply with just: ok"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+        assert response.choices[0].message.content == "ok"
+        assert response.usage.total_tokens == 10
 
 
 class TestVertexAILlama3StreamingHandler:

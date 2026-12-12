@@ -669,12 +669,14 @@ def test_clear_without_uncommitted_audio_sends_nothing_and_keeps_the_next_turn()
     assert events[-1]["transcript"] == "Hello."
 
 
+@pytest.mark.parametrize("model", [SCRIBE_REALTIME_MODEL, "scribe_v3_live"])
 @pytest.mark.parametrize(("options", "addon_count"), [(ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)), 1), (NO_OPTIONS, 0)])
-def test_keyterms_add_a_priced_addon_model_to_the_session(options: ElevenLabsRealtimeOptions, addon_count: int):
+def test_keyterms_add_a_priced_addon_model_to_the_session(options: ElevenLabsRealtimeOptions, addon_count: int, model: str):
     config: Final = ElevenLabsRealtimeConfig(options=options)
-    config.transform_realtime_request(_session_update(), SCRIBE_REALTIME_MODEL)
+    config.transform_realtime_request(_session_update(model=model), model)
     addons: Final = config.transcription_addon_pricing_models()
 
+    assert config.get_complete_url(None, f"elevenlabs/{model}") == DEFAULT_ELEVENLABS_REALTIME_URL
     assert len(addons) == addon_count
     assert all((litellm.get_model_info(addon)["input_cost_per_second"] or 0) > 0 for addon in addons)
 

@@ -39,13 +39,23 @@ def configured_directory(environ: Mapping[str, str]) -> str | None:
     return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
 
 
+def _default_directory() -> str | None:
+    try:
+        return os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
+    except FileNotFoundError:
+        return None
+
+
 def prepare_shared_directory(
     environ: MutableMapping[str, str],  # mutable-ok: the directory is exported to every process started after this
-) -> str:
+) -> str | None:
     """Export the operator's multiprocess directory, or the auto-created one, as ``PROMETHEUS_MULTIPROC_DIR``,
-    create it and wipe it, so every process started after this writes its samples there from a clean slate."""
+    create it and wipe it, so every process started after this writes its samples there from a clean slate.
+    Returns ``None`` and exports nothing when the operator set none and the host has no usable temp directory."""
     configured: Final = configured_directory(environ)
-    directory: Final = configured or os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
+    directory: Final = configured or _default_directory()
+    if directory is None:
+        return None
     environ["PROMETHEUS_MULTIPROC_DIR"] = directory  # rebind-ok: exported to every process started after this
     os.makedirs(directory, exist_ok=True)
     wipe_directory(directory)

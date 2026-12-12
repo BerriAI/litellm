@@ -34,7 +34,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
     get_daily_activity,
 )
-from litellm.proxy.management_endpoints.common_utils import validate_finite_spend
+from litellm.proxy.management_endpoints.common_utils import validate_budget_duration, validate_finite_spend
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
@@ -296,6 +296,7 @@ async def new_tag(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
     if llm_router is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.no_llm_router.value)
+    validate_budget_duration(tag.budget_duration)
     try:
         # Check if tag already exists
         existing_tag: Final = await _table(TagRepository(prisma_client)).find_unique(where={"tag_name": tag.name})
@@ -472,6 +473,7 @@ async def update_tag(
         raise HTTPException(status_code=500, detail="Database not connected")
 
     validate_finite_spend(tag.spend)
+    validate_budget_duration(tag.budget_duration)
 
     try:
         # Check if tag exists
@@ -491,14 +493,12 @@ async def update_tag(
             cleared_budget_fields=frozenset(field for field in tag.model_fields_set if getattr(tag, field) is None),
         )
 
-        # Get model names for model_info
-        model_info: Final = await _get_model_names(prisma_client, tag.models or [])
+        models: Final = (tag.models or []) if "models" in tag.model_fields_set else (existing_tag.models or [])
+        model_info: Final = await _get_model_names(prisma_client, models)
 
-        # Prepare update data
         update_data: Final = {
-            "description": tag.description,
-            "models": tag.models or [],
-            "model_info": json.dumps(model_info),
+            **({"description": tag.description} if "description" in tag.model_fields_set else {}),
+            **({"models": models, "model_info": json.dumps(model_info)} if "models" in tag.model_fields_set else {}),
             **({"spend": tag.spend} if tag.spend is not None else {}),
             **({"budget_id": budget_id} if budget_id != existing_tag.budget_id else {}),
         }

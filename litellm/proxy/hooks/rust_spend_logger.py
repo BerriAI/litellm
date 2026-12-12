@@ -246,24 +246,18 @@ class SpendLogHost:
             "chains_through_db": row is not None and _turn_chains_through_the_db(row, router),
         }
 
-    async def after_write(self, request: Mapping[str, object]) -> None:
+    def after_write(self, request: Mapping[str, object]) -> None:
         from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj
 
-        writer: Final = proxy_logging_obj.db_spend_update_writer
-        row: Final = _written_row(request)
-        kwargs: Final = _row_kwargs(request.get("position"))
-        team_id: Final = _text(request.get("team_id"))
-        billable_cost: Final = _cost(request.get("billable_cost"))
-        await writer.record_ai_tool_spend(prisma_client, team_id, _text(row.get("user")), billable_cost, kwargs)
         _spawn(
-            writer.record_after_ledger_row(
-                payload=_payload(row),
+            proxy_logging_obj.db_spend_update_writer.record_after_ledger_row(
+                payload=_payload(_written_row(request)),
                 prisma_client=prisma_client,
-                kwargs=kwargs,
+                kwargs=_row_kwargs(request.get("position")),
                 completion_response=_response(),
                 hashed_token=_text(request.get("token")),
-                team_id=team_id,
-                billable_cost=billable_cost,
+                team_id=_text(request.get("team_id")),
+                billable_cost=_cost(request.get("billable_cost")),
                 spend_logs_kept=request.get("spend_logs_kept") is True,
                 claimed=request.get("claimed") is True,
             ),
@@ -276,17 +270,15 @@ class SpendLogHost:
         token: Final = _text(request.get("token"))
         end_user_id: Final = _text(request.get("end_user_id"))
         response_cost: Final = _cost(request.get("response_cost"))
-        user_id: Final = _text(request.get("user_id"))
-        team_id: Final = _text(request.get("team_id"))
         tags: Final = request.get("tags")
         max_budget: Final = request.get("end_user_max_budget")
         _spawn(
             update_cache(
                 token=token,
-                user_id=user_id,
+                user_id=_text(request.get("user_id")),
                 end_user_id=end_user_id,
                 response_cost=response_cost,
-                team_id=team_id,
+                team_id=_text(request.get("team_id")),
                 parent_otel_span=get_parent_otel_span_from_kwargs(dict(_row_kwargs(0))),
                 tags=None if tags is None else list(_texts(tags)),
             ),

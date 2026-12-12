@@ -955,6 +955,18 @@ def test_token_refresh_params_keep_the_prisma_tls_dialect_but_not_the_schema():
     }
 
 
+def test_token_refresh_keeps_verify_ca_chain_only_for_the_native_pool() -> None:
+    translated: Final = translate_libpq_ssl_params(
+        "postgresql://u:TOKEN@db.example.com:5432/litellm_db?sslmode=verify-ca&sslrootcert=/certs/root.pem"
+    )
+    assert dict(token_refresh_params_from_url(translated)) == {
+        "sslmode": "require",
+        "sslcert": "/certs/root.pem",
+        "sslaccept": "strict",
+        "libpq_sslmode": "verify-ca",
+    }
+
+
 def test_token_refresh_params_keep_the_options_carrying_the_server_timeouts() -> None:
     kept: Final = token_refresh_params_from_url(
         "postgresql://u:TOKEN@db.example.com:5432/litellm_db"
@@ -1138,6 +1150,7 @@ def test_libpq_verify_ca_becomes_prisma_strict(monkeypatch):
     assert _query(os.environ["DATABASE_URL"]) == {
         "sslmode": ["require"],
         "sslaccept": ["strict"],
+        "libpq_sslmode": ["verify-ca"],
         "max_idle_connection_lifetime": ["60"],
     }
 

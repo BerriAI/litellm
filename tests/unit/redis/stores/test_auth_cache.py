@@ -83,6 +83,10 @@ _WRITTEN: Final[tuple[tuple[object, str, str], ...]] = (
         (AuthObject.team_member_default_budget("b-1"), "team_member_default_budget:b-1"),
         (AuthObject.tag("prod"), "tag:prod"),
         (AuthObject.tag_registry(), "tag_registry"),
+        (
+            AuthObject.lens_user_privacy("user-1"),
+            "lens_user_privacy:\0c6c289e49e9c05b2145860387b73bcb18df43fb09a1e4a4a9713c76c88bb541b",
+        ),
         (AuthObject.model_access_group("beta"), "model_access_group:beta"),
         (AuthObject.model_access_group_registry(), "model_access_group_registry"),
         (AuthObject.access_group("ag-1"), "access_group_id:ag-1"),
@@ -94,7 +98,7 @@ _WRITTEN: Final[tuple[tuple[object, str, str], ...]] = (
         (AuthObject.jwt_key_mapping("sub", "a:b"), "jwt_key_mapping:sub:a:b"),
         (AuthObject.jwt_key_mapping("sub", "a", issuer=""), "jwt_key_mapping:sub:a"),
         (AuthObject.jwt_key_mapping("sub", "a", issuer="https://idp"), "jwt_key_mapping:https://idp:sub:a"),
-        (AuthObject.agent_identity("t\u00e9", 'c"1'), 'agent_identity:["t\\u00e9", "c\\"1"]'),
+        (AuthObject.agent_identity("okta", "t\u00e9", 'c"1'), 'agent_identity:["okta", "t\\u00e9", "c\\"1"]'),
         (AuthObject.global_proxy_spend(), "default_user_id:spend"),
     ],
     ids=lambda case: case.key if isinstance(case, AuthObject) else None,
@@ -103,10 +107,10 @@ def test_each_object_is_cached_under_mains_key(auth_object: AuthObject, key: str
     assert auth_object.key == key
 
 
-def test_mains_agent_identity_key_is_json_dumps_of_the_pair() -> None:
-    pair: Final = ("t\u00e9", 'c"1')
+def test_agent_identity_key_is_json_dumps_of_the_provider_tenant_and_client() -> None:
+    key: Final = ("okta", "t\u00e9", 'c"1')
 
-    assert AuthObject.agent_identity(*pair).key == "agent_identity:" + json.dumps(pair)
+    assert AuthObject.agent_identity(*key).key == "agent_identity:" + json.dumps(key)
 
 
 @pytest.mark.parametrize(("value", "encoded", "printed"), _WRITTEN, ids=[encoded for _, encoded, _ in _WRITTEN])

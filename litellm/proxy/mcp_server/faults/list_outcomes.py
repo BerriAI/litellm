@@ -21,6 +21,7 @@ from urllib.request import parse_http_list, parse_keqv_list
 import anyio
 import httpx
 import httpx2
+from fastapi import HTTPException
 from mcp import MCPError
 from mcp.types import CONNECTION_CLOSED
 from mcp.types import Tool as MCPTool
@@ -112,7 +113,7 @@ def _find_upstream_response(exc: BaseException) -> httpx.Response | httpx2.Respo
     return next(_iter_upstream_responses(exc), None)
 
 
-def _per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
+def per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
     for current in iter_exception_tree(exc):
         response = getattr(current, "response", None)
         if isinstance(response, (httpx.Response, httpx2.Response)):
@@ -168,7 +169,7 @@ def raise_classified_list_failure(
     a classified fault. Every fetch site delegates here so the two channels cannot drift apart per
     call site. ``suppress_challenge`` is for dcr_bridge servers, whose upstream challenge points
     clients at the wrong protected-resource metadata and must never relay."""
-    recovery_error: Final = _per_user_oauth_recovery_error(exc)
+    recovery_error: Final = per_user_oauth_recovery_error(exc)
     auth: Final = upstream_auth_challenge(exc)
     if recovery_error is not None and recovery_error.tag != "unauthorized":
         fault: Final = "unreachable" if recovery_error.tag == "upstream_unavailable" else "internal"
@@ -207,6 +208,8 @@ def classify_list_exception(exc: BaseException) -> ServerListFault:
         return ServerListFault(tag=tag, status_code=exc.status_code)
     if isinstance(exc, ProxyRateLimitError):
         return ServerListFault(tag="rate_limited", status_code=429)
+    if isinstance(exc, HTTPException) and exc.status_code == 503:
+        return ServerListFault(tag="internal", status_code=503)
     if isinstance(exc, TimeoutError):
         return ServerListFault(tag="timeout")
     if isinstance(exc, ConnectionError):
@@ -380,6 +383,6 @@ def list_fault_http_status(fault: ServerListFault) -> int:
         case "unreachable" | "upstream_error":
             return 502
         case "internal":
-            return 500
+            return 503 if fault.status_code == 503 else 500
         case _:
             assert_never(fault.tag)

@@ -32,6 +32,7 @@ from litellm.llms.anthropic.messages.responses_adapters.handler import (
 )
 from litellm.llms.anthropic.messages.utils import model_reasoning_efforts
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
+from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
@@ -123,6 +124,62 @@ def test_explicit_caller_instructions_are_combined_with_preserved_system_text(
         ),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     ]
+
+
+OK_RESPONSE: Final = {
+    "id": "resp_ok",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_ok",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "moved"),
+    [("r" * RESPONSES_INSTRUCTIONS_MAX_LENGTH, True), ("Caller rule: answer in plain words.", False)],
+    ids=["joined_over_the_length_cap", "joined_under_the_length_cap"],
+)
+async def test_dropping_instructions_removes_only_the_joined_text_the_length_cap_left_in_instructions(
+    caller: str, moved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=OK_RESPONSE)
+        )
+        await litellm.anthropic.messages.acreate(
+            model="openai/responses/gpt-6.2-sol",
+            max_tokens=16,
+            system="Reply exactly OK.",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="<API_KEY>",
+            cache={"no-cache": True},
+            instructions=caller,
+            truncation="auto",
+            additional_drop_params=["instructions"],
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    joined: Final = {
+        "type": "message",
+        "role": "system",
+        "content": [{"type": "input_text", "text": f"Reply exactly OK.\n{caller}"}],
+    }
+    user_turn: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+
+    assert "instructions" not in sent
+    assert sent["input"] == ([joined, user_turn] if moved else [user_turn])
 
 
 def _messages_history(history: tuple[tuple[str, str], ...]) -> tuple[dict[str, str], ...]:
@@ -660,13 +717,8 @@ HIGH_BUDGET_THINKING: Final = {"type": "enabled", "budget_tokens": DEFAULT_REASO
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
-@pytest.mark.parametrize(
-    "effort, thinking",
-    [("minimal", LOW_BUDGET_THINKING), ("low", MEDIUM_BUDGET_THINKING)],
-    ids=["rounded-above-the-budget", "refused-by-the-model"],
-)
-def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model_cannot_take_the_lower_effort(
-    openai_model_without_low_tiers: str, effort: str, thinking: dict[str, object], drop_params: bool
+def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model_refuses_the_explicit_effort(
+    openai_model_without_low_tiers: str, drop_params: bool
 ) -> None:
     def sent_reasoning(output_config: AnthropicOutputConfig | None) -> object:
         return _build_responses_kwargs(
@@ -674,13 +726,32 @@ def test_build_responses_kwargs_sends_what_the_budget_alone_sends_when_the_model
             messages=MESSAGES,
             model=openai_model_without_low_tiers,
             output_config=output_config,
+            thinking=MEDIUM_BUDGET_THINKING,
+            extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params},
+        ).get("reasoning")
+
+    assert sent_reasoning(cast(AnthropicOutputConfig, {"effort": "low"})) == (
+        sent_reasoning(None) if drop_params else {"effort": "low"}
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+def test_build_responses_kwargs_rounds_an_explicit_effort_beside_a_budget_as_beside_adaptive_thinking(
+    openai_model_without_low_tiers: str, drop_params: bool
+) -> None:
+    def sent_reasoning(thinking: dict[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=openai_model_without_low_tiers,
+            output_config=cast(AnthropicOutputConfig, {"effort": "minimal"}),
             thinking=thinking,
             extra_kwargs={"custom_llm_provider": "openai", "drop_params": drop_params},
         ).get("reasoning")
 
-    assert sent_reasoning(cast(AnthropicOutputConfig, {"effort": effort})) == (
-        sent_reasoning(None) if drop_params or effort == "minimal" else {"effort": effort}
-    )
+    beside_a_budget: Final = sent_reasoning(LOW_BUDGET_THINKING)
+    assert beside_a_budget is not None
+    assert beside_a_budget == sent_reasoning({"type": "adaptive"})
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
@@ -704,6 +775,29 @@ def test_build_responses_kwargs_sends_a_custom_named_deployment_the_effort_its_b
         ).get("reasoning")
 
     assert sent_reasoning("azure/my-pro-deployment", base_model_kwargs) == sent_reasoning("azure/gpt-5.4-pro", {})
+
+
+@pytest.mark.parametrize(
+    "base_model_kwargs",
+    [{"base_model": "openai/gpt-5"}, {"model_info": {"base_model": "openai/gpt-5"}}],
+    ids=["litellm_params", "model_info"],
+)
+def test_build_responses_kwargs_sends_a_bare_effort_to_a_custom_named_deployment_whose_base_model_reasons(
+    base_model_kwargs: dict[str, object],
+) -> None:
+    def sent_reasoning(model: str, deployment_kwargs: Mapping[str, object]) -> object:
+        return _build_responses_kwargs(
+            max_tokens=8000,
+            messages=MESSAGES,
+            model=model,
+            output_config={"effort": "high"},
+            extra_kwargs={"custom_llm_provider": "openai", **deployment_kwargs},
+        ).get("reasoning")
+
+    effort_for_the_base_model: Final = sent_reasoning("openai/gpt-5", {})
+
+    assert effort_for_the_base_model is not None
+    assert sent_reasoning("openai/my-gpt5-deployment", base_model_kwargs) == effort_for_the_base_model
 
 
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
