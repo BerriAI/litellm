@@ -1,5 +1,5 @@
 """Check that LiteLLM's Python decrypt reads every value in fixtures/rust_ciphertexts.json back to its plaintext, and
-every value in fixtures/rust_fips_ciphertexts.json with general_settings.fips_mode on, run on OpenSSL's default
+every value in fixtures/rust_fips_ciphertexts.json with fips_mode on, run on OpenSSL's default
 provider as python_fips_mode.py describes.
 
 PYTHONPATH=<repo root> uv run --no-sync python litellm/rust/crates/at-rest/scripts/verify_rust_ciphertexts.py
