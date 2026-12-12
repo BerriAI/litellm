@@ -5705,6 +5705,37 @@ async def test_a_stream_cut_mid_answer_leaves_out_request_tools_its_provider_was
 
 
 @pytest.mark.asyncio
+async def test_a_stream_cut_mid_answer_counts_request_tools_its_provider_got_inside_the_prompt(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    generate: Final = respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        200,
+        content=b'{"model":"llama3","response":"Once upon","done":false}\n'
+        b'{"model":"llama3","response":" a time","done":false}\n',
+    )
+    messages: Final = [{"role": "user", "content": "Tell me a long story"}]
+    stream: Final = await litellm.acompletion(
+        model="ollama/llama3",
+        api_base="http://ollama.test:11434",
+        messages=messages,
+        tools=[_ORCHARD_FACT_TOOL],
+        stream=True,
+    )
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            break
+
+    stream.record_streamed_usage_for_failure()
+
+    stashed: Final = stream.logging_obj.model_call_details["combined_usage_object"]
+    assert "orchard_fact" in generate.calls[0].request.content.decode()
+    assert stashed.prompt_tokens > litellm.token_counter(model="llama3", messages=messages)
+
+
+@pytest.mark.asyncio
 async def test_a_refused_stream_records_its_usage_when_a_request_tool_schema_cannot_be_read():
     messages: Final = [{"role": "user", "content": "tell me a story"}]
     stream: Final = await litellm.acompletion(

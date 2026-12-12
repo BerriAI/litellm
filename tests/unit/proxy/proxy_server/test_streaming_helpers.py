@@ -2719,6 +2719,54 @@ async def test_a_provider_drop_a_guardrail_turns_into_a_refusal_still_marks_its_
     assert _daily_report_failed_requests(daily_report, router) == 1
 
 
+class _HoldsTheAsyncFailureLogUntilASyncOneRan(CustomLogger):
+    def __init__(self, sync_failure_logged: threading.Event) -> None:
+        super().__init__()
+        self.sync_failure_logged: Final = sync_failure_logged
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        _ = await asyncio.to_thread(self.sync_failure_logged.wait, 10)
+
+
+@pytest.mark.usefixtures("_a_fresh_prometheus_registry")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_provider_drop_stays_counted_when_the_refusal_logs_while_the_drop_is_still_being_logged(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_two_chat_events(respx_mock, then_drops=True)
+    prometheus: Final = PrometheusLogger()
+    daily_report: Final = _a_daily_report()
+    marks: Final = _RefusedStreamMarks()
+    logged: Final = _LoggedEvents()
+    router: Final = _luna_router({"model": "openai/gpt-6-luna", "api_key": "<API_KEY>", "api_base": _LUNA_API_BASE})
+    handled: Final = _watch_the_sync_failure_callbacks(monkeypatch)
+
+    response, _ = await _open_a_proxy_stream(
+        monkeypatch,
+        router,
+        [
+            _RefusesOnceTheProviderDrops(asyncio.Event(), False),
+            _HoldsTheAsyncFailureLogUntilASyncOneRan(handled),
+            prometheus,
+            daily_report,
+            marks,
+        ],
+        logged,
+    )
+    with pytest.raises(HTTPException):
+        async for _ in response.body_iterator:
+            pass
+    await asyncio.wait_for(logged.failed.wait(), timeout=15)
+
+    assert (
+        marks.marks,
+        [value for _, value in _counted(prometheus.litellm_deployment_failure_responses)],
+        await _router_failures_this_minute(router, handled),
+        _daily_report_failed_requests(daily_report, router),
+    ) == ((("failure", {}),), [1.0], 1, 1)
+
+
 # ---------------------------------------------------------------------------
 # _format_streaming_sse_chunk
 # ---------------------------------------------------------------------------

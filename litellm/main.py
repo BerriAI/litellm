@@ -5552,6 +5552,10 @@ def _bridge_params_without_unretrievable_background_run(
     return optional_params
 
 
+def inlines_tools_in_prompt(optional_params: Mapping[str, object]) -> bool:
+    return bool(litellm.add_function_to_prompt and optional_params.get("functions_unsupported_model", None))
+
+
 @tracer.wrap()
 @client
 def completion(
@@ -6138,8 +6142,11 @@ def completion(
             provider_config=provider_config,
         )
 
-        if litellm.add_function_to_prompt and optional_params.get(
-            "functions_unsupported_model", None
+        logging.request_tools_sent_to_provider = (
+            inlines_tools_in_prompt(optional_params) or "tools" in optional_params or "functions" in optional_params
+        )
+        if inlines_tools_in_prompt(
+            optional_params
         ):  # if user opts to add it to prompt, when API doesn't support function calling
             functions_unsupported_model: Final[list[object]] = TypeAdapter(list[object]).validate_python(
                 optional_params.pop("functions_unsupported_model")
@@ -6266,7 +6273,6 @@ def completion(
             custom_llm_provider=custom_llm_provider,
             model_id=optional_params.get("model_id"),
         )
-        logging.request_tools_sent_to_provider = "tools" in optional_params or "functions" in optional_params
         if mock_response or mock_tool_calls or mock_timeout:
             kwargs.pop("mock_timeout", None)  # remove for any fallbacks triggered
             return mock_completion(
