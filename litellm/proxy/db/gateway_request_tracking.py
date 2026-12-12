@@ -31,7 +31,6 @@ from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.caching import RedisCache
 from litellm.constants import (
     GATEWAY_REQUESTS_MAX_ROWS_PER_UPSERT,
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
@@ -44,6 +43,7 @@ from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.middleware.billable_request_metrics_middleware import BillableCategory
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.types.proxy.gateway_requests import (
     GatewayRequestCounts,
     GatewayRequestKey,
@@ -70,7 +70,6 @@ _BufferedRows: TypeAlias = tuple[_BufferedRow, ...]
 _LegacyBufferedRows: TypeAlias = tuple[_LegacyBufferedRow, ...]
 _BUFFERED_ROWS: Final = TypeAdapter(_BufferedRows)
 _LEGACY_BUFFERED_ROWS: Final = TypeAdapter(_LegacyBufferedRows)
-_BUFFERED_ENTRIES: Final = TypeAdapter(tuple[str | bytes, ...])
 _NO_COUNTS: Final[GatewayRequestSnapshot] = MappingProxyType({})
 
 
@@ -274,8 +273,8 @@ class GatewayRequestRedisBuffer:
     they ride along with its next flush instead of vanishing with the pop.
     """
 
-    def __init__(self, *, redis_cache: RedisCache, pod_lock_manager: PodLockManager) -> None:
-        self._redis_cache: Final = redis_cache
+    def __init__(self, *, buffer: TransactionBufferStore, pod_lock_manager: PodLockManager) -> None:
+        self._buffer: Final = buffer
         self._pod_lock_manager: Final = pod_lock_manager
         self._last_reported_queue_size: int = 0
 
@@ -298,7 +297,7 @@ class GatewayRequestRedisBuffer:
         if self._last_reported_queue_size <= 0:
             return
         try:
-            current_len: Final = await self._redis_cache.async_llen(key=REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2)
+            (current_len,) = await self._buffer.lengths((REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2,))
         except Exception:  # noqa: BLE001 -- metric refresh must not disrupt idle flush ticks
             return
         await self._emit_queue_size(current_len, call_type="gateway_request_redis_buffer_refresh")
@@ -312,9 +311,9 @@ class GatewayRequestRedisBuffer:
             (key.date, key.category, key.route, key.status_code, counts.successful_requests, counts.failed_requests)
             for key, counts in snapshot.items()
         )
-        pre_trim_len: Final = await self._redis_cache.async_rpush_and_trim(
-            key=REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2,
-            values=(json.dumps(rows),),
+        pre_trim_len: Final = await self._buffer.push_trimmed(
+            REDIS_GATEWAY_REQUESTS_BUFFER_KEY_V2,
+            (json.dumps(rows),),
             max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
             ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
         )
@@ -330,11 +329,8 @@ class GatewayRequestRedisBuffer:
         await self._emit_queue_size(queue_size, call_type="gateway_request_redis_buffer_push")
 
     @with_service_target(_GATEWAY_REQUEST_QUEUE_TARGET)
-    async def _pop_batch(self, key: str) -> tuple[str | bytes, ...]:
-        popped: Final[object] = await self._redis_cache.async_lpop(key=key, count=MAX_REDIS_BUFFER_DEQUEUE_COUNT)
-        if not popped:
-            return ()
-        return _BUFFERED_ENTRIES.validate_python(popped if isinstance(popped, list) else (popped,))
+    async def _pop_batch(self, key: str) -> tuple[str, ...]:
+        return tuple(await self._buffer.pop(key, MAX_REDIS_BUFFER_DEQUEUE_COUNT))
 
     async def _pop_all(self, key: str) -> AsyncIterator[str | bytes]:
         while True:

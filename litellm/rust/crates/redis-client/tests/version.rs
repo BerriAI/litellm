@@ -7,8 +7,8 @@ use std::{
 
 use litellm_circuit_breaker::{Breaker, Config, State, Transition};
 use litellm_redis_client::{
-    CallEvent, Credentials, Error, Namespace, Operation, RedisClient, RedisConfig, RedisEvents,
-    Timeouts,
+    CallEvent, Credentials, Error, Feature, Namespace, Operation, RedisClient, RedisConfig,
+    RedisEvents, Timeouts,
 };
 use litellm_redis_testing::{RedisDeployment, Topology, eventually};
 use litellm_secret_value::SecretValue;
@@ -226,5 +226,6 @@ async fn a_server_that_refuses_info_has_no_version_from_then_on(
 
     assert_eq!(refused, None);
     assert_eq!(allowed_since, None);
+    assert!(client.supports(Feature::CountedListPop).await.unwrap());
     assert_eq!(events.operations(), vec![Operation::Command("INFO")]);
 }
