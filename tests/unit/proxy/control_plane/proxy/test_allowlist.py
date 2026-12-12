@@ -318,6 +318,12 @@ def test_encoded_or_dotted_paths_are_denied(path: str) -> None:
     assert isinstance(decision, Denied) and decision.reason != NOT_SERVED, path
 
 
+@pytest.mark.parametrize("path", ["/key/list%0A", "/key/list\n", "/key/info%0D", "/key/%00list", "/key/list%7F"])
+def test_control_characters_in_a_management_path_are_denied(path: str) -> None:
+    decision: Final = decide("GET", path)
+    assert isinstance(decision, Denied) and decision.reason != NOT_SERVED, repr(decision)
+
+
 def test_decided_path_is_the_decoded_path_the_dataplane_will_receive() -> None:
     assert decide("GET", "key/info%3Fx") == Denied(
         "/key/info%3Fx", "encoded or reserved path characters are not allowed"

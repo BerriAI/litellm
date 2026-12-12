@@ -139,7 +139,7 @@ _DATAPLANE_ROUTES: Final = compile_route_table(load_route_table())
 def _normalize(raw_path: str) -> str | None:
     """Decode once and refuse anything still encoded, so the path we check is the path httpx sends."""
     decoded: Final = unquote(raw_path)
-    if any(reserved in decoded for reserved in ("%", "?", "#", "\\")):
+    if any(reserved in decoded for reserved in ("%", "?", "#", "\\")) or not decoded.isprintable():
         return None
     path: Final = "/" + decoded.lstrip("/")
     return path[:-1] if path != "/" and path.endswith("/") and not path.endswith("//") else path
@@ -154,7 +154,7 @@ def decide(method: str, raw_path: str, routes: tuple[_CompiledRoute, ...] = _DAT
         return Denied(path, "path traversal is not allowed")
     served_method: Final = "GET" if method == "HEAD" else method
     matching: Final = tuple(
-        route for route in routes if served_method in route.methods and route.pattern.match(path) is not None
+        route for route in routes if served_method in route.methods and route.pattern.fullmatch(path) is not None
     )
     if not matching:
         return Denied(path, NOT_SERVED)
