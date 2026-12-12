@@ -12,7 +12,7 @@ import contextlib
 import contextvars
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,12 +25,12 @@ import pytest
 pytest.importorskip("opentelemetry")
 
 from opentelemetry import baggage, trace  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
-from opentelemetry.context import attach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
+from opentelemetry.context import attach, detach  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace import ReadableSpan  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
 )
-from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
+from opentelemetry.trace import INVALID_SPAN, Span, SpanKind  # noqa: E402
 from opentelemetry.trace.status import StatusCode  # noqa: E402
 
 from litellm._internal_context import (  # noqa: E402
@@ -58,9 +58,11 @@ from litellm.integrations.otel.model.spans import (  # noqa: E402
 from litellm.integrations.otel.model.utils import to_ns, to_seconds  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
+    get_baggage_attributes,
     request_trace_scope,
     reset_mcp_message_trace_carrier,
     reset_mcp_message_transport_span,
+    resolve_mcp_span_context,
     set_mcp_message_trace_carrier,
     set_mcp_message_transport_span,
     set_request_destinations,
@@ -1233,6 +1235,384 @@ def test_mcp_span_with_propagated_context_nests_under_this_messages_transport():
     assert span.parent.span_id == this_message.get_span_context().span_id
     assert span.context.trace_id == this_message.get_span_context().trace_id
     assert [link.context.span_id for link in span.links] == [0x2222222222222222]
+
+
+_VALID_CLIENT_TRACEPARENT: Final = "00-11111111111111111111111111111111-2222222222222222-01"
+_VALID_CLIENT_TRACE_ID: Final = 0x11111111111111111111111111111111
+_VALID_CLIENT_SPAN_ID: Final = 0x2222222222222222
+
+
+def _emit_mcp_span_for_test(
+    logger: OpenTelemetryV2,
+    exporter: InMemorySpanExporter,
+    payload: Mapping[str, object],
+    span_name: str,
+    *,
+    carrier: Mapping[str, str] | None = None,
+    transport: Span | None = None,
+    root_span: Span | None = None,
+    fail: bool = False,
+) -> ReadableSpan:
+    if root_span is not None:
+        set_request_root_span(root_span)
+    trace_token: Final = set_mcp_message_trace_carrier(carrier)
+    transport_token: Final = set_mcp_message_transport_span(transport) if transport is not None else None
+    hook: Final = logger.async_log_failure_event if fail else logger.async_log_success_event
+    try:
+        asyncio.run(hook({"standard_logging_object": payload}, None, None, None))
+    finally:
+        if transport_token is not None:
+            reset_mcp_message_transport_span(transport_token)
+        reset_mcp_message_trace_carrier(trace_token)
+    if root_span is not None:
+        root_span.end()
+    if transport is not None:
+        transport.end()
+    return next(s for s in exporter.get_finished_spans() if s.name == span_name)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("make_payload, span_name", _MCP_SPAN_CASES)
+def test_mcp_span_parents_under_propagated_traceparent_and_links_this_messages_transport(
+    make_payload: Callable[[], dict[str, object]], span_name: str, fail: bool
+) -> None:
+    cfg: Final = OpenTelemetryV2Config(exporter="in_memory", mcp_parent_to_meta_traceparent=True)
+    logger, exporter = _logger(config=cfg)
+    session_opener: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    this_message: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    span: Final = _emit_mcp_span_for_test(
+        logger,
+        exporter,
+        make_payload(),
+        span_name,
+        carrier={"traceparent": _VALID_CLIENT_TRACEPARENT, "tracestate": "vendor=demo"},
+        root_span=session_opener,
+        transport=this_message,
+        fail=fail,
+    )
+    span_ctx: Final = span.get_span_context()
+    assert span.parent is not None
+    assert span.parent.is_remote is True
+    assert span.parent.span_id == _VALID_CLIENT_SPAN_ID
+    assert span_ctx.trace_id == _VALID_CLIENT_TRACE_ID
+    assert span_ctx.trace_state.get("vendor") == "demo"
+    assert [(link.context.trace_id, link.context.span_id) for link in span.links] == [
+        (this_message.get_span_context().trace_id, this_message.get_span_context().span_id)
+    ]
+    assert span.links[0].context.span_id != session_opener.get_span_context().span_id
+
+
+@pytest.mark.parametrize("make_payload, span_name", _MCP_SPAN_CASES)
+def test_mcp_span_parents_under_propagated_traceparent_without_transport(
+    make_payload: Callable[[], dict[str, object]], span_name: str
+) -> None:
+    cfg: Final = OpenTelemetryV2Config(exporter="in_memory", mcp_parent_to_meta_traceparent=True)
+    logger, exporter = _logger(config=cfg)
+    span: Final = _emit_mcp_span_for_test(
+        logger, exporter, make_payload(), span_name, carrier={"traceparent": _VALID_CLIENT_TRACEPARENT}
+    )
+    span_ctx: Final = span.get_span_context()
+    assert span.parent is not None
+    assert span.parent.is_remote is True
+    assert span.parent.span_id == _VALID_CLIENT_SPAN_ID
+    assert span_ctx.trace_id == _VALID_CLIENT_TRACE_ID
+    assert span.links == ()
+
+
+@pytest.mark.parametrize("carrier", [None, {"traceparent": "not-a-valid-traceparent"}])
+@pytest.mark.parametrize("make_payload, span_name", _MCP_SPAN_CASES)
+def test_mcp_span_parenting_enabled_falls_back_to_transport_without_valid_traceparent(
+    carrier: Mapping[str, str] | None, make_payload: Callable[[], dict[str, object]], span_name: str
+) -> None:
+    cfg: Final = OpenTelemetryV2Config(exporter="in_memory", mcp_parent_to_meta_traceparent=True)
+    logger, exporter = _logger(config=cfg)
+    transport: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    span: Final = _emit_mcp_span_for_test(
+        logger, exporter, make_payload(), span_name, carrier=carrier, root_span=transport
+    )
+    span_ctx: Final = span.get_span_context()
+    assert span.parent is not None
+    assert span.parent.span_id == transport.get_span_context().span_id
+    assert span_ctx.trace_id == transport.get_span_context().trace_id
+    assert span.links == ()
+
+
+@pytest.mark.parametrize("make_payload, span_name", _MCP_SPAN_CASES)
+def test_mcp_span_parenting_enabled_roots_without_transport_or_valid_traceparent(
+    make_payload: Callable[[], dict[str, object]], span_name: str
+) -> None:
+    cfg: Final = OpenTelemetryV2Config(exporter="in_memory", mcp_parent_to_meta_traceparent=True)
+    logger, exporter = _logger(config=cfg)
+    span: Final = _emit_mcp_span_for_test(
+        logger, exporter, make_payload(), span_name, carrier={"traceparent": "not-a-valid-traceparent"}
+    )
+    assert span.parent is None
+    assert span.links == ()
+
+
+@pytest.mark.parametrize("make_payload, span_name", _MCP_SPAN_CASES)
+def test_mcp_span_parenting_enabled_ignores_client_supplied_baggage(
+    make_payload: Callable[[], dict[str, object]], span_name: str
+) -> None:
+    cfg: Final = OpenTelemetryV2Config(exporter="in_memory", mcp_parent_to_meta_traceparent=True)
+    logger, exporter = _logger(config=cfg)
+    transport: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    span: Final = _emit_mcp_span_for_test(
+        logger,
+        exporter,
+        make_payload(),
+        span_name,
+        carrier={
+            "traceparent": _VALID_CLIENT_TRACEPARENT,
+            "baggage": "litellm.team.id=spoofed-team,litellm.metadata.user_api_key_user_id=attacker",
+        },
+        root_span=transport,
+    )
+    assert span.parent is not None
+    assert span.parent.span_id == _VALID_CLIENT_SPAN_ID
+    assert span.get_span_context().trace_id == _VALID_CLIENT_TRACE_ID
+    assert span.attributes is not None
+    assert span.attributes[LiteLLM.TEAM_ID] == "t1"
+    assert "litellm.metadata.user_api_key_user_id" not in span.attributes
+
+
+@pytest.mark.parametrize("trace_flags, expect_sampled", [("00", False), ("01", True)])
+def test_mcp_span_parenting_enabled_follows_remote_sampling_under_parent_based_sampler(
+    trace_flags: str, expect_sampled: bool
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
+
+    cfg: Final = OpenTelemetryV2Config(exporter="in_memory", mcp_parent_to_meta_traceparent=True)
+    exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = TracerProvider(sampler=ParentBased(ALWAYS_ON))
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    logger: Final = OpenTelemetryV2(config=cfg, tracer_provider=tracer_provider)
+    transport: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(transport)
+    token: Final = set_mcp_message_trace_carrier(
+        {"traceparent": f"00-11111111111111111111111111111111-2222222222222222-{trace_flags}"}
+    )
+    try:
+        asyncio.run(logger.async_log_success_event({"standard_logging_object": _mcp_list_payload()}, None, None, None))
+    finally:
+        reset_mcp_message_trace_carrier(token)
+    transport.end()
+    list_spans: Final = tuple(s for s in exporter.get_finished_spans() if s.name == "tools/list")
+    assert len(list_spans) == (1 if expect_sampled else 0)
+    assert all(s.get_span_context().trace_id == _VALID_CLIENT_TRACE_ID for s in list_spans)
+
+
+def test_mcp_span_parenting_enabled_detached_tenant_route_links_transport_and_client() -> None:
+    logger, default_exporter, captured = _phoenix_routing_logger(
+        "capture_mcp_meta_parent",
+        mcp_parent_to_meta_traceparent=True,
+    )
+    transport: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(transport)
+    token: Final = set_mcp_message_trace_carrier({"traceparent": _VALID_CLIENT_TRACEPARENT})
+    auth_md: Final = {"phoenix_project_name": "mcp-proj"}
+    payload: Final = _mcp_payload(
+        metadata={
+            "team_id": "t1",
+            "team_alias": "team one",
+            "user_api_key_hash": "hsh",
+            "user_api_key_auth_metadata": auth_md,
+        }
+    )
+    event_kwargs: Final[dict[str, object]] = {
+        "standard_logging_object": payload,
+        "litellm_params": {"metadata": {"user_api_key_auth_metadata": auth_md}},
+    }
+    try:
+        asyncio.run(logger.async_log_success_event(event_kwargs, None, None, None))
+    finally:
+        reset_mcp_message_trace_carrier(token)
+    transport.end()
+    assert [s.name for s in default_exporter.get_finished_spans() if s.name == "tools/call get_weather"] == []
+    (headers,) = captured
+    routed_spans: Final = captured[headers].get_finished_spans()
+    assert len(routed_spans) == 1
+    span: Final = routed_spans[0]
+    span_ctx: Final = span.get_span_context()
+    assert span.parent is None
+    assert span_ctx.trace_id not in (transport.get_span_context().trace_id, _VALID_CLIENT_TRACE_ID)
+    assert {(link.context.trace_id, link.context.span_id) for link in span.links} == {
+        (transport.get_span_context().trace_id, transport.get_span_context().span_id),
+        (_VALID_CLIENT_TRACE_ID, _VALID_CLIENT_SPAN_ID),
+    }
+
+
+_TEST_MCP_CARRIERS: Final[Mapping[str, Mapping[str, str] | None]] = MappingProxyType(
+    {
+        "none": None,
+        "malformed": {"traceparent": "not-valid", "baggage": "litellm.team.id=spoofed"},
+        "valid_sampled": {
+            "traceparent": _VALID_CLIENT_TRACEPARENT,
+            "tracestate": "vendor=demo",
+            "baggage": "litellm.team.id=spoofed",
+        },
+        "valid_unsampled": {
+            "traceparent": "00-11111111111111111111111111111111-2222222222222222-00",
+            "baggage": "litellm.team.id=spoofed",
+        },
+    }
+)
+
+
+def _resolve_mcp_context_state(
+    carrier_kind: str,
+    transport_kind: Literal["none", "root_only", "message_overrides_root"],
+    *,
+    parent_to_propagated: bool,
+    with_ambient_baggage: bool,
+) -> tuple[trace.SpanContext, tuple[trace.SpanContext, ...], dict[str, str], trace.SpanContext | None]:
+    logger, _exporter = _logger()
+    root_span: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    msg_span: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    if transport_kind in ("root_only", "message_overrides_root"):
+        set_request_root_span(root_span)
+    transport_token: Final = (
+        set_mcp_message_transport_span(msg_span) if transport_kind == "message_overrides_root" else None
+    )
+    ambient_token: Final = (
+        attach(baggage.set_baggage("litellm.team.id", "stale-ambient")) if with_ambient_baggage else None
+    )
+    try:
+        parent_ctx, links = resolve_mcp_span_context(
+            _TEST_MCP_CARRIERS[carrier_kind], parent_to_propagated=parent_to_propagated
+        )
+    finally:
+        if ambient_token is not None:
+            detach(ambient_token)
+        if transport_token is not None:
+            reset_mcp_message_transport_span(transport_token)
+        root_span.end()
+        msg_span.end()
+    expected_transport: Final = (
+        None
+        if transport_kind == "none"
+        else (
+            msg_span.get_span_context()
+            if transport_kind == "message_overrides_root"
+            else root_span.get_span_context()
+        )
+    )
+    return (
+        trace.get_current_span(parent_ctx).get_span_context(),
+        tuple(link.context for link in links),
+        get_baggage_attributes(parent_ctx),
+        expected_transport,
+    )
+
+
+@pytest.mark.parametrize("carrier_kind", ["valid_sampled", "valid_unsampled"])
+@pytest.mark.parametrize("transport_kind", ["none", "root_only", "message_overrides_root"])
+@pytest.mark.parametrize("with_ambient_baggage", [False, True])
+def test_resolve_mcp_span_context_parents_to_propagated_when_enabled_and_valid(
+    carrier_kind: Literal["valid_sampled", "valid_unsampled"],
+    transport_kind: Literal["none", "root_only", "message_overrides_root"],
+    with_ambient_baggage: bool,
+) -> None:
+    parent_sc, link_contexts, ctx_baggage, expected_transport = _resolve_mcp_context_state(
+        carrier_kind, transport_kind, parent_to_propagated=True, with_ambient_baggage=with_ambient_baggage
+    )
+    assert ctx_baggage == {}
+    assert parent_sc.is_valid is True
+    assert parent_sc.is_remote is True
+    assert (parent_sc.trace_id, parent_sc.span_id) == (_VALID_CLIENT_TRACE_ID, _VALID_CLIENT_SPAN_ID)
+    assert parent_sc.trace_state.get("vendor") == ("demo" if carrier_kind == "valid_sampled" else None)
+    assert tuple(ctx.span_id for ctx in link_contexts) == (
+        (expected_transport.span_id,) if expected_transport is not None else ()
+    )
+
+
+@pytest.mark.parametrize(
+    "parent_to_propagated, carrier_kind, expect_prop_link",
+    [
+        (False, "none", False),
+        (False, "malformed", False),
+        (False, "valid_sampled", True),
+        (False, "valid_unsampled", True),
+        (True, "none", False),
+        (True, "malformed", False),
+    ],
+)
+@pytest.mark.parametrize("transport_kind", ["none", "root_only", "message_overrides_root"])
+@pytest.mark.parametrize("with_ambient_baggage", [False, True])
+def test_resolve_mcp_span_context_anchors_to_transport_when_disabled_or_unpropagated(
+    parent_to_propagated: bool,
+    carrier_kind: Literal["none", "malformed", "valid_sampled", "valid_unsampled"],
+    expect_prop_link: bool,
+    transport_kind: Literal["none", "root_only", "message_overrides_root"],
+    with_ambient_baggage: bool,
+) -> None:
+    parent_sc, link_contexts, ctx_baggage, expected_transport = _resolve_mcp_context_state(
+        carrier_kind,
+        transport_kind,
+        parent_to_propagated=parent_to_propagated,
+        with_ambient_baggage=with_ambient_baggage,
+    )
+    assert ctx_baggage == {}
+    assert parent_sc.is_valid is (expected_transport is not None)
+    assert (parent_sc.trace_id, parent_sc.span_id) == (
+        (expected_transport.trace_id, expected_transport.span_id) if expected_transport is not None else (0, 0)
+    )
+    assert tuple(ctx.span_id for ctx in link_contexts) == ((_VALID_CLIENT_SPAN_ID,) if expect_prop_link else ())
+
+
+@pytest.mark.parametrize(
+    "callback_order",
+    [
+        ("otel",),
+        ("langfuse_otel",),
+        ("langfuse_otel", "otel"),
+        ("otel", "langfuse_otel"),
+    ],
+)
+@pytest.mark.parametrize(
+    "yaml_key, yaml_value, env_value, expected",
+    [
+        ("mcp_parent_to_meta_traceparent", True, None, True),
+        ("LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT", True, None, True),
+        ("mcp_parent_to_meta_traceparent", False, "true", False),
+    ],
+)
+def test_callback_settings_otel_applies_mcp_meta_traceparent_parenting_across_presets(
+    monkeypatch: pytest.MonkeyPatch,
+    callback_order: tuple[str, ...],
+    yaml_key: str,
+    yaml_value: bool,
+    env_value: str | None,
+    expected: bool,
+) -> None:
+    import litellm
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "<LANGFUSE_PUBLIC_KEY>")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "<LANGFUSE_SECRET_KEY>")
+    monkeypatch.setenv("LANGFUSE_HOST", "http://127.0.0.1:3000")
+    if env_value is None:
+        monkeypatch.delenv("LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT", env_value)
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": {yaml_key: yaml_value}})
+    loggers: Final[list[object]] = []  # mutable-ok: startup helper appends initialized callbacks here
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", loggers)
+    is_otel_v2_enabled.cache_clear()
+    try:
+        resolved: Final = tuple(
+            litellm_logging.init_custom_logger_compatible_class_at_startup(name, None, None) for name in callback_order
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+    v2_loggers: Final = tuple(cb for cb in resolved if isinstance(cb, OpenTelemetryV2))
+    assert len(v2_loggers) == len(callback_order)
+    assert all(cb.config.mcp_parent_to_meta_traceparent is expected for cb in v2_loggers)
 
 
 def test_pre_call_idempotent_keeps_first_span():
@@ -3764,7 +4144,7 @@ def test_metrics_disabled_by_default_records_nothing(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
-def _phoenix_routing_logger(capture_kind):
+def _phoenix_routing_logger(capture_kind: str, *, mcp_parent_to_meta_traceparent: bool = False):
     """A Phoenix-shaped logger whose owned exporter is a registered factory kind
     that captures the exporter built per routed header set, so the test can
     assert which destination each span actually exported through."""
@@ -3777,6 +4157,7 @@ def _phoenix_routing_logger(capture_kind):
 
     providers.register_exporter_factory(capture_kind, factory)
     cfg = OpenTelemetryV2Config(
+        mcp_parent_to_meta_traceparent=mcp_parent_to_meta_traceparent,
         exporters=[
             ExporterSpec(
                 kind=capture_kind,
@@ -3784,7 +4165,7 @@ def _phoenix_routing_logger(capture_kind):
                 headers="Authorization=Bearer phoenix-key",
                 owner="arize_phoenix",
             )
-        ]
+        ],
     )
     default_exporter = InMemorySpanExporter()
     tracer_provider = providers.build_tracer_provider(cfg, exporter=default_exporter)

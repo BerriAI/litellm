@@ -21,13 +21,13 @@ not a child of it. The emitter parents every span to the ambient OTel context
 (the active server span), which matches this.
 
 MCP spans (``MCP_TOOL_CALL``, ``MCP_LIST_TOOLS``) are parented at emit time by
-:func:`resolve_mcp_span_context`: they nest under the ``PROXY_REQUEST`` transport
-span of the request carrying that message, so the tool call stays in one trace.
-Trace context the client propagated in ``params._meta`` (SEP-414) is recorded as
-a span *link*, never the parent — a remote parent would root the span in a trace
-whose root never reaches the gateway's tracing backend. Links always target that
-remote client context, never a registry role, so ``SpanSpec`` declares no link
-field; the concrete transport parent is resolved per message at emit time.
+:func:`resolve_mcp_span_context`: by default they nest under the ``PROXY_REQUEST``
+transport span of the request carrying that message and record any client
+``params._meta`` trace context (SEP-414) as a span link. When
+``mcp_parent_to_meta_traceparent`` is enabled and a valid ``traceparent`` is
+present, those roles invert so the span parents under the remote context and
+links the transport span. Links are resolved per message at emit time, so
+``SpanSpec`` declares no link field.
 
 Not every service call becomes a span — :func:`span_role_for_service` decides:
 
@@ -96,12 +96,10 @@ class SpanSpec:
 SPAN_REGISTRY: Final[dict[SpanRole, SpanSpec]] = {
     SpanRole.PROXY_REQUEST: SpanSpec(SpanRole.PROXY_REQUEST, LiteLLMSpanKind.SERVER, parent=None),
     SpanRole.LLM_CALL: SpanSpec(SpanRole.LLM_CALL, LiteLLMSpanKind.CLIENT, parent=SpanRole.PROXY_REQUEST),
-    # The proxy is an MCP client to the upstream server, so MCP spans are CLIENT
-    # spans. ``resolve_mcp_span_context`` nests them under the PROXY_REQUEST
-    # transport span of the request carrying that message (resolved per message at
-    # emit time), keeping the call in one trace. Trace context the client
-    # propagated in ``params._meta`` becomes a span *link* to that remote context,
-    # which is not a registry role, so ``SpanSpec`` has no link field.
+    # ``resolve_mcp_span_context`` nests MCP CLIENT spans under the message's
+    # PROXY_REQUEST transport span by default (or parents under params._meta
+    # traceparent when mcp_parent_to_meta_traceparent is enabled) and resolves
+    # links per message at emit time.
     SpanRole.MCP_TOOL_CALL: SpanSpec(SpanRole.MCP_TOOL_CALL, LiteLLMSpanKind.CLIENT, parent=SpanRole.PROXY_REQUEST),
     SpanRole.MCP_LIST_TOOLS: SpanSpec(SpanRole.MCP_LIST_TOOLS, LiteLLMSpanKind.CLIENT, parent=SpanRole.PROXY_REQUEST),
     SpanRole.GUARDRAIL: SpanSpec(SpanRole.GUARDRAIL, LiteLLMSpanKind.INTERNAL, parent=SpanRole.PROXY_REQUEST),

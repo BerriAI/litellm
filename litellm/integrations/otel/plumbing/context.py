@@ -29,7 +29,7 @@ from litellm.integrations.otel.model.semconv import HTTP, User
 if TYPE_CHECKING:
     from litellm.integrations.otel.model.destination import OtelDestination
 
-_PROPAGATOR: Final = TraceContextTextMapPropagator()
+_TRACE_CONTEXT_PROPAGATOR: Final = TraceContextTextMapPropagator()
 _W3C_TRACE_HEADERS: Final = frozenset(("traceparent", "tracestate"))
 _request_traces_excluded: Final[ContextVar[bool]] = ContextVar("litellm_otel_request_traces_excluded", default=False)
 
@@ -362,47 +362,24 @@ def resolve_internal_call_span_context() -> Context:
 
 def resolve_mcp_span_context(
     carrier: "Mapping[str, str] | None" = None,
+    *,
+    parent_to_propagated: bool = False,
 ) -> "tuple[Context, tuple[Link, ...]]":
-    """Parent context + links for an MCP message span.
+    """Resolve parent context and span links for an MCP message span.
 
-    The span always nests under the transport span of the request carrying this
-    message, so a tool call and the ``POST`` that carried it stay in one trace.
-    The transport comes from :func:`_mcp_transport_span_context`, which is the
-    *current message's* POST rather than whatever request happened to open the
-    session, so a long-lived session does not glue every message under its first
-    request.
-
-    When the client propagates W3C trace context in the request's ``params._meta``
-    (SEP-414), that remote context is recorded as a span *link*, never the parent.
-    The OTel GenAI MCP semconv prefers the inverse (remote parent, transport link),
-    but the gateway's tracing backend only ever receives the gateway's half of such
-    a trace: parenting into the client's trace id roots the span in a trace whose
-    root span never reaches the backend, so the span is unreachable from the trace
-    view and the transport transaction shows a dangling link (observed with
-    clients that propagate synthetic trace ids). Anchoring to the gateway's own
-    request and linking the client's context keeps every trace renderable while
-    preserving the client-side correlation.
-
-    With no transport at all the span starts its own root trace, still carrying
-    the link — the client context is only ever a link, so this event keeps one
-    shape everywhere. Both returned contexts are built on an explicitly empty
-    base, so ambient (stale session) state can never leak in, and the span
-    inherits the transport's sampling decision exactly like every other
-    request-level span — a client's sampled flag neither forces nor suppresses
-    recording.
-
-    Only trace context (``traceparent``/``tracestate``) is extracted, never the
-    client's W3C Baggage: ``params._meta`` is caller-controlled, and the otel
-    baggage processor stamps allowlisted baggage keys (``litellm.team.id``,
-    ``litellm.metadata.*``, ...) onto the span as attributes, so honoring remote
-    baggage would let a client spoof a span's identity attribution. The base context
-    for extraction is explicitly empty so an absent or malformed ``traceparent`` can
-    never fall through to the ambient (stale session) span.
+    Defaults to nesting under the message's transport span with any propagated
+    SEP-414 ``params._meta`` trace context as a span link. When
+    ``parent_to_propagated=True`` and a valid ``traceparent`` is present,
+    inverts those roles so the span parents under the remote context and links
+    the transport span. Client W3C Baggage is never extracted.
     """
     source: Final = carrier if carrier is not None else _mcp_message_trace_carrier.get()
-    propagated: Final = get_current_span(_PROPAGATOR.extract(dict(source or {}), context=Context()))
-    links: Final = (Link(propagated.get_span_context()),) if is_recordable_span(propagated) else ()
+    propagated_context: Final = _TRACE_CONTEXT_PROPAGATOR.extract(dict(source or {}), context=Context())
+    propagated: Final = get_current_span(propagated_context)
     transport: Final = _mcp_transport_span_context()
+    if parent_to_propagated and is_recordable_span(propagated):
+        return propagated_context, ((Link(transport),) if transport is not None else ())
+    links: Final = (Link(propagated.get_span_context()),) if is_recordable_span(propagated) else ()
     if transport is None:
         return Context(), links
     return context_from_span(NonRecordingSpan(transport), context=Context()), links
@@ -424,7 +401,7 @@ def extract_traceparent(headers: Mapping[str, str]) -> Context | None:
     if not any(key.lower() == "traceparent" for key in headers):
         return None
     carrier: Final = {str(key).lower(): value for key, value in headers.items()}
-    return _PROPAGATOR.extract(carrier)
+    return _TRACE_CONTEXT_PROPAGATOR.extract(carrier)
 
 
 @contextmanager
@@ -501,7 +478,7 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     if context is None:
         return dict(headers)
     carrier: Final = {key: value for key, value in headers.items() if key.lower() not in _W3C_TRACE_HEADERS}
-    _PROPAGATOR.inject(carrier, context=_propagated_context(headers, context))
+    _TRACE_CONTEXT_PROPAGATOR.inject(carrier, context=_propagated_context(headers, context))
     return carrier
 
 
