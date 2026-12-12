@@ -4487,6 +4487,19 @@ def test_an_openai_config_token_limit_reaches_a_call_bridged_to_the_responses_ap
     assert body["max_output_tokens"] == sent_limit
 
 
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_an_openai_config_temperature_reaches_a_bridged_model_that_does_not_reason_by_default(
+    openai_responses_route: respx.Route,
+):
+    litellm.OpenAIConfig(temperature=0.2)
+
+    _openai_chat("gpt-5.3-codex")
+
+    body: Final = _REQUEST_BODY.validate_json(openai_responses_route.calls.last.request.content)
+    # OpenAI's /v1/responses answered gpt-5.3-codex with no effort set as reasoning.effort "none", 2026-12-12
+    assert body["temperature"] == 0.2
+
+
 @pytest.mark.parametrize(
     "route, error, message",
     [

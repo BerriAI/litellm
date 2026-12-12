@@ -38878,6 +38878,7 @@
         "supports_vision": true,
         "supports_reasoning": true,
         "supports_none_reasoning_effort": true,
+        "default_reasoning_effort": "none",
         "supports_xhigh_reasoning_effort": true,
         "supports_minimal_reasoning_effort": false
     },
@@ -43815,6 +43816,7 @@
     "gpt-5.3-codex": {
         "cache_read_input_token_cost": 1.75e-07,
         "cache_read_input_token_cost_priority": 3.5e-07,
+        "default_reasoning_effort": "none",
         "input_cost_per_token": 1.75e-06,
         "input_cost_per_token_priority": 3.5e-06,
         "litellm_provider": "openai",
