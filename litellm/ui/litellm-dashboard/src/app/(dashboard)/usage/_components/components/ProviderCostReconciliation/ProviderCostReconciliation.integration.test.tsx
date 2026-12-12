@@ -149,7 +149,7 @@ describe("ProviderCostReconciliation", () => {
     mockProviders();
     renderPage();
 
-    const row = await screen.findByRole("row", { name: /Anthropic/ });
+    const row = await screen.findByRole("row", { name: /Anthropic.*not connected/ });
     expect(within(row).getByRole("alert")).toHaveTextContent("ANTHROPIC_ADMIN_KEY is not set on the proxy");
   });
 
