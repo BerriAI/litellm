@@ -1585,6 +1585,10 @@ async def test_embedding_served_after_a_failed_attempt_still_charges_its_tpm_est
         {"input": [{"audio": {"bytesBase64Encoded": "A" * 4096}}]},
         {"input": _MP4_DATA_URI.split(",", 1)[1], "input_type": "video"},
         {"input": ["s3://bucket/clip.mp4"], "inputType": "video"},
+        {
+            "input": ["s3://bucket/photo.jpg", {"image": {"bytesBase64Encoded": _JPEG_DATA_URI.split(",", 1)[1]}}],
+            "input_type": "image",
+        },
     ],
 )
 async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_when_reported_as_zero_tokens(

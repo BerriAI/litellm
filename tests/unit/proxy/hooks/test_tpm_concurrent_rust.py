@@ -2520,7 +2520,7 @@ async def test_project_token_limit_admits_an_image_marengo_is_asked_to_read_as_a
         await handler.async_pre_call_hook(
             user_api_key_dict=auth,
             cache=cache,
-            data={**image_request, "input": "word " * 100_000},
+            data={**request, "input": "word " * 100_000},
             call_type="aembedding",
         )
     assert error.value.status_code == 429
@@ -2646,11 +2646,12 @@ async def test_project_token_limit_reserves_marengo_3_media_sources_as_images(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
-async def test_project_token_limit_reserves_each_raw_base64_image_in_a_marengo_input_list(limit_field: str) -> None:
+@pytest.mark.parametrize("encoding", ["data_uri", "raw_base64", "octet_stream_data_uri", "s3_uri"])
+async def test_project_token_limit_reserves_each_image_in_a_marengo_input_list(limit_field: str, encoding: str) -> None:
     await _assert_reserved_as_media(
         limit_field,
         (_MARENGO_3,),
-        {"input": [_encoded_image("raw_base64"), _encoded_image("raw_base64")], "input_type": "image"},
+        {"input": [_encoded_image(encoding), _encoded_image(encoding)], "input_type": "image"},
         minimum=DEFAULT_IMAGE_TOKEN_COUNT * 2,
     )
 

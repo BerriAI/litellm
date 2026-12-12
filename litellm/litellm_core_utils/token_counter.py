@@ -764,19 +764,21 @@ def _count_embedding_input(
     fallback_model: str | None,
     input_type: str | None,
 ) -> tuple[_EmbeddingInputT, int, bool]:
-    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import raw_base64_images_as_data_uris
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_strings_as_images
 
-    images: Final = raw_base64_images_as_data_uris(value) if input_type == "image" else None
+    images: Final = embedding_strings_as_images(value) if input_type == "image" else None
     if images is None:
-        return _count_embedding_media(value, value, media_models, fallback_model, input_type)
+        return _count_embedding_media(value, media_models, fallback_model, input_type)
     models: Final = tuple(media_models())
-    reads_images: Final = bool(models) and all(map(_is_twelvelabs_embedding_model, models))
-    return _count_embedding_media(value, images if reads_images else value, lambda: models, fallback_model, input_type)
+    if not models or not all(map(_is_twelvelabs_embedding_model, models)):
+        return _count_embedding_media(value, lambda: models, fallback_model, input_type)
+    text, media = images
+    media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
+    return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
 
 
 def _count_embedding_media(
     value: _EmbeddingInputT,
-    estimated: object,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None,
     input_type: str | None,
@@ -786,13 +788,13 @@ def _count_embedding_media(
         split_embedding_media_for_tpm,
     )
 
-    if embedding_input_holds_media_read_as_text(estimated, input_type):
+    if embedding_input_holds_media_read_as_text(value, input_type):
         return value, 0, True
-    text, media = split_embedding_media_for_tpm(estimated)
+    text, media = split_embedding_media_for_tpm(value)
     if not media:
         return value, 0, False
     models: Final = tuple(media_models())
-    if not _prices_embedding_media(estimated, media, models, input_type):
+    if not _prices_embedding_media(value, media, models, input_type):
         return value, 0, True
     media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
     return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape

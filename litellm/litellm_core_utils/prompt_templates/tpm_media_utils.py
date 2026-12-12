@@ -283,28 +283,13 @@ def embedding_media_only_in_content(value: object) -> bool:
     return all(is_plain_embedding_text(item) or _is_content_input(item) for item in _embedding_items(value))
 
 
-_IMAGE_SIGNATURE_BASE64_CHARS: Final = 16
-
-
-def _raw_base64_image_data_uri(value: object) -> str | None:
-    from litellm.litellm_core_utils.token_counter import get_image_type
-
-    head: Final = value[:_IMAGE_SIGNATURE_BASE64_CHARS] if isinstance(value, str) else ""
-    if len(head) < _IMAGE_SIGNATURE_BASE64_CHARS or _BASE64_PAYLOAD.fullmatch(head) is None:
-        return None
-    image_type: Final = get_image_type(base64.b64decode(head))
-    return None if image_type is None else f"data:image/{image_type};base64,{value}"
-
-
-def raw_base64_images_as_data_uris(value: object) -> object | None:
-    if not _is_json_array(value):
-        return _raw_base64_image_data_uri(value)
+def embedding_strings_as_images(value: object) -> tuple[object, tuple[Mapping[str, object], ...]] | None:
     items: Final = _embedding_items(value)
-    uris: Final = tuple(map(_raw_base64_image_data_uri, items))
-    if all(uri is None for uri in uris):
+    strings: Final = tuple(item for item in items if isinstance(item, str) and item)
+    if len(strings) != len(items):
         return None
-    converted: Final = tuple(item if uri is None else uri for item, uri in zip(items, uris, strict=True))
-    return converted if isinstance(value, tuple) else list(converted)
+    blanked: Final = "" if isinstance(value, str) else ["" for _ in strings]
+    return blanked, tuple(map(_tpm_image_part, strings))
 
 
 def embedding_media_source_images(
