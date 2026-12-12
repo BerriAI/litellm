@@ -2454,14 +2454,23 @@ def _logged_under_the_failed_call(payload: object, call_id: str | None) -> objec
     return {**logged, "id": call_id}
 
 
-def _failure_row_clear_of_the_success_row(failure_payload: object, success_payload: object) -> Mapping[str, object]:
+def _failure_row_beside_the_success_row(failure_payload: object, success_payload: object) -> Mapping[str, object]:
     failure: Final = _as_str_mapping(failure_payload)
     success: Final = _as_str_mapping(success_payload)
-    failure_id: Final = failure.get("id")
-    if success.get("status") != "success" or not isinstance(failure_id, str) or failure_id != success.get("id"):
+    success_start: Final = success.get("startTime")
+    if success.get("status") != "success" or not isinstance(success_start, int | float):
         return _EMPTY_LIFT
+    started_with_the_success: Final = {
+        "start_time": datetime.fromtimestamp(success_start, tz=timezone.utc).astimezone().replace(tzinfo=None)
+    }
+    failure_id: Final = failure.get("id")
+    if not isinstance(failure_id, str) or failure_id != success.get("id"):
+        return MappingProxyType(started_with_the_success)
     return MappingProxyType(
-        {"standard_logging_object": {**failure, "id": f"{failure_id}{STREAM_FAILURE_REQUEST_ID_SUFFIX}"}}
+        {
+            **started_with_the_success,
+            "standard_logging_object": {**failure, "id": f"{failure_id}{STREAM_FAILURE_REQUEST_ID_SUFFIX}"},
+        }
     )
 
 
@@ -5418,7 +5427,7 @@ class ProxyLogging:
             else await _success_payload_not_built_yet(failure_logging_obj, lifted_at_failure)
         )
         failure_request.update(
-            _failure_row_clear_of_the_success_row(
+            _failure_row_beside_the_success_row(
                 failure_request.get("standard_logging_object"), success_logged_before_the_failure
             )
         )
@@ -5457,7 +5466,7 @@ class ProxyLogging:
                 waiting,
                 {
                     **failure_row,
-                    **_failure_row_clear_of_the_success_row(
+                    **_failure_row_beside_the_success_row(
                         failure_row.get("standard_logging_object"),
                         logged.model_call_details.get("standard_logging_object"),
                     ),

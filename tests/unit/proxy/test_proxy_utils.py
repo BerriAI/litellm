@@ -6515,6 +6515,7 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
     loggers: tuple[CustomLogger, ...] = (),
     request_kwargs: Mapping[str, object] = MappingProxyType({}),
     failure: Callable[[], Exception] = _crash,
+    success_start: datetime | None = None,
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
@@ -6545,6 +6546,8 @@ async def _payloads_of_a_stream_a_callback_crashed_after(
         },
         custom_llm_provider=provider,
     )
+    if success_start is not None:
+        logging_obj.start_time = success_start
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route=request_route)
     request_data: Final[dict[str, object]] = {"model": "team-model", "litellm_logging_obj": logging_obj}
@@ -6699,12 +6702,12 @@ class _SpendRowIds(CustomLogger):
 
     def __init__(self) -> None:
         super().__init__()
-        self.python_writer: tuple[tuple[object, object], ...] = ()
+        self.python_writer: tuple[tuple[object, object, object], ...] = ()
         self.rust_writer: tuple[tuple[str, str | None], ...] = ()
 
     def _python_row(self, kwargs: dict, response_obj: object, start_time: datetime, end_time: datetime) -> None:
         row: Final = get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
-        self.python_writer = (*self.python_writer, (row["status"], row["request_id"]))
+        self.python_writer = (*self.python_writer, (row["status"], row["request_id"], row["startTime"]))
 
     async def update_database(
         self,
@@ -6778,15 +6781,18 @@ async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_
         hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
         loggers=(rows,),
         failure=failure,
+        success_start=datetime(2026, 1, 1, 0, 0, 0, 15000),
     )
     await _eventually(lambda: len(rows.python_writer) == 2 and len(rows.rust_writer) == 2)
 
     call_id: Final = f"crashed-{call_type}-stream"
-    python_rows: Final = dict(rows.python_writer)
+    python_rows: Final = {status: request_id for status, request_id, _ in rows.python_writer}
+    started: Final = {status: start for status, _, start in rows.python_writer}
     assert sorted(python_rows) == ["failure", "success"]
     assert dict(rows.rust_writer) == python_rows
     assert python_rows["failure"] != python_rows["success"]
     assert call_id in (python_rows["failure"], python_rows["success"])
+    assert started["failure"] == started["success"]
 
 
 def _served_chat_echoing_its_prompt(logging_obj: Logging) -> AsyncIterator[object]:
