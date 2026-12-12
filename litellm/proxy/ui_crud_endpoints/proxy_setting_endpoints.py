@@ -757,7 +757,10 @@ async def get_allowed_ips():
 
 def _store_allowed_ips(general_settings: MutableMapping[str, object], allowed_ips: Sequence[str]) -> None:
     try:
-        general_settings["allowed_ips"] = list(allowed_ips)
+        if allowed_ips:
+            general_settings["allowed_ips"] = list(allowed_ips)
+        else:
+            general_settings.pop("allowed_ips", None)
     except ConfigOwnedKeyError as owned:
         raise HTTPException(
             status_code=400,
@@ -864,6 +867,9 @@ async def delete_allowed_ip(
     before_allowed_ips: Final = list(config["general_settings"]["allowed_ips"])
     if ip_address.ip in config["general_settings"]["allowed_ips"]:
         config["general_settings"]["allowed_ips"].remove(ip_address.ip)
+    after_allowed_ips: Final = list(config["general_settings"]["allowed_ips"])
+    if not after_allowed_ips:
+        del config["general_settings"]["allowed_ips"]
 
     await proxy_config.save_config(new_config=config)
 
@@ -872,7 +878,7 @@ async def delete_allowed_ip(
             param_name="general_settings",
             action="deleted",
             before_value={"allowed_ips": before_allowed_ips},
-            after_value={"allowed_ips": config["general_settings"]["allowed_ips"]},
+            after_value={"allowed_ips": after_allowed_ips},
             user_api_key_dict=user_api_key_dict,
         )
     )

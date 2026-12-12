@@ -3244,6 +3244,83 @@ def test_delete_allowed_ip_writes_deleted_audit_log(monkeypatch):
         app.dependency_overrides.pop(user_api_key_auth, None)
 
 
+@pytest.mark.parametrize(
+    ("stored", "deleted", "remaining"),
+    [
+        (["203.0.113.77"], "203.0.113.77", None),
+        (["198.51.100.1", "203.0.113.77"], "203.0.113.77", ["198.51.100.1"]),
+        (["198.51.100.1", "203.0.113.77", "192.0.2.5"], "198.51.100.1", ["203.0.113.77", "192.0.2.5"]),
+    ],
+)
+def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(stored, deleted, remaining, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server_module
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import _check_valid_ip
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.config_resolvers.changed_section_keys import changed_section_keys
+    from litellm.proxy.config_resolvers.settings_store import SettingsStore
+
+    file_settings = {"max_parallel_requests": 100}
+    store = SettingsStore("general_settings")
+    store.load_yaml(file_settings)
+    store.apply_db_row("general_settings", {"allowed_ips": list(stored)})
+    loaded = {**file_settings, "allowed_ips": list(stored)}
+
+    audit_create = AsyncMock()
+    fake_prisma = MagicMock()
+    fake_prisma.db.litellm_auditlog.create = audit_create
+    save_config = AsyncMock(side_effect=lambda new_config: new_config)
+
+    async def _get_config():
+        return {"general_settings": {**file_settings, "allowed_ips": list(stored)}}
+
+    monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server_module, "premium_user", True)
+    monkeypatch.setattr(proxy_server_module, "general_settings", store)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    monkeypatch.setattr(proxy_server_module.proxy_config, "get_config", _get_config)
+    monkeypatch.setattr(proxy_server_module.proxy_config, "save_config", save_config)
+
+    async def _admin_auth():
+        return UserAPIKeyAuth(
+            user_id="config-admin",
+            api_key="hashed-admin-key",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+
+    unlisted_caller = MagicMock()
+    unlisted_caller.client.host = "192.0.2.200"
+
+    app.dependency_overrides[user_api_key_auth] = _admin_auth
+    try:
+        assert _check_valid_ip(store.get("allowed_ips"), unlisted_caller) == (False, "192.0.2.200")
+
+        resp = client.post("/delete/allowed_ip", json={"ip": deleted})
+        assert resp.status_code == 200, resp.text
+
+        assert store.get("allowed_ips") == remaining
+        assert ("allowed_ips" in store) is (remaining is not None)
+        assert _check_valid_ip(store.get("allowed_ips"), unlisted_caller)[0] is (remaining is None)
+
+        save_config.assert_awaited_once()
+        persisted = save_config.await_args.kwargs["new_config"]["general_settings"]
+        changed, removed = changed_section_keys(loaded, persisted)
+        if remaining is None:
+            assert (dict(changed), removed) == ({}, frozenset({"allowed_ips"}))
+        else:
+            assert (dict(changed), removed) == ({"allowed_ips": remaining}, frozenset())
+
+        written = audit_create.await_args.kwargs["data"]
+        assert json.loads(written["before_value"]) == {"allowed_ips": stored}
+        assert json.loads(written["updated_values"]) == {"allowed_ips": remaining or []}
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+
 @pytest.mark.parametrize("route", ["/add/allowed_ip", "/delete/allowed_ip"])
 def test_allowed_ip_routes_refuse_a_config_owned_list_with_a_clear_400(route, monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
