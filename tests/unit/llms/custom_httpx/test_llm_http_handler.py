@@ -9372,9 +9372,10 @@ async def test_a_switched_thread_replaying_sdk_output_objects_resends_without_th
 
 
 def test_snapshot_original_request_before_retry_survives_uncopyable_messages() -> None:
-    from pydantic import BaseModel, PrivateAttr
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
 
     class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
         role: str = "user"
         content: str = "hi"
         _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)

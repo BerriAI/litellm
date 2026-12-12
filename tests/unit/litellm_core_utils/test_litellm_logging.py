@@ -19912,9 +19912,10 @@ def test_emit_guardrail_action_metrics_handles_missing_proxy_extra_and_records_w
 
 
 def test_record_recovered_provider_errors_survives_uncopyable_retried_body(logging_obj: Logging) -> None:
-    from pydantic import BaseModel, PrivateAttr
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
 
     class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
         role: str = "user"
         content: str = "hi"
         _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
@@ -19939,9 +19940,10 @@ def test_record_recovered_provider_errors_survives_uncopyable_retried_body(loggi
 
 
 def test_preserving_original_request_for_retry_survives_uncopyable_messages(logging_obj: Logging) -> None:
-    from pydantic import BaseModel, PrivateAttr
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
 
     class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
         role: str = "user"
         content: str = "hi"
         _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
